@@ -189,3 +189,16 @@ def test_exact_clippers_display_name_alias(source):
     assert '215,5' in b.review('NBA', ctx)
     ctx['home']['official_name'] = 'Los Angeles Lakers'
     assert 'tekil maç eşleşmedi' in b.review('NBA', ctx)
+
+
+def test_discover_additional_native_market_without_claiming_contract(source):
+    b,_,data,event,ctx=source
+    data[MARKETS]['m']['2_777']=dict(st=2,mt=2,mst=777,n='Test Handikap {0}')
+    event['m'].append(dict(i=777,t=2,st=777,s=1,sov='-3.5',
+                           o=[dict(n='Ev',odd=1.9),dict(n='Dep',odd=1.8)]))
+    observation=b.review('NBA',ctx,return_observation=True)
+    assert len(observation['events'][0]['quotes'])==2
+    assert any(r['id']==777 for r in observation['events'][0]['raw_markets'])
+    rendered=b.review('NBA',ctx)
+    assert 'Test Handikap -3.5' in rendered
+    assert 'model/ödeme kapsamı henüz eşlenmedi' in rendered
