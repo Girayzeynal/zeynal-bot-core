@@ -91,6 +91,7 @@ class ResearchCycle:
         self.worker=worker;self.study=study;self.assessments=assessments;self.stages={}
         self.player_history=player_history
         self.requested_fixtures=[];self.requested_deadlines={}
+        self.publication_requested=asyncio.Event()
 
     def request_fixture(self,context):
         """Prioritize a user's prospective fixture in the next serial research cycle.
@@ -108,13 +109,17 @@ class ResearchCycle:
         self.requested_fixtures=[x for x in self.requested_fixtures
                                  if now<self.requested_deadlines.get(x,0)]
         self.requested_deadlines={x:self.requested_deadlines[x] for x in self.requested_fixtures}
+        new_request=fid not in self.requested_deadlines
         if fid not in self.requested_fixtures:self.requested_fixtures.append(fid)
         self.requested_deadlines[fid]=tip-PREMATCH_MINIMUM_LEAD_SECONDS
         self.requested_fixtures.sort(key=lambda x:(self.requested_deadlines[x],x))
         if len(self.requested_fixtures)>16:
             dropped=self.requested_fixtures.pop()
             self.requested_deadlines.pop(dropped,None)
-        return fid in self.requested_deadlines
+        accepted=fid in self.requested_deadlines
+        if accepted and new_request:
+            self.publication_requested.set()
+        return accepted
 
     async def _stage(self,name,call,app,asynchronous=False):
         queued = time.monotonic()
@@ -199,7 +204,12 @@ class ResearchCycle:
 
     async def run(self,app):
         while True:
-            await self.once(app);await asyncio.sleep(RESEARCH_POLL_SECONDS)
+            self.publication_requested.clear()
+            await self.once(app)
+            try:
+                await asyncio.wait_for(self.publication_requested.wait(),timeout=RESEARCH_POLL_SECONDS)
+            except (asyncio.TimeoutError,TimeoutError):
+                pass
 
     def render(self):
         lines=['Araştırma işçisi: güncel skor → oyuncu hazırlığı → V2 → oyuncu denetimi → V3 deneyi']

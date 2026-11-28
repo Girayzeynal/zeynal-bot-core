@@ -142,7 +142,9 @@ def page_view(entry,section,page,*,now):
             text=text.replace('MODEL / İDDAA BAREMİ','ARŞİV MODEL / İDDAA BAREMİ')
             text=text.replace('İddaa · Son okuma','İddaa · Önceki okuma')
             text=text.replace('Sayısal model yönü:','Arşiv sayısal model yönü:')
-    native_expiry=entry.get('rotation_native_valid_until_utc')
+    native_expiry=(entry.get('rotation_market_refresh_expires_at_utc') if section=='market' else None)
+    if native_expiry is None:
+        native_expiry=entry.get('rotation_native_valid_until_utc')
     has_native=section in ('summary','period','market') and 'ROTASYON / PİYASA' in text
     if has_native and type(native_expiry) is int and (now>=native_expiry or tipoff_expired or entry.get('restored_archive_session')):
         text=text.replace('ROTASYON / PİYASA','ARŞİV ROTASYON / PİYASA')

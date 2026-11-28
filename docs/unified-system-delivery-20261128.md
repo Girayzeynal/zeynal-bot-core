@@ -1,0 +1,93 @@
+# ZEYNAL · Bütünleşik teslim ve kabul kaydı
+
+Çalışma 28 Kasım 2026 tarihinde PR #165'in `5c8a1ea` başından
+başladı. Hedef dal `fix/unified-market-runtime-20261129`. PR tabanı
+`dev/player-input-official-source-parity-20261127`. Entegrasyon #162
+başındaki `7424636` bu dalın atasıdır. #163'ün bağımsız üç araştırma
+commit'i etkin model zinciri için önkoşul değildir. Önceki yerel
+piyasa taslağındaki dosyalar yerinde tutuldu. Yeni dalın native-kanıtlı
+piyasa okuyucusu tekrar kullanıldı. GitHub PR açık kalır.
+
+## Gerçek erişim ve kaynak kullanım matrisi
+
+| Kaynak | Etkin rol ve kanıt | Açık iş |
+| --- | --- | --- |
+| ESPN | NBA resmî olmayan operatif fikstür kimliği, box-score, sonuç ve kadro. Arşivlenmiş native belgeler testte yeniden doğrulanıyor | Bu teslimin yürütücüsünde cihaz arşivi yok |
+| NBA resmî kaynakları | PDF sakatlık kaynağı ve zaman/kimlik kontrolleri. Mevcut kontrollü CDN geri dönüşü | Gerçek zamanlı kanıt ve tahmini dakikanın maç bazlı uygulanması koşullu |
+| EuroLeague ve EuroCup resmî API | Fikstür, sonuç, takım/oyuncu kimliği; arşiv tekrar ve üç lig testlerinde bağlı | Bu teslimde genel canlı Avrupa taraması yapılmadı |
+| The Odds API | Birincil kaynak, native zaman ve fiyat, model/kontrat uyumu varsa karar denetimi. Aynı ev/deplasman ve saat gerekli | Cihazdan daha önce fiyat alındı. Bu yürütücüde yetkili fiyat erişimi / ödeme makbuzu bulunmadı |
+| API-Basketball | Bağlı ikincil fikstür, istatistik, oran teşhisi. Kota uygunsa bağımsız kontrol veya geri dönüş | Aktif fiyat ve sözleşme kanıtı şart. Eksik yayın zamanıyla güncel karar yapılmaz |
+| İddaa | Bu teslimde anonim katalog ve bülten okuması doğrulandı. 5 gelecekteki NBA fikstürü, 13 yayınlanan şema; Avrupa'da o okumada aktif fikstür yok. 12 şema normalleştirildi | Yayın zamanı bültende yok. Çeyrek galibi ödeme kapsamı, handikap işareti ve uzatma yolları ayrıca doğrulanmalı |
+| Eurohoops, Basketball Sphere, Basketlogy, 82 kulüp | Kadro/haber gözlemleri ve kaynak tanısı. Fiyat veya maç katılımı sağlayıcısı olarak kullanılmaz | Her kulübün aktif erişimi ve oyuncu kararına bağlanması ayrı ölçülür |
+| SportsDataIO | Depoda eski adaptör var; birleşik hesap zincirine aktif bağlantı kanıtı yok | Yetkili erişim ve model sözleşmesi doğrulanmadı |
+| MoviOdds, Oddspedia | Bu dalda etkin, izinli native entegrasyon doğrulanmadı | Aktif fiyat ve kullanım izni kanıtı gerekiyor |
+
+İddaa belge özetleri `9460c4bb937e` (katalog),
+`32b398c0d659` (maç bülteni), `7685b27bc095` (ligler).
+Gözlenen kodlar `1_2`, `2_111`, `2_113–116`,
+`2_619–622`, `2_746–747`, `2_776`. `2_111` (yarı/maç
+sonucu) ham gözlem olarak duruyor. İlk ve maç toplamı, maç galibi,
+handikap, ilk yarı galibi, çeyrek galibi, ev/deplasman toplamı,
+ilk yarı takım toplamları ve ML+toplam kodlarının fiyatları ayrıştırılır.
+Çeyrek toplamı, ikinci yarı, alternatif fiyatlar ve oyuncu istatistikleri
+için o maç bülteninde uygun aktif örnek yoktu. Böyle satırların bilinmeyen
+piyasa/ödeme bağları ham gözlem olarak saklanır.
+[Resmî İddaa bülteni](https://www.iddaa.com/program/basketbol)
+
+## Çalışan zincir ve model girdileri
+
+| Girdi / bileşen | Durum | Gerçek kullanım |
+| --- | --- | --- |
+| İlk NBA ve Avrupa takım gücü | Mevcut üretim ve arşiv referansı | İlk tahmin saklanır. Aynı native maç ve resmî sonuçla ölçülür |
+| NBA güncel rakip, tempo ve verimlilik | Aday arşivi ve izole çağrı zincirine bağlı | Sonuç skoruna ve ortak periyot simülasyonuna girer. Box-score tempo tahmini kullanılır |
+| Avrupa tempo/verimlilik | Liglere özgü aday ve ilk Bayes referansı | 40 dk normal süre. NBA oyuncu katsayıları aktarılmaz |
+| NBA rotasyon ve geçmiş oyuncu dakikası | Koşullu, izole aday | Doğrulanmış dakika/oyuncu geçmişi uygunsa aynı maçın arşivlenmiş rotasyon senaryosu ve 8.192 yolları açılır |
+| Resmî kadro, sakatlık, haber | Kaynak gözlemi ve yeri geldiğinde doğrulanmış oyuncu girdisi | İlk beş, süre ve oynama olasılığı ancak uygun kanıtla uygulanır |
+| Şut profili ve box-score | Box tempo/verimlilik hesaplarıyla kısmi | Gerçek şut kalitesi, maç bazlı On/Off ve oyuncu uyumu tam kanıtlanmadı |
+| Koç, PBP, seyahat ve dinlenme | Sayısal ana skora tam bağlanmadı | Ayrı koşullu araştırma ve kaynak hizası. Doğrulanmış veri gerektiriyor |
+| Uzatma ve oyuncu özel piyasaları | Kısıtlı gözlem ve ayrı değerlendirme | Doğrulanabilir ortak OT/oyuncu dağılımı ve piyasa sözleşmesi olmadan eşleşmiş ödeme olasılığı yok |
+
+Piyasa modeli değişmeden aynı arşivden periyot, yarı, takım toplamı ve
+maç toplamı okunur. İddaa 1H takım ve kazanan referansları aynı NBA
+rotasyon kaydını kullanabilir. Bülten yayın zamanı ve ödeme kuralı
+eksikse bu karşılaştırma kaynak gözlemidir ve yön isabetine yazılmaz.
+
+## Uygulama ve sürüm kabulü
+
+- Yayın sırası, model okuma, Piyasa ve İddaa menüsü aynı maç kimliğine
+  bağlıdır. İddaa sayfalıdır. Aynı gözlem özeti altındaki farklı periyot
+  ve baremler tutulur. Süresi geçen fiyat arşiv olarak etiketlenir.
+- Bekleyen fixtür isteği boşta çalışan araştırma turunu uyandırır.
+  Son denemede o maça özgü bir engel kaydedildiyse özet onu gösterir.
+  Arşiv kanıtı ekleme ve kaynak okumaları izole kapsamda çalışır.
+- `/accuracy market [NBA | EUROLEAGUE | EUROCUP]` mevcut native
+  karar denetimini yeniden kullanır. Örneklem maç başına ilk tekil baremle
+  belirlenir. Eşzamanlı ayırt edilemeyen alternatifler dışlanır. ML ve
+  Alt/Üst, platform ve ödeme kurallarına göre ayrı hesaplanır. Model ve
+  marjsız fiyat referansı aynı sonuçlarda puanlanır. İlk tahmin değişmez.
+- Son doğrulanmış cihaz skor ölçümü NBA 83 maçta toplam MAE 15,90.
+  EuroLeague Bayes QMC ölçümleri ayrı 14 ve 10 maçta 12,58 ve 11,31.
+  EuroCup 13 maçta 12,57. Bu teslim gösterim ve kimlik doğrulamasını
+  geliştirir. Yeni cihaz skor iyileşmesi veya kalibre edilmiş güven endeksi
+  için ölçüm henüz yok.
+- Temsili Telegram komutu `/accuracy market NBA` → «Maç sonucu (ML) /
+  Alt-Üst · Bağımsız doğrulanmış maç 0» (native kural yoksa).
+  Pozitif sonuç, yalnız yerel native karar ve resmî sonuç eşleşirse döner.
+
+UserLAnd'de PR dalına bağlı çalışma kopyasında tek komut
+`bash scripts/run_isolated_test_bot.sh --staging`. Başlatıcı kendi
+klasöründen çalışır, aynı kurulumda ikinci poller açılmasını önler
+ve güncellemeyi yalnız fast-forward ile alır. Arşiv ayrı izole
+veri dizinindedir. Kurulumda mevcut Python ortamı veya belgelenmiş
+önceki izole venv geçerlidir. Telefon ARM64 çalışması ve gerçek
+Telegram teslimi bu yürütücüde doğrulanamadı.
+
+Fly.io yapılandırması 8080 `/health` ve `zeynal_data` → `/data`
+kullanır. Yetkili dağıtımda mevcut görüntü ve release SHA'sı, volume
+kimliği ve son snapshot önce kaydedilir. Doğrulama başarısızsa aynı
+makinede önceki görüntü ve release SHA'yla geri dönüş mevcut iş akışında
+tanımlı. Bu teslim Fly.io'ya gönderilmez. Canlı üretim ve gerçek bot
+kimlik bilgileri burada yok.
+
+[Mevcut Fly.io geri dönüş iş akışı](../.github/workflows/fly-existing-machine-deploy.yml)
+· [Tek teslimat PR'ı](https://github.com/Girayzeynal/zeynal-bot-core/pull/165)

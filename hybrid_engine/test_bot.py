@@ -593,7 +593,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         install_dual_clock_display(app.bot_data,assessments)
         if nba_service is not None and not replay_only and os.getenv('ZEYNAL_TEST_ROTATION_PREMIUM','0')=='1':
             from hybrid_engine.rotation_premium import install as install_rotation_premium
-            install_rotation_premium(app.bot_data,root/'player-shadow',nba_service.ledger.path,bridge=provider_bridge)
+            install_rotation_premium(app.bot_data,root/'player-shadow',nba_service.ledger.path,
+                                     bridge=provider_bridge,spawn=app.create_task)
     async def journal_write(key,event):
         request=app.bot.request
         if isinstance(request,AuditedRequest):return await request.append_journal(journal,key,event)
@@ -929,10 +930,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     from hybrid_engine.iddaa_bulletin import Bulletin, LEAGUES as bulletin_leagues
     bulletin = Bulletin(root/'iddaa-bulletin')
 
-    async def read_bulletin(league, fixture=None):
+    async def read_bulletin(league, fixture=None, *, return_observation=False):
         try:
-            return await asyncio.wait_for(optional_source_thread(bulletin.review, league, fixture), timeout=12)
-        except asyncio.TimeoutError:
+            options={'return_observation': True} if return_observation else {}
+            return await asyncio.wait_for(optional_source_thread(bulletin.review, league, fixture, **options), timeout=12)
+        except (asyncio.TimeoutError,TimeoutError):
             return 'İddaa · Bülten okuma süresi doldu.'
 
     async def bulletin_command(update, context):
@@ -1063,11 +1065,35 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     async def accuracy_all_command(update,context):
         if update.effective_chat is None or update.effective_chat.id!=chat_id:
             return
-        if [x.lower() for x in (context.args or [])]!=['all']:
-            return  # /accuracy NBA and /accuracy EUROCUP keep their existing handlers.
-        from hybrid_engine.unified_results_view import accuracy_sections
+        args = [x.lower() for x in (context.args or [])]
         candidate=app.bot_data.get('current_assessments')
         reader=app.bot_data['ledger_reports']
+        if args and args[0]=='market':
+            from hybrid_engine.market_direction_results import render
+            from hybrid_engine.runtime_reports import REPORT_ERRORS
+            if len(args)>2 or len(args)==2 and args[1].upper() not in LEAGUES:
+                await update.effective_message.reply_text('Kullanım · /accuracy market [NBA | EUROLEAGUE | EUROCUP]')
+                raise ApplicationHandlerStop
+            leagues=(args[1].upper(),) if len(args)==2 else LEAGUES
+            bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
+            def market_report():
+                reports, errors = {}, []
+                for league in leagues:
+                    try:
+                        reports[league]=reader.read(league,None)
+                    except REPORT_ERRORS as exc:
+                        errors.append(f'{league} · Arşiv okunamadı · {failure(exc)}')
+                return '\n'.join([render(root,reports,bridge=bridge,assessments=candidate),*errors])
+            try:
+                value=await optional_source_thread(market_report)
+            except REPORT_ERRORS as exc:
+                value='Piyasa yönü denetimi tamamlanamadı · '+failure(exc)
+            for part in split_plain(value,limit=3200):
+                await update.effective_message.reply_text(part,parse_mode=None,disable_web_page_preview=True)
+            raise ApplicationHandlerStop
+        if args!=['all']:
+            return  # Preserve the existing single-league handlers.
+        from hybrid_engine.unified_results_view import accuracy_sections
         def review_iddaa(reports):
             from hybrid_engine.iddaa_comparison import render_comparison
             return render_comparison(bulletin.root,reports)
@@ -1109,16 +1135,37 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             await query.answer('Bu raporun oturumu sona erdi. /analyze ile tekrar açın.',show_alert=True)
             return
         if section=='iddaa':
-            from hybrid_engine.telegram_premium_ui import keyboard
-            await query.answer()
+            from hybrid_engine.iddaa_bulletin import fixture_pages
+            from hybrid_engine.telegram_premium_ui import cache_report, keyboard
             fixture = entry.get('europe_context') or entry.get('roster_context')
-            if replay_only or not fixture:
-                body = 'Bu kart için bülten eşleşmesi yok.'
-            else:
-                body = await read_bulletin(fixture['league'], dict(fixture, first_half_total=entry.get('iddaa_first_half_total')))
+            pages = entry.get('section_pages',{}).get('iddaa',[])
+            expires = entry.get('iddaa_bulletin_expires_at_utc',0)
+            now = int(time.time())
+            await query.answer()
+            if page==0 and not replay_only and fixture and (not pages or now>=expires):
+                observed = await read_bulletin(fixture['league'],fixture,return_observation=True)
+                if isinstance(observed,dict):
+                    pages = fixture_pages(observed)
+                    expires = min(observed['observed_at_utc']+60,fixture['fixture_start_utc'])
+                    if pages:
+                        entry=dict(entry,section_pages=dict(entry['section_pages'],iddaa=pages),
+                                   iddaa_bulletin_expires_at_utc=expires)
+                        cache_report(cache,token,entry)
+                elif not pages:
+                    pages=[observed]
+            if not pages:
+                pages=['Bu kart için doğrulanmış bülten satırı yok.']
+            if page>=len(pages):
+                await query.edit_message_text('Sayfa bulunamadı. İddaa düğmesini yeniden açın.',
+                    reply_markup=keyboard(token,include_iddaa=True,include_archive='archive' in entry['sections']))
+                return
+            body=pages[page]
+            if expires and int(time.time())>=expires:
+                body='Arşiv bülteni · Fiyatlar önceki okumaya ait.\n\n'+body
             try:
                 await query.edit_message_text(body, parse_mode='HTML',
-                    reply_markup=keyboard(token, include_archive='archive' in entry['sections']))
+                    reply_markup=keyboard(token,section='iddaa',page=page,pages=len(pages),
+                        include_iddaa=True,include_archive='archive' in entry['sections']))
             except Exception as exc:
                 if 'Message is not modified' not in str(exc):
                     raise
@@ -1130,6 +1177,34 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         iddaa_available = (section=='market' and not replay_only and (entry.get('tipoff_utc') or 0)>int(time.time())
                            and bool(entry.get('europe_context') or entry.get('roster_context')))
         answered=False
+        rotation_refresh=app.bot_data.get('rotation_market_refresh')
+        stamp=int(time.time())
+        from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+        if (section=='market' and page==0 and callable(rotation_refresh)
+                and entry.get('rotation_research_receipt_sha256') and entry.get('roster_context')
+                and not entry.get('restored_archive_session')
+                and stamp<(entry.get('tipoff_utc') or 0)-PREMATCH_MINIMUM_LEAD_SECONDS
+                and stamp>=max(entry.get('rotation_market_refresh_expires_at_utc') or 0,
+                               entry.get('rotation_native_valid_until_utc') or 0,
+                               entry.get('rotation_market_retry_at_utc') or 0)):
+            from hybrid_engine.telegram_premium_ui import cache_report
+            await query.answer('Bu modelin piyasa fiyatları kontrol ediliyor…')
+            answered=True
+            try:
+                fresh=await asyncio.wait_for(optional_source_thread(
+                    rotation_refresh,entry['roster_context'],entry['rotation_research_receipt_sha256']),timeout=28)
+            except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,asyncio.TimeoutError,TimeoutError) as exc:
+                logging.getLogger(__name__).warning('Rotation market refresh unavailable: %s',failure(exc))
+                fresh=None
+            if fresh:
+                pages,expiry=fresh
+                pages=[*pages,*entry.get('rotation_market_fixed_pages',[])]
+                entry=dict(entry,sections=dict(entry['sections'],market='\n\n'.join(pages)),
+                           section_pages=dict(entry['section_pages'],market=pages),
+                           rotation_market_refresh_expires_at_utc=expiry)
+            else:
+                entry=dict(entry,rotation_market_retry_at_utc=int(time.time())+60)
+            cache_report(cache,token,entry)
         if section in ('market','roster') and page==0 and entry.get('europe_context'):
             await query.answer('Güncel Avrupa kaynakları kontrol ediliyor…')
             answered=True

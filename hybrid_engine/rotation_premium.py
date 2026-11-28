@@ -3,7 +3,6 @@ import asyncio
 import html
 import logging
 import math
-from functools import partial
 import re
 from pathlib import Path
 import time
@@ -121,6 +120,25 @@ def iddaa_summary(snapshot,receipt,observation,now,paths=None):
 MARKET_LABELS=(('TOTAL','Toplam'),('HOME','Ev toplamı'),('AWAY','Dep toplamı'),
                ('HOME_HANDICAP','Handikap (ev)'),('WINNER','Kazanan'))
 MARKET_AXES=dict(TOTAL='total',HOME='home',AWAY='away',HOME_HANDICAP='margin',WINNER='margin')
+
+def iddaa_model_reference(receipt,offer,paths):
+    # Numeric reference only for the first half, whose model window is known.
+    # Neither a native handicap sign convention nor a final OT path is inferred.
+    part,kind=offer['period'],offer['market']
+    if part!='1H' or kind not in ('HOME','AWAY','WINNER') or offer['include_overtime'] is not False:
+        return ''
+    cell=receipt[3]['simulation']['markets'][part][MARKET_AXES[kind]]
+    if kind=='WINNER':
+        text='İlk yarı · Model ev farkı '+number(cell['mean'])
+        boundary=0
+    else:
+        boundary=offer['line']
+        gap=cell['mean']-boundary
+        side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
+        text=f'İlk yarı · Model {number(cell["mean"])} | Barem {number(boundary)} | Fark {number(gap)} | {side}'
+    prob=raw_frequency(paths,part,kind,boundary)
+    return text+('\n'+prob if prob else '')
+
 
 def native_comparison(receipt,rows,now,paths=None):
     """One model's all-period reference grid. No calibrated odds or picks."""
@@ -280,18 +298,24 @@ def refresh_view(snapshot,raw,refresh,now):
     return dict(summary=headline,period='\n'.join(period),ranges=ranges,market=market,audit=audit)
 
 def unique_market_pages(pages):
-    # Keep the first occurrence of each observation/decision pair; the
-    # original source pages still exist in the immutable archive and audit.
-    seen=set();out=[]
+    # A bookmaker observation can contain several distinct periods and lines.
+    # Collapse the repeated page or its archive wrapper, not distinct rows.
+    seen=set()
+    by_evidence={}
+    out=[]
     for page in pages:
-        observations=re.findall(r'Gözlem SHA:\s*([0-9a-f]{8,64})',page)
-        decisions=re.findall(r'Karar SHA:\s*([0-9a-f]{8,64})',page)
-        keys={(o,tuple(decisions)) for o in observations}
+        observations=tuple(re.findall(r'Gözlem SHA:\s*([0-9a-f]{8,64})',page))
+        decisions=tuple(re.findall(r'Karar SHA:\s*([0-9a-f]{8,64})',page))
         key=' '.join(page.split())
-        if key in seen or (keys and keys<=seen):continue
-        seen.add(key);seen.update(keys)
+        identifiers=(observations,decisions)
+        if key in seen or (observations and any(key.endswith(' '+old)
+                                               for old in by_evidence.get(identifiers,()))):
+            continue
+        seen.add(key)
+        by_evidence.setdefault(identifiers,[]).append(key)
         out.append(page)
     return out
+
 
 def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None):
     snapshot=response['snapshot']
@@ -334,14 +358,14 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     source_pages=split_blocks(source_html.splitlines(),limit=3000) if source_html else []
     iddaa_extra=[]
     if market_reference and isinstance(observation,dict):
-        from hybrid_engine.iddaa_bulletin import raw_market_text
+        from hybrid_engine.iddaa_bulletin import fixture_pages
         event=observation['events'][0]
-        extra=raw_market_text(event.get('raw_markets',[]),mapped_ids=[q['native_market_id'] for q in event['quotes'] if 'native_market_id' in q])
-        if extra:
-            head='📈 <b>MODEL / İDDAA BAREMİ — EK HAM KAYNAK</b>'
-            for page in split_blocks(extra,limit=2600):
-                iddaa_extra.append(head+'\nİddaa · Son okuma '+tsi(observation['observed_at_utc'])+
-                    '\nModel ve ödeme kapsamı eşlenmedi.\n'+page)
+        mapped=[q['native_market_id'] for q in event['quotes'] if 'native_market_id' in q]
+        iddaa_extra=['📈 <b>MODEL / İDDAA BAREMİ — EK KAYNAK</b>\n'
+                     'Model ve ödeme kapsamı eşlenmedi.\n'+page
+                     for page in fixture_pages(observation,mapped_ids=mapped,
+                         comparison=lambda offer:iddaa_model_reference(receipt,offer,paths))]
+    entry['rotation_market_fixed_pages']=[view['market'],*iddaa_extra]
     set_pages('market',[view['market'],*native_pages,*iddaa_extra,*source_pages])
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
     prior.extend(previous('period'));prior.extend(previous('ranges'))
@@ -360,8 +384,63 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     cache_report(cache,token,entry)
     return result
 
-def install(state,root,ledger,bridge=None):
+def refresh_market(root,ledger,bridge,context,receipt_sha):
+    """Refresh only prices for the archived model selected on this card."""
+    from hybrid_engine.player_inputs import load_snapshot
+    from hybrid_engine.provider_bridge import render as render_provider
+    from hybrid_engine.rotation_direction_evidence import display_rows
+    now=int(time.time())
+    tip=context['fixture_start_utc']
+    if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
+        return None
+    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'])
+    receipt=next((r for r in entries if r[2]==receipt_sha and
+                  r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
+    if receipt is None:
+        return None
+    snapshot=load_snapshot(ledger,context['fixture_id'],verified_row=receipt[4])
+    if digest(snapshot)!=context['original_snapshot_sha256'] or snapshot['fixture_start_utc']!=tip:
+        raise ValueError('ROTATION_MARKET_ORIGINAL_BINDING')
+    source=bridge.collect(snapshot,primary_priority=True)
+    observed=source.get('providers',{}).get('THE_ODDS_API') or {}
+    if not observed.get('observations'):
+        return None
+    pins=(observed['discovery_source_pin'],observed['source_pin'])
+    rows=display_rows(root,receipt,snapshot,bridge,native_pins=pins)
+    if not rows:
+        return None
+    paths=replay_paths(root,receipt)
+    now=int(time.time())
+    _,pages,expiry=native_comparison(receipt,rows,now,paths)
+    if expiry is None or now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
+        return None
+    pages.extend(split_blocks(render_provider(source).splitlines(),limit=3000))
+    return pages,expiry
+
+
+def install(state,root,ledger,bridge=None,*,spawn=None):
     base=state['verified_analysis_service']
+
+    async def bounded(label, fn, *args, default=None, **kwargs):
+        try:
+            return await asyncio.wait_for(optional_source_thread(fn,*args,**kwargs),timeout=READ_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logging.getLogger(__name__).warning('%s unavailable: %s',label,type(exc).__name__)
+            return default
+
+    async def capture_evidence(receipt,snapshot,result):
+        if bridge is not None:
+            from hybrid_engine.rotation_direction_evidence import capture
+            status=await bounded('Rotation direction evidence',capture,root,receipt,snapshot,bridge,
+                                 native_pins=result.get('native_price_pins'))
+            if status is not None:logging.getLogger(__name__).info('Rotation direction evidence: %s',status)
+        from hybrid_engine.rotation_iddaa_direction import capture_one as capture_half
+        status=await bounded('Rotation half reference',capture_half,Path(root).parent,receipt)
+        if status is not None:logging.getLogger(__name__).info('Rotation half reference: %s',status)
+
+    async def no_source(value):
+        return value
+
     class Display:
         ledger=getattr(base,'ledger',None)
         async def analyze(self,league,*args):
@@ -371,49 +450,38 @@ def install(state,root,ledger,bridge=None):
             if not isinstance(snapshot,dict) or not result.get('reply_markup'):return result
             now=int(time.time())
             if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return result
+            receipt=await bounded('Rotation receipt',lookup,root,ledger,snapshot,now)
+            if receipt is None:return result
+            bulletin=state.get('iddaa_bulletin')
+            from hybrid_engine.rotation_direction_evidence import display_rows
+            observation,native_rows,paths=await asyncio.gather(
+                bounded('Rotation current Iddaa',bulletin.review,'NBA',dict(snapshot,league='NBA'),
+                        return_observation=True) if bulletin else no_source(None),
+                bounded('Rotation market display',display_rows,root,receipt,snapshot,bridge,
+                        native_pins=result.get('native_price_pins'),default=[]) if bridge else no_source([]),
+                bounded('Rotation exact simulation replay',replay_paths,root,receipt))
             try:
-                receipt=await asyncio.wait_for(optional_source_thread(lookup,root,ledger,snapshot,now),timeout=READ_TIMEOUT_SECONDS)
-                if receipt is None:return result
-                observation=None
-                bulletin=state.get('iddaa_bulletin')
-                if bulletin is not None:
-                    try:
-                        observation=await asyncio.wait_for(optional_source_thread(partial(
-                            bulletin.review,'NBA',dict(snapshot,league='NBA'),return_observation=True)),timeout=READ_TIMEOUT_SECONDS)
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning('Rotation current Iddaa unavailable: %s',type(exc).__name__)
-                native_rows=[]
-                if bridge is not None:
-                    try:
-                        from hybrid_engine.rotation_direction_evidence import display_rows
-                        native_rows=await asyncio.wait_for(optional_source_thread(
-                            display_rows,root,receipt,snapshot,bridge,native_pins=result.get('native_price_pins')),timeout=READ_TIMEOUT_SECONDS)
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning('Rotation market display unavailable: %s',type(exc).__name__)
-                paths=None
-                try:
-                    paths=await asyncio.wait_for(optional_source_thread(replay_paths,root,receipt),timeout=READ_TIMEOUT_SECONDS)
-                except Exception as exc:
-                    logging.getLogger(__name__).warning('Rotation exact simulation replay unavailable: %s',type(exc).__name__)
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
                             observation=observation,native_rows=native_rows,paths=paths)
-                # Bind only fresh native quotes already collected by base.analyze.
-                # Failure does not affect the preserved raw forecast.
-                if bridge is not None:
-                    try:
-                        from hybrid_engine.rotation_direction_evidence import capture
-                        status=await asyncio.wait_for(optional_source_thread(capture,root,receipt,snapshot,bridge,native_pins=result.get('native_price_pins')),timeout=READ_TIMEOUT_SECONDS)
-                        logging.getLogger(__name__).info('Rotation direction evidence: %s',status)
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning('Rotation direction evidence unavailable: %s',type(exc).__name__)
-                try:
-                    from hybrid_engine.rotation_iddaa_direction import capture_one as capture_half
-                    status=await asyncio.wait_for(optional_source_thread(capture_half,Path(root).parent,receipt),timeout=READ_TIMEOUT_SECONDS)
-                    logging.getLogger(__name__).info('Rotation half reference: %s',status)
-                except Exception as exc:
-                    logging.getLogger(__name__).warning('Rotation half reference unavailable: %s',type(exc).__name__)
-                return out
-            except Exception as exc:
+            except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
                 return result
+            if spawn is not None:
+                pending=state.setdefault('rotation_evidence_pending',set())
+                tag=receipt[2]
+                if tag not in pending:
+                    pending.add(tag)
+                    async def capture_once():
+                        try:
+                            await capture_evidence(receipt,snapshot,result)
+                        finally:
+                            pending.discard(tag)
+                    spawn(capture_once())
+            else:
+                await capture_evidence(receipt,snapshot,result)
+            return out
     state['verified_analysis_service']=Display()
+    if bridge is not None:
+        def refresh(context,receipt_sha):
+            return refresh_market(root,ledger,bridge,context,receipt_sha)
+        state['rotation_market_refresh']=refresh

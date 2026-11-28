@@ -1,5 +1,6 @@
 """Real models/registries/handlers with synthetic sources, rules and Bot API only."""
 import asyncio
+import time
 from copy import deepcopy
 from datetime import datetime,timezone
 import json
@@ -518,3 +519,36 @@ class TelegramRevisionTests(IsolatedAsyncioTestCase):
         self.assertIn('GÜNCEL ARAŞTIRMA DEĞERLENDİRMESİ',sent)
         self.assertIn(f"Toplam {p['candidate']['total']:.2f}",sent);self.assertIn('İLK TAHMİN',sent)
         self.assertEqual(before,h.files());self.assertFalse(any(len(s.encode('utf-16-le'))//2>4096 for s in self.api.sent))
+
+
+def test_new_fixture_wakes_idle_research_cycle_without_waiting_for_poll():
+    async def exercise():
+        cycle=ResearchCycle(None,None)
+        calls=[]
+        first=asyncio.Event()
+        next_turn=asyncio.Event()
+
+        async def once(_):
+            calls.append(list(cycle.requested_fixtures))
+            if len(calls)==1:
+                first.set()
+            else:
+                next_turn.set()
+
+        cycle.once=once
+        task=asyncio.create_task(cycle.run(SimpleNamespace()))
+        try:
+            await asyncio.wait_for(first.wait(),1)
+            now=int(time.time())
+            request=dict(league='NBA',fixture_id='priority',fixture_start_utc=now+900)
+            assert cycle.request_fixture(request)
+            await asyncio.wait_for(next_turn.wait(),1)
+            assert calls==[[],['priority']]
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(exercise())

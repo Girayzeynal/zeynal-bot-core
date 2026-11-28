@@ -7,6 +7,7 @@ from collections import Counter,defaultdict
 import json
 import math
 import time
+from statistics import mean
 
 from core.team_identity import digest
 from hybrid_engine.current_market_review import admit_odds,fixture_journal_directory
@@ -17,6 +18,7 @@ from hybrid_engine.provider_bridge import odds_observations,fixture_for
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from hybrid_engine.unified_results_view import unwrap,normalized_rows
 from hybrid_engine.market_sample_evidence import replay,contract_mass
+from hybrid_engine.markets import wilson
 
 MAX_FILES=1024
 MAX_BYTES=32*1024*1024
@@ -33,10 +35,11 @@ def read_wrapper(path,maximum=MAX_FILE_BYTES):
     require(digest(w['payload'])==w['sha256'],'MARKET_REVIEW_PIN')
     return w
 
-def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pending=False,coverage=None):
+def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pending=False,coverage=None, packet=None):
     now=int(time.time()) if now is None else now
     require(type(now) is int and 0<now<=int(time.time()),'MARKET_AUDIT_ACTUAL_CLOCK')
-    w=read_wrapper(path);p=w['payload'];key=w['manifest_sha256']
+    w=read_wrapper(path) if packet is None else packet
+    p=w['payload'];key=w['manifest_sha256']
     manifest={k:v for k,v in p.items() if k not in ('recorded_at_utc','record_class','eligible_for_current_prematch_metrics')}
     require(path.name=='review-'+key+'.json' and digest(manifest)==key and
             p['format']=='CURRENT_MARKET_REVIEW_BATCH_V1','MARKET_REVIEW_MANIFEST_PIN')
@@ -176,20 +179,24 @@ def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pendin
                 require(all(abs(mass[k]-calculated[k])<=1e-12 for k in mass),
                         'CONTRACT_PROBABILITY_REPLAY_MISMATCH')
                 if coverage is not None:coverage.add((scope,f['fixture_id'],'CONTRACT_REPLAY_VERIFIED'))
+                side = None
                 if abs(mass['under']-mass['over'])<1e-12 or mass['push']>=max(mass['under'],mass['over']):
-                    excluded['NO_DISTINCT_DIRECTION']+=1;continue
-                side='under' if mass['under']>mass['over'] else 'over'
+                    excluded['NO_DISTINCT_DIRECTION']+=1
+                else:
+                    side = 'under' if mass['under']>mass['over'] else 'over'
                 outcome='PENDING_FINAL'
+                actual=None
                 if not pending:
                     v=settled_value(periods,row['period'],row['market'],include_overtime=rp['include_overtime'])
                     actual='push' if v==row['line'] else 'under' if v<row['line'] else 'over'
-                    outcome='PUSH' if actual=='push' else 'WIN' if side==actual else 'LOSS'
+                    outcome='PASS' if side is None else 'PUSH' if actual=='push' else 'WIN' if side==actual else 'LOSS'
                 group=(f['league'],f['season'],review['model_version'],review['bookmaker']['id'],
                        row['market'],rp['include_overtime'],row['line'],review['model_digest'],r.sha256)
                 rows.append(dict(group=group,fixture_id=f['fixture_id'],decision_utc=decision,
                     completed_at_utc=completed,batch_sha256=w['sha256'],quote_sha256=row['quote_sha256'],
                     direction=side,prices=dict(row['prices']),model_digest=review['model_digest'],
-                    outcome=outcome))
+                    outcome=outcome,actual_side=actual,probabilities=mass,
+                    strategy='CURRENT' if p.get('forecast_record_type') else 'FIRST'))
             except (ValueError,KeyError,TypeError,AttributeError) as exc:
                 reason=str(exc)
                 reason=reason if reason.isupper() and len(reason)<100 else 'MARKET_ROW_VALIDATION_FAILED'
@@ -231,9 +238,61 @@ def candidate_checker(assessments):
                 'CANDIDATE_MODEL_OR_COMMIT_CLOCK_CONFLICT')
     return check
 
+def same_game_benchmark(rows):
+    # Pick the first decision per platform, scope and strategy before looking
+    # at the outcome. Simultaneous alternate lines have no unique primary line.
+    first = {}
+    for row in rows:
+        group = (*row['group'][:6], row['strategy'])
+        key = (group, row['fixture_id'])
+        rank = (row['decision_utc'], row['completed_at_utc'])
+        prior = first.get(key)
+        if prior is None or rank < prior[0]:
+            first[key] = (rank, [row])
+        elif rank == prior[0] and any(row[field]!=prior[1][0][field] for field in
+                ('quote_sha256','group','direction','probabilities','actual_side')):
+            prior[1].append(row)
+    by_group = defaultdict(list)
+    ambiguous = Counter()
+    for (group,_), (_,items) in first.items():
+        if len(items) == 1:
+            by_group[group].extend(items)
+        else:
+            ambiguous[group] += 1
+    report = []
+    for key in sorted(by_group.keys() | ambiguous.keys()):
+        items = by_group[key]
+        settled = [r for r in items if r['outcome'] != 'PENDING_FINAL']
+        counts = Counter(r['outcome'] for r in settled)
+        model_hits = market_hits = matched_directions = 0
+        scores = []
+        for r in settled:
+            if r['actual_side'] == 'push':
+                continue
+            under, over = (1/r['prices'][side] for side in ('under','over'))
+            target = r['actual_side'] == 'over'
+            favorite = 'over' if over > under else 'under'
+            if r['direction'] is not None and over != under:
+                matched_directions += 1
+                model_hits += r['direction'] == r['actual_side']
+                market_hits += favorite == r['actual_side']
+            p = r['probabilities']
+            nonpush = p['under'] + p['over']
+            if nonpush > 0:
+                scores.append(((p['over']/nonpush - target)**2, (over/(over+under) - target)**2))
+        n = counts['WIN'] + counts['LOSS']
+        report.append(dict(group=list(key), win=counts['WIN'], loss=counts['LOSS'], push=counts['PUSH'],
+            passed=counts['PASS'], settled=len(settled), pending=len(items)-len(settled), ambiguous=ambiguous[key],
+            hit_rate=counts['WIN']/n if n else None, wilson95=wilson(counts['WIN'],n),
+            matched_directions=matched_directions, model_hits=model_hits, market_hits=market_hits,
+            brier_n=len(scores), model_brier=mean(a for a,_ in scores) if scores else None,
+            market_brier=mean(b for _,b in scores) if scores else None))
+    return report
+
+
 def audit(root,reports,*,bridge,assessments=None):
     excluded=Counter();labels=[];fixtures=set();groups={};conflicts=set()
-    native_batches=0;legacy_batches=0;coverage=set()
+    native_batches=0;legacy_batches=0;coverage=set();benchmark_rows=[]
     if bridge is None:return dict(status='BLOCKED_PROVIDER_ARCHIVE_UNAVAILABLE',groups=[],excluded={},independent_fixtures=0)
     for league,report in reports.items():
         try:
@@ -256,17 +315,23 @@ def audit(root,reports,*,bridge,assessments=None):
     for path in sorted(files):
         try:
             # Route only to the actual verified result cohort, never another fixture.
-            p=read_wrapper(path)['payload']
+            wrapped=read_wrapper(path)
+            p=wrapped['payload']
             if 'native_price_context' not in p:
                 legacy_batches+=1;excluded['LEGACY_PRICE_CONTEXT_MISSING']+=1;continue
-            native_batches+=1
             ctx=p['native_price_context']
+            if ctx['league'] not in reports:
+                continue
+            native_batches+=1
             local_coverage=set()
             rows,skips=audit_batch(path,bridge,by_fixture[(ctx['league'],ctx['fixture_id'])],
-                                   candidate_lookup=check,allow_pending=True,coverage=local_coverage)
+                                   candidate_lookup=check,allow_pending=True,coverage=local_coverage,packet=wrapped)
+            benchmark_rows.extend(rows)
             coverage.update(local_coverage)
             excluded.update(skips)
             for row in rows:
+                if row['direction'] is None:
+                    continue
                 # Keep the earliest admissible decision per strategy/fixture,
                 # even if a later model digest or rule receipt changes.
                 k=(row['group'][:7],row['fixture_id']);rank=(row['completed_at_utc'],row['decision_utc'])
@@ -294,7 +359,8 @@ def audit(root,reports,*,bridge,assessments=None):
     for scope,fixture_id,reason in coverage:scopes[scope][reason]+=1
     return dict(status='DESCRIPTIVE_VERIFIED_PREMATCH_DIRECTIONS' if out else 'NO_VERIFIED_PREMATCH_DIRECTIONS',
                 contract_coverage=[dict(scope=list(k),fixture_counts=dict(sorted(v.items()))) for k,v in sorted(scopes.items())],
-                groups=out,excluded=dict(excluded),independent_fixtures=len(unique),
+                groups=out,same_game_benchmark=same_game_benchmark(benchmark_rows),
+                excluded=dict(excluded),independent_fixtures=len(unique),
                 pending_final_fixtures=len(pending),pending_final_directions=pending_directions,
                 native_context_batches=native_batches,legacy_context_batches=legacy_batches,
                 forecast_changed=False,calibration_verified=False)
@@ -321,6 +387,21 @@ def render(root,reports,*,bridge,assessments=None):
             reasons=', '.join(f'{k}={v}' for k,v in item['fixture_counts'].items())
             lines.append(f'{league} {season} | {book} | {period} {market} | {reasons}')
         if len(scopes)>24:lines.append(f'Kapsam özet sınırı: 24/{len(scopes)}')
+    benchmark = r.get('same_game_benchmark', [])
+    if benchmark:
+        lines.append('AYNI MAÇLARDA MODEL VE PİYASA · İlk tekil barem')
+        for item in benchmark:
+            league,season,model,book,market,ot,strategy=item['group']
+            n=item['win']+item['loss']
+            label='ML' if market=='WINNER' else 'Alt/Üst'
+            scope='Uzatma dahil' if ot else 'Normal süre'
+            rate='—' if item['hit_rate'] is None else f"{100*item['hit_rate']:.1f}%"
+            lines.append(f"{league} {season} · {book} · {label} · {scope} · {model} ({strategy})")
+            lines.append(f"İsabet {item['win']}/{n} ({rate}) · İade {item['push']} · Pas {item['passed']} · Bekleyen {item['pending']} · Belirsiz barem {item['ambiguous']}")
+            if item['brier_n']:
+                lines.append(f"İade dışı Brier, aynı {item['brier_n']} maç · Model {item['model_brier']:.3f} · Piyasa {item['market_brier']:.3f}")
+            if item['matched_directions']:
+                lines.append(f"Ortak {item['matched_directions']} yönde doğru · Model {item['model_hits']} · Piyasa {item['market_hits']}")
     for market in ('WINNER','TOTAL'):
         rows=[g for g in r['groups'] if g['group'][4]==market]
         lines.append(('Maç sonucu (ML)' if market=='WINNER' else 'Alt/Üst')+' · '+str(len(rows))+' ayrı kohort')

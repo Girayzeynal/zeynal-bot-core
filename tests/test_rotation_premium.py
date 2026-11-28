@@ -136,7 +136,8 @@ class RefreshDisplayTests(TestCase):
         a='V3 fiyat\nGözlem SHA: abcdef123456\nKarar SHA: 123456abcdef'
         b='Eski rapor\n'+a
         c=a.replace('123456abcdef','234567abcdef')
-        self.assertEqual(unique_market_pages([a,b,c]),[a,c])
+        quarter=a.replace('V3 fiyat','1Q Alt/Üst fiyat')
+        self.assertEqual(unique_market_pages([a,b,c,quarter]),[a,c,quarter])
 
 
 class UnifiedMarketTests(TestCase):
@@ -165,3 +166,23 @@ class UnifiedMarketTests(TestCase):
         self.assertIn('Test handikap -2.5',e['sections']['market'])
         self.assertIn('Model ve ödeme kapsamı eşlenmedi',e['sections']['market'])
         self.assertNotIn('OLD market',e['sections']['market'])
+
+
+def test_opening_market_refresh_validates_card_and_does_not_refresh_other_sections(tmp_path):
+    from hybrid_engine.rotation_premium import refresh_market
+    snapshot,receipt=packet()
+    context=dict(snapshot,original_snapshot_sha256=digest(snapshot))
+    maybe_source=dict(providers={'THE_ODDS_API':dict(observations=[{}], discovery_source_pin='discovery',source_pin='price')})
+    bridge=SimpleNamespace(collect=lambda *_args,**_kwargs: maybe_source)
+    row=dict(period='FULL',market='TOTAL',line=199.5,point_mean=200.,valid_until_utc=NOW+60,
+             published_at_utc=NOW-1,bookmaker_name='Fixture Book',status='VERIFIED_REGULATION_POINT_DIRECTION')
+    receipt[4]['snapshot_sha256']=digest(snapshot)
+    with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW),          patch('hybrid_engine.rotation_premium.records',return_value=([receipt],{},1)),          patch('hybrid_engine.player_inputs.load_snapshot',return_value=snapshot),          patch('hybrid_engine.rotation_direction_evidence.display_rows',return_value=[row]) as admission,          patch('hybrid_engine.rotation_premium.replay_paths',return_value=None),          patch('hybrid_engine.provider_bridge.render',return_value='Kaynak'):
+        pages,expiry=refresh_market(tmp_path,'ledger',bridge,context,receipt[2])
+        assert expiry==NOW+60 and any('Fixture Book' in page for page in pages)
+        assert admission.call_args.kwargs['native_pins']==('discovery','price')
+        assert refresh_market(tmp_path,'ledger',bridge,context,'wrong') is None
+    entry=dict(summary='ROTASYON / PİYASA',sections={'market':'ROTASYON / PİYASA'},
+               rotation_native_valid_until_utc=NOW-1,rotation_market_refresh_expires_at_utc=NOW+60)
+    assert 'ARŞİV' in page_view(entry,'summary',0,now=NOW)[0]
+    assert 'ARŞİV' not in page_view(entry,'market',0,now=NOW)[0]

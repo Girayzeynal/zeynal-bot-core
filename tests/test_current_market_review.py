@@ -507,3 +507,23 @@ class CurrentReviewTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+def test_same_game_benchmark_retains_first_distinct_contract_and_counts_pass():
+    from hybrid_engine.market_direction_results import same_game_benchmark
+    def row(fixture,line,decision,direction,actual,outcome,tag):
+        return dict(group=('NBA','2026/2027','v3','book','TOTAL',False,line,'m','r'),
+            strategy='CURRENT',fixture_id=fixture,decision_utc=decision,completed_at_utc=decision,
+            quote_sha256=tag,prices={'under':1.8,'over':2.0},direction=direction,actual_side=actual,
+            outcome=outcome,probabilities={'under':.45,'push':.1,'over':.45} if direction is None else
+            {'under':.3,'push':.1,'over':.6})
+    first=row('a',220.5,1,'over','over','WIN','a')
+    later=row('a',225.5,3,'over','under','LOSS','b')
+    ambiguous_a=row('b',221.5,2,'over','under','LOSS','c')
+    ambiguous_b=row('b',222.5,2,'over','under','LOSS','d')
+    passed=row('c',223.5,2,None,'under','PASS','e')
+    settled,=same_game_benchmark([later,ambiguous_a,first,ambiguous_b,passed])
+    assert settled['settled']==2 and settled['ambiguous']==1 and settled['passed']==1
+    assert settled['win']==1 and settled['loss']==0 and settled['hit_rate']==1
+    assert settled['matched_directions']==1 and settled['model_hits']==1 and settled['market_hits']==0
+    assert settled['brier_n']==2

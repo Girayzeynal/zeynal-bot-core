@@ -355,6 +355,21 @@ def bound_audit_provenance(audit, assessment, panels):
 
 
 
+def pending_issue(assessments,context,now):
+    from hybrid_engine.research_diagnostics import code
+    from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+    if now>=context['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+        return 'CURRENT_PREMATCH_WINDOW_CLOSED'
+    report=getattr(assessments,'last_report',None) or {}
+    for attempt in report.get('captures',[]):
+        if attempt.get('fixture_id')==context['fixture_id'] and attempt.get('status')=='ABSTAIN':
+            return code(attempt.get('reason'))
+    if (report.get('requested_fixture_id')==context['fixture_id']
+            and report.get('requested_fixture_status')=='NOT_ELIGIBLE'):
+        return 'CURRENT_REQUESTED_FIXTURE_NOT_ELIGIBLE'
+    return 'CURRENT_RESEARCH_BACKGROUND_PENDING'
+
+
 def install_dual_clock_display(state,assessments):
     """Supersede the original display wrapper without changing model source pins."""
     base=state['verified_analysis_service']
@@ -406,7 +421,7 @@ def install_dual_clock_display(state,assessments):
                 content=('⚠️ GÜNCEL TAHMİN DOĞRULANAMADI. '
                          'Eski kayıt arşivde korundu; güncel skor yayımlanmıyor.')
             if selected is None and context.get('league')=='NBA':
-                update_issue=update_issue or 'CURRENT_RESEARCH_BACKGROUND_PENDING'
+                update_issue=update_issue or pending_issue(assessments,context,int(time.time()))
             if update_issue:
                 content='Güncel model hesap engeli: '+update_issue+'\n'+content
             # Publish a headline only when the full score/period/interval set

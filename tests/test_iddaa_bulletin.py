@@ -202,3 +202,42 @@ def test_discover_additional_native_market_without_claiming_contract(source):
     rendered=b.review('NBA',ctx)
     assert 'Test Handikap -3.5' in rendered
     assert 'model/ödeme kapsamı henüz eşlenmedi' in rendered
+
+
+def test_normalize_live_catalog_shapes_and_paginate_without_synthetic_odds(source):
+    from hybrid_engine.iddaa_bulletin import fixture_pages
+    b,_,data,event,ctx=source
+    specs=data[MARKETS]['m']
+    rows=[
+        (1,2,'Maç Sonucu (Uzt. Dahil)',None,['1','2']),
+        (2,115,'Handikaplı 1. Yarı Sonucu {h}','-3.5',['1','2']),
+        (2,776,'{0}. Çeyrek Sonucu','3',['1','0','2']),
+        (2,746,'Ev Sahibi 1. Yarı Altı/Üstü {0}','52.5',['Alt','Üst']),
+    ]
+    for t,st,label,line,opts in rows:
+        specs[f'{t}_{st}']=dict(st=2,mt=t,mst=st,n=label)
+        event['m'].append(dict(t=t,st=st,s=1,i=1000+st,sov=line,
+                               o=[dict(n=n,odd=1.8) for n in opts]))
+    snapshot=b.review('NBA',ctx,return_observation=True)
+    by={o['native_subtype']:o for o in snapshot['events'][0]['normalized_markets']}
+    assert by[2]['include_overtime'] is True and by[2]['prices']=={'home':1.8,'away':1.8}
+    assert by[115]['line']==-3.5 and by[115]['handicap_orientation']=='UNVERIFIED'
+    assert by[776]['period']=='3Q' and by[776]['prices']['draw']==1.8
+    assert by[776]['include_overtime'] is None
+    assert by[746]['period']=='1H' and by[746]['market']=='HOME'
+    assert all(o['price_published_at_utc'] is None and not o['model_matched'] for o in by.values())
+    pages=fixture_pages(snapshot)
+    assert all(len(p.encode('utf-16-le'))//2<=3650 for p in pages)
+    assert '\n'.join(pages).count('#1776')==1
+    assert 'Barem tarafı teyitsiz' in '\n'.join(pages)
+
+
+def test_catalog_labels_and_partial_outcomes_cannot_create_a_normalized_row(source):
+    b,_,data,event,ctx=source
+    data[MARKETS]['m']['2_619']=dict(st=2,mt=2,mst=619,n='Ev Sahibi Alt/Üst (Uzt. Dahil) {0}')
+    row=market(619,103.5)
+    row['o'].append(dict(n='Üçüncü',odd=0))
+    event['m'].append(row)
+    result=b.review('NBA',ctx,return_observation=True)['events'][0]
+    assert any(o['subtype']==619 for o in result['raw_markets'])
+    assert not any(o['native_subtype']==619 for o in result['normalized_markets'])

@@ -171,6 +171,9 @@ class MainStagingTests(IsolatedAsyncioTestCase):
                         self.assertIn('NBA · uygun sonuçlu maç 0',audit_message)
                         self.assertIn('EUROCUP · uygun sonuçlu maç 0',audit_message)
                         self.assertIn('EUROLEAGUE · Arşiv okunamadı · REPORT_NATIVE_SCORE_CONFLICT',audit_message)
+                        await command('/accuracy market', 93)
+                        self.assertIn('MAÇ SONUCU (ML) / ALT-ÜST',responses[-1]['text'])
+                        self.assertIn('EUROLEAGUE · Arşiv okunamadı · REPORT_NATIVE_SCORE_CONFLICT',responses[-1]['text'])
                     else:
                         self.assertIsNotNone(callback)
                         await dispatch(dict(update_id=10, callback_query={
