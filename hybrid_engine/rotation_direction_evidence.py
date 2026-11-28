@@ -76,7 +76,7 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=F
                     point_mean=mean,point_direction=side,status=reason))
                 if presentation:
                     rows[-1].update(bookmaker_name=obs['payload']['bookmaker']['name'],
-                        published_at_utc=stamps[0],captured_at_utc=stamps[1],
+                        published_at_utc=stamps[0],captured_at_utc=stamps[1],prices=dict(v['prices']),
                         valid_until_utc=min(cutoff-PREMATCH_MINIMUM_LEAD_SECONDS,
                             stamps[0]+POLICY['quote_max_age_seconds'],stamps[1]+POLICY['quote_max_age_seconds']))
     if not rows:raise ValueError('ROTATION_DIRECTION_NO_FRESH_NATIVE_QUOTES')
@@ -106,13 +106,21 @@ def source_pairs(root,snapshot,now):
         except (ValueError,KeyError,TypeError,OSError,AttributeError):continue
     return sorted(found,reverse=True)
 
-def display_rows(folder,raw,snapshot,bridge):
+def display_rows(folder,raw,snapshot,bridge,*,native_pins=None):
     """Re-admit native price receipts for this rotation, never legacy model directions.
     Presentation-only metadata is not part of archived decision digests.
     """
     folder=local_path(folder);now=int(time.time());out={}
     if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return []
-    for _,d,s in source_pairs(folder.parent,snapshot,now)[:4]:
+    # Direct receipt handoff is preferred over a journal produced by another model.
+    pairs=[]
+    if isinstance(native_pins,(list,tuple)) and len(native_pins)==2 and all(isinstance(v,str) for v in native_pins):
+        pairs.append(tuple(native_pins))
+    try:
+        pairs.extend((d,s) for _,d,s in source_pairs(folder.parent,snapshot,now)[:4])
+    except (ValueError,KeyError,TypeError,OSError):
+        pass
+    for d,s in dict.fromkeys(pairs):
         try:p=build(raw,snapshot,bridge,d,s,now,presentation=True)
         except (ValueError,KeyError,TypeError,OSError):continue
         for v in p['rows']:
