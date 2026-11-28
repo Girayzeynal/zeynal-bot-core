@@ -154,7 +154,7 @@ class Bulletin:
         self.cache[url] = entry
         return entry
 
-    def review(self, league, ctx=None, *, first_only=False):
+    def review(self, league, ctx=None, *, first_only=False, return_observation=False):
         now = int(self.clock())
         if league not in LEAGUES or (ctx is not None and (
                 ctx.get('league') != league or type(ctx.get('fixture_start_utc')) is not int
@@ -229,6 +229,8 @@ class Bulletin:
                 out.append(f'Gösterilen maç {shown}/{len(observed)}')
             if int(self.clock()) >= min(e['start'] for e in observed):
                 return 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.'
+            if return_observation:
+                return record
             return '\n'.join(out)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self.retry_at = int(self.clock()) + getattr(exc, 'wait', 60)
