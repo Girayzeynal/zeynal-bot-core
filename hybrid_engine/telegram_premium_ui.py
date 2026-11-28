@@ -133,6 +133,22 @@ def page_view(entry,section,page,*,now):
             text='Maç başladı; aşağıdaki kadro bilgisi arşiv gözlemidir.\n\n'+text
         elif now>=entry.get('roster_valid_until_utc',entry['roster_review_at_utc']+300):
             text='Kadro gözlemi eskidi; güncel sayılmaz. Kadro / Sakatlık düğmesiyle kontrol edin.\n\n'+text
+    # The rotation card has an independent Iddaa observation; the previous
+    # model's quote TTL must not label this separate observation as current/stale.
+    rotation_expiry=entry.get('rotation_iddaa_valid_until_utc')
+    has_iddaa=section in ('summary','period','market') and type(rotation_expiry) is int and 'MODEL / İDDAA BAREMİ' in text
+    if has_iddaa:
+        if now>=rotation_expiry or tipoff_expired or entry.get('restored_archive_session'):
+            text=text.replace('MODEL / İDDAA BAREMİ','ARŞİV MODEL / İDDAA BAREMİ')
+            text=text.replace('İddaa · Son okuma','İddaa · Önceki okuma')
+            text=text.replace('Sayısal model yönü:','Arşiv sayısal model yönü:')
+    native_expiry=entry.get('rotation_native_valid_until_utc')
+    has_native=section in ('summary','period','market') and 'ROTASYON / PİYASA' in text
+    if has_native and type(native_expiry) is int and (now>=native_expiry or tipoff_expired or entry.get('restored_archive_session')):
+        text=text.replace('ROTASYON / PİYASA','ARŞİV ROTASYON / PİYASA')
+        text='Önceki The Odds API baremleri; güncel fiyat değildir.\n\n'+text
+    if has_native or has_iddaa:
+        return text,len(values)
     if section in ('summary','market'):
         if entry.get('tipoff_utc') is not None and now>=entry['tipoff_utc']:
             text='Maç başladı; yalnız arşiv görünümü.\n\n'+text

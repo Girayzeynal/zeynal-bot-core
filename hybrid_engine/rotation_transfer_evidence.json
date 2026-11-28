@@ -1,0 +1,54 @@
+{
+  "format": "REVIEWED_HISTORICAL_TRANSFER_EXCLUSION_V1",
+  "entries": [
+    {
+      "league": "NBA",
+      "season": "2026/2027",
+      "fixture_id": "73849bf0366727939e05cb8763ebc69eb6a5f225d2b62e22bcaea491b12c1021",
+      "provider_event": "401909324",
+      "original_box_sha256_prefix": "b33e4ef696c1a926",
+      "old_team_id": "23",
+      "new_team_id": "25",
+      "opponent_id": "9",
+      "player_id": "4702384",
+      "player_name": "Nique Clifford",
+      "nba_player_id": "1642363",
+      "trade_date": "2026-11-08",
+      "historical_game_date_et": "2026-11-25",
+      "home_points": 129,
+      "away_points": 110,
+      "official_old_game_id": "0022600062",
+      "official_new_game_id": "0022600058",
+      "new_team_minutes": "12:16",
+      "review_date": "2026-11-28",
+      "sources": [
+        {
+          "kind": "OFFICIAL_ACQUIRING_CLUB_TRADE",
+          "url": "https://www.nba.com/thunder/news/nique-clifford-261108"
+        },
+        {
+          "kind": "OFFICIAL_RELEASING_CLUB_TRADE",
+          "url": "https://www.nba.com/kings/news/sacramento-kings-complete-trade"
+        },
+        {
+          "kind": "OFFICIAL_OLD_GAME_FINAL_BOX",
+          "url": "https://statsdmz.nba.com/pdfs/20261125/20261125_SACGSW_book.pdf"
+        },
+        {
+          "kind": "OFFICIAL_NEW_TEAM_BOX",
+          "url": "https://www.nba.com/thunder/game/0022600058-timberwolves-vs-thunder-oklahoma-city-ok-11-25-2026/box-score"
+        },
+        {
+          "kind": "ESPN_IDENTITY_CROSS_REFERENCE",
+          "url": "https://playathletex.com/directory/basketball-nba-espn-4702384"
+        },
+        {
+          "kind": "OFFICIAL_NBA_IDENTITY",
+          "url": "https://www.nba.com/thunder/player/1642363/nique_clifford"
+        }
+      ],
+      "method": "HUMAN_REVIEWED_PUBLIC_SOURCES_NOT_NATIVE_HTTP_REPLAY",
+      "finding": "TRADED_BEFORE_HISTORICAL_GAME_PLAYED_FOR_OTHER_TEAM_SAME_DATE"
+    }
+  ]
+}

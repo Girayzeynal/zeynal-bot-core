@@ -1,0 +1,139 @@
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest import TestCase,IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock,patch
+from core.team_identity import digest
+from hybrid_engine.rotation_premium import panels,present,install,LABELS,unique_market_pages
+from hybrid_engine.telegram_premium_ui import page_view
+
+NOW=1796000000
+def packet():
+    s=dict(fixture_id='f',fixture_start_utc=NOW+3600,home={'official_name':'Home & Team'},away={'official_name':'Away'})
+    band=dict(mean=100.,p05=80,p10=85,p90=115,p95=120)
+    m={k:dict(total=dict(band,mean=200.),home=dict(band),away=dict(band),margin=dict(band,mean=0.)) for k,_ in LABELS}
+    p=dict(fixture_id='f',original_snapshot_sha256=digest(s),fixture_start_utc=s['fixture_start_utc'],generated_at_utc=NOW-10,
+        production_enabled=False,forecast_changed=False,calibrated=False,residual_games=83,simulation=dict(scenarios=8192,markets=m))
+    row=dict(fixture_id='f',snapshot_sha256=digest(s))
+    return s,(NOW-10,NOW-9,'a'*64,p,row)
+
+def response():
+    s,r=packet()
+    keys=('period','ranges','market','audit','roster','archive')
+    old=dict(summary='OLD SUMMARY',sections={k:'OLD '+k for k in keys},section_pages={k:['OLD '+k] for k in keys},
+        chat_id=1,tipoff_utc=s['fixture_start_utc'],iddaa_first_half_total=99)
+    markup=SimpleNamespace(inline_keyboard=[[SimpleNamespace(callback_data='zui:123456789abc:period')]])
+    return dict(status='ANALYSIS_OK',snapshot=s,reply_markup=markup,html='OLD',html_parts=['OLD']),{'123456789abc':old},r
+
+class PremiumTests(TestCase):
+    def test_coherent_archive_and_preserved_legacy(self):
+        res,cache,r=response();before=deepcopy(cache);snapshot=deepcopy(res['snapshot'])
+        out=present(res,cache,r,NOW)
+        e=cache['123456789abc'];self.assertIn('Home &amp; Team',out['html'])
+        self.assertIn('200,00',out['html']);self.assertIn('Yeni canlı hesap değil',out['html'])
+        self.assertIn('1. çeyrek',e['sections']['period'])
+        self.assertEqual(len(e['section_pages']['ranges']),7)
+        self.assertEqual(e['sections']['archive'],before['123456789abc']['sections']['archive'])
+        self.assertEqual(e['sections']['roster'],before['123456789abc']['sections']['roster'])
+        self.assertIn('OLD market',e['sections']['market']);self.assertIn('OLD SUMMARY',e['sections']['audit'])
+        self.assertIsNone(e['iddaa_first_half_total'])
+        self.assertEqual(out['snapshot'],snapshot);self.assertEqual(res['html'],'OLD')
+        self.assertIn('ARTIK GÜNCEL DEĞİL',page_view(e,'period',0,now=snapshot['fixture_start_utc']-300)[0])
+    def test_iddaa_same_rotation_and_own_expiry(self):
+        res,cache,r=response()
+        s=res['snapshot']
+        observation=dict(platform='İddaa',league='NBA',fixture_id='f',
+            observed_at_utc=NOW-10,events=[dict(start=s['fixture_start_utc'],
+            home=s['home']['official_name'],away=s['away']['official_name'],
+            quotes=[dict(period='1H',line=201.5),dict(period='FULL_OT',line=199.5)])])
+        cache['123456789abc']['quote_valid_until_utc']=NOW-1
+        out=present(res,cache,r,NOW,observation=observation)
+        e=cache['123456789abc']
+        self.assertIn('Sayısal model yönü: ALT',out['html'])
+        self.assertIn('Fark -1,50 sayı',out['html'])
+        self.assertIn('uzatma dahil',out['html'])
+        self.assertIn('yön hesaplanmadı',out['html'])
+        self.assertIn('Güven endeksi: Kalibrasyon kanıtı yok',out['html'])
+        self.assertIn('MODEL / İDDAA BAREMİ',e['sections']['market'])
+        self.assertNotIn('ARŞİV PİYASA GÖZLEMİ',page_view(e,'summary',0,now=NOW)[0])
+        self.assertIn('Arşiv sayısal model yönü:',page_view(e,'summary',0,now=NOW+50)[0])
+        for change in ({'fixture_id':'wrong'},{'observed_at_utc':NOW-60}):
+            res,cache,r=response()
+            out=present(res,cache,r,NOW,observation=dict(observation,**change))
+            self.assertNotIn('MODEL / İDDAA BAREMİ',out['html'])
+
+    def test_all_periods_total_handicap_same_model_and_expiry(self):
+        res,cache,r=response()
+        rows=[]
+        for part,_ in LABELS:
+            for kind,line,mean in (('TOTAL',201.5,200.),('HOME_HANDICAP',-2.5,0.),
+                                   ('HOME',98.5,100.),('AWAY',102.5,100.),('WINNER',0.,0.)):
+                rows.append(dict(period=part,market=kind,line=line,point_mean=mean,
+                    valid_until_utc=NOW+30,published_at_utc=NOW-5,
+                    bookmaker_name='Test & Book',status='VERIFIED_REGULATION_POINT_DIRECTION'))
+        rows.append(dict(rows[0],point_mean=999.,bookmaker_name='MISMATCH'))
+        rows.append(dict(rows[0],valid_until_utc=NOW,bookmaker_name='EXPIRED'))
+        out=present(res,cache,r,NOW,native_rows=rows)
+        entry=cache['123456789abc']
+        self.assertIn('Toplam 201,50 / ALT',out['html'])
+        self.assertIn('Hcp -2,50 / DEP',out['html'])
+        self.assertIn('Test &amp; Book',out['html'])
+        for section in ('period','market'):
+            report=entry['sections'][section]
+            self.assertIn('Model 0,00 | Fark -2,50',report)
+            self.assertIn('Ev toplamı',report)
+            self.assertIn('Dep toplamı',report)
+            self.assertIn('Kazanan',report)
+            self.assertNotIn('MISMATCH',report)
+            self.assertNotIn('EXPIRED',report)
+            page=next(i for i,v in enumerate(entry['section_pages'][section]) if 'ROTASYON / PİYASA' in v)
+            self.assertIn('ARŞİV ROTASYON / PİYASA',page_view(entry,section,page,now=NOW+30)[0])
+        self.assertIn('ARŞİV ROTASYON / PİYASA',page_view(entry,'summary',0,now=NOW+30)[0])
+
+    def test_missing_and_overtime_markets_do_not_invent_direction(self):
+        res,cache,r=response()
+        row=dict(period='FULL',market='TOTAL',line=199.5,point_mean=200.,
+            valid_until_utc=NOW+30,published_at_utc=NOW-5,
+            bookmaker_name='Test Book',status='OVERTIME_MODEL_UNAVAILABLE')
+        out=present(res,cache,r,NOW,native_rows=[row])
+        self.assertIn('uzatma uyumsuz',out['html'])
+        self.assertIn('Hcp barem yok',out['html'])
+        self.assertIn('1. çeyrek · Model',out['html'])
+        self.assertIn('Eşleşen güncel piyasa baremi yok',cache['123456789abc']['sections']['period'])
+
+    def test_wrong_pin_and_cutoff_refused(self):
+        s,r=packet()
+        with self.assertRaisesRegex(ValueError,'IDENTITY_OR_CLOCK'):panels(s,r,s['fixture_start_utc']-300)
+        s['fixture_id']='different'
+        with self.assertRaisesRegex(ValueError,'IDENTITY_OR_CLOCK'):panels(s,r,NOW)
+
+class PremiumInstallTests(IsolatedAsyncioTestCase):
+    async def test_opt_in_lookup_and_failure_fallback(self):
+        res,cache,r=response();base=SimpleNamespace(analyze=AsyncMock(return_value=res))
+        state=dict(verified_analysis_service=base,premium_reports=cache)
+        install(state,'root','ledger')
+        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.lookup',return_value=r):
+            out=await state['verified_analysis_service'].analyze('NBA','date','home','away')
+        self.assertIn('200,00',out['html'])
+        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.lookup',side_effect=ValueError('bad')):
+            out=await state['verified_analysis_service'].analyze('NBA','date','home','away')
+        self.assertIs(out,res)
+        with patch('hybrid_engine.rotation_premium.lookup') as lookup:
+            self.assertIs(await state['verified_analysis_service'].analyze('EUROLEAGUE'),res)
+            lookup.assert_not_called()
+
+class RefreshDisplayTests(TestCase):
+    def test_retired_shadow_not_presented_as_active(self):
+        res,cache,r=response()
+        out=present(res,cache,r,NOW,refresh=('retired',))
+        self.assertIn('200,00',out['html'])
+        self.assertNotIn('GÖLGE ADAY',out['html'])
+        e=cache['123456789abc']
+        self.assertNotIn('rotation_refresh_receipt_sha256',e)
+        self.assertEqual(len(e['section_pages']['ranges']),7)
+        self.assertIn('ortak sayı düzeltmesi kapalı',out['html'])
+
+    def test_market_repeat_by_observation_and_decision(self):
+        a='V3 fiyat\nGözlem SHA: abcdef123456\nKarar SHA: 123456abcdef'
+        b='Eski rapor\n'+a
+        c=a.replace('123456abcdef','234567abcdef')
+        self.assertEqual(unique_market_pages([a,b,c]),[a,c])
