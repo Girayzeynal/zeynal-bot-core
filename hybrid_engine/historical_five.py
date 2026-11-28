@@ -99,13 +99,35 @@ def collect_historical(snapshot,assets,directory,*,box_collector=collect_boxes):
         raise Abstain('HISTORICAL_FIVE_INCOMPLETE_PAST_BOXES')
     if finished>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
         raise Abstain('HISTORICAL_FIVE_PREMATCH_WINDOW_CLOSED')
+    # Only malformed minute observations enter recovery; valid captures retain
+    # the exact same original six-box cohort and calculation.
+    from hybrid_engine.rotation_minutes_audit import HistoricalMinuteError
+    from hybrid_engine.rotation_minute_recovery import repair
+    recovered=[]
+    for attempt in range(len(boxes)+1):
+        try:
+            finished=int(time.time())
+            summaries={s:summarize_team(boxes,t,snapshot['season'],now=finished,target_id=snapshot['fixture_id'])
+                       for s,t in teams.items()}
+            break
+        except HistoricalMinuteError as exc:
+            matches=[b for b in boxes if b['fixture_id']==exc.detail['history']]
+            if len(matches)!=1 or exc.detail['history'] in {r['fixture_id'] for r in recovered}:raise
+            old=matches[0]
+            new=repair(root,old,targets[old['fixture_id']],exc,box_collector,snapshot['fixture_start_utc'])
+            recovered.append(dict(fixture_id=old['fixture_id'],original_box_sha256=digest(old),replacement_box_sha256=digest(new),
+                source_observed_at_utc=new['source']['observed_at_utc']))
+            boxes=[new if b is old else b for b in boxes]
+    else:raise Abstain('MINUTE_REPAIR_BOUNDED_ATTEMPTS')
+    if int(time.time())>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+        raise Abstain('HISTORICAL_FIVE_PREMATCH_WINDOW_CLOSED')
     output=dict(format='NBA_HISTORICAL_MAIN_FIVE_V1',status='HISTORICAL_ROTATION_READY',
         fixture_id=snapshot['fixture_id'],fixture_start_utc=snapshot['fixture_start_utc'],
         original_snapshot_sha256=before,original_cut_sha256=ref['sha256'],
         generated_at_utc=finished,history_scope='LAST_SIX_REGULATION_GAMES_IN_ORIGINAL_FROZEN_CUT',
-        teams={s:summarize_team(boxes,t,snapshot['season'],now=finished,target_id=snapshot['fixture_id'])
-               for s,t in teams.items()},injury_source_calls=0,lineup_verified=False,
+        teams=summaries,injury_source_calls=0,lineup_verified=False,
         player_score_effect_applied=False,production_enabled=False,forecast_changed=False)
+    if recovered:output['minute_source_recovery']=recovered
     if digest(snapshot)!=before:raise ValueError('ORIGINAL_FORECAST_MUTATED')
     pin=digest(output)
     publish_json(root/('historical-five-'+pin+'.json'),dict(payload=output,sha256=pin))

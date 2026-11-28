@@ -45,7 +45,14 @@ def event_id(box):
     return '?'
 
 def detail_line(d):
-    return html.escape(f"Hedef: {d['target']} | Geçmiş maç: {d['history']} | ESPN: {d['provider_event']} | Takım: {d['team']} | Oyuncu: {d['player']} | MIN: {d['value']} | {d['reason']} | Kaynak: {d['source']} | Box SHA: {d['box_pin']}")
+    return html.escape(f"Hedef: {d['target']} | Geçmiş maç: {d['history']} | ESPN: {d['provider_event']} | Takım: {d['team']} | Oyuncu: {d['player']} | MIN: {d['value']} | {d['reason']} | Kaynak: {d['source']} | Box SHA: {d['box_pin']}",quote=False)+recovery_line(d)
+
+def recovery_line(d):
+    parts=[]
+    for k,label in (('native_flags','Eski yerel kaynak'),('fresh_native_flags','Yeni kaynak')):
+        if d.get(k):parts.append(label+': '+', '.join(f'{a}={b}' for a,b in d[k].items()))
+    if d.get('recovery'):parts.append('Onarım: '+d['recovery'])
+    return html.escape(' | '+' | '.join(parts),quote=False) if parts else ''
 
 def scan(root):
     folder=local_path(local_path(root)/'past-boxes')
