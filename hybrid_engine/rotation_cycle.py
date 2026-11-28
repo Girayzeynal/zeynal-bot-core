@@ -92,6 +92,7 @@ class RotationCycle:
         self.refresh_enabled=False;self.refresh_turn=True;self.refresh_last=None
         # Legacy flags cannot override direction-first policy.
         self.half_reference_enabled=half_reference_enabled;self.half_attempted={};self.half_last='WAITING'
+        self.minute_failures={}
         self.last=dict(status='WAITING',enabled=True)
     def tick(self):
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
@@ -103,6 +104,7 @@ class RotationCycle:
         rows=eligible(report['forecasts'],now)
         keys={(r['fixture_id'],r['snapshot_sha256']) for r in rows}
         self.completed.intersection_update(keys)
+        self.minute_failures={k:v for k,v in self.minute_failures.items() if k in keys}
         self.retry={k:v for k,v in self.retry.items() if k in keys}
         self.attempted={k:v for k,v in self.attempted.items() if k in keys}
         # One bounded, fair local first-half reference attempt per tick.
@@ -144,6 +146,7 @@ class RotationCycle:
                 self.attempted[key]=now
                 pin=self.capture(self.root,self.ledger,row,report['forecasts'],self.transport,source_cutoff=now)
                 self.completed.add(key)
+                self.minute_failures.pop(key,None)
                 forward=dict(status='DISABLED')
                 if self.forward_enabled:
                     try:
@@ -167,6 +170,8 @@ class RotationCycle:
                 self.retry[key]=int(self.clock())+RETRY_SECONDS
                 reason=str(exc)
                 safe=error_reason(exc)
+                from hybrid_engine.rotation_minutes_audit import HistoricalMinuteError
+                if isinstance(exc,HistoricalMinuteError):self.minute_failures[key]=exc.detail
                 return dict(status='ABSTAIN',eligible=len(rows),fixture_id=key[0],reason=safe,
                     retry_at_utc=self.retry[key],completed=len(self.completed))
         return dict(status='IDLE',eligible=len(rows),completed=len(self.completed),
@@ -193,6 +198,11 @@ class RotationCycle:
         if self.half_reference_enabled:lines.append('İddaa ilk yarı referansı: '+self.half_last)
         if r.get('counts_stale'):lines.append('Sayılar son başarılı döngüden; güncel okuma başarısız.')
         if r.get('reason'):lines.append('Engel: '+r['reason'])
+        if r.get('status')=='ABSTAIN' and r.get('fixture_id'):lines.append('Engellenen hedef maç: '+r['fixture_id'])
+        if self.minute_failures:
+            from hybrid_engine.rotation_minutes_audit import detail_line
+            lines.append('Geçmiş dakika engeli olan hedef: '+str(len(self.minute_failures))+' · /rotation audit')
+            for d in list(self.minute_failures.values())[:3]:lines.append(detail_line(d))
         if r.get('retry_at_utc'):
             lines.append('Yeniden deneme: '+datetime.fromtimestamp(r['retry_at_utc'],ZoneInfo('Europe/Istanbul')).strftime('%d.%m.%Y %H:%M TSİ'))
         if r.get('receipt_sha256'):lines.append('Kayıt: '+r['receipt_sha256'][:16])

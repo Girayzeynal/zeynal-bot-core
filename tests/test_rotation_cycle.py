@@ -36,3 +36,20 @@ class RotationCycleTests(TestCase):
                 clock[0]=1300
                 self.assertEqual(cycle.tick()['fixture_id'],'2')
                 self.assertEqual(capture.call_count,2)
+
+    def test_minute_failure_identifies_target_without_blocking_next(self):
+        from hybrid_engine.rotation_minutes_audit import HistoricalMinuteError
+        err=HistoricalMinuteError('BOUNDED_HISTORICAL_DISPLAY_MINUTES_REQUIRED',
+            dict(fixture_id='past',source={},provider_fixture_ids=['401234567']),
+            dict(player_id='42',team_id='27',minutes_display='--'),'1')
+        rows=[self.row(1),self.row(2)]
+        capture=Mock(side_effect=[err,'b'*64])
+        with TemporaryDirectory() as tmp:
+            ledger=Path(tmp)/'ledger';ledger.touch()
+            cycle=RotationCycle(tmp,ledger,None,capture=capture,clock=lambda:1000)
+            with patch('hybrid_engine.runtime_reports.RuntimeLedgerReports.read',return_value=dict(status='VERIFIED_LIVE_REPORT',forecasts=rows)),patch('hybrid_engine.rotation_report.records',return_value=([],{},0)):
+                cycle.last=cycle.tick()
+                self.assertEqual(cycle.last['reason'],'BOUNDED_HISTORICAL_DISPLAY_MINUTES_REQUIRED')
+                self.assertIn('Oyuncu: 42',cycle.render_status())
+                self.assertIn('Engellenen hedef maç: 1',cycle.render_status())
+                self.assertEqual(cycle.tick()['fixture_id'],'2')

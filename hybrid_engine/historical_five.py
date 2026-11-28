@@ -41,7 +41,12 @@ def summarize_team(boxes,team,season,*,now,target_id):
         if len(ids)!=len(set(ids)) or not 6<=len(ids)<=30 or any(
             not isinstance(p,str) or not re.fullmatch('[0-9]{1,15}',p) for p in ids):
             raise ValueError('HISTORICAL_FIVE_PLAYER_IDENTITY')
-        minutes=[historical_minutes(p) for p in rows]
+        minutes=[]
+        for p in rows:
+            try:minutes.append(historical_minutes(p))
+            except ValueError as exc:
+                from hybrid_engine.rotation_minutes_audit import HistoricalMinuteError
+                raise HistoricalMinuteError(str(exc),box,p,target_id) from exc
         if abs(sum(minutes)-240)>3 or sum(m>0 for m in minutes)<6:
             raise Abstain('HISTORICAL_FIVE_TEAM_MINUTES_INCOMPLETE')
         for p,m in zip(rows,minutes):

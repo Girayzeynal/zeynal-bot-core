@@ -126,7 +126,9 @@ def render(root,ledger,args=(),*,now=None):
         lines=[warning,'ROTASYON ARŞİV DENETİMİ',f'Benzersiz: {len(entries)} | Tekrarlı: {duplicates} | Dışlanan: {sum(excluded.values())}']
         for reason,n in sorted(excluded.items()):lines.append(f'{reason}: {n}')
         for d in details[:40]:lines.append(d['receipt'][:16]+' | '+d['reason'])
-        if len(details)>40:lines.append(f'{len(details)-40} ek dışlanan kayıt; terminal denetimi gerekli.')
+        if len(details)>40:lines.append(f'{len(details)-40} ek dışlanan kayıt gösterim sınırı dışında.')
+        from hybrid_engine.rotation_minutes_audit import render as render_minutes
+        lines.extend(['',*render_minutes(root)])
         return split_blocks(lines,limit=3200)
     if args==['direction']:
         from hybrid_engine.rotation_direction_policy import render as render_direction
