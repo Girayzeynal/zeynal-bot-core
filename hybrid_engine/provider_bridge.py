@@ -260,11 +260,12 @@ def odds_observations(receipt, snapshot, *, discovery=None):
 
 
 class ProviderBridge:
-    def __init__(self, access, directory, *, extended=False, clock=time.time, diagnostic_only=False, rule_book=None,regions='us',player_props=False):
+    def __init__(self, access, directory, *, extended=False, clock=time.time, diagnostic_only=False, rule_book=None,regions='us',player_props=False,compare_secondary=False):
         self.access = access
         self.root = local_path(directory)
         self.extended = extended
         self.player_props=bool(player_props)
+        self.compare_secondary=bool(compare_secondary)
         self.regions=odds_regions(regions)
         self.diagnostic_only = diagnostic_only
         self.clock = clock
@@ -602,14 +603,14 @@ class ProviderBridge:
                 try:
                     if provider=='API_BASKETBALL':
                         primary=report['providers'].get('THE_ODDS_API',{})
-                        if primary_priority and primary.get('observations'):
+                        if primary_priority and primary.get('observations') and not self.compare_secondary:
                             report['providers'][provider]=dict(status='PRIMARY_PRICES_PRESENT_SECONDARY_DEFERRED',observations=[])
                             continue
                         # A cold backup receives its own bounded request window,
                         # rather than an unusable remainder of the primary's.
                         secondary_deadline=self.clock()+12 if primary_priority else deadline
                         report['providers'][provider]=method(snapshot,secondary_deadline,
-                            backup_prices=not self.diagnostic_only and not primary.get('observations'))
+                            backup_prices=not self.diagnostic_only and (self.compare_secondary or not primary.get('observations')))
                     else:
                         report['providers'][provider] = method(snapshot, primary_deadline)
                 except EvidenceCapacityError:
@@ -803,17 +804,22 @@ async def nba_provider_review(snapshot,service,bridge):
         optional_source_thread(bridge.collect,snapshot,primary_priority=True),timeout=28)
     row=report.get('providers',{}).get('THE_ODDS_API',{})
     observations=row.get('observations',[])
+    # Receipt locators survive a later V1/V3 distribution or journal failure.
+    # Consumers independently re-admit the actual native documents.
+    pins=(row.get('discovery_source_pin'),row.get('source_pin')) if observations else None
+    source_summary=render(report)
     if not observations:
-        return dict(html=render(report),cards=[],market_candidate_snapshot=None,
+        return dict(native_price_pins=pins,provider_source_html=source_summary,html=source_summary,cards=[],market_candidate_snapshot=None,
                     market_source_status=row.get('status') or report.get('status','UNKNOWN'),
                     market_native_observations=0,market_review_status='NO_NATIVE_OBSERVATIONS')
     cancel=threading.Event()
     try:
-        return await asyncio.wait_for(optional_source_thread(nba_provider_panel,snapshot,service,bridge,
+        result=await asyncio.wait_for(optional_source_thread(nba_provider_panel,snapshot,service,bridge,
             structured=True,source_report=report,cancel=cancel),timeout=20)
+        return dict(result,native_price_pins=pins,provider_source_html=source_summary)
     except (asyncio.TimeoutError,TimeoutError):
         cancel.set()
-        return dict(html=render(report)+'\n\nPiyasa dağılımı süre sınırına ulaştı; kaynak gözlemi korundu.',
+        return dict(native_price_pins=pins,provider_source_html=source_summary,html=source_summary+'\n\nPiyasa dağılımı süre sınırına ulaştı; kaynak gözlemi korundu.',
                     cards=[],market_candidate_snapshot=None,
                     market_source_status=row.get('status') or report.get('status','UNKNOWN'),
                     market_native_observations=len(observations),market_review_status='MARKET_MODEL_REVIEW_TIMEOUT')
