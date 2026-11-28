@@ -75,11 +75,27 @@ def repair(root,old,row,err,box_collector,tip):
     if row['provider']!='ESPN' or row['fixture_id']!=old['fixture_id'] or now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
         raise err
     # Expose the original native flags without inferring DNP from "--".
+    original_native=None
     try:
         raw=load_native(root/'past-boxes',row)
         if digest(normalize_box(row,raw))==digest(old):
             err.detail['native_flags']=native_flags(raw,err.detail['team'],err.detail['player'])
+            original_native=raw
     except (OSError,ValueError,KeyError,TypeError):pass
+    # Independently reviewed official transfer evidence precedes repeated
+    # fetching of an unchanged ESPN ghost row. Exact frozen box only.
+    if original_native is not None:
+        try:
+            from hybrid_engine.rotation_transfer_exclusion import exclude
+            repaired=exclude(old,original_native,err)
+            if repaired is not None:
+                if int(time.time())>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:raise ValueError('TRANSFER_REPAIR_WINDOW_CLOSED')
+                pin=digest(repaired)
+                publish_json(root/('transfer-recovery-'+pin+'.json'),dict(payload=repaired,sha256=pin))
+                return repaired
+        except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+            from hybrid_engine.sqlite_read_guard import error_reason
+            err.detail['transfer_recovery']=error_reason(exc)
     base=local_path(root/'minute-recovery'/digest(old))
     base.mkdir(parents=True,exist_ok=True)
     attempts=sorted(base.glob('attempt-*'))

@@ -116,7 +116,8 @@ def collect_historical(snapshot,assets,directory,*,box_collector=collect_boxes):
             old=matches[0]
             new=repair(root,old,targets[old['fixture_id']],exc,box_collector,snapshot['fixture_start_utc'])
             recovered.append(dict(fixture_id=old['fixture_id'],original_box_sha256=digest(old),replacement_box_sha256=digest(new),
-                source_observed_at_utc=new['source']['observed_at_utc']))
+                source_observed_at_utc=new['source']['observed_at_utc'],
+                **({'reviewed_transfer_exclusion':new['reviewed_transfer_exclusion']} if 'reviewed_transfer_exclusion' in new else {})))
             boxes=[new if b is old else b for b in boxes]
     else:raise Abstain('MINUTE_REPAIR_BOUNDED_ATTEMPTS')
     if int(time.time())>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:

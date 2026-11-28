@@ -52,6 +52,7 @@ def recovery_line(d):
     for k,label in (('native_flags','Eski yerel kaynak'),('fresh_native_flags','Yeni kaynak')):
         if d.get(k):parts.append(label+': '+', '.join(f'{a}={b}' for a,b in d[k].items()))
     if d.get('recovery'):parts.append('Onarım: '+d['recovery'])
+    if d.get('transfer_recovery'):parts.append('Transfer kanıtı: '+d['transfer_recovery'])
     return html.escape(' | '+' | '.join(parts),quote=False) if parts else ''
 
 def scan(root):
@@ -98,4 +99,24 @@ def render(root):
     if not r['files']:lines.append('Okunabilir geçmiş box arşivi bulunamadı.')
     for d in r['details']:lines.append(detail_line(d))
     if r['total_errors']>len(r['details']):lines.append(f"{r['total_errors']-len(r['details'])} ek gözlem gösterim sınırı dışında.")
+    # The original invalid row remains visible; reviewed exclusion is a
+    # separate immutable record, not a correction to the raw archive.
+    folder=local_path(root)
+    paths=sorted(folder.glob('transfer-recovery-*.json'))
+    lines.append('TRANSFER KANITIYLA AYRI ONARIM KAYITLARI')
+    lines.append('Kapsam: resmî açık kaynak incelemesi; bağımsız canlı HTTP doğrulaması değildir.')
+    valid=0
+    for path in paths[:40]:
+        try:
+            if path.is_symlink() or path.stat().st_size>MAX_FILE_BYTES:continue
+            w=json.loads(path.read_bytes());p=w['payload'];pin=digest(p)
+            if w['sha256']!=pin or path.name!='transfer-recovery-'+pin+'.json':continue
+            e=p['reviewed_transfer_exclusion'];ev=e['evidence']
+            if e['evidence_sha256']!=digest(ev) or e['kind']!='EXCLUDED_WRONG_TEAM_ROW_NOT_IMPUTED':continue
+            if any(v['team_id']==e['excluded_team_id'] and v['player_id']==e['excluded_player_id'] for v in p['players']):continue
+            valid+=1
+            lines.append(html.escape(f"ESPN {ev['provider_event']} | {ev['player_name']} | eski takım {ev['old_team_id']} | yeni takım {ev['new_team_id']} | yanlış takım satırı dışlandı | SHA {pin[:16]}",quote=False))
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):continue
+    lines.append(f"Yerel onarım kaydı: {valid} | Bu sayı tamamlanmış hedef tahmin sayısı değildir.")
+    if len(paths)>40:lines.append('Onarım gösterimi kısmi.')
     return lines
