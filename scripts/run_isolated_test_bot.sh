@@ -158,7 +158,7 @@ if [[ -z "$branch" && "${1:-}" == "--staging" && "$#" -eq 1 && "${ZEYNAL_ROTATIO
   echo "PINNED_ROTATION_STAGING: $ZEYNAL_ROTATION_STAGING_SHA"
 else
 case "$branch" in
-  feature/hybrid-market-roster-evidence-20261114|feature/issue90-nba-verification-20261118|feature/critical-integrity-audit-20261118|feature/europe-alias-replay-ui-20261118|feature/model-data-pipeline-audit-20261118|feature/issue90-chronological-engine-audit-20261118|feature/integrated-test-bot-20261119|feature/three-league-roster-integration-20261121|fix/telegram-current-panels-20261122|fix/v3-before-slow-v2-20261124|feat/first-forecast-walkforward-20261124|integration/nba-v3-calibration-20261124|feat/first-forecast-paired-diagnostics-20261124|feat/first-forecast-period-errors-20261124|integration/nba-three-axis-release-candidate-20261124) ;;
+  feature/hybrid-market-roster-evidence-20261114|feature/issue90-nba-verification-20261118|feature/critical-integrity-audit-20261118|feature/europe-alias-replay-ui-20261118|feature/model-data-pipeline-audit-20261118|feature/issue90-chronological-engine-audit-20261118|feature/integrated-test-bot-20261119|feature/three-league-roster-integration-20261121|fix/telegram-current-panels-20261122|fix/v3-before-slow-v2-20261124|feat/first-forecast-walkforward-20261124|integration/nba-v3-calibration-20261124|feat/first-forecast-paired-diagnostics-20261124|feat/first-forecast-period-errors-20261124|integration/nba-three-axis-release-candidate-20261124|fix/unified-market-runtime-20261129) ;;
   *) echo "WRONG_BRANCH: checkout an isolated test branch first" >&2; exit 2 ;;
 esac
 launcher_path="${PWD}/scripts/run_isolated_test_bot.sh"
@@ -299,6 +299,10 @@ candidate_args=(
   --result-poll-seconds 300
 )
 if [[ "${1:-}" == "--staging" ]]; then
+  if [[ "$(git branch --show-current)" == "fix/unified-market-runtime-20261129" || "${ZEYNAL_ROTATION_STAGING_SHA:-}" == "$(git rev-parse HEAD)" ]]; then
+    export ZEYNAL_TEST_ROTATION_AUTO_ENABLED="${ZEYNAL_TEST_ROTATION_AUTO_ENABLED:-1}"
+    export ZEYNAL_TEST_ROTATION_PREMIUM="${ZEYNAL_TEST_ROTATION_PREMIUM:-1}"
+  fi
   exec "${test_python}" -B main.py --staging "${candidate_args[@]}"
 fi
 exec "${test_python}" -m hybrid_engine.test_bot "${candidate_args[@]}"
