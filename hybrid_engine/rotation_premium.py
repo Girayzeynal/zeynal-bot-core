@@ -115,7 +115,8 @@ def native_comparison(receipt,rows,now):
         # A point difference is not a settlement direction when overtime applies.
         detail=line_text+' · Sayısal yön: '+direction
         detail+=' · Yayın '+tsi(row['published_at_utc'])
-        groups.setdefault((part,kind),[]).append((book,line,detail))
+        short=f'{bar} / {direction}'
+        groups.setdefault((part,kind),[]).append((book,line,detail,short))
         expiry=until if expiry is None else min(expiry,until)
     heading='📈 <b>ROTASYON / PİYASA</b>'
     summary=[heading,'Normal süre sayısal karşılaştırma · Güven endeksi kalibre edilmedi.']
@@ -136,9 +137,15 @@ def native_comparison(receipt,rows,now):
                 lines.extend(v[2] for v in values[:12])
                 if len(values)>12:lines.append(f'Gösterilen 12/{len(values)}; ilk 12 kaynak sırasıyla, güç sıralaması değil.')
             else:lines.append('Eşleşen güncel piyasa baremi yok.')
-        summary.append(label+' · '+(' | '.join(coverage) if coverage else 'Barem yok'))
-        pages.extend(split_blocks(lines,limit=3000))
-    summary.append('Periyotlar / Piyasa: model, barem, fark, yön, kaynak ve eksik kapsam.')
+        # Compact representative observation, not a best-line recommendation.
+        total=sorted(groups.get((part,'TOTAL'),[]))
+        handicap=sorted(groups.get((part,'HOME_HANDICAP'),[]))
+        summary.append(f"{label} · Model {number(m['total']['mean'])} | Ev farkı {number(m['margin']['mean'])}")
+        summary.append('Toplam '+(total[0][3] if total else 'barem yok')+
+                       ' · Hcp '+(handicap[0][3] if handicap else 'barem yok'))
+        for page in split_blocks(lines,limit=2850):
+            pages.append(page if heading in page else heading+' · '+label+'\n'+page)
+    summary.append('Özet: kaynak sırasındaki ilk baremler; en güçlü seçim değil. Periyotlar / Piyasa: tüm ayrıntılar.')
     return '\n'.join(summary),pages,expiry
 
 
@@ -160,7 +167,7 @@ def panels(snapshot,receipt,now):
         f"<b>Beklenen toplam  {number(full['total']['mean'])}</b>",band(full['total']),'',stamp,
         'Geçmiş oyuncu rotasyonu ve tempo/verimlilik etkisi dahil.',
         'Güncel sakatlık ve kesin ilk beş teyitli değil.',
-        'Piyasa · Ödeme kapsamı ve yön denetimi: /rotation direction.',
+        'Piyasa karşılaştırması aynı rotasyon kaydına bağlanır.',
         'Yön öncelikli öğrenme · ortak sayı düzeltmesi kapalı.',
         'Önceki modelin piyasa gözlemleri ayrı Piyasa düğmesinde.'])
     period=['📊 <b>Periyot tahminleri</b>','Ev – Deplasman · Toplam sayı','Normal süre','']
