@@ -132,12 +132,17 @@ def display_rows(folder,raw,snapshot,bridge,*,native_pins=None):
     return list(out.values())
 
 
-def capture(folder,raw,snapshot,bridge):
+def capture(folder,raw,snapshot,bridge,*,native_pins=None):
     folder=local_path(folder);now=int(time.time())
     if raw[4]['actual'] is not None or now>=raw[4]['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return 'HOLD_CLOSED'
     # One immutable observation per raw forecast + source pair + rule state.
     # Existing decisions remain available for first-decision audit.
-    for _,d,s in source_pairs(folder.parent,snapshot,now):
+    pairs=[]
+    if isinstance(native_pins,(list,tuple)) and len(native_pins)==2 and all(isinstance(v,str) for v in native_pins):
+        pairs.append(tuple(native_pins))
+    try:pairs.extend((d,s) for _,d,s in source_pairs(folder.parent,snapshot,now))
+    except (ValueError,KeyError,TypeError,OSError):pass
+    for d,s in dict.fromkeys(pairs):
         try:p=build(raw,snapshot,bridge,d,s,now)
         except (ValueError,KeyError,TypeError,OSError):continue
         key=digest(dict(raw=raw[2],discovery=d,detail=s,rules=[(v['quote_sha256'],v['rule_sha256'],v['status']) for v in p['rows']]))
