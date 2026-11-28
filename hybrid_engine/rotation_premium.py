@@ -114,6 +114,10 @@ def native_comparison(receipt,rows,now):
         line_text=f'{book} · Barem {bar} | Model {number(mean)} | Fark {gap:+.2f}'.replace('.',',')
         # A point difference is not a settlement direction when overtime applies.
         detail=line_text+' · Sayısal yön: '+direction
+        prices=row.get('prices',{})
+        if set(prices)=={'under','over'}:
+            labels=('DEP','EV') if kind in ('HOME_HANDICAP','WINNER') else ('ALT','ÜST')
+            detail+=f" · {labels[0]} {number(prices['under'])} / {labels[1]} {number(prices['over'])}"
         detail+=' · Yayın '+tsi(row['published_at_utc'])
         short=f'{bar} / {direction} / {book}'
         groups.setdefault((part,kind),[]).append((book,line,detail,short))
@@ -132,8 +136,7 @@ def native_comparison(receipt,rows,now):
             values=sorted(groups.get((part,kind),[]))
             lines.append('<b>'+name+'</b>')
             if values:
-                lines.extend(v[2] for v in values[:12])
-                if len(values)>12:lines.append(f'Gösterilen 12/{len(values)}; ilk 12 kaynak sırasıyla, güç sıralaması değil.')
+                lines.extend(v[2] for v in values)
             else:lines.append('Eşleşen güncel piyasa baremi yok.')
         # Compact representative observation, not a best-line recommendation.
         total=sorted(groups.get((part,'TOTAL'),[]))
@@ -163,11 +166,12 @@ def panels(snapshot,receipt,now):
     summary='\n'.join([f'🏀 <b>{home} – {away}</b>','NBA · '+tsi(tip)+' · Normal süre','',
         f"Ev {number(full['home']['mean'])}   ·   Deplasman {number(full['away']['mean'])}",
         f"<b>Beklenen toplam  {number(full['total']['mean'])}</b>",band(full['total']),'',stamp,
-        'Geçmiş oyuncu rotasyonu ve tempo/verimlilik etkisi dahil.',
+        'Girdi: geçmiş oyuncu dakikaları, takım/rakip verimliliği, tahmini tempo ve ev avantajı.',
+        'Uygulanmadı: güncel sakatlık etkisi, gerçek saha içi/dışı ölçüm, koç taktikleri, seyahat/yorgunluk.',
         'Güncel sakatlık ve kesin ilk beş teyitli değil.',
         'Piyasa karşılaştırması aynı rotasyon kaydına bağlanır.',
         'Yön öncelikli öğrenme · ortak sayı düzeltmesi kapalı.',
-        'Önceki modelin piyasa gözlemleri ayrı Piyasa düğmesinde.'])
+        'Önceki modelin kayıtları Model / Kaynak ve V1 Arşiv düğmelerinde.'])
     period=['📊 <b>Periyot tahminleri</b>','Ev – Deplasman · Toplam sayı','Normal süre','']
     ranges=[]
     for key,label in LABELS:
@@ -282,10 +286,15 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     if market_reference:period_pages.append(reference)
     set_pages('period',period_pages)
     set_pages('ranges',shadow['ranges']+view['ranges'] if shadow else view['ranges'])
+    # Current market holds only the selected rotation's own comparisons.
+    # Previous-model pages are audit evidence, not live-market navigation.
     market_pages=unique_market_pages(previous('market'))
-    set_pages('market',[view['market'],*native_pages,*market_pages])
+    source_html=response.get('provider_source_html')
+    source_pages=split_blocks(source_html.splitlines(),limit=3000) if source_html else []
+    set_pages('market',[view['market'],*native_pages,*source_pages])
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
     prior.extend(previous('period'));prior.extend(previous('ranges'))
+    prior.extend(market_pages)
     set_pages('audit',[view['audit']+('\n\n'+shadow['audit'] if shadow else ''),*previous('audit'),*[
         page for v in prior for page in split_blocks(v.splitlines(),limit=3200)]])
     # Preserve original archive and independent roster context/pages exactly.
@@ -327,7 +336,7 @@ def install(state,root,ledger,bridge=None):
                     try:
                         from hybrid_engine.rotation_direction_evidence import display_rows
                         native_rows=await asyncio.wait_for(optional_source_thread(
-                            display_rows,root,receipt,snapshot,bridge),timeout=READ_TIMEOUT_SECONDS)
+                            display_rows,root,receipt,snapshot,bridge,native_pins=result.get('native_price_pins')),timeout=READ_TIMEOUT_SECONDS)
                     except Exception as exc:
                         logging.getLogger(__name__).warning('Rotation market display unavailable: %s',type(exc).__name__)
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
