@@ -2,6 +2,8 @@
 import asyncio
 import html
 import logging
+import math
+from functools import partial
 import re
 from pathlib import Path
 import time
@@ -40,6 +42,45 @@ def lookup_refresh(root,ledger,snapshot,raw,now):
 
 def number(v):
     return f'{v:.2f}'.replace('.',',')
+
+def iddaa_summary(snapshot,receipt,observation,now):
+    """Display the same rotation's point comparison, never a betting probability."""
+    if not isinstance(observation,dict) or observation.get('platform')!='İddaa':
+        return None
+    stamp=observation.get('observed_at_utc')
+    tip=snapshot['fixture_start_utc']
+    if (observation.get('league')!='NBA' or observation.get('fixture_id')!=snapshot['fixture_id']
+        or type(stamp) is not int or not 0<=now-stamp<60
+        or now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS):
+        return None
+    from hybrid_engine.iddaa_bulletin import matching
+    events=observation.get('events')
+    if not isinstance(events,list) or len(events)!=1:return None
+    event=events[0]
+    if not matching(dict(d=event['start'],hn=event['home'],an=event['away']),
+                    dict(snapshot,league='NBA')):return None
+    markets=receipt[3]['simulation']['markets']
+    parts=['📈 <b>MODEL / İDDAA BAREMİ</b>',
+           'İddaa · Son okuma '+tsi(stamp)+' · Yayın saati bilinmiyor.']
+    for key,label in (('1H','İlk yarı'),('FULL_OT','Maç toplamı')):
+        quotes=[q for q in event['quotes'] if q.get('period')==key]
+        if len(quotes)!=1:continue
+        line=quotes[0]['line']
+        if type(line) not in (int,float) or not math.isfinite(line) or not 0<line<1000:continue
+        if key=='FULL_OT':
+            parts.append(f'{label}: {number(line)} (uzatma dahil) · Model normal süre; yön hesaplanmadı.')
+        else:
+            mean=markets['1H']['total']['mean']
+            if type(mean) not in (int,float) or not math.isfinite(mean):continue
+            gap=mean-line
+            side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
+            parts.append(f'{label}: Model {number(mean)} | Barem {number(line)}')
+            parts.append(f'<b>Sayısal model yönü: {side}</b> · Fark {gap:+.2f} sayı'.replace('.',','))
+    if len(parts)==2:return None
+    parts.extend(['Güven endeksi: Kalibrasyon kanıtı yok; hesaplanmadı.',
+                  'Sayısal yön, doğrulanmış ödeme olasılığı veya bahis önerisi değildir.'])
+    return '\n'.join(parts),min(stamp+60,tip-PREMATCH_MINIMUM_LEAD_SECONDS)
+
 
 def panels(snapshot,receipt,now):
     g,_,pin,p,row=receipt
@@ -144,7 +185,7 @@ def unique_market_pages(pages):
         out.append(page)
     return out
 
-def present(response,cache,receipt,now,refresh=None):
+def present(response,cache,receipt,now,refresh=None,observation=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -155,6 +196,12 @@ def present(response,cache,receipt,now,refresh=None):
     # Retired numerical candidates are visible only in /rotation refresh.
     shadow=None
     if shadow:view['summary']+='\n\n'+shadow['summary']
+    market_reference=iddaa_summary(snapshot,receipt,observation,now)
+    if market_reference:
+        reference,expiry=market_reference
+        view['summary']+='\n\n'+reference
+        view['market']+='\n\n'+reference
+        entry['rotation_iddaa_valid_until_utc']=expiry
     entry['summary']=view['summary']
     def set_pages(key,pages):
         entry['sections'][key]='\n\n'.join(pages)
@@ -197,7 +244,15 @@ def install(state,root,ledger,bridge=None):
             try:
                 receipt=await asyncio.wait_for(optional_source_thread(lookup,root,ledger,snapshot,now),timeout=READ_TIMEOUT_SECONDS)
                 if receipt is None:return result
-                out=present(result,state['premium_reports'],receipt,int(time.time()))
+                observation=None
+                bulletin=state.get('iddaa_bulletin')
+                if bulletin is not None:
+                    try:
+                        observation=await asyncio.wait_for(optional_source_thread(partial(
+                            bulletin.review,'NBA',dict(snapshot,league='NBA'),return_observation=True)),timeout=READ_TIMEOUT_SECONDS)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning('Rotation current Iddaa unavailable: %s',type(exc).__name__)
+                out=present(result,state['premium_reports'],receipt,int(time.time()),observation=observation)
                 # Bind only fresh native quotes already collected by base.analyze.
                 # Failure does not affect the preserved raw forecast.
                 if bridge is not None:
