@@ -34,7 +34,7 @@ class PremiumTests(TestCase):
         self.assertEqual(len(e['section_pages']['ranges']),7)
         self.assertEqual(e['sections']['archive'],before['123456789abc']['sections']['archive'])
         self.assertEqual(e['sections']['roster'],before['123456789abc']['sections']['roster'])
-        self.assertIn('OLD market',e['sections']['market']);self.assertIn('OLD SUMMARY',e['sections']['audit'])
+        self.assertNotIn('OLD market',e['sections']['market']);self.assertIn('OLD market',e['sections']['audit']);self.assertIn('OLD SUMMARY',e['sections']['audit'])
         self.assertIsNone(e['iddaa_first_half_total'])
         self.assertEqual(out['snapshot'],snapshot);self.assertEqual(res['html'],'OLD')
         self.assertIn('ARTIK GÜNCEL DEĞİL',page_view(e,'period',0,now=snapshot['fixture_start_utc']-300)[0])
@@ -137,3 +137,31 @@ class RefreshDisplayTests(TestCase):
         b='Eski rapor\n'+a
         c=a.replace('123456abcdef','234567abcdef')
         self.assertEqual(unique_market_pages([a,b,c]),[a,c])
+
+
+class UnifiedMarketTests(TestCase):
+    def test_simulation_frequencies_use_signed_handicap_boundary(self):
+        import numpy as np
+        from hybrid_engine.rotation_premium import raw_frequency
+        p=np.array([[[12,10],[0,0],[0,0],[0,0]],
+                    [[15,10],[0,0],[0,0],[0,0]],
+                    [[13,10],[0,0],[0,0],[0,0]],
+                    [[10,10],[0,0],[0,0],[0,0]]])
+        s=raw_frequency(p,'1Q','HOME_HANDICAP',3)
+        self.assertIn('DEP %50,00',s)
+        self.assertIn('Eşit %25,00',s)
+        self.assertIn('EV %25,00',s)
+
+    def test_additional_native_iddaa_markets_appear_separately(self):
+        res,cache,r=response()
+        s=res['snapshot']
+        obs=dict(platform='İddaa',league='NBA',fixture_id='f',observed_at_utc=NOW-1,
+                 events=[dict(start=s['fixture_start_utc'],home=s['home']['official_name'],
+                    away=s['away']['official_name'],quotes=[],
+                    raw_markets=[dict(id=88,label='Test handikap {0}',line='-2.5',
+                         outcomes=[dict(label='Ev',price=1.9)])])])
+        present(res,cache,r,NOW,observation=obs)
+        e=cache['123456789abc']
+        self.assertIn('Test handikap -2.5',e['sections']['market'])
+        self.assertIn('Model ve ödeme kapsamı eşlenmedi',e['sections']['market'])
+        self.assertNotIn('OLD market',e['sections']['market'])
