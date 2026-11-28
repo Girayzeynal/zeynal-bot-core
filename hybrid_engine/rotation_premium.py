@@ -43,7 +43,40 @@ def lookup_refresh(root,ledger,snapshot,raw,now):
 def number(v):
     return f'{v:.2f}'.replace('.',',')
 
-def iddaa_summary(snapshot,receipt,observation,now):
+def replay_paths(root,receipt):
+    """Read the exact immutable simulation, not an independently re-seeded model."""
+    import numpy as np
+    from hybrid_engine.rotation_periods import read
+    from hybrid_engine.rotation_joint import SEED,SCENARIOS
+    p=receipt[3];sim=p['simulation']
+    pool=read(Path(root),'joint-pool-',p['residual_pool_sha256'])
+    q=np.asarray(sim['point_quarters'],dtype=float)
+    e=np.asarray([r['errors'] for r in pool],dtype=float)
+    if (q.shape!=(4,2) or e.ndim!=3 or e.shape[1:]!=(4,2) or len(e)<2
+        or not np.isfinite(q).all() or not np.isfinite(e).all()
+        or sim['seed']!=SEED or sim['scenarios']!=SCENARIOS):
+        raise ValueError('ROTATION_PRESENTATION_PATH_SCHEMA')
+    rng=np.random.default_rng(SEED)
+    raw=q[None,:,:]+(e[rng.integers(len(e),size=SCENARIOS)]-e.mean(axis=0))
+    paths=np.rint(np.maximum(raw,0)).astype(np.int32)
+    if digest(paths.tolist())!=sim['scenario_sha256']:
+        raise ValueError('ROTATION_PRESENTATION_PATH_PIN')
+    return paths
+
+
+def raw_frequency(paths,part,kind,boundary):
+    if paths is None:return ''
+    import numpy as np
+    from hybrid_engine.rotation_joint import MARKETS
+    score=paths[:,MARKETS[part],:].sum(axis=1)
+    v=(score.sum(axis=1) if kind=='TOTAL' else score[:,0] if kind=='HOME'
+       else score[:,1] if kind=='AWAY' else score[:,0]-score[:,1])
+    a,b,c=[100*float(np.mean(x)) for x in (v<boundary,v==boundary,v>boundary)]
+    left,right=('DEP','EV') if kind in ('HOME_HANDICAP','WINNER') else ('ALT','ÜST')
+    return f'Ham normal süre simülasyonu: {left} %{number(a)} · Eşit %{number(b)} · {right} %{number(c)}'
+
+
+def iddaa_summary(snapshot,receipt,observation,now,paths=None):
     """Display the same rotation's point comparison, never a betting probability."""
     if not isinstance(observation,dict) or observation.get('platform')!='İddaa':
         return None
@@ -76,6 +109,8 @@ def iddaa_summary(snapshot,receipt,observation,now):
             side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
             parts.append(f'{label}: Model {number(mean)} | Barem {number(line)}')
             parts.append(f'<b>Sayısal model yönü: {side}</b> · Fark {gap:+.2f} sayı'.replace('.',','))
+            frequency=raw_frequency(paths,'1H','TOTAL',line)
+            if frequency:parts.append(frequency)
     if len(parts)==2:return None
     parts.extend(['Güven endeksi: Kalibrasyon kanıtı yok; hesaplanmadı.',
                   'Sayısal yön, doğrulanmış ödeme olasılığı veya bahis önerisi değildir.'])
@@ -86,7 +121,7 @@ MARKET_LABELS=(('TOTAL','Toplam'),('HOME','Ev toplamı'),('AWAY','Dep toplamı')
                ('HOME_HANDICAP','Handikap (ev)'),('WINNER','Kazanan'))
 MARKET_AXES=dict(TOTAL='total',HOME='home',AWAY='away',HOME_HANDICAP='margin',WINNER='margin')
 
-def native_comparison(receipt,rows,now):
+def native_comparison(receipt,rows,now,paths=None):
     """One model's all-period reference grid. No calibrated odds or picks."""
     markets=receipt[3]['simulation']['markets']
     groups={}
@@ -119,6 +154,9 @@ def native_comparison(receipt,rows,now):
             labels=('DEP','EV') if kind in ('HOME_HANDICAP','WINNER') else ('ALT','ÜST')
             detail+=f" · {labels[0]} {number(prices['under'])} / {labels[1]} {number(prices['over'])}"
         detail+=' · Yayın '+tsi(row['published_at_utc'])
+        if status!='OVERTIME_MODEL_UNAVAILABLE':
+            frequency=raw_frequency(paths,part,kind,boundary)
+            if frequency:detail+=' · '+frequency
         short=f'{bar} / {direction} / {book}'
         groups.setdefault((part,kind),[]).append((book,line,detail,short))
         expiry=until if expiry is None else min(expiry,until)
@@ -254,7 +292,7 @@ def unique_market_pages(pages):
         out.append(page)
     return out
 
-def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -265,13 +303,13 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     # Retired numerical candidates are visible only in /rotation refresh.
     shadow=None
     if shadow:view['summary']+='\n\n'+shadow['summary']
-    market_reference=iddaa_summary(snapshot,receipt,observation,now)
+    market_reference=iddaa_summary(snapshot,receipt,observation,now,paths)
     if market_reference:
         reference,expiry=market_reference
         view['summary']+='\n\n'+reference
         view['market']+='\n\n'+reference
         entry['rotation_iddaa_valid_until_utc']=expiry
-    native_summary,native_pages,native_expiry=native_comparison(receipt,native_rows,now)
+    native_summary,native_pages,native_expiry=native_comparison(receipt,native_rows,now,paths)
     view['summary']+='\n\n'+native_summary
     if native_expiry is not None:entry['rotation_native_valid_until_utc']=native_expiry
     entry['summary']=view['summary']
@@ -291,7 +329,17 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     market_pages=unique_market_pages(previous('market'))
     source_html=response.get('provider_source_html')
     source_pages=split_blocks(source_html.splitlines(),limit=3000) if source_html else []
-    set_pages('market',[view['market'],*native_pages,*source_pages])
+    iddaa_extra=[]
+    if market_reference and isinstance(observation,dict):
+        from hybrid_engine.iddaa_bulletin import raw_market_text
+        event=observation['events'][0]
+        extra=raw_market_text(event.get('raw_markets',[]),mapped_ids=[q['native_market_id'] for q in event['quotes'] if 'native_market_id' in q])
+        if extra:
+            head='📈 <b>MODEL / İDDAA BAREMİ — EK HAM KAYNAK</b>'
+            for page in split_blocks(extra,limit=2600):
+                iddaa_extra.append(head+'\nİddaa · Son okuma '+tsi(observation['observed_at_utc'])+
+                    '\nModel ve ödeme kapsamı eşlenmedi.\n'+page)
+    set_pages('market',[view['market'],*native_pages,*iddaa_extra,*source_pages])
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
     prior.extend(previous('period'));prior.extend(previous('ranges'))
     prior.extend(market_pages)
@@ -339,8 +387,13 @@ def install(state,root,ledger,bridge=None):
                             display_rows,root,receipt,snapshot,bridge,native_pins=result.get('native_price_pins')),timeout=READ_TIMEOUT_SECONDS)
                     except Exception as exc:
                         logging.getLogger(__name__).warning('Rotation market display unavailable: %s',type(exc).__name__)
+                paths=None
+                try:
+                    paths=await asyncio.wait_for(optional_source_thread(replay_paths,root,receipt),timeout=READ_TIMEOUT_SECONDS)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('Rotation exact simulation replay unavailable: %s',type(exc).__name__)
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
-                            observation=observation,native_rows=native_rows)
+                            observation=observation,native_rows=native_rows,paths=paths)
                 # Bind only fresh native quotes already collected by base.analyze.
                 # Failure does not affect the preserved raw forecast.
                 if bridge is not None:
