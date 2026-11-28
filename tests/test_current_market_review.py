@@ -527,3 +527,39 @@ def test_same_game_benchmark_retains_first_distinct_contract_and_counts_pass():
     assert settled['win']==1 and settled['loss']==0 and settled['hit_rate']==1
     assert settled['matched_directions']==1 and settled['model_hits']==1 and settled['market_hits']==0
     assert settled['brier_n']==2
+
+
+def test_market_candidate_audit_recovers_exact_old_eurocup_publication(tmp_path):
+    from hybrid_engine.boxes import publish_json
+    from hybrid_engine.current_assessment import AssessmentRegistry, VERSION
+    from hybrid_engine.market_direction_results import candidate_checker
+    from types import SimpleNamespace
+
+    old = tmp_path/'research-protocols'/'current-assessment'/'protocol-old'
+    registry = AssessmentRegistry(old/'records')
+    active = AssessmentRegistry(tmp_path/'research-protocols'/'current-assessment'/'protocol-active'/'records')
+    policy = dict(registered_at_utc=800,source_pins={'historical':digest('old')},
+                  policy=dict(version=VERSION,automatic_promotion=False))
+    protocol = digest(policy)
+    publish_json(old/'policy.json',dict(payload=policy,sha256=protocol))
+    model = digest('candidate')
+    original = digest('first-snapshot')
+    candidate = dict(model='EURO_TEST')
+    bands = dict(sample_sha256=digest('sample'))
+    art = registry.asset('joint-paths',dict(summary=candidate,intervals=bands,model_artifact_sha256=model))
+    fixture = dict(league='EuroCup',season='2026/2027',fixture_id='a',canonical_id='a',
+                   start_ts_utc=2000,fixture_start_utc=2000)
+    payload = dict(fixture=fixture,version=protocol+':0',protocol_sha256=protocol,record_type=VERSION,
+        original_snapshot_sha256=original,prediction_generated_at_utc=1000,
+        source_available_max_utc=900,assets=[art],candidate=candidate,intervals=bands,
+        production_enabled=False,actual=None)
+    with patch('time.time',return_value=1001):
+        written,_ = registry.record(payload)
+    cover = dict(current_assessment_sha256=digest(written),linked_original_snapshot_sha256=original,
+                 prediction_utc=1000,decision_utc=1010,sample_sha256=bands['sample_sha256'])
+    evaluation = dict(league='EUROCUP',season='2026/2027',fixture_id='a',
+                      fixture_start_utc=2000,model_digest=model,model_version='EURO_TEST')
+    check = candidate_checker(SimpleNamespace(registry=active),tmp_path)
+    check(cover,evaluation,1011)
+    with unittest.TestCase().assertRaisesRegex(ValueError,'CANDIDATE_PUBLICATION_SCOPE_CONFLICT'):
+        check(cover,dict(evaluation,league='EUROLEAGUE'),1011)

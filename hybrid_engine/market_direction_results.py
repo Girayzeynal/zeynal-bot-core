@@ -9,6 +9,7 @@ import math
 import time
 from statistics import mean
 
+from core.league_identity import resolve_league
 from core.team_identity import digest
 from hybrid_engine.current_market_review import admit_odds,fixture_journal_directory
 from hybrid_engine.data import local_path,Abstain
@@ -204,39 +205,62 @@ def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pendin
                 if coverage is not None and scope is not None:coverage.add((scope,f['fixture_id'],reason))
     return rows,excluded
 
-def candidate_checker(assessments):
-    entries=None;checked={}
+def candidate_checker(assessments, root):
+    """Verify only the candidate named by a price batch, across archived plans."""
+    from hybrid_engine.market_observations import pin as checked_pin
+    from hybrid_engine.paired_archive_audit import MAX_PROTOCOLS, ReadOnlyAssessments, plan_for, protocols
+    checked = {}
+    directories = None
+
     def check(p,evaluation,completed):
-        nonlocal entries
-        require(assessments is not None,'CANDIDATE_ARCHIVE_UNAVAILABLE')
-        if entries is None:
-            entries={digest(e['payload']):e for e in assessments.registry.records()}
-        pin=p['current_assessment_sha256'];entry=entries.get(pin)
-        require(entry is not None,'CANDIDATE_PUBLICATION_NOT_VERIFIED')
-        c=entry['payload'];f=c['fixture']
-        require(c['original_snapshot_sha256']==p['linked_original_snapshot_sha256'] and
-                f['fixture_id']==evaluation['fixture_id'] and f['league']==evaluation['league'] and
-                f['season']==evaluation['season'] and f['fixture_start_utc']==evaluation['fixture_start_utc'] and
-                c['prediction_generated_at_utc']==p['prediction_utc'] and
-                c['intervals']['sample_sha256']==p['sample_sha256'] and c['candidate']['model']==evaluation['model_version'] and
-                entry['publication']['first_archived_at_utc']<=p['decision_utc'],
-                'CANDIDATE_PUBLICATION_SCOPE_CONFLICT')
+        nonlocal directories
+        if directories is None:
+            directories = {folder/'records' for family,folder in protocols(root) if family=='current-assessment'}
+            if assessments is not None and hasattr(assessments,'registry'):
+                directories.add(assessments.registry.root)
+            require(len(directories)<=MAX_PROTOCOLS,'CANDIDATE_ARCHIVE_SCAN_BUDGET')
+        pin = checked_pin(p['current_assessment_sha256'])
         if pin not in checked:
-            assessments.registry.validate_assets(c)
-            ref=next((r for r in c['assets'] if r['file'].startswith('joint-paths-')),None)
+            name = f'forecast-{pin}.json'
+            matches = [folder for folder in directories if (folder/name).is_file()]
+            require(len(matches)==1,'CANDIDATE_PUBLICATION_NOT_VERIFIED')
+            registry = ReadOnlyAssessments(matches[0])
+            candidate = registry.read_asset(dict(file=name,sha256=pin))
+            f = candidate['fixture']
+            plan = plan_for('current-assessment',registry.root.parent,int(time.time()))
+            require(candidate['protocol_sha256']==plan['sha256'] and
+                    candidate['version'].startswith(plan['sha256']+':') and
+                    plan['payload']['registered_at_utc']<=candidate['prediction_generated_at_utc'] and
+                    candidate['record_type']==plan['payload']['policy']['version'] and
+                    candidate['production_enabled'] is False,'CANDIDATE_ARCHIVED_PLAN_CONFLICT')
+            entry = registry.for_version(f['canonical_id'],candidate['version'])
+            require(entry is not None and entry['payload']==candidate,'CANDIDATE_PUBLICATION_NOT_VERIFIED')
+            registry.validate_assets(candidate)
+            ref = next((r for r in candidate['assets'] if r['file'].startswith('joint-paths-')),None)
             require(ref is not None,'CANDIDATE_SAMPLE_ASSET_REQUIRED')
-            asset=assessments.registry.read_asset(ref)
-            key=digest(dict(fixture=f['canonical_id'],version=c['version']))
-            receipt=read_wrapper(assessments.registry.root/('assessment-commit-'+key+'.json'),65536)['payload']
+            asset = registry.read_asset(ref)
+            require(asset['summary']==candidate['candidate'] and asset['intervals']==candidate['intervals'],
+                    'CANDIDATE_SAMPLE_ASSET_CONFLICT')
+            key=digest(dict(fixture=f['canonical_id'],version=candidate['version']))
+            receipt=read_wrapper(registry.root/('assessment-commit-'+key+'.json'),65536)['payload']
             require(receipt['forecast_sha256']==pin and
                     receipt['publication_sha256']==digest(entry['publication']) and receipt['eligible'] is True,
                     'CANDIDATE_COMMIT_PIN_CONFLICT')
-            checked[pin]=(asset['model_artifact_sha256'],receipt['completed_at_utc'])
-        model_pin,committed=checked[pin]
+            checked[pin]=(entry,asset['model_artifact_sha256'],receipt['completed_at_utc'])
+        entry, model_pin, committed = checked[pin]
+        c=entry['payload'];f=c['fixture']
+        require(c['original_snapshot_sha256']==p['linked_original_snapshot_sha256'] and
+                f['fixture_id']==evaluation['fixture_id'] and
+                resolve_league(f['league']).code==resolve_league(evaluation['league']).code and
+                f['season']==evaluation['season'] and f['fixture_start_utc']==evaluation['fixture_start_utc'] and
+                c['prediction_generated_at_utc']==p['prediction_utc'] and
+                c['intervals']['sample_sha256']==p['sample_sha256'] and c['candidate']['model']==evaluation['model_version'],
+                'CANDIDATE_PUBLICATION_SCOPE_CONFLICT')
         require(model_pin==evaluation['model_digest'] and type(committed) is int and
-                entry['publication']['first_archived_at_utc']<=committed<=p['decision_utc'],
+                entry['publication']['first_archived_at_utc']<=committed<=p['decision_utc']<=completed,
                 'CANDIDATE_MODEL_OR_COMMIT_CLOCK_CONFLICT')
     return check
+
 
 def same_game_benchmark(rows):
     # Pick the first decision per platform, scope and strategy before looking
@@ -311,7 +335,7 @@ def audit(root,reports,*,bridge,assessments=None):
             size+=local_path(path).stat().st_size;files.append(path)
             if len(files)>MAX_FILES or size>MAX_BYTES:
                 return dict(status='BLOCKED_MARKET_AUDIT_READ_BUDGET',groups=[],excluded=dict(excluded),independent_fixtures=0)
-    check=candidate_checker(assessments)
+    check=candidate_checker(assessments,root)
     for path in sorted(files):
         try:
             # Route only to the actual verified result cohort, never another fixture.

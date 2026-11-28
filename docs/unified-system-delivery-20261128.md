@@ -91,3 +91,16 @@ kimlik bilgileri burada yok.
 
 [Mevcut Fly.io geri dönüş iş akışı](../.github/workflows/fly-existing-machine-deploy.yml)
 · [Tek teslimat PR'ı](https://github.com/Girayzeynal/zeynal-bot-core/pull/165)
+
+## 28 Kasım · Canlı anonim kaynak okuması ve arşiv denetimi
+
+ESPN NBA gün bülteni ve resmî EuroLeague ve EuroCup 2026 sezon API'leri
+HTTP 200 döndürdü. Mevcut parser NBA'de 5 fikstür, EuroLeague'de 380
+fikstür ve 140 periyotlu final, EuroCup'ta 224 fikstür ve 128
+periyotlu final doğruladı. Belge özetleri sırasıyla
+`af9d3b343bd4`, `6bfdd05f32c4`, `30db071cd245`.
+Kaynak okumasıyla telefonun kalıcı kayıtlarına sonuç yazılmadı.
+Yeni model/piyasa arşiv denetimi yalnız fiyat kararının bağlandığı
+aday SHA'sını ve kalıcı yayın kanıtını açar. Aynı lig adının
+`EuroCup` ve `EUROCUP` biçimleri eşlenir. Eski kayıtlı aday
+politikalarının kimliği kendi arşiv kanıtlarından okunur.
