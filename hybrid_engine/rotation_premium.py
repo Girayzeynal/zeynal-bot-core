@@ -82,6 +82,66 @@ def iddaa_summary(snapshot,receipt,observation,now):
     return '\n'.join(parts),min(stamp+60,tip-PREMATCH_MINIMUM_LEAD_SECONDS)
 
 
+MARKET_LABELS=(('TOTAL','Toplam'),('HOME','Ev toplamı'),('AWAY','Dep toplamı'),
+               ('HOME_HANDICAP','Handikap (ev)'),('WINNER','Kazanan'))
+MARKET_AXES=dict(TOTAL='total',HOME='home',AWAY='away',HOME_HANDICAP='margin',WINNER='margin')
+
+def native_comparison(receipt,rows,now):
+    """One model's all-period reference grid. No calibrated odds or picks."""
+    markets=receipt[3]['simulation']['markets']
+    groups={}
+    expiry=None
+    for row in rows or []:
+        part=row['period'];kind=row['market'];line=row['line']
+        if part not in markets or kind not in MARKET_AXES:continue
+        until=row['valid_until_utc']
+        mean=markets[part][MARKET_AXES[kind]]['mean']
+        if (type(until) is not int or now>=until or
+            not math.isfinite(line) or not math.isfinite(mean) or
+            abs(row['point_mean']-mean)>1e-8):continue
+        boundary=-line if kind=='HOME_HANDICAP' else line
+        gap=mean-boundary
+        direction='EŞİT' if gap==0 else (
+            ('EV' if gap>0 else 'DEP') if kind in ('HOME_HANDICAP','WINNER')
+            else ('ÜST' if gap>0 else 'ALT'))
+        status=row['status']
+        if status=='OVERTIME_MODEL_UNAVAILABLE':direction='— (uzatma uyumsuz)'
+        elif status not in ('VERIFIED_REGULATION_POINT_DIRECTION','NO_DISTINCT_POINT_DIRECTION'):
+            direction+=' (normal süre; ödeme teyitsiz)'
+        book=html.escape(str(row['bookmaker_name'])[:80])
+        bar=f'{line:+.2f}'.replace('.',',') if kind=='HOME_HANDICAP' else number(line)
+        if kind=='WINNER':bar='—'
+        line_text=f'{book} · Barem {bar} | Model {number(mean)} | Fark {gap:+.2f}'.replace('.',',')
+        # A point difference is not a settlement direction when overtime applies.
+        detail=line_text+' · Sayısal yön: '+direction
+        detail+=' · Yayın '+tsi(row['published_at_utc'])
+        groups.setdefault((part,kind),[]).append((book,line,detail))
+        expiry=until if expiry is None else min(expiry,until)
+    heading='📈 <b>ROTASYON / PİYASA</b>'
+    summary=[heading,'Normal süre sayısal karşılaştırma · Güven endeksi kalibre edilmedi.']
+    pages=[]
+    for part,label in LABELS:
+        m=markets[part]
+        coverage=[]
+        lines=[heading+' · '+label,
+            f"Skor {number(m['home']['mean'])} – {number(m['away']['mean'])} | Toplam {number(m['total']['mean'])}",
+            f"Model ev farkı {number(m['margin']['mean'])}",
+            'Handikap farkı = model ev farkı + ev handikabı.',
+            'Sayısal yön ≠ doğrulanmış bahis kazanma olasılığı. Güven endeksi: hesaplanmadı.']
+        for kind,name in MARKET_LABELS:
+            values=sorted(groups.get((part,kind),[]))
+            lines.append('<b>'+name+'</b>')
+            if values:
+                coverage.append(name+': '+str(len(values)))
+                lines.extend(v[2] for v in values[:12])
+                if len(values)>12:lines.append(f'Gösterilen 12/{len(values)}; ilk 12 kaynak sırasıyla, güç sıralaması değil.')
+            else:lines.append('Eşleşen güncel piyasa baremi yok.')
+        summary.append(label+' · '+(' | '.join(coverage) if coverage else 'Barem yok'))
+        pages.extend(split_blocks(lines,limit=3000))
+    summary.append('Periyotlar / Piyasa: model, barem, fark, yön, kaynak ve eksik kapsam.')
+    return '\n'.join(summary),pages,expiry
+
+
 def panels(snapshot,receipt,now):
     g,_,pin,p,row=receipt
     tip=snapshot['fixture_start_utc']
@@ -185,7 +245,7 @@ def unique_market_pages(pages):
         out.append(page)
     return out
 
-def present(response,cache,receipt,now,refresh=None,observation=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -202,6 +262,9 @@ def present(response,cache,receipt,now,refresh=None,observation=None):
         view['summary']+='\n\n'+reference
         view['market']+='\n\n'+reference
         entry['rotation_iddaa_valid_until_utc']=expiry
+    native_summary,native_pages,native_expiry=native_comparison(receipt,native_rows,now)
+    view['summary']+='\n\n'+native_summary
+    if native_expiry is not None:entry['rotation_native_valid_until_utc']=native_expiry
     entry['summary']=view['summary']
     def set_pages(key,pages):
         entry['sections'][key]='\n\n'.join(pages)
@@ -210,10 +273,12 @@ def present(response,cache,receipt,now,refresh=None,observation=None):
         value=old['section_pages'].get(key) or split_blocks(old['sections'].get(key,'').splitlines(),limit=3000)
         label='<b>BAĞIMSIZ ÖNCEKİ MODEL RAPORU — ROTASYONLA EŞLEŞMEDİ</b>\n'
         return [page for v in value for page in split_blocks((label+v).splitlines(),limit=3200)]
-    set_pages('period',[shadow['period'],view['period']] if shadow else [view['period']])
+    period_pages=[view['period'],*native_pages]
+    if market_reference:period_pages.append(reference)
+    set_pages('period',period_pages)
     set_pages('ranges',shadow['ranges']+view['ranges'] if shadow else view['ranges'])
     market_pages=unique_market_pages(previous('market'))
-    set_pages('market',[view['market']+('\n\n'+shadow['market'] if shadow else ''),*market_pages])
+    set_pages('market',[view['market'],*native_pages,*market_pages])
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
     prior.extend(previous('period'));prior.extend(previous('ranges'))
     set_pages('audit',[view['audit']+('\n\n'+shadow['audit'] if shadow else ''),*previous('audit'),*[
@@ -252,7 +317,16 @@ def install(state,root,ledger,bridge=None):
                             bulletin.review,'NBA',dict(snapshot,league='NBA'),return_observation=True)),timeout=READ_TIMEOUT_SECONDS)
                     except Exception as exc:
                         logging.getLogger(__name__).warning('Rotation current Iddaa unavailable: %s',type(exc).__name__)
-                out=present(result,state['premium_reports'],receipt,int(time.time()),observation=observation)
+                native_rows=[]
+                if bridge is not None:
+                    try:
+                        from hybrid_engine.rotation_direction_evidence import display_rows
+                        native_rows=await asyncio.wait_for(optional_source_thread(
+                            display_rows,root,receipt,snapshot,bridge),timeout=READ_TIMEOUT_SECONDS)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning('Rotation market display unavailable: %s',type(exc).__name__)
+                out=present(result,state['premium_reports'],receipt,int(time.time()),
+                            observation=observation,native_rows=native_rows)
                 # Bind only fresh native quotes already collected by base.analyze.
                 # Failure does not affect the preserved raw forecast.
                 if bridge is not None:
