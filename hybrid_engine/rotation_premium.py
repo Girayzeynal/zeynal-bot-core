@@ -115,25 +115,23 @@ def native_comparison(receipt,rows,now):
         # A point difference is not a settlement direction when overtime applies.
         detail=line_text+' · Sayısal yön: '+direction
         detail+=' · Yayın '+tsi(row['published_at_utc'])
-        short=f'{bar} / {direction}'
+        short=f'{bar} / {direction} / {book}'
         groups.setdefault((part,kind),[]).append((book,line,detail,short))
         expiry=until if expiry is None else min(expiry,until)
     heading='📈 <b>ROTASYON / PİYASA</b>'
-    summary=[heading,'Normal süre sayısal karşılaştırma · Güven endeksi kalibre edilmedi.']
+    summary=[heading,'The Odds API · Normal süre sayısal karşılaştırma · Güven endeksi kalibre edilmedi.']
     pages=[]
     for part,label in LABELS:
         m=markets[part]
-        coverage=[]
         lines=[heading+' · '+label,
             f"Skor {number(m['home']['mean'])} – {number(m['away']['mean'])} | Toplam {number(m['total']['mean'])}",
             f"Model ev farkı {number(m['margin']['mean'])}",
-            'Handikap farkı = model ev farkı + ev handikabı.',
+            'The Odds API · Handikap farkı = model ev farkı + ev handikabı.',
             'Sayısal yön ≠ doğrulanmış bahis kazanma olasılığı. Güven endeksi: hesaplanmadı.']
         for kind,name in MARKET_LABELS:
             values=sorted(groups.get((part,kind),[]))
             lines.append('<b>'+name+'</b>')
             if values:
-                coverage.append(name+': '+str(len(values)))
                 lines.extend(v[2] for v in values[:12])
                 if len(values)>12:lines.append(f'Gösterilen 12/{len(values)}; ilk 12 kaynak sırasıyla, güç sıralaması değil.')
             else:lines.append('Eşleşen güncel piyasa baremi yok.')
