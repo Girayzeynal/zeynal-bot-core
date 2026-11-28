@@ -61,6 +61,45 @@ class PremiumTests(TestCase):
             out=present(res,cache,r,NOW,observation=dict(observation,**change))
             self.assertNotIn('MODEL / İDDAA BAREMİ',out['html'])
 
+    def test_all_periods_total_handicap_same_model_and_expiry(self):
+        res,cache,r=response()
+        rows=[]
+        for part,_ in LABELS:
+            for kind,line,mean in (('TOTAL',201.5,200.),('HOME_HANDICAP',-2.5,0.),
+                                   ('HOME',98.5,100.),('AWAY',102.5,100.),('WINNER',0.,0.)):
+                rows.append(dict(period=part,market=kind,line=line,point_mean=mean,
+                    valid_until_utc=NOW+30,published_at_utc=NOW-5,
+                    bookmaker_name='Test & Book',status='VERIFIED_REGULATION_POINT_DIRECTION'))
+        rows.append(dict(rows[0],point_mean=999.,bookmaker_name='MISMATCH'))
+        rows.append(dict(rows[0],valid_until_utc=NOW,bookmaker_name='EXPIRED'))
+        out=present(res,cache,r,NOW,native_rows=rows)
+        entry=cache['123456789abc']
+        self.assertIn('Toplam 201,50 / ALT',out['html'])
+        self.assertIn('Hcp -2,50 / DEP',out['html'])
+        self.assertIn('Test &amp; Book',out['html'])
+        for section in ('period','market'):
+            report=entry['sections'][section]
+            self.assertIn('Model 0,00 | Fark -2,50',report)
+            self.assertIn('Ev toplamı',report)
+            self.assertIn('Dep toplamı',report)
+            self.assertIn('Kazanan',report)
+            self.assertNotIn('MISMATCH',report)
+            self.assertNotIn('EXPIRED',report)
+            page=next(i for i,v in enumerate(entry['section_pages'][section]) if 'ROTASYON / PİYASA' in v)
+            self.assertIn('ARŞİV ROTASYON / PİYASA',page_view(entry,section,page,now=NOW+30)[0])
+        self.assertIn('ARŞİV ROTASYON / PİYASA',page_view(entry,'summary',0,now=NOW+30)[0])
+
+    def test_missing_and_overtime_markets_do_not_invent_direction(self):
+        res,cache,r=response()
+        row=dict(period='FULL',market='TOTAL',line=199.5,point_mean=200.,
+            valid_until_utc=NOW+30,published_at_utc=NOW-5,
+            bookmaker_name='Test Book',status='OVERTIME_MODEL_UNAVAILABLE')
+        out=present(res,cache,r,NOW,native_rows=[row])
+        self.assertIn('uzatma uyumsuz',out['html'])
+        self.assertIn('Hcp barem yok',out['html'])
+        self.assertIn('1. çeyrek · Model',out['html'])
+        self.assertIn('Eşleşen güncel piyasa baremi yok',cache['123456789abc']['sections']['period'])
+
     def test_wrong_pin_and_cutoff_refused(self):
         s,r=packet()
         with self.assertRaisesRegex(ValueError,'IDENTITY_OR_CLOCK'):panels(s,r,s['fixture_start_utc']-300)
