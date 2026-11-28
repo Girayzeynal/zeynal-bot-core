@@ -38,6 +38,29 @@ class PremiumTests(TestCase):
         self.assertIsNone(e['iddaa_first_half_total'])
         self.assertEqual(out['snapshot'],snapshot);self.assertEqual(res['html'],'OLD')
         self.assertIn('ARTIK GÜNCEL DEĞİL',page_view(e,'period',0,now=snapshot['fixture_start_utc']-300)[0])
+    def test_iddaa_same_rotation_and_own_expiry(self):
+        res,cache,r=response()
+        s=res['snapshot']
+        observation=dict(platform='İddaa',league='NBA',fixture_id='f',
+            observed_at_utc=NOW-10,events=[dict(start=s['fixture_start_utc'],
+            home=s['home']['official_name'],away=s['away']['official_name'],
+            quotes=[dict(period='1H',line=201.5),dict(period='FULL_OT',line=199.5)])])
+        cache['123456789abc']['quote_valid_until_utc']=NOW-1
+        out=present(res,cache,r,NOW,observation=observation)
+        e=cache['123456789abc']
+        self.assertIn('Sayısal model yönü: ALT',out['html'])
+        self.assertIn('Fark -1,50 sayı',out['html'])
+        self.assertIn('uzatma dahil',out['html'])
+        self.assertIn('yön hesaplanmadı',out['html'])
+        self.assertIn('Güven endeksi: Kalibrasyon kanıtı yok',out['html'])
+        self.assertIn('MODEL / İDDAA BAREMİ',e['sections']['market'])
+        self.assertNotIn('ARŞİV PİYASA GÖZLEMİ',page_view(e,'summary',0,now=NOW)[0])
+        self.assertIn('Arşiv sayısal model yönü:',page_view(e,'summary',0,now=NOW+50)[0])
+        for change in ({'fixture_id':'wrong'},{'observed_at_utc':NOW-60}):
+            res,cache,r=response()
+            out=present(res,cache,r,NOW,observation=dict(observation,**change))
+            self.assertNotIn('MODEL / İDDAA BAREMİ',out['html'])
+
     def test_wrong_pin_and_cutoff_refused(self):
         s,r=packet()
         with self.assertRaisesRegex(ValueError,'IDENTITY_OR_CLOCK'):panels(s,r,s['fixture_start_utc']-300)
