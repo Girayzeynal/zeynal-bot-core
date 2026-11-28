@@ -402,7 +402,7 @@ def install(state,root,ledger,bridge=None):
                 if bridge is not None:
                     try:
                         from hybrid_engine.rotation_direction_evidence import capture
-                        status=await asyncio.wait_for(optional_source_thread(capture,root,receipt,snapshot,bridge),timeout=READ_TIMEOUT_SECONDS)
+                        status=await asyncio.wait_for(optional_source_thread(capture,root,receipt,snapshot,bridge,native_pins=result.get('native_price_pins')),timeout=READ_TIMEOUT_SECONDS)
                         logging.getLogger(__name__).info('Rotation direction evidence: %s',status)
                     except Exception as exc:
                         logging.getLogger(__name__).warning('Rotation direction evidence unavailable: %s',type(exc).__name__)
