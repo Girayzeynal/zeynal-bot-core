@@ -32,7 +32,7 @@ def direction(mean,line,market):
     boundary=-line if market=='HOME_HANDICAP' else line
     return 'over' if mean>boundary else 'under' if mean<boundary else 'none'
 
-def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision):
+def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=False):
     g,mtime,pin,p,row=raw
     if (type(decision) is not int or not g<=mtime<=decision<row['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
         or p['original_snapshot_sha256']!=digest(snapshot) or row['snapshot_sha256']!=digest(snapshot)
@@ -74,6 +74,11 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision):
                 rows.append(dict(bookmaker_id=v['bookmaker_id'],period=v['period'],market=v['market'],line=v['line'],
                     quote_sha256=q.sha256,observation_sha256=obs['sha256'],rule_sha256=rule_pin,
                     point_mean=mean,point_direction=side,status=reason))
+                if presentation:
+                    rows[-1].update(bookmaker_name=obs['payload']['bookmaker']['name'],
+                        published_at_utc=stamps[0],captured_at_utc=stamps[1],
+                        valid_until_utc=min(cutoff-PREMATCH_MINIMUM_LEAD_SECONDS,
+                            stamps[0]+POLICY['quote_max_age_seconds'],stamps[1]+POLICY['quote_max_age_seconds']))
     if not rows:raise ValueError('ROTATION_DIRECTION_NO_FRESH_NATIVE_QUOTES')
     return dict(format=VERSION,fixture_id=row['fixture_id'],season=row['season'],raw_receipt_sha256=pin,
         original_snapshot_sha256=digest(snapshot),raw_generated_at_utc=g,decision_utc=decision,
@@ -100,6 +105,24 @@ def source_pairs(root,snapshot,now):
                     found.add((s['captured_at_utc'],cp['discovery_receipt_sha256'],s['receipt_sha256']))
         except (ValueError,KeyError,TypeError,OSError,AttributeError):continue
     return sorted(found,reverse=True)
+
+def display_rows(folder,raw,snapshot,bridge):
+    """Re-admit native price receipts for this rotation, never legacy model directions.
+    Presentation-only metadata is not part of archived decision digests.
+    """
+    folder=local_path(folder);now=int(time.time());out={}
+    if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return []
+    for _,d,s in source_pairs(folder.parent,snapshot,now)[:4]:
+        try:p=build(raw,snapshot,bridge,d,s,now,presentation=True)
+        except (ValueError,KeyError,TypeError,OSError):continue
+        for v in p['rows']:
+            if now>=v['valid_until_utc']:continue
+            key=(v['period'],v['market'],v['bookmaker_id'],v['line'])
+            old=out.get(key)
+            if old is None or (v['published_at_utc'],v['captured_at_utc'])>(old['published_at_utc'],old['captured_at_utc']):
+                out[key]=v
+    return list(out.values())
+
 
 def capture(folder,raw,snapshot,bridge):
     folder=local_path(folder);now=int(time.time())
