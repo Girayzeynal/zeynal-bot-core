@@ -100,6 +100,51 @@ def lines(event, config):
     return [v for v in found.values() if v is not None]
 
 
+def raw_market_rows(event, config):
+    """Discover active market labels from the native catalog without guessing contracts."""
+    rows={}
+    conflicts=set()
+    for m in (event.get('m') or [])[:512]:
+        if not isinstance(m,dict) or m.get('s')!=1 or type(m.get('i')) is not int or m['i']<=0:continue
+        t,st=m.get('t'),m.get('st')
+        if type(t) is not int or type(st) is not int:continue
+        spec=config.get(f'{t}_{st}',{})
+        if not isinstance(spec,dict):continue
+        label=spec.get('n')
+        if not isinstance(label,str) or not 0<len(label.strip())<=160:continue
+        raw=m.get('sov')
+        if raw is not None and (type(raw) not in (str,int,float) or len(str(raw))>40):continue
+        outcomes=m.get('o')
+        if not isinstance(outcomes,list) or not 1<=len(outcomes)<=32:continue
+        prices=[]
+        for o in outcomes:
+            if not isinstance(o,dict):continue
+            name,price=o.get('n'),o.get('odd')
+            if (isinstance(name,str) and 0<len(name.strip())<=100 and
+                type(price) in (int,float) and math.isfinite(price) and 1<price<=1001):
+                prices.append(dict(label=name,price=price))
+        if not prices:continue
+        row=dict(id=m['i'],type=t,subtype=st,label=label,line=None if raw is None else str(raw),outcomes=prices)
+        key=m['i']
+        if key in rows and rows[key]!=row:conflicts.add(key)
+        else:rows[key]=row
+    return [v for k,v in rows.items() if k not in conflicts]
+
+
+def raw_market_text(rows, *, mapped_ids=()):
+    """Raw observed labels only; the publisher has not attested time or settlement."""
+    mapped=set(mapped_ids)
+    out=[]
+    for row in rows:
+        if row['id'] in mapped:continue
+        label=row['label']
+        if row['line'] is not None:
+            label=label.replace('{0}',row['line']) if '{0}' in label else label+' · '+row['line']
+        prices=' / '.join(o['label']+' '+format(o['price'],'g') for o in row['outcomes'])
+        out.append(html.escape(label+' · '+prices))
+    return out
+
+
 def matching(event, ctx):
     if event.get('d') != ctx['fixture_start_utc']:
         return False
@@ -186,8 +231,11 @@ class Bulletin:
             observed = []
             for e in sorted(events, key=lambda e: (e['d'], e['i'])):
                 quotes = lines(e, config['m'])
-                if quotes:
-                    observed.append(dict(id=e['i'], home=e['hn'], away=e['an'], start=e['d'], quotes=quotes))
+                raw=raw_market_rows(e,config['m']) if ctx is not None and not first_only else []
+                if quotes or raw:
+                    event_record=dict(id=e['i'], home=e['hn'], away=e['an'], start=e['d'], quotes=quotes)
+                    if raw:event_record['raw_markets']=raw
+                    observed.append(event_record)
             if not observed:
                 return 'İddaa · '+league+' için eşleşmiş maç öncesi toplam baremi bulunamadı.'
             if int(self.clock()) >= min(e['start'] for e in observed):
@@ -221,6 +269,14 @@ class Bulletin:
                         relation = ('baremle aynı' if gap == 0 else
                                     f"baremin {abs(gap):.1f} sayı {'üstünde' if gap > 0 else 'altında'}")
                         section.append(f'İlk kayıtlı model · İlk yarı {mean:.1f} · {relation}'.replace('.', ','))
+                extra=raw_market_text(event.get('raw_markets',[]),mapped_ids=[q['native_market_id'] for q in event['quotes']])
+                if extra:
+                    section.append('Diğer kaynak baremleri · ham gözlem, model/ödeme kapsamı henüz eşlenmedi:')
+                    for i,line in enumerate(extra):
+                        if len('\n'.join(out+section+[line]).encode('utf-16-le'))//2>3400:
+                            section.append(f'Gösterilen ek barem {i}/{len(extra)}; tamamı yapılandırılmış gözlemde korunur.')
+                            break
+                        section.append(line)
                 if len('\n'.join(out + section).encode('utf-16-le')) // 2 > 3650:
                     break
                 out.extend(section)
