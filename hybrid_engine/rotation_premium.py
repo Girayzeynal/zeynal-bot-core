@@ -111,7 +111,8 @@ def iddaa_summary(snapshot,receipt,observation,now,paths=None):
             parts.append(f'<b>Sayısal model yönü: {side}</b> · Fark {gap:+.2f} sayı'.replace('.',','))
             frequency=raw_frequency(paths,'1H','TOTAL',line)
             if frequency:parts.append(frequency)
-    if len(parts)==2:return None
+    if len(parts)==2 and not event.get('raw_markets'):return None
+    if len(parts)==2:parts.append('Eşlenmiş toplam baremi yok; ek ham kaynak baremleri Piyasa düğmesinde.')
     parts.extend(['Güven endeksi: Kalibrasyon kanıtı yok; hesaplanmadı.',
                   'Sayısal yön, doğrulanmış ödeme olasılığı veya bahis önerisi değildir.'])
     return '\n'.join(parts),min(stamp+60,tip-PREMATCH_MINIMUM_LEAD_SECONDS)
@@ -312,6 +313,8 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     native_summary,native_pages,native_expiry=native_comparison(receipt,native_rows,now,paths)
     view['summary']+='\n\n'+native_summary
     if native_expiry is not None:entry['rotation_native_valid_until_utc']=native_expiry
+    # Source-only pages must not inherit an old model's current-price claim.
+    entry['rotation_source_observation']=True
     entry['summary']=view['summary']
     def set_pages(key,pages):
         entry['sections'][key]='\n\n'.join(pages)
