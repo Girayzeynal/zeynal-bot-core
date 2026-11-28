@@ -274,6 +274,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 direction_cards=[]
                 market_candidate_snapshot=None
                 market_candidate_cards=[]
+                native_price_pins=None
+                provider_source_html=None
                 market_source_status='PROVIDER_NOT_CONFIGURED' if provider_bridge is None else 'PROVIDER_REVIEW_PENDING'
                 if provider_bridge is not None:
                     started=time.monotonic()
@@ -282,6 +284,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         provider_panel=await nba_provider_review(snapshot,nba_service,provider_bridge)
                         market_lines.append(provider_panel['html'])
                         direction_cards.extend(provider_panel['cards'])
+                        native_price_pins=provider_panel.get('native_price_pins')
+                        provider_source_html=provider_panel.get('provider_source_html')
                         market_candidate_snapshot=provider_panel.get('market_candidate_snapshot')
                         market_candidate_cards=provider_panel['cards'][:128] if market_candidate_snapshot else []
                         market_source_status=provider_panel.get('market_source_status','PROVIDER_STATUS_UNAVAILABLE')
@@ -310,7 +314,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except Exception as exc:
                     logging.getLogger(__name__).warning('Market source panel unavailable: %s',type(exc).__name__)
                     market_lines.append('Piyasa kaynak/dağılım denetimi tamamlanamadı; skor tahmini korunuyor. Kod: MARKET_PANEL_UNAVAILABLE')
-                response=dict(response)
+                response=dict(response,native_price_pins=native_price_pins,
+                              provider_source_html=provider_source_html)
                 from hybrid_engine.telegram_premium_ui import (
                     compact_summary,keyboard,detail_sections,direction_card_matches_snapshot)
                 import secrets
@@ -1325,9 +1330,10 @@ def build_candidate_application(args, build_app, *, staging=False):
     if not args.replay_only:
         from hybrid_engine.provider_bridge import ProviderBridge
         provider_bridge=ProviderBridge(data_access,root/'provider-evidence',
-            extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','0')=='1',
+            extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','1' if staging else '0')=='1',
             regions=os.getenv('ZEYNAL_TEST_ODDS_REGIONS','us'),
-            player_props=os.getenv('ZEYNAL_TEST_ODDS_PLAYER_PROPS','0')=='1')
+            player_props=os.getenv('ZEYNAL_TEST_ODDS_PLAYER_PROPS','0')=='1',
+            compare_secondary=staging)
     _,results=install_isolated_services(app,archive,root,chat_id=config['chat_id'],transport=transport,nba_service=nba_service,
         decision_layer=args.decision_layer,audit_report=audit_report,nba_replay=nba_replay,replay_only=args.replay_only,forward_el=forward_el,provider_bridge=provider_bridge,
         europe_directory=None if args.replay_only else local_path(args.europe_directory) if args.europe_directory else root/'europe')
