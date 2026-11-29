@@ -70,7 +70,25 @@ def raw_frequency(paths,part,kind,boundary):
     return f'Ham normal süre simülasyonu: {left} %{number(a)} · Eşit %{number(b)} · {right} %{number(c)}'
 
 
-def iddaa_summary(snapshot,receipt,observation,now,paths=None):
+def replay_full_with_overtime(receipt,snapshot,paths):
+    """Reuse the archived OT attachment, never invent a second set of scores."""
+    if paths is None or not receipt[3].get('overtime_research'):return None
+    from hybrid_engine.overtime_market_input import replay
+    ot=replay(receipt[3]['overtime_research'],snapshot,paths,regulation_issued_utc=receipt[0])
+    return paths.sum(axis=1)+ot
+
+
+def score_frequency(scores,kind,boundary):
+    if scores is None:return ''
+    import numpy as np
+    values=(scores.sum(axis=1) if kind=='TOTAL' else scores[:,0] if kind=='HOME'
+            else scores[:,1] if kind=='AWAY' else scores[:,0]-scores[:,1])
+    a,b,c=[100*float(np.mean(x)) for x in (values<boundary,values==boundary,values>boundary)]
+    left,right=('DEP','EV') if kind=='WINNER' else ('ALT','ÜST')
+    return f'Ham uzatma dahil simülasyon: {left} %{number(a)} · Eşit %{number(b)} · {right} %{number(c)}'
+
+
+def iddaa_summary(snapshot,receipt,observation,now,paths=None,full_scores=None):
     """Display the same rotation's point comparison, never a betting probability."""
     if not isinstance(observation,dict) or observation.get('platform')!='İddaa':
         return None
@@ -95,7 +113,15 @@ def iddaa_summary(snapshot,receipt,observation,now,paths=None):
         line=quotes[0]['line']
         if type(line) not in (int,float) or not math.isfinite(line) or not 0<line<1000:continue
         if key=='FULL_OT':
-            parts.append(f'{label}: {number(line)} (uzatma dahil) · Model normal süre; yön hesaplanmadı.')
+            if full_scores is None:
+                parts.append(f'{label}: {number(line)} (uzatma dahil) · Model normal süre; yön hesaplanmadı.')
+            else:
+                mean=float(full_scores.sum(axis=1).mean())
+                gap=mean-line
+                side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
+                parts.append(f'{label} (uzatma dahil): Model {number(mean)} | Barem {number(line)}')
+                parts.append(f'Sayısal model yönü: {side} · Fark {number(gap)} sayı')
+                parts.append(score_frequency(full_scores,'TOTAL',line))
         else:
             mean=markets['1H']['total']['mean']
             if type(mean) not in (int,float) or not math.isfinite(mean):continue
@@ -116,22 +142,45 @@ MARKET_LABELS=(('TOTAL','Toplam'),('HOME','Ev toplamı'),('AWAY','Dep toplamı')
                ('HOME_HANDICAP','Handikap (ev)'),('WINNER','Kazanan'))
 MARKET_AXES=dict(TOTAL='total',HOME='home',AWAY='away',HOME_HANDICAP='margin',WINNER='margin')
 
-def iddaa_model_reference(receipt,offer,paths):
-    # Numeric reference only for the first half, whose model window is known.
-    # Neither a native handicap sign convention nor a final OT path is inferred.
+def iddaa_model_reference(receipt,offer,paths,full_scores=None):
+    """Descriptive comparison for witnessed native scopes; no settlement or calibrated claim."""
     part,kind=offer['period'],offer['market']
-    if part!='1H' or kind not in ('HOME','AWAY','WINNER') or offer['include_overtime'] is not False:
-        return ''
-    cell=receipt[3]['simulation']['markets'][part][MARKET_AXES[kind]]
+    if kind not in ('TOTAL','HOME','AWAY','WINNER','WINNER_TOTAL'):return ''
+    if part not in receipt[3]['simulation']['markets']:return ''
+    ot=offer['include_overtime']
+    if ot is True:
+        if part!='FULL' or full_scores is None:return ''
+        scores=full_scores
+        scope='Uzatma dahil'
+    elif ot is False:
+        scores=None
+        scope=dict(LABELS)[part]+' · Normal süre'
+    else:return ''
+    if kind=='WINNER_TOTAL':
+        if scores is None:return ''
+        import numpy as np
+        line=offer['line']
+        if type(line) not in (int,float) or not math.isfinite(line):return ''
+        margin=scores[:,0]-scores[:,1];total=scores.sum(axis=1)
+        outcomes=[('EV+ALT',(margin>0)&(total<line)),('EV+ÜST',(margin>0)&(total>line)),
+                  ('DEP+ALT',(margin<0)&(total<line)),('DEP+ÜST',(margin<0)&(total>line))]
+        return scope+' · Ham ortak senaryo: '+' / '.join(label+' %'+number(100*float(np.mean(mask))) for label,mask in outcomes)+            ' · Diğer/eşit %'+number(100*(1-sum(float(np.mean(mask)) for _,mask in outcomes)))
+    if scores is not None:
+        values=(scores.sum(axis=1) if kind=='TOTAL' else scores[:,0] if kind=='HOME'
+                else scores[:,1] if kind=='AWAY' else scores[:,0]-scores[:,1])
+        mean=float(values.mean())
+    else:
+        mean=receipt[3]['simulation']['markets'][part][MARKET_AXES[kind]]['mean']
     if kind=='WINNER':
-        text='İlk yarı · Model ev farkı '+number(cell['mean'])
         boundary=0
+        text=scope+' · Model ev farkı '+number(mean)
     else:
         boundary=offer['line']
-        gap=cell['mean']-boundary
+        if type(boundary) not in (int,float) or not math.isfinite(boundary):return ''
+        gap=mean-boundary
         side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
-        text=f'İlk yarı · Model {number(cell["mean"])} | Barem {number(boundary)} | Fark {number(gap)} | {side}'
-    prob=raw_frequency(paths,part,kind,boundary)
+        text=f'{scope} · Model {number(mean)} | Barem {number(boundary)} | Fark {number(gap)} | {side}'
+    prob=score_frequency(scores,kind,boundary) if ot else raw_frequency(paths,part,kind,boundary)
     return text+('\n'+prob if prob else '')
 
 
@@ -328,7 +377,7 @@ def unique_market_pages(pages):
     return out
 
 
-def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -343,7 +392,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     # Retired numerical candidates are visible only in /rotation refresh.
     shadow=None
     if shadow:view['summary']+='\n\n'+shadow['summary']
-    market_reference=iddaa_summary(snapshot,receipt,observation,now,paths)
+    market_reference=iddaa_summary(snapshot,receipt,observation,now,paths,full_scores)
     if market_reference:
         reference,expiry=market_reference
         view['summary']+='\n\n'+reference
@@ -377,9 +426,9 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
         event=observation['events'][0]
         mapped=[q['native_market_id'] for q in event['quotes'] if 'native_market_id' in q]
         iddaa_extra=['📈 <b>MODEL / İDDAA BAREMİ — EK KAYNAK</b>\n'
-                     'Model ve ödeme kapsamı eşlenmedi.\n'+page
+                     'Model ve ödeme kapsamı eşlenmedi ise yalnız ham gözlem; sayısal referans ödeme kanıtı değildir.\n'+page
                      for page in fixture_pages(observation,mapped_ids=mapped,
-                         comparison=lambda offer:iddaa_model_reference(receipt,offer,paths))]
+                         comparison=lambda offer:iddaa_model_reference(receipt,offer,paths,full_scores))]
     entry['rotation_market_fixed_pages']=[view['market'],*iddaa_extra]
     set_pages('market',[view['market'],*native_pages,*iddaa_extra,*source_pages])
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
@@ -477,9 +526,10 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
                 bounded('Rotation market display',display_rows,root,receipt,snapshot,bridge,
                         native_pins=result.get('native_price_pins'),default=[]) if bridge else no_source([]),
                 bounded('Rotation exact simulation replay',replay_paths,root,receipt))
+            full_scores=await bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths)
             try:
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
-                            observation=observation,native_rows=native_rows,paths=paths)
+                            observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores)
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
                 return result
