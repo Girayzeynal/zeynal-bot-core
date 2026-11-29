@@ -49,7 +49,7 @@ class RotationCycleTests(TestCase):
             cycle=RotationCycle(tmp,ledger,None,capture=capture,clock=lambda:1000)
             with patch('hybrid_engine.runtime_reports.RuntimeLedgerReports.read',return_value=dict(status='VERIFIED_LIVE_REPORT',forecasts=[row])), \
                  patch('hybrid_engine.rotation_report.records',side_effect=lambda *a,**k:(list(published),{},0)), \
-                 patch('hybrid_engine.fixture_rotation_input.first_projection_pins',side_effect=lambda *a:dict(minutes)):
+                 patch('hybrid_engine.fixture_rotation_input.latest_projection_pins',side_effect=lambda *a,**k:dict(minutes)):
                 self.assertEqual(cycle.tick()['status'],'IDLE')
                 capture.assert_not_called()
                 minutes[('1','1')]=('new-minute-pin',990)
