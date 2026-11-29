@@ -447,7 +447,7 @@ def pending_issue(assessments,context,now):
     return 'CURRENT_RESEARCH_BACKGROUND_PENDING'
 
 
-def install_dual_clock_display(state,assessments):
+def install_dual_clock_display(state,assessments,*,provider_bridge=None):
     """Supersede the original display wrapper without changing model source pins."""
     base=state['verified_analysis_service']
     class Display:
@@ -614,6 +614,23 @@ def install_dual_clock_display(state,assessments):
                     entry['section_pages']['market']=market_pages
                     entry['sections']['market']='\n\n'.join(market_pages)
                     entry['market_page_valid_until_utc']=[None]*len(market_pages)
+                if panels['fresh'] and provider_bridge is not None and selection.reference and response.get('provider_report_pin'):
+                    try:
+                        import asyncio
+                        from hybrid_engine.current_market_lookup import IndexedMarketReader
+                        from hybrid_engine.api_basketball_odds import model_reference_pages
+                        def secondary():
+                            bound=IndexedMarketReader(assessments,selection.reference).available_market_context(context)
+                            if not bound:return []
+                            snap,distribution=bound
+                            if snap['current_assessment_sha256']!=selection.reference.sha256:return []
+                            return model_reference_pages(provider_bridge,response['provider_report_pin'],context,distribution,now=int(time.time()))
+                        extra=await asyncio.wait_for(asyncio.to_thread(secondary),timeout=5)
+                    except (ValueError,KeyError,TypeError,OSError,TimeoutError,asyncio.TimeoutError):extra=[]
+                    if extra:
+                        entry['section_pages']['market'].extend(extra)
+                        entry['sections']['market']='\n\n'.join(entry['section_pages']['market'])
+                        entry['market_page_valid_until_utc'].extend([None]*len(extra))
                 if panels['fresh'] and '📈 <b>Piyasa gözlemi</b>' not in headline:
                     headline += ('\n\nPiyasa · Bu aday skor değerlendirmesinde kullanılıyor.'
                                  if selected['candidate'].get('model')==SCORE_FALLBACK else
