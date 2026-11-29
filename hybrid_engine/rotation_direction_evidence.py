@@ -46,7 +46,7 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=F
     with archived_price_clock(decision):
         observations,_=odds_observations(detail,snapshot,discovery=discovery)
         rules=bridge.rule_book.rules(decision)
-        rows=[];seen=set();deadline=row['fixture_start_utc'];ot_values=None
+        rows=[];seen=set();deadline=row['fixture_start_utc'];distribution=None
         for obs in observations:
             source=obs['payload']['source'];binding=source['event_clock_binding']
             cutoff=binding['payload']['prematch_deadline_utc'];deadline=min(deadline,cutoff)
@@ -78,14 +78,12 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=F
                         reason='OVERTIME_MODEL_UNAVAILABLE'
                         evidence=p.get('overtime_research')
                         if folder is not None and evidence and v['period']=='FULL':
-                            if ot_values is None:
-                                from hybrid_engine.overtime_market_input import replay
-                                from hybrid_engine.rotation_premium import replay_paths
+                            if distribution is None:
+                                from hybrid_engine.rotation_joint import RotationMarketPaths
+                                from hybrid_engine.rotation_premium import replay_paths,replay_full_with_overtime
                                 paths=replay_paths(folder,raw)
-                                ot=replay(evidence,snapshot,paths,regulation_issued_utc=g)
-                                full=paths.sum(axis=1)+ot
-                                ot_values=dict(home=full[:,0],away=full[:,1],total=full.sum(axis=1),margin=full[:,0]-full[:,1])
-                            values=ot_values[AXIS[v['market']]]
+                                distribution=RotationMarketPaths(paths,replay_full_with_overtime(raw,snapshot,paths))
+                            values=distribution.values('FULL',v['market'],include_overtime=True)
                             mean=float(values.mean());side=direction(mean,v['line'],v['market'])
                             boundary=-v['line'] if v['market']=='HOME_HANDICAP' else v['line']
                             contract=dict(overtime_sample_sha256=evidence['overtime_sample_sha256'],
@@ -170,10 +168,12 @@ def capture(folder,raw,snapshot,bridge,*,native_pins=None):
         path=folder/(PREFIX+key+'.json')
         if path.exists():return 'ALREADY_RECORDED'
         if len(list(folder.glob(PREFIX+'*.json')))>=MAX_FILES:return 'HOLD_STORAGE_BUDGET'
-        if int(time.time())>=p['deadline_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return 'HOLD_CLOSED'
+        expiry=min(p['deadline_utc']-PREMATCH_MINIMUM_LEAD_SECONDS,
+                   raw[3].get('rotation_valid_until_utc',p['deadline_utc']))
+        if int(time.time())>=expiry:return 'HOLD_CLOSED'
         publish_json(path,dict(payload=p,sha256=digest(p)))
         completed=int(time.time())
-        proof=dict(payload_sha256=digest(p),completed_at_utc=completed,eligible=completed<p['deadline_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
+        proof=dict(payload_sha256=digest(p),completed_at_utc=completed,eligible=completed<expiry)
         publish_json(folder/('direction-commit-'+key+'.json'),dict(payload=proof,sha256=digest(proof)))
         return 'CAPTURED_DIRECTION_OBSERVATION' if proof['eligible'] else 'HOLD_CLOSED'
     return 'HOLD_NO_FRESH_NATIVE_QUOTES'
@@ -193,8 +193,10 @@ def audit(folder,entries,now,bridge=None,ledger=None):
             g=p['decision_utc'];key=path.stem.removeprefix(PREFIX)
             proof_path=folder/('direction-commit-'+key+'.json')
             proof=read_wrapper(proof_path,65536)['payload'];completed=proof['completed_at_utc']
+            expiry=min(p['deadline_utc']-PREMATCH_MINIMUM_LEAD_SECONDS,
+                       t[3].get('rotation_valid_until_utc',p['deadline_utc']))
             if (type(g) is not int or type(completed) is not int or not g<=path.stat().st_mtime<completed+1
-                or not g<=completed<=now or not completed<=proof_path.stat().st_mtime<p['deadline_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
+                or not g<=completed<=now or not completed<=proof_path.stat().st_mtime<expiry
                 or proof['eligible'] is not True or proof['payload_sha256']!=w['sha256']):
                 raise ValueError('ROTATION_DIRECTION_DURABLE_CLOCK')
             snapshot=load_snapshot(ledger,t[4]['fixture_id'],verified_row=t[4])

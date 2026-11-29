@@ -1121,14 +1121,30 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         args = [x.lower() for x in (context.args or [])]
         candidate=app.bot_data.get('current_assessments')
         reader=app.bot_data['ledger_reports']
-        if args and args[0]=='market':
+        from hybrid_engine.runtime_reports import REPORT_ERRORS
+
+        def review_market_directions(reports, *, include_rotation=True):
             from hybrid_engine.market_direction_results import render
-            from hybrid_engine.runtime_reports import REPORT_ERRORS
+            bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
+            try:
+                base=render(root,reports,bridge=bridge,assessments=candidate)
+            except REPORT_ERRORS as exc:
+                base='Takım modeli piyasa arşivi okunamadı · '+failure(exc)
+            rotation_root=root/'player-shadow'
+            if include_rotation and nba_service is not None and rotation_root.is_dir():
+                from hybrid_engine.rotation_direction_evidence import render_market_rates
+                try:
+                    rotation=render_market_rates(rotation_root,nba_service.ledger.path,bridge)
+                except REPORT_ERRORS as exc:
+                    rotation='NBA rotasyon piyasa arşivi okunamadı · '+failure(exc)
+                return base+'\n\n'+rotation
+            return base
+
+        if args and args[0]=='market':
             if len(args)>2 or len(args)==2 and args[1].upper() not in LEAGUES:
                 await update.effective_message.reply_text('Kullanım · /accuracy market [NBA | EUROLEAGUE | EUROCUP]')
                 raise ApplicationHandlerStop
             leagues=(args[1].upper(),) if len(args)==2 else LEAGUES
-            bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
             def market_report():
                 reports, errors = {}, []
                 for league in leagues:
@@ -1136,17 +1152,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         reports[league]=reader.read(league,None)
                     except REPORT_ERRORS as exc:
                         errors.append(f'{league} · Arşiv okunamadı · {failure(exc)}')
-                try:
-                    base=render(root,reports,bridge=bridge,assessments=candidate)
-                except REPORT_ERRORS as exc:
-                    base='Takım modeli piyasa arşivi okunamadı · '+failure(exc)
-                rotation_root=root/'player-shadow'
-                if 'NBA' in leagues and nba_service is not None and rotation_root.is_dir():
-                    from hybrid_engine.rotation_direction_evidence import render_market_rates
-                    try:
-                        errors.append(render_market_rates(rotation_root,nba_service.ledger.path,bridge))
-                    except REPORT_ERRORS as exc:
-                        errors.append('NBA rotasyon piyasa arşivi okunamadı · '+failure(exc))
+                base=review_market_directions(reports,include_rotation='NBA' in leagues)
                 return '\n\n'.join([base,*errors])
             try:
                 value=await optional_source_thread(market_report)
@@ -1161,10 +1167,6 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         def review_iddaa(reports):
             from hybrid_engine.iddaa_comparison import render_comparison
             return render_comparison(bulletin.root,reports)
-        def review_market_directions(reports):
-            from hybrid_engine.market_direction_results import render
-            bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
-            return render(root,reports,bridge=bridge,assessments=candidate)
         from hybrid_engine.accuracy_delivery import send_accuracy
         receipt={}
         value=await asyncio.to_thread(accuracy_sections,reader,
@@ -1184,6 +1186,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     if forward_el is not None or 'EUROLEAGUE' in europe_services:app.add_handler(CommandHandler('euroleague',isolated_fixtures),group=-50)
     if 'EUROCUP' in europe_services:app.add_handler(CommandHandler('eurocup',isolated_fixtures),group=-50)
     async def premium_callback(update,context):
+        from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
         query=update.callback_query
         if query is None or update.effective_chat is None or update.effective_chat.id!=chat_id:
             return
@@ -1206,7 +1209,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             expires = entry.get('iddaa_bulletin_expires_at_utc',0)
             now = int(time.time())
             await query.answer()
-            if page==0 and not replay_only and fixture and not entry.get('restored_archive_session') and (not pages or now>=expires):
+            if (page==0 and not replay_only and fixture and not entry.get('restored_archive_session')
+                    and now<fixture['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS and (not pages or now>=expires)):
                 observed = await read_bulletin(fixture['league'],fixture,return_observation=True)
                 if isinstance(observed,dict):
                     pages = fixture_pages(observed)
@@ -1275,11 +1279,12 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         answered=False
         rotation_refresh=app.bot_data.get('rotation_market_refresh')
         stamp=int(time.time())
-        from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
         if (section=='market' and page==0 and callable(rotation_refresh)
                 and entry.get('rotation_research_receipt_sha256') and entry.get('roster_context')
+                and not replay_only
                 and not entry.get('restored_archive_session')
-                and stamp<(entry.get('tipoff_utc') or 0)-PREMATCH_MINIMUM_LEAD_SECONDS
+                and stamp<min((entry.get('tipoff_utc') or 0)-PREMATCH_MINIMUM_LEAD_SECONDS,
+                              entry.get('current_assessment_valid_until_utc') or 0)
                 and stamp>=max(entry.get('rotation_market_refresh_expires_at_utc') or 0,
                                entry.get('rotation_native_valid_until_utc') or 0,
                                entry.get('rotation_market_retry_at_utc') or 0)):

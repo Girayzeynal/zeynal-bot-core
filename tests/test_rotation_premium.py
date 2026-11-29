@@ -189,10 +189,18 @@ def test_opening_market_refresh_validates_card_and_does_not_refresh_other_sectio
     row=dict(period='FULL',market='TOTAL',line=199.5,point_mean=200.,valid_until_utc=NOW+60,
              published_at_utc=NOW-1,bookmaker_name='Fixture Book',status='VERIFIED_REGULATION_POINT_DIRECTION')
     receipt[4]['snapshot_sha256']=digest(snapshot)
-    with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW),          patch('hybrid_engine.rotation_premium.records',return_value=([receipt],{},1)),          patch('hybrid_engine.player_inputs.load_snapshot',return_value=snapshot),          patch('hybrid_engine.rotation_direction_evidence.display_rows',return_value=[row]) as admission,          patch('hybrid_engine.rotation_premium.replay_paths',return_value=None),          patch('hybrid_engine.provider_bridge.render',return_value='Kaynak'):
+    receipt[3]['rotation_valid_until_utc']=NOW+22
+    with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
+         patch('hybrid_engine.rotation_premium.records',return_value=([receipt],{},1)), \
+         patch('hybrid_engine.player_inputs.load_snapshot',return_value=snapshot), \
+         patch('hybrid_engine.rotation_direction_evidence.display_rows',return_value=[row]) as admission, \
+         patch('hybrid_engine.rotation_direction_evidence.capture') as archive, \
+         patch('hybrid_engine.rotation_premium.replay_paths',return_value=None), \
+         patch('hybrid_engine.provider_bridge.render',return_value='Kaynak'):
         pages,expiry=refresh_market(tmp_path,'ledger',bridge,context,receipt[2])
-        assert expiry==NOW+60 and any('Fixture Book' in page for page in pages)
+        assert expiry==NOW+22 and any('Fixture Book' in page for page in pages)
         assert admission.call_args.kwargs['native_pins']==('discovery','price')
+        archive.assert_called_once_with(tmp_path,receipt,snapshot,bridge,native_pins=('discovery','price'))
         assert refresh_market(tmp_path,'ledger',bridge,context,'wrong') is None
     entry=dict(summary='ROTASYON / PİYASA',sections={'market':'ROTASYON / PİYASA'},
                rotation_native_valid_until_utc=NOW-1,rotation_market_refresh_expires_at_utc=NOW+60)
@@ -249,6 +257,33 @@ def test_current_assessment_iddaa_reuses_bound_distribution_and_scope():
 
 
 class SingleSelectionTests(IsolatedAsyncioTestCase):
+    async def test_explicit_team_model_selection_does_not_switch_to_a_late_rotation(self):
+        res,cache,_=response()
+        res['rotation_selection']=None
+        res['presented_model']=dict(role='CURRENT_ASSESSMENT',projection_sha256='c'*64)
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),premium_reports=cache)
+        install(state,'root','ledger')
+        with patch('time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.lookup') as lookup:
+            self.assertIs(await state['verified_analysis_service'].analyze('NBA'),res)
+        lookup.assert_not_called()
+
+    async def test_failed_rotation_render_reuses_original_and_existing_source_to_fall_back(self):
+        res,cache,receipt=response()
+        res.update(rotation_selection=receipt,provider_report_pin='e'*64)
+        original=AsyncMock(return_value=res)
+        expected=dict(presented_model={'role':'CURRENT_ASSESSMENT'})
+        fallback=AsyncMock(return_value=expected)
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=original,present=fallback),premium_reports=cache)
+        install(state,'root','ledger')
+        with patch('time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.present',side_effect=ValueError('expired')):
+            self.assertIs(await state['verified_analysis_service'].analyze('NBA'),expected)
+        original.assert_awaited_once_with('NBA')
+        prepared=fallback.await_args.args[0]
+        self.assertEqual(fallback.await_args.kwargs,{'reuse_price_source':True})
+        self.assertNotIn('rotation_selection',prepared)
+        self.assertIs(prepared['snapshot'],res['snapshot'])
+        self.assertEqual(prepared['provider_report_pin'],'e'*64)
+
     async def test_pinned_rotation_bypasses_later_v3_and_rotation_lookup(self):
         from hybrid_engine.current_assessment_ui import install_dual_clock_display
         res,cache,r=response()
@@ -304,6 +339,22 @@ class SingleSelectionTests(IsolatedAsyncioTestCase):
         self.assertEqual(out['market_review_status'],'SOURCE_ONLY_SELECTED_ROTATION')
         bridge.collect.assert_called_once_with({},primary_priority=True)
         panel.assert_not_called()
+
+    def test_fallback_uses_an_exact_saved_source_without_another_provider_request(self):
+        from unittest.mock import Mock
+        from hybrid_engine.current_market_lookup import review_saved_nba_source
+
+        snapshot=dict(fixture_id='game',prediction_generated_at_utc=NOW-60)
+        report=dict(format='ISOLATED_PROVIDER_REVIEW_V1',fixture_id='game',prediction_utc=NOW-60)
+        saved=digest(report)
+        bridge=SimpleNamespace(read_receipt=Mock(return_value=report))
+        reference=object(); cancel=object()
+        with patch('hybrid_engine.provider_bridge.nba_provider_panel') as evaluate:
+            review_saved_nba_source(bridge,saved,snapshot,reference,cancel)
+            evaluate.assert_called_once_with(snapshot,None,bridge,structured=True,source_report=report,
+                cancel=cancel,assessment_reference=reference)
+            with self.assertRaisesRegex(ValueError,'SAVED_SOURCE_BINDING'):
+                review_saved_nba_source(bridge,saved,{**snapshot,'fixture_id':'other'},reference,cancel)
 
     def test_same_receipt_outcome_summary_and_overtime(self):
         import numpy as np

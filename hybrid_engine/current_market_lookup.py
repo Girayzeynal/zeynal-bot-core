@@ -39,6 +39,18 @@ class IndexedMarketReader(CurrentAssessments):
         return IndexedMarketReader(self, reference).available_market_context(context)
 
 
+def review_saved_nba_source(bridge, pin, snapshot, reference, cancel):
+    """Evaluate existing native receipts against the selected fallback model."""
+    from hybrid_engine.provider_bridge import nba_provider_panel
+    report=bridge.read_receipt(pin)
+    if (digest(report)!=pin or report.get('format')!='ISOLATED_PROVIDER_REVIEW_V1'
+            or report.get('fixture_id')!=snapshot['fixture_id']
+            or report.get('prediction_utc')!=snapshot['prediction_generated_at_utc']):
+        raise ValueError('CURRENT_MARKET_SAVED_SOURCE_BINDING')
+    return nba_provider_panel(snapshot,None,bridge,structured=True,source_report=report,
+                              cancel=cancel,assessment_reference=reference)
+
+
 def iddaa_handicap_reference(offer, margin):
     """Conditional reading of two exact Iddaa native handicap schemas.
 
@@ -64,7 +76,7 @@ def iddaa_handicap_reference(offer, margin):
             +' · Eşit %'+number(100*float((adjusted==0).mean()),2))
 
 
-def iddaa_distribution_reference(distribution, offer):
+def iddaa_distribution_reference(distribution, offer, *, regulation_label='Normal süre'):
     """Read the selected model's existing joint paths; no fitting or settlement claim."""
     import math
     import numpy as np
@@ -78,7 +90,7 @@ def iddaa_distribution_reference(distribution, offer):
         return iddaa_handicap_reference(offer,margin)
     if type(ot) is not bool or kind not in ('TOTAL','HOME','AWAY','WINNER','WINNER_TOTAL'):
         return ''
-    scope='Uzatma dahil' if ot else 'Normal süre'
+    scope='Uzatma dahil' if ot else regulation_label
     line=offer['line']
     if kind!='WINNER' and (type(line) not in (int,float) or not math.isfinite(line)):
         return ''
@@ -90,7 +102,8 @@ def iddaa_distribution_reference(distribution, offer):
                    ('DEP+ALT',(margin<0)&(total<line)),('DEP+ÜST',(margin<0)&(total>line))]
             counts=[(label,int(np.count_nonzero(mask))) for label,mask in masks]
             n=len(total)
-            return scope+' · Ham ortak senaryo: '+' / '.join(label+' %'+number(100*k/n,2) for label,k in counts)+                ' · Diğer/eşit %'+number(100*(n-sum(k for _,k in counts))/n,2)
+            return (scope+' · Ham ortak senaryo: '+' / '.join(label+' %'+number(100*k/n,2) for label,k in counts)
+                    +' · Diğer/eşit %'+number(100*(n-sum(k for _,k in counts))/n,2))
         v=distribution.values(part,kind,include_overtime=ot)
     except Abstain:
         return ''

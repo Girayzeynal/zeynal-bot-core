@@ -21,6 +21,33 @@ SCENARIOS=8192
 SEED=20261127
 MARKETS={'1Q':[0],'2Q':[1],'3Q':[2],'4Q':[3],'1H':[0,1],'2H':[2,3],'FULL':[0,1,2,3]}
 
+class RotationMarketPaths:
+    """Read the archived 8,192 rotation draws through the market value interface."""
+
+    def __init__(self, paths, full_scores=None):
+        self.paths=paths
+        self.full_scores=full_scores
+
+    def values(self,period,market,*,include_overtime=False):
+        if period not in MARKETS or market not in ('TOTAL','HOME','AWAY','HOME_HANDICAP','WINNER'):
+            raise ValueError('UNSUPPORTED_DISTRIBUTION_MARKET')
+        if include_overtime and period not in ('FULL','4Q','2H'):
+            raise Abstain('EARLY_PERIOD_OVERTIME_CONTRACT_UNSUPPORTED')
+        if include_overtime and self.full_scores is None:
+            raise Abstain('NO_VERIFIED_OVERTIME_SIMULATION_PATHS')
+        if include_overtime and period=='FULL':
+            scores=self.full_scores
+        else:
+            if self.paths is None:
+                raise Abstain('NO_DISTRIBUTION_FOR_REQUESTED_MARKET')
+            scores=self.paths[:,MARKETS[period],:].sum(axis=1)
+            if include_overtime:
+                scores=scores+(self.full_scores-self.paths.sum(axis=1))
+        if market=='TOTAL':return scores.sum(axis=1)
+        if market=='HOME':return scores[:,0]
+        if market=='AWAY':return scores[:,1]
+        return scores[:,0]-scores[:,1]
+
 def residual_pool(rows,target,cutoff):
     """First archived forecast per fixture, then require a known regulation label."""
     groups=defaultdict(list)

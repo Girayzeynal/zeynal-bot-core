@@ -61,10 +61,8 @@ def replay_paths(root,receipt):
 def raw_frequency(paths,part,kind,boundary):
     if paths is None:return ''
     import numpy as np
-    from hybrid_engine.rotation_joint import MARKETS
-    score=paths[:,MARKETS[part],:].sum(axis=1)
-    v=(score.sum(axis=1) if kind=='TOTAL' else score[:,0] if kind=='HOME'
-       else score[:,1] if kind=='AWAY' else score[:,0]-score[:,1])
+    from hybrid_engine.rotation_joint import RotationMarketPaths
+    v=RotationMarketPaths(paths).values(part,kind)
     a,b,c=[100*float(np.mean(x)) for x in (v<boundary,v==boundary,v>boundary)]
     left,right=('DEP','EV') if kind in ('HOME_HANDICAP','WINNER') else ('ALT','ÜST')
     return f'Ham normal süre simülasyonu: {left} %{number(a)} · Eşit %{number(b)} · {right} %{number(c)}'
@@ -81,8 +79,8 @@ def replay_full_with_overtime(receipt,snapshot,paths):
 def score_frequency(scores,kind,boundary):
     if scores is None:return ''
     import numpy as np
-    values=(scores.sum(axis=1) if kind=='TOTAL' else scores[:,0] if kind=='HOME'
-            else scores[:,1] if kind=='AWAY' else scores[:,0]-scores[:,1])
+    from hybrid_engine.rotation_joint import RotationMarketPaths
+    values=RotationMarketPaths(None,scores).values('FULL',kind,include_overtime=True)
     a,b,c=[100*float(np.mean(x)) for x in (values<boundary,values==boundary,values>boundary)]
     left,right=('DEP','EV') if kind=='WINNER' else ('ALT','ÜST')
     return f'Ham uzatma dahil simülasyon: {left} %{number(a)} · Eşit %{number(b)} · {right} %{number(c)}'
@@ -144,71 +142,33 @@ MARKET_AXES=dict(TOTAL='total',HOME='home',AWAY='away',HOME_HANDICAP='margin',WI
 
 def iddaa_model_reference(receipt,offer,paths,full_scores=None):
     """Descriptive comparison for witnessed native scopes; no settlement or calibrated claim."""
+    from hybrid_engine.current_market_lookup import iddaa_distribution_reference
+    from hybrid_engine.rotation_joint import RotationMarketPaths
     part,kind=offer['period'],offer['market']
-    if kind=='HANDICAP':
-        from hybrid_engine.current_market_lookup import iddaa_handicap_reference
-        ot=offer['include_overtime']
-        if part=='FULL' and ot is True and full_scores is not None:
-            score=full_scores
-        elif part=='1H' and ot is False and paths is not None:
-            score=paths[:,:2,:].sum(axis=1)
-        else:return ''
-        return iddaa_handicap_reference(offer,score[:,0]-score[:,1])
-    if kind not in ('TOTAL','HOME','AWAY','WINNER','WINNER_TOTAL'):return ''
     if part not in receipt[3]['simulation']['markets']:return ''
     ot=offer['include_overtime']
-    if ot is True:
-        if part!='FULL' or full_scores is None:return ''
-        scores=full_scores
-        scope='Uzatma dahil'
-    elif ot is False:
-        scores=None
-        scope=dict(LABELS)[part]+' · Normal süre'
-    else:return ''
-    if kind=='WINNER_TOTAL':
-        if scores is None:return ''
-        import numpy as np
-        line=offer['line']
-        if type(line) not in (int,float) or not math.isfinite(line):return ''
-        margin=scores[:,0]-scores[:,1];total=scores.sum(axis=1)
-        outcomes=[('EV+ALT',(margin>0)&(total<line)),('EV+ÜST',(margin>0)&(total>line)),
-                  ('DEP+ALT',(margin<0)&(total<line)),('DEP+ÜST',(margin<0)&(total>line))]
-        return scope+' · Ham ortak senaryo: '+' / '.join(label+' %'+number(100*float(np.mean(mask))) for label,mask in outcomes)+            ' · Diğer/eşit %'+number(100*(1-sum(float(np.mean(mask)) for _,mask in outcomes)))
-    if scores is not None:
-        values=(scores.sum(axis=1) if kind=='TOTAL' else scores[:,0] if kind=='HOME'
-                else scores[:,1] if kind=='AWAY' else scores[:,0]-scores[:,1])
-        mean=float(values.mean())
-    else:
-        mean=receipt[3]['simulation']['markets'][part][MARKET_AXES[kind]]['mean']
+    if kind=='WINNER_TOTAL' and (part!='FULL' or ot is not True):return ''
+    scope=dict(LABELS)[part]+' · Normal süre'
+    if paths is not None or ot is True:
+        return iddaa_distribution_reference(RotationMarketPaths(paths,full_scores),offer,regulation_label=scope)
+    # An older view can display its archived point mean if joint paths are
+    # unavailable. Scenario percentages require the actual selected draws.
+    if ot is not False or kind not in ('TOTAL','HOME','AWAY','WINNER'):return ''
+    mean=receipt[3]['simulation']['markets'][part][MARKET_AXES[kind]]['mean']
     if kind=='WINNER':
-        boundary=0
-        text=scope+' · Model ev farkı '+number(mean)
-    else:
-        boundary=offer['line']
-        if type(boundary) not in (int,float) or not math.isfinite(boundary):return ''
-        gap=mean-boundary
-        side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
-        text=f'{scope} · Model {number(mean)} | Barem {number(boundary)} | Fark {number(gap)} | {side}'
-    prob=score_frequency(scores,kind,boundary) if ot else raw_frequency(paths,part,kind,boundary)
-    return text+('\n'+prob if prob else '')
+        return scope+' · Model ev farkı '+number(mean)
+    line=offer['line']
+    if type(line) not in (int,float) or not math.isfinite(line):return ''
+    gap=mean-line
+    side='ÜST' if gap>0 else 'ALT' if gap<0 else 'EŞİT'
+    return f'{scope} · Model {number(mean)} | Barem {number(line)} | Fark {number(gap)} | {side}'
 
 
 def secondary_reference_pages(bridge,pin,snapshot,paths,full_scores,now):
     if paths is None:return []
     from hybrid_engine.api_basketball_odds import model_reference_pages
-    from hybrid_engine.rotation_joint import MARKETS
-    from hybrid_engine.data import Abstain
-    class Distribution:
-        def values(self,part,kind,*,include_overtime=False):
-            if include_overtime:
-                if part!='FULL' or full_scores is None:raise Abstain('NO_VERIFIED_OVERTIME_SIMULATION_PATHS')
-                scores=full_scores
-            else:scores=paths[:,MARKETS[part],:].sum(axis=1)
-            if kind=='TOTAL':return scores.sum(axis=1)
-            if kind=='HOME':return scores[:,0]
-            if kind=='AWAY':return scores[:,1]
-            return scores[:,0]-scores[:,1]
-    return model_reference_pages(bridge,pin,snapshot,Distribution(),now=now)
+    from hybrid_engine.rotation_joint import RotationMarketPaths
+    return model_reference_pages(bridge,pin,snapshot,RotationMarketPaths(paths,full_scores),now=now)
 
 
 def native_comparison(receipt,rows,now,paths=None):
@@ -613,7 +573,7 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
     """Refresh only prices for the archived model selected on this card."""
     from hybrid_engine.player_inputs import load_snapshot
     from hybrid_engine.provider_bridge import render as render_provider
-    from hybrid_engine.rotation_direction_evidence import display_rows
+    from hybrid_engine.rotation_direction_evidence import capture, display_rows
     now=int(time.time())
     tip=context['fixture_start_utc']
     if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
@@ -621,12 +581,16 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
     entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True,all_minute_revisions=True)
     receipt=next((r for r in entries if r[2]==receipt_sha and
                   r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
-    if receipt is None or now>=receipt[3].get('rotation_valid_until_utc',tip):
+    if receipt is None:
+        return None
+    model_expiry=min(tip-PREMATCH_MINIMUM_LEAD_SECONDS,receipt[3].get('rotation_valid_until_utc',tip))
+    if now>=model_expiry:
         return None
     snapshot=load_snapshot(ledger,context['fixture_id'],verified_row=receipt[4])
     if digest(snapshot)!=context['original_snapshot_sha256'] or snapshot['fixture_start_utc']!=tip:
         raise ValueError('ROTATION_MARKET_ORIGINAL_BINDING')
     source=bridge.collect(snapshot,primary_priority=True)
+    if int(time.time())>=model_expiry:return None
     observed=source.get('providers',{}).get('THE_ODDS_API') or {}
     pins=(observed['discovery_source_pin'],observed['source_pin']) if observed.get('observations') else None
     rows=display_rows(root,receipt,snapshot,bridge,native_pins=pins)
@@ -637,8 +601,14 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
         full_scores=replay_full_with_overtime(receipt,snapshot,paths)
         secondary=secondary_reference_pages(bridge,source.get('source_pin'),snapshot,paths,full_scores,now)
     except (ValueError,KeyError,TypeError,OSError):secondary=[]
-    if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS or (expiry is None and not secondary):return None
-    if expiry is None:expiry=min(now+60,tip-PREMATCH_MINIMUM_LEAD_SECONDS)
+    if now>=model_expiry or (expiry is None and not secondary):return None
+    expiry=min(model_expiry,expiry if expiry is not None else now+60)
+    if pins and rows:
+        try:
+            capture(root,receipt,snapshot,bridge,native_pins=pins)
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            logging.getLogger(__name__).warning('Rotation market refresh archive unavailable: %s',type(exc).__name__)
+    if int(time.time())>=expiry:return None
     pages.extend(secondary)
     pages.extend(split_blocks(render_provider(source).splitlines(),limit=3000))
     return pages,expiry
@@ -691,6 +661,16 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
     async def no_source(value):
         return value
 
+    async def fallback(result):
+        presenter=getattr(base,'present',None)
+        if not callable(presenter) or result.get('rotation_selection') is None:
+            return result
+        # Reuse the already prepared original and source receipts. The outer
+        # wrapper does not execute the underlying /analyze command again.
+        response=dict(result)
+        response.pop('rotation_selection')
+        return await presenter(response,reuse_price_source=True)
+
     class Display:
         ledger=getattr(base,'ledger',None)
         async def analyze(self,league,*args):
@@ -699,13 +679,12 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             snapshot=result.get('snapshot')
             if not isinstance(snapshot,dict) or not result.get('reply_markup'):return result
             now=int(time.time())
-            if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return result
-            receipt=result.get('rotation_selection')
-            if receipt is None:receipt=await select_rotation(snapshot)
+            if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return await fallback(result)
+            receipt=(result['rotation_selection'] if 'rotation_selection' in result else await select_rotation(snapshot))
             if receipt is None:return result
             # Do not reselect a newer model between price retrieval and render.
             try:panels(snapshot,receipt,int(time.time()))
-            except (ValueError,TypeError,KeyError):return result
+            except (ValueError,TypeError,KeyError):return await fallback(result)
             bulletin=state.get('iddaa_bulletin')
             from hybrid_engine.rotation_direction_evidence import display_rows
             observation,native_rows,paths=await asyncio.gather(
@@ -726,7 +705,7 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
                             performance=getattr(state.get('rotation_cycle'),'performance_last',None),secondary_pages=secondary,player_terms=player_terms)
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
-                return result
+                return await fallback(result)
             if spawn is not None:
                 pending=state.setdefault('rotation_evidence_pending',set())
                 tag=receipt[2]

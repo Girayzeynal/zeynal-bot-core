@@ -4,7 +4,9 @@ This module never trains, fetches a source, promotes a candidate, or edits the
 original prediction. A later research candidate appears only with its native
 publication clock; player and bookmaker inputs are NOT represented as applied.
 """
+import asyncio
 import html
+from threading import Event
 import time
 
 from telegram_delivery import tsi
@@ -454,7 +456,9 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
         ledger=getattr(base,'ledger',None)
         def __init__(self):self.base=base
         async def analyze(self,league,*args):
-            response=await base.analyze(league,*args)
+            return await self.present(await base.analyze(league,*args))
+
+        async def present(self,response,*,reuse_price_source=False):
             if response.get('status') not in ('ANALYSIS_OK','EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK'):return response
             # A preselected rotation is rendered by the outer wrapper. No V3 re-selection.
             if response.get('rotation_selection') is not None:return response
@@ -477,6 +481,43 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                 selection=await select_assessment(assessments,context,timeout=CURRENT_READ_DEADLINE_SECONDS)
             selected=selection.record
             update_issue=selection.issue
+            reference=selection.reference
+            source_pin=response.get('provider_report_pin')
+            secondary_pages=[]
+            if (entry and provider_bridge is not None and source_pin and reference
+                    and context.get('league')=='NBA'):
+                from hybrid_engine.current_market_lookup import IndexedMarketReader, review_saved_nba_source
+                from hybrid_engine.api_basketball_odds import model_reference_pages
+
+                def secondary():
+                    bound=IndexedMarketReader(assessments,reference).available_market_context(context)
+                    if not bound:return []
+                    snapshot,distribution=bound
+                    if snapshot['current_assessment_sha256']!=reference.sha256:return []
+                    return model_reference_pages(provider_bridge,source_pin,context,distribution,now=int(time.time()))
+
+                cancel=Event()
+                async def read_prices(fn,*args):
+                    try:
+                        return await asyncio.wait_for(asyncio.to_thread(fn,*args),timeout=5)
+                    except (ValueError,KeyError,TypeError,OSError,TimeoutError,asyncio.TimeoutError):
+                        return None
+
+                review=None
+                if reuse_price_source and selected['candidate'].get('model')!=SCORE_FALLBACK:
+                    try:
+                        secondary_pages,review=await asyncio.gather(read_prices(secondary),
+                            read_prices(review_saved_nba_source,provider_bridge,source_pin,context,reference,cancel))
+                    finally:
+                        cancel.set()
+                else:
+                    secondary_pages=await read_prices(secondary)
+                if review:
+                    entry['research_market_snapshot']=review['market_candidate_snapshot']
+                    entry['research_market_cards']=review['cards']
+                    entry['research_market_source_status']=review['market_review_status']
+            # Sample the clock after any archived price read. The selected
+            # candidate may expire even when the fallback itself succeeded.
             now=int(time.time())
             if update_issue:
                 content=('⚠️ GÜNCEL TAHMİN DOĞRULANAMADI. '
@@ -564,13 +605,13 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                             entry['sections'][section]+='\n\n'+fallback
                             entry['section_pages'][section].extend(
                                 split_blocks(fallback.splitlines(),limit=3200))
-                matching=(bound_current_market_cards(context,selected,entry,now=now)
+                reference=selection.reference if panels['fresh'] else None
+                matching=(bound_current_market_cards(context,selected,entry,now=int(time.time()))
                           if panels['fresh'] else [])
                 entry.pop('research_market_snapshot',None)
                 entry.pop('research_market_cards',None)
                 entry['market_page_valid_until_utc']=[None]
                 entry['quote_valid_until_utc']=None
-                reference=selection.reference if panels['fresh'] else None
                 if (reference is not None and selected['candidate'].get('model')!=SCORE_FALLBACK
                         and context.get('model_digest')):
                     entry['nba_market_binding']=(dict(
@@ -617,23 +658,10 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                     entry['section_pages']['market']=market_pages
                     entry['sections']['market']='\n\n'.join(market_pages)
                     entry['market_page_valid_until_utc']=[None]*len(market_pages)
-                if panels['fresh'] and provider_bridge is not None and selection.reference and response.get('provider_report_pin'):
-                    try:
-                        import asyncio
-                        from hybrid_engine.current_market_lookup import IndexedMarketReader
-                        from hybrid_engine.api_basketball_odds import model_reference_pages
-                        def secondary():
-                            bound=IndexedMarketReader(assessments,selection.reference).available_market_context(context)
-                            if not bound:return []
-                            snap,distribution=bound
-                            if snap['current_assessment_sha256']!=selection.reference.sha256:return []
-                            return model_reference_pages(provider_bridge,response['provider_report_pin'],context,distribution,now=int(time.time()))
-                        extra=await asyncio.wait_for(asyncio.to_thread(secondary),timeout=5)
-                    except (ValueError,KeyError,TypeError,OSError,TimeoutError,asyncio.TimeoutError):extra=[]
-                    if extra:
-                        entry['section_pages']['market'].extend(extra)
-                        entry['sections']['market']='\n\n'.join(entry['section_pages']['market'])
-                        entry['market_page_valid_until_utc'].extend([None]*len(extra))
+                if panels['fresh'] and secondary_pages:
+                    entry['section_pages']['market'].extend(secondary_pages)
+                    entry['sections']['market']='\n\n'.join(entry['section_pages']['market'])
+                    entry['market_page_valid_until_utc'].extend([panels['valid_until']]*len(secondary_pages))
                 if panels['fresh'] and '📈 <b>Piyasa gözlemi</b>' not in headline:
                     headline += ('\n\nPiyasa · Bu aday skor değerlendirmesinde kullanılıyor.'
                                  if selected['candidate'].get('model')==SCORE_FALLBACK else

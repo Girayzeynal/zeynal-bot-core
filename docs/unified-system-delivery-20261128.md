@@ -462,3 +462,26 @@ korundu.
 
 [İddaa çeyrek galibi kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-sonucu-24602)
 · [İddaa çeyrek toplamı kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-toplam-sayi-alti-ustu-1-24603)
+
+## 29 Kasım · Seçili modelden piyasa ve sonuç raporuna
+
+- `/analyze` fiyatı okumadan önce skor kaydını seçer. Seçili NBA rotasyon
+  kaydının süresi bu sırada dolarsa veya kayıt gösterilemezse önceden
+  hazırlanmış yanıt üzerinden güncel takım modeli okunur. Aynı maça ve
+  ilk tahmin saatine bağlı fiyat kaydı varsa takım modeliyle yeniden
+  değerlendirilir. Bu geçiş ilk tahmini korur ve ikinci sağlayıcı
+  sorgusu veya yeni skor hesabı başlatmaz.
+- İddaa, API-Basketball ve native piyasa yönü denetimi rotasyon kaydının
+  aynı 8.192 simülasyon örneğini kullanır. Periyot, yarı, takım toplamı,
+  handikap ve birleşik sonuçlar bu örneklerden okunur. Uzatma kapsamı
+  yalnız doğrulanmış ayrı uzatma örnekleri bulunan uygun dönemlerde
+  kullanılır. Ödeme kanıtı ayrıca doğrulanır.
+- Piyasa yenilemesi seçili skor kaydının süresini, sağlayıcı fiyatının
+  geçerliliğini ve maçtan önceki 300 saniyelik sınırı birlikte uygular.
+  `/accuracy all` ve `/accuracy market` takım ve rotasyon kararlarını
+  bağımsız okuyup aynı rapora ekler. Her grubun doğrulanmış maç sayısı
+  ve veri okuma hatası ayrı görünür.
+- Canlı kabulde yetkili sohbetten gelen komut ve düğme akışı, doğrulanmış
+  ödeme kapsamında ileri tarihli ML ve Alt/Üst sonuçları, maç bazında
+  koç etkisi ve Avrupa oyuncu dakikalarının ileriye dönük doğrulaması
+  açık kalır. Bu değişiklik kalibrasyon terfisi yapmaz.

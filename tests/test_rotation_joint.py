@@ -1,7 +1,9 @@
 from unittest import TestCase
 import numpy as np
-from hybrid_engine.rotation_joint import residual_pool,simulate
+from hybrid_engine.rotation_joint import MARKETS,RotationMarketPaths,residual_pool,simulate
 from hybrid_engine.data import Abstain
+from hybrid_engine.decision_layer import DecisionDistribution,KINDS
+from unittest.mock import patch
 
 class JointResearchTests(TestCase):
     def row(self,i,*,label=2000):
@@ -26,3 +28,25 @@ class JointResearchTests(TestCase):
         self.assertFalse(a['calibrated'])
     def test_no_history_abstains(self):
         with self.assertRaises(Abstain):residual_pool([],self.row(9),3000)
+
+    def test_market_values_match_team_model_scope_and_handicap_sign(self):
+        paths=np.array([[[20,21],[30,29],[27,26],[23,24]],
+                        [[29,25],[27,26],[28,27],[26,25]]],dtype=np.int32)
+        overtime=np.array([[12,9],[0,0]],dtype=np.int32)
+        trace=dict(inputs_available_max_utc=1,prediction_utc=2,tipoff_utc=3)
+        with patch('hybrid_engine.decision_layer.sample_paths',return_value=paths):
+            team=DecisionDistribution(None,trace,overtime_paths=overtime)
+        rotation=RotationMarketPaths(paths,paths.sum(axis=1)+overtime)
+        for period in MARKETS:
+            for market in KINDS:
+                for include_overtime in (False,True):
+                    with self.subTest(period=period,market=market,include_overtime=include_overtime):
+                        if include_overtime and period not in ('FULL','2H','4Q'):
+                            with self.assertRaisesRegex(Abstain,'EARLY_PERIOD_OVERTIME'):
+                                rotation.values(period,market,include_overtime=True)
+                        else:
+                            np.testing.assert_array_equal(
+                                team.values(period,market,include_overtime=include_overtime),
+                                rotation.values(period,market,include_overtime=include_overtime))
+        with self.assertRaisesRegex(Abstain,'NO_VERIFIED_OVERTIME'):
+            RotationMarketPaths(paths).values('FULL','WINNER',include_overtime=True)

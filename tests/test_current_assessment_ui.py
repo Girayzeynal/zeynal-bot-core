@@ -617,6 +617,40 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         a.latest.assert_called_once_with(context)
 
 
+    async def test_fallback_uses_publication_clock_after_archived_price_review(self):
+        from telegram import InlineKeyboardButton,InlineKeyboardMarkup
+        from hybrid_engine.current_assessment import POLICY
+        context,latest=CurrentPanelsTests().setup_case()
+        context.update(league='NBA',fixture_id='x',
+            home=dict(official_name='Home'),away=dict(official_name='Away'))
+        latest.update(version='test:1',prediction_generated_at_utc=NOW-POLICY['candidate_freshness_seconds'],
+                      source_available_max_utc=NOW-3300)
+        token='a'*12
+        report=dict(status='ANALYSIS_OK',snapshot=context,html='FIRST SCORE',provider_report_pin='provider-pin',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Periyotlar',callback_data='zui:'+token+':period')]]))
+        entry=dict(summary='FIRST SCORE',chat_id=17,sections=dict(period='FIRST PERIOD',ranges='FIRST RANGE'),
+                   section_pages={})
+        reader=SimpleNamespace(latest=Mock(return_value=latest))
+        base=SimpleNamespace(analyze=AsyncMock())
+        state=dict(verified_analysis_service=base,premium_reports={token:entry})
+        install_dual_clock_display(state,reader,provider_bridge=object())
+        timestamp=NOW
+        def read_saved(*args):
+            nonlocal timestamp
+            timestamp=NOW+1
+            return dict(market_candidate_snapshot={},cards=[],market_review_status='REVIEW_ARCHIVED')
+        with patch('hybrid_engine.current_market_lookup.IndexedMarketReader') as index, \
+                patch('hybrid_engine.current_market_lookup.review_saved_nba_source',side_effect=read_saved) as read, \
+                patch('hybrid_engine.current_assessment_ui.time.time',side_effect=lambda: timestamp):
+            index.return_value.available_market_context.return_value=None
+            result=await state['verified_analysis_service'].present(report,reuse_price_source=True)
+        read.assert_called_once()
+        base.analyze.assert_not_awaited()
+        self.assertFalse(entry['current_assessment_panels'])
+        self.assertNotIn('Beklenen toplam  218,0',result['html'])
+        self.assertIn('FIRST PERIOD',entry['sections']['archive'])
+
+
 class CurrentPanelsTests(unittest.TestCase):
     def setup_case(self):
         context=dict(fixture_start_utc=NOW+10000)
