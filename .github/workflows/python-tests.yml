@@ -150,6 +150,56 @@ jobs:
           print('READ_ONLY: no deployment, restart, polling, or Telegram message sent')
           PY
 
+  fly-ssh-readonly:
+    # User-authorized, bounded SSH inspection of the existing machine.
+    # No repository checkout, secret export, deployment or production writes.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/unified-market-runtime-20261129'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Execute a bounded SSH session on the existing Fly machine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${FLY_API_TOKEN:-}" ]; then
+            echo "SSH_ACCESS: SECRET_NOT_CONFIGURED"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import subprocess, shlex
+          probe = """
+          import os, sys, re, json, urllib.request
+          print("SSH_REMOTE_EXECUTED: YES")
+          print("REMOTE_PYTHON:", sys.version.split()[0])
+          sha=os.environ.get("ZEYNAL_RELEASE_SHA","")
+          print("REMOTE_RELEASE_SHA:",sha if re.fullmatch(r"[0-9a-f]{40}",sha) else "UNVERIFIED")
+          print("REMOTE_DATA_MOUNT:",os.path.ismount("/data"))
+          print("REMOTE_DATA_READABLE:",os.path.isdir("/data") and os.access("/data",os.R_OK))
+          # Check only an explicitly provisioned staging credential. Do not
+          # read production tokens, other processes' env, or secret files.
+          token=os.environ.get("ZEYNAL_TEST_BOT_TOKEN","")
+          if not token:
+              print("REMOTE_STAGING_TOKEN: NOT_PROVISIONED")
+          elif not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",token):
+              print("REMOTE_STAGING_TOKEN: FORMAT_INVALID")
+          else:
+              try:
+                  with urllib.request.urlopen("https://api.telegram.org/bot"+token+"/getMe",timeout=10) as response:
+                      body=json.loads(response.read(65536))
+                  identity=body.get("result",{})
+                  print("REMOTE_STAGING_IDENTITY_MATCH:",body.get("ok") is True and str(identity.get("id"))=="9126277519" and str(identity.get("username","")).casefold()=="zeynalelitetestbot")
+              except Exception:
+                  print("REMOTE_STAGING_IDENTITY_MATCH: UNVERIFIED")
+          print("SSH_READ_ONLY: no files written, no poller started, no secrets emitted")
+          """
+          cmd="python -c "+shlex.quote(probe)
+          subprocess.run(["flyctl","ssh","console","--app","zeynal-bot-core","--machine","830932f77d2598","--command",cmd],check=True,timeout=100)
+          PY
+
   unit-tests:
     runs-on: ubuntu-latest
     steps:
