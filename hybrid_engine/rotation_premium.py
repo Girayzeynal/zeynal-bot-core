@@ -485,7 +485,7 @@ def bound_iddaa_pages(root,ledger,context,receipt_sha,observation):
     from hybrid_engine.iddaa_bulletin import fixture_pages
     now=int(time.time())
     if now>=context['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return None
-    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True)
+    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True,all_minute_revisions=True)
     receipt=next((r for r in entries if r[2]==receipt_sha and
                  r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
     if receipt is None or now>=receipt[3].get('rotation_valid_until_utc',context['fixture_start_utc']):return None
@@ -517,7 +517,7 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
     tip=context['fixture_start_utc']
     if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
         return None
-    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True)
+    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True,all_minute_revisions=True)
     receipt=next((r for r in entries if r[2]==receipt_sha and
                   r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
     if receipt is None or now>=receipt[3].get('rotation_valid_until_utc',tip):
