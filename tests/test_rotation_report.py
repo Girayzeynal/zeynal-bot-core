@@ -34,3 +34,23 @@ class RotationReportTests(TestCase):
             s=' '.join(render('/tmp/a','/tmp/b',['list'],now=1))
             self.assertIn('Home10',s)
             self.assertIn('/rotation 10',s)
+
+
+    def test_calibration_command_calls_existing_prequential_module(self):
+        with patch('hybrid_engine.rotation_report.records',return_value=([],{},0)), \
+             patch('hybrid_engine.rotation_calibration.render',return_value=['CALIBRATION']) as review:
+            self.assertEqual(render('/tmp/a','/tmp/b',['calibration'],now=30),['CALIBRATION'])
+            review.assert_called_once_with([],30,{},0)
+
+    def test_period_summary_uses_same_bound_market_card_values(self):
+        from hybrid_engine.current_assessment_ui import current_period_market_summary
+        def card(part,kind,line,mean,side):
+            return dict(period=part,market=kind,line=line,mean=mean,side=side,
+                        current=True,provider='The Odds API',bookmaker={'id':'one'})
+        summary=current_period_market_summary([
+            card('1Q','TOTAL',59.5,57.,'under'),
+            card('1Q','HOME_HANDICAP',-2.5,4.,'over')])
+        self.assertIn('Toplam 57,0/59,5 Δ -2,5 ALT',summary)
+        self.assertIn('Hcp 4,0/-2,5 Δ 1,5 EV KARŞILAR',summary)
+        self.assertIn('2Ç · Toplam barem yok',summary)
+        self.assertIn('kalibre edilmiş güven yok',summary)
