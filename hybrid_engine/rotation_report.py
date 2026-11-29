@@ -54,6 +54,9 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute
             if (p.get('rotation_source')!=factor.get('rotation_source') or
                     p.get('rotation_valid_until_utc')!=factor.get('rotation_valid_until_utc')):
                 raise ValueError('ROTATION_INPUT_SOURCE_BINDING')
+            if 'rotation_input_sha256' in p and (p.get('rotation_source')!=SOURCE or
+                    p['rotation_input_sha256']!=factor['rotation_sha256']):
+                raise ValueError('ROTATION_INPUT_REVISION_PIN')
             if 'rotation_predecessor_sha256' in p or 'rotation_minutes_sha256' in p:
                 if (p.get('rotation_source')!=SOURCE or not isinstance(p.get('rotation_predecessor_sha256'),str)
                         or p.get('rotation_minutes_sha256')!=factor['rotation_sha256']):
@@ -71,6 +74,11 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute
             b=read(root,'period-model-',period['model_sha256'])
             if counts[row['fixture_id']]!=1:raise ValueError('EXACTLY_ONE_ARCHIVED_NBA_MODEL_REQUIRED')
             snapshot=load_snapshot(ledger,row['fixture_id'],verified_row=row)
+            if 'rotation_input_sha256' in p:
+                from hybrid_engine.fixture_rotation_input import current_rotation
+                _,expiry=current_rotation(root,snapshot,p['rotation_input_sha256'],asof_utc=factor['generated_at_utc'])
+                if expiry!=p['rotation_valid_until_utc']:
+                    raise ValueError('ROTATION_INPUT_REVISION_EXPIRY')
             replay=capture(root,factor,period['factor_sha256'],snapshot,
                 dict(payload=a,sha256=period['control_sha256']),
                 dict(payload=b,sha256=period['model_sha256']),period['generated_at_utc'])
@@ -101,8 +109,11 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute
         for entry in entries:
             previous=entry[3].get('rotation_predecessor_sha256')
             if previous is None:continue
-            if (not first or previous!=first[2] or first[3].get('rotation_source') is not None
-                    or not first[0]<=minute_clocks[entry[2]] or not first[1]<entry[1]):
+            if (not first or previous!=first[2]
+                    or not first[0]<=minute_clocks[entry[2]] or not first[1]<entry[1]
+                    or (first[3].get('rotation_source') is not None and
+                        ('rotation_input_sha256' not in entry[3] or
+                         entry[3]['rotation_input_sha256']==first[3].get('rotation_input_sha256')))):
                 excluded['ROTATION_MINUTE_UPDATE_PREDECESSOR_MISMATCH']+=1
                 if diagnostics is not None:
                     diagnostics.append(dict(receipt=entry[2],reason='ROTATION_MINUTE_UPDATE_PREDECESSOR_MISMATCH'))
@@ -112,7 +123,7 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute
             selected.append(first)
             duplicates+=len(first_pool)-1
         if updates:
-            if include_minute_updates:selected.append(min(updates,key=lambda e:e[:3]))
+            if include_minute_updates:selected.append(max(updates,key=lambda e:e[:3]))
             duplicates+=len(updates)-1
     return sorted(selected,key=lambda x:(x[4]['fixture_start_utc'],x[4]['fixture_id'],x[0])),dict(excluded),duplicates
 
