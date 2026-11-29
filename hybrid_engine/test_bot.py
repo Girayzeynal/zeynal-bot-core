@@ -629,7 +629,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         for bridge in (provider_bridge,getattr(app.bot_data.get('europe_data_review'),'bridge',None)):
             if bridge is not None:bridge.assessments=market_reader
         from hybrid_engine.current_assessment_ui import install_dual_clock_display
-        install_dual_clock_display(app.bot_data,assessments)
+        install_dual_clock_display(app.bot_data,assessments,provider_bridge=provider_bridge)
         if nba_service is not None and not replay_only and os.getenv('ZEYNAL_TEST_ROTATION_PREMIUM','0')=='1':
             from hybrid_engine.rotation_premium import install as install_rotation_premium
             install_rotation_premium(app.bot_data,root/'player-shadow',nba_service.ledger.path,
