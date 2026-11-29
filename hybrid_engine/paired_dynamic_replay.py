@@ -1,4 +1,4 @@
-"""Strict chronological NBA replay using an explicit directory of native receipts."""
+"""Chronological NBA and European replay using explicit native receipts."""
 import argparse
 from collections import Counter
 import json
@@ -141,15 +141,76 @@ def replay_score_fallback(cohort, holdout, frozen, *, training_cutoff):
                 live_publications=0, production_changed=False)
 
 
+def replay_europe_periods(before, after, *, league, year):
+    """Evaluate allocation only, with the same pregame identities and score draws."""
+    import numpy as np
+    from hybrid_engine.europe_current_team import period_paths
+    from hybrid_engine.europe_models import catalog, past_rows
+    from hybrid_engine.distributions import Forecast
+    from hybrid_engine.intervals import empirical_coverage, prediction_intervals
+    from hybrid_engine.live_metrics import interval_scores
+
+    first, last = [catalog(r, league, year, max_age=None) for r in (before, after)]
+    cutoff = before['ingested_at_utc']
+    if after['ingested_at_utc'] <= cutoff:
+        raise ValueError('EUROPE_REPLAY_FINAL_RECEIPT_MUST_FOLLOW_FIT')
+    rows = past_rows(first, cutoff)
+    model = HierarchicalStrength().fit(rows, cutoff_utc=cutoff, mode=STRICT)
+    scheduled = {v['canonical_id'] for v in first['payload']['fixtures'] if not v['completed']
+                 and v['start_ts_utc'] > cutoff + PREMATCH_MINIMUM_LEAD_SECONDS}
+    original, empirical, totals, games, rejected = [], [], [], set(), Counter()
+    for truth in past_rows(last, after['ingested_at_utc']):
+        fid = truth['fixture_id']
+        if fid in model.training_ids:
+            continue
+        if fid not in scheduled:
+            rejected['NOT_IN_PRE_CUTOFF_SCHEDULE'] += 1
+            continue
+        try:
+            cut = feature_cut([[row] for row in rows], metadata(truth), mode=STRICT)
+            baseline = model.predict(cut, method='RQMC_HALTON', bounded_workspace=True)
+            samples = period_paths(baseline, cut.history)
+        except Abstain as exc:
+            rejected[str(exc)] += 1
+            continue
+        candidate = Forecast(baseline.model, samples.mean(axis=0), samples=samples)
+        if not np.array_equal(baseline.samples.sum(axis=1), candidate.samples.sum(axis=1)):
+            raise ValueError('EUROPE_REPLAY_FULL_SCORE_PATH_CONFLICT')
+        original.append((prediction_intervals(baseline), truth['periods']))
+        empirical.append((prediction_intervals(candidate), truth['periods']))
+        totals.append(float(samples.sum(axis=(1, 2)).mean()) - sum(regulation(truth)))
+        games.add((truth['fixture_start_utc']+10800)//86400)
+    return dict(format='EUROPE_FIXED_CUTOFF_PERIOD_REPLAY_V1', league=league, year=year,
+                fit_cutoff_utc=cutoff, training_games=len(rows), paired_finals=len(totals),
+                istanbul_day_groups=len(games), exclusions=dict(rejected),
+                full_game_total_mae=mean(map(abs, totals)) if totals else None,
+                unchanged_score_paths=True,
+                fixed=dict(coverage=empirical_coverage(original), scores=interval_scores(original)),
+                empirical=dict(coverage=empirical_coverage(empirical), scores=interval_scores(empirical)),
+                source_receipt_pins=[digest(r) for r in (before, after)], prospective_publications=0)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--receipts-directory',type=Path,required=True)
+    parser.add_argument('--receipts-directory',type=Path)
     parser.add_argument('--year',type=int,required=True)
     parser.add_argument('--score-fallback-holdout-directory',type=Path)
     parser.add_argument('--frozen-model',type=Path)
     parser.add_argument('--frozen-model-sha256')
     parser.add_argument('--training-cutoff-utc',type=int)
+    parser.add_argument('--europe-league',choices=('EUROLEAGUE','EUROCUP'))
+    parser.add_argument('--europe-training-receipt',type=Path)
+    parser.add_argument('--europe-final-receipt',type=Path)
     options=parser.parse_args()
+    if options.europe_league:
+        if not (options.europe_training_receipt and options.europe_final_receipt):
+            parser.error('European replay requires both training and final receipts')
+        before,after=[json.loads(local_path(path).read_text()) for path in
+                      (options.europe_training_receipt,options.europe_final_receipt)]
+        print(json.dumps(replay_europe_periods(before,after,league=options.europe_league,year=options.year)))
+        return
+    if options.receipts_directory is None:
+        parser.error('NBA replay requires --receipts-directory')
     files=sorted(local_path(options.receipts_directory).glob('*.json'))
     native=[json.loads(p.read_text()) for p in files if p.name!='capture-summary.json']
     cohort,rejections=corpus(native,year=options.year)

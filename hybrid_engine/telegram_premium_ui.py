@@ -119,6 +119,8 @@ def page_view(entry,section,page,*,now):
                           'ARŞİV V3 PİYASA GÖZLEMİ | ÖNCEKİ FİYATLAR')
         text=text.replace('GÜNCEL AVRUPA TEMPO/VERİMLİLİK ADAYI | PİYASA KARŞILAŞTIRMASI',
                           'ARŞİV AVRUPA TEMPO/VERİMLİLİK ADAYI | ÖNCEKİ FİYATLAR')
+        text=text.replace('GÜNCEL AVRUPA TAKIM TAHMİNİ | PİYASA KARŞILAŞTIRMASI',
+                          'ARŞİV AVRUPA TAKIM TAHMİNİ | ÖNCEKİ FİYATLAR')
         text=text.replace('GÜNCEL PİYASA DEĞERLENDİRMESİ','ARŞİV PİYASA DEĞERLENDİRMESİ')
         text=text.replace('🎯 <b>MODEL YÖNÜ:', '🎯 <b>ARŞİV MODEL YÖNÜ:')
     if entry.get('restored_archive_session') is True:

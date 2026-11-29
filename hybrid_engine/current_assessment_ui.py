@@ -386,6 +386,7 @@ def model_inputs(assessment):
     features=assessment.get('features') or {}
     used=[label for field,value,label in (
         ('team_efficiency','APPLIED','Takım verimliliği'),
+        ('team_efficiency','REGULATION_TEAM_ATTACK_DEFENSE','Normal süre takım hücumu ve savunması'),
         ('team_efficiency','ORIGINAL_MARGIN_AND_LEAGUE_TOTAL','İlk skor farkı ve lig medyanı'),
         ('box_pace','APPLIED_BOX_ESTIMATE_NOT_MEASURED_PBP','Box-score tempo tahmini'),
         ('opponent_form','APPLIED','Rakip ve form'),
@@ -393,6 +394,7 @@ def model_inputs(assessment):
     ) if features.get(field)==value]
     missing=[label for field,value,label in (
         ('players','NOT_APPLIED_REQUIRES_VERIFIED_MINUTES_AND_FITTED_PLAYER_MODEL','Oyuncu etkisi'),
+        ('box_pace','NOT_APPLIED_INSUFFICIENT_BOX_HISTORY','Box-score temposu (geçmiş yetersiz)'),
         ('news','OBSERVATION_ONLY_NOT_PLAYER_EFFECT','Haber etkisi'),
         ('rest_travel','NOT_APPLIED','Dinlenme ve seyahat'),
         ('overtime','NO_VERIFIED_PATHS','Uzatma'),
@@ -605,12 +607,15 @@ def install_dual_clock_display(state,assessments):
                     q=selected['candidate']
                     names=[context.get(side,{}).get('official_name') for side in ('home','away')]
                     match=('🏀 <b>'+html.escape(' – '.join(names))+'</b>\n' if all(names) else '')
+                    team_only=bool(q.get('metadata',{}).get('box_shortage'))
+                    title=('AVRUPA GÜNCEL TAKIM TAHMİNİ' if team_only else 'AVRUPA GÜNCEL TEMPO / VERİMLİLİK ADAYI')
                     extra=(match+context['league']+' · '+tsi(context['fixture_start_utc'])+' · Normal süre\n\n'
-                           +'🧪 <b>AVRUPA GÜNCEL TEMPO / VERİMLİLİK ADAYI</b>\n'
+                           +'🧪 <b>'+title+'</b>\n'
                            +html.escape(str(q.get('model','')))+'\n'
                            +f"Ev {q['home']:.2f} · Dep {q['away']:.2f} · Toplam {q['total']:.2f}\n"
                            +'Hesap: '+tsi(selected['prediction_generated_at_utc'])+'\n'
-                           +'NBA V3 değildir; oyuncu etkisi ve kalibrasyon doğrulanmadı.\n'
+                           +('Box-score temposu · geçmiş yetersiz.\n' if team_only else '')
+                           +'Oyuncu etkisi uygulanmadı · Kalibrasyon doğrulanmadı.\n'
                            +f"Güncel toplam P25–P75: {selected['intervals']['markets']['TOTAL']['p25']:.1f}–{selected['intervals']['markets']['TOTAL']['p75']:.1f}\n"
                            +f"Güncel toplam P05–P95: {selected['intervals']['markets']['TOTAL']['p05']:.1f}–{selected['intervals']['markets']['TOTAL']['p95']:.1f}")
                     old_summary=entry.get('summary','')

@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 from core.team_identity import digest
-from hybrid_engine import adaptive_models,nba_dynamic,nba_score_fallback
+from hybrid_engine import adaptive_models,europe_current_team,nba_dynamic,nba_score_fallback
 from hybrid_engine.adaptive_research import Registry,read_wrapper
 from hybrid_engine.assessment_storage import encode_paths,decode_paths,native_asset,restore_native
 from hybrid_engine.boxes import publish_json
@@ -33,6 +33,8 @@ POLICY=dict(version=VERSION,refresh_seconds=V3_REFRESH_SECONDS,
     maximum_model_age_seconds=MAXIMUM_V3_MODEL_AGE_SECONDS,
     minimum_lead_seconds=PREMATCH_MINIMUM_LEAD_SECONDS,maximum_records=512,maximum_bytes=256*1024*1024,
     automatic_promotion=False,original_performance_eligible=False)
+EUROPE_TARGET_BOX_SHORTAGES=frozenset(('ADAPTIVE_SIX_BOX_GAMES_PER_TARGET_TEAM_REQUIRED',
+    'ADAPTIVE_TARGET_TEAM_BOX_HISTORY_STALE'))
 
 
 class AssessmentRegistry(Registry):
@@ -143,6 +145,7 @@ class CurrentAssessments:
         self.root=local_path(directory);self.registry=AssessmentRegistry(self.root/'records')
         self.worker=worker;self.study=study;self.last_report=None;self.attempted={}
         self.score_fit=None
+        self.europe_fits={}
 
     def plan(self,create=False):
         path=self.root/'policy.json'
@@ -175,6 +178,25 @@ class CurrentAssessments:
             self.score_fit=(season,slot,model)
         return self.score_fit[2]
 
+    def _fit_europe(self,code,target):
+        cutoff=int(time.time())
+        league,season=target['league'],target['season']
+        slot=cutoff//adaptive_models.REFRESH_SECONDS
+        cached=self.europe_fits.get(code)
+        if cached is not None and cached[:2]==(season,slot):
+            return cached[2]
+        cohort=self.worker.store.cohort(code,int(season.split('/')[0]),cutoff)
+        if not cohort:
+            raise Abstain('CURRENT_EUROPE_REGULATION_HISTORY_UNAVAILABLE')
+        try:
+            model=self.worker.research.fit(cohort,league,season)[0]
+        except Abstain as exc:
+            if str(exc)!='ADAPTIVE_THIRTY_NATIVE_BOX_GAMES_REQUIRED':
+                raise
+            model=europe_current_team.fit(cohort,league=league,season=season,cutoff_utc=cutoff)
+        self.europe_fits[code]=(season,slot,model)
+        return model
+
     def _capture(self,case,model,plan,*,box_shortage=None):
         target=case['target'];now=int(time.time());slot=now//POLICY['refresh_seconds']
         version=plan['sha256']+':'+str(slot)
@@ -187,6 +209,7 @@ class CurrentAssessments:
             raise Abstain('CURRENT_MODEL_TOO_OLD')
         if now>=target['fixture_start_utc']-POLICY['minimum_lead_seconds']:raise Abstain('CURRENT_ASSESSMENT_SAFE_WINDOW_CLOSED')
         first=self.worker.verify(target)
+        europe_box_shortage=None
         if target['league']=='NBA':
             if model is None and box_shortage is None:
                 raise ValueError('CURRENT_NBA_MODEL_REQUIRED')
@@ -207,8 +230,21 @@ class CurrentAssessments:
                 scores=[snapshot['prediction'][side] for side in ('home','away')]
                 forecast=nba_score_fallback.predict(model,target,scores,cutoff_utc=now,reason=box_shortage)
         else:
-            forecasts,_,_=adaptive_models.predict(model,target,cutoff_utc=now)
-            forecast=forecasts['PACE_EFFICIENCY']
+            if model['payload']['box_team'] is None:
+                europe_box_shortage='ADAPTIVE_THIRTY_NATIVE_BOX_GAMES_REQUIRED'
+            else:
+                try:
+                    forecasts,_,_=adaptive_models.predict(model,target,cutoff_utc=now)
+                except Abstain as exc:
+                    if str(exc) not in EUROPE_TARGET_BOX_SHORTAGES:
+                        raise
+                    europe_box_shortage=str(exc)
+                else:
+                    pace=forecasts['PACE_EFFICIENCY']
+                    forecast=Forecast(pace.model,pace.samples.mean(axis=0),samples=pace.samples,
+                        metadata=dict(pace.metadata,reported_distribution='JOINT_SAMPLES'))
+            if europe_box_shortage is not None:
+                forecast=europe_current_team.predict(model,target,cutoff_utc=now,box_reason=europe_box_shortage)
         cutoff=model['payload']['cutoff_utc']
         final=self.worker.verify(target);generated=int(time.time())
         if generated>=target['fixture_start_utc']-POLICY['minimum_lead_seconds']:raise Abstain('CURRENT_ASSESSMENT_SAFE_WINDOW_CLOSED')
@@ -231,6 +267,10 @@ class CurrentAssessments:
             features.update(team_efficiency='ORIGINAL_MARGIN_AND_LEAGUE_TOTAL',
                 box_pace='NOT_APPLIED_INSUFFICIENT_BOX_HISTORY',opponent_form='ORIGINAL_MARGIN_ONLY',
                 market='NOT_APPLIED_SCORE_FALLBACK_ONLY')
+        if europe_box_shortage is not None:
+            features.update(team_efficiency='REGULATION_TEAM_ATTACK_DEFENSE',
+                box_pace='NOT_APPLIED_INSUFFICIENT_BOX_HISTORY',opponent_form='TEAM_MODEL_ONLY',
+                periods='STOCHASTIC_CORRELATED')
         body=dict(record_type=VERSION,version=version,protocol_sha256=plan['sha256'],
             runtime_implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             fixture=dict(target,canonical_id=target['fixture_id'],start_ts_utc=target['fixture_start_utc']),
@@ -295,9 +335,7 @@ class CurrentAssessments:
                 t=c['target']
                 box_shortage=None
                 if t['league']=='NBA':model,box_shortage=self._fit_nba(t['season'])
-                else:
-                    rows=self.worker.store.cohort(c['code'],int(t['season'].split('/')[0]),int(time.time()))
-                    model=self.worker.research.fit(rows,t['league'],t['season'])[0]
+                else:model=self._fit_europe(c['code'],t)
                 p,new=self._capture(c,model,plan,box_shortage=box_shortage)
                 captures.append(dict(status='ARCHIVED' if new else 'REPLAY',fixture_id=t['fixture_id'],sha256=digest(p)))
             except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
@@ -332,8 +370,18 @@ class CurrentAssessments:
         """
         from hybrid_engine.live_metrics import metrics
         mapped={}
+        now=int(time.time())
         for r in labels:
-            if r.get('actual') is None:continue
+            if (r.get('actual') is None or r.get('eligible_for_live_performance') is False
+                    or r.get('legacy_publication_clock_unrecorded')):
+                continue
+            label_clock=r.get('label_available_utc')
+            if type(label_clock) is not int or not r['fixture_start_utc']<label_clock<=now:
+                continue
+            # European components share the snapshot SHA. Pair against the
+            # same Bayes QMC component as the archived Telegram score.
+            if str(r.get('league','')).upper() in ('EUROLEAGUE','EUROCUP') and r.get('model_version')!='BAYES_QMC':
+                continue
             key=(r['fixture_id'],r['snapshot_sha256'])
             if key in mapped and any(mapped[key][k]!=r[k] for k in ('actual','actual_periods','fixture_start_utc')):
                 raise ValueError('CURRENT_ASSESSMENT_NATIVE_LABEL_CONFLICT')
@@ -426,6 +474,7 @@ class CurrentAssessments:
                 lines.append('İlk tahminle yayın saati doğrulanmış karşılaştırma: 0 eşleşen maç.')
         if not groups:lines.append('Henüz doğrulanmış sonuçla eşleşme yok.')
         lines.append('Sonuçlar yalnız kayıtlı ileri tarihli adaylara aittir; eski 54 maça sonradan tahmin yazılmaz.')
+        lines.append('Önceki araştırma kayıtları /test modelaudit komutunda.')
         return '\n'.join(lines+['İlk tahmin performansına eklenmez; üstünlük veya kalibrasyon kanıtı değildir.'])
 
     def render_rows(self,rows):
@@ -521,13 +570,15 @@ class CurrentAssessments:
             return 'Güncel araştırma değerlendirmesi: kayıt henüz yok; ilk tahmin gösteriliyor.\nİlk modelin parametre yaşı: '+age
         q=p['candidate'];now=int(time.time())
         fresh=0<=now-p['prediction_generated_at_utc']<=POLICY['candidate_freshness_seconds'] and now<context['fixture_start_utc'] and now-p['parameter_fit_cutoff_utc']<=POLICY['maximum_model_age_seconds']
-        detail=([
-            'İlk tahminin beklenen farkı korundu. Toplam doğrulanmış NBA skorlarıyla dengelendi.',
-            'Box-score geçmişi yetersiz; piyasa yönü bu adaydan üretilmez.'
-        ] if q['model']==nba_score_fallback.VERSION else [
-            'Tempo/verimlilik hesaba uygulandı; oyuncu, haber ve seyahat etkisi uygulanmadı.',
-            'Tam ortak simülasyon yolları kayıtlı; piyasa aynı değerlendirmeyle karşılaştırılır.'
-        ])
+        if q['model']==nba_score_fallback.VERSION:
+            detail=['İlk tahminin beklenen farkı korundu. Toplam doğrulanmış NBA skorlarıyla dengelendi.',
+                    'Box-score geçmişi yetersiz; piyasa yönü bu adaydan üretilmez.']
+        elif q['metadata'].get('box_shortage'):
+            detail=['Takım hücumu, savunması ve normal süre çeyrekleri kullanıldı.',
+                    'Box-score temposu için geçmiş veri yetersiz.']
+        else:
+            detail=['Tempo/verimlilik hesaba uygulandı; oyuncu, haber ve seyahat etkisi uygulanmadı.',
+                    'Tam ortak simülasyon yolları kayıtlı; piyasa aynı değerlendirmeyle karşılaştırılır.']
         return '\n'.join(['🧪 '+('GÜNCEL' if fresh else 'ARŞİV')+' ARAŞTIRMA DEĞERLENDİRMESİ',
             q['model'],f"Ev {q['home']:.2f} · Dep {q['away']:.2f} · Toplam {q['total']:.2f}",
             'Hesap: '+tsi(p['prediction_generated_at_utc'])+' · Model kesiti: '+tsi(p['parameter_fit_cutoff_utc']),

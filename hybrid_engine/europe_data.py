@@ -212,7 +212,12 @@ class EuropeanDataReview:
                 from hybrid_engine.market_direction_ui import cards
                 displayed=[card for review in reviews for card in cards(review,distribution.forecast,
                     tipoff_utc=ctx['fixture_start_utc'],fixture_id=ctx['fixture_id'],batch=batch)]
-                label=('GÜNCEL AVRUPA TEMPO/VERİMLİLİK ADAYI' if assessment else 'İLK KAYITLI AVRUPA BAYES MODELİ')
+                if assessment:
+                    metadata=distribution.forecast.metadata or {}
+                    label=('GÜNCEL AVRUPA TAKIM TAHMİNİ' if metadata.get('box_shortage')
+                           else 'GÜNCEL AVRUPA TEMPO/VERİMLİLİK ADAYI')
+                else:
+                    label='İLK KAYITLI AVRUPA BAYES MODELİ'
                 parts.append('<b>'+label+' | PİYASA KARŞILAŞTIRMASI</b>\n'
                              'Ham normal süre model yönü; kalibre güven endeksi değildir.')
                 expiries=[card['valid_until_utc'] for card in displayed

@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock,Mock,patch
 
 import numpy as np
 from core.team_identity import digest
-from hybrid_engine import nba_dynamic
+from hybrid_engine import adaptive_models, nba_dynamic
 from hybrid_engine.current_assessment import CurrentAssessments,install_display
 from hybrid_engine.data import Abstain
 from hybrid_engine.native_fixture_recheck import NativeFixtureRecheck
@@ -327,7 +327,57 @@ class AssessmentTests(TestCase):
             self.assertTrue(new)
             snap,dist=assess.market_context(original)
             self.assertEqual(dist.paths.shape,(10000,4,2));self.assertEqual(snap['league'],code)
+            self.assertEqual(p['candidate']['winner'],dist.forecast.probabilities())
             self.assertEqual(p['features']['players'],'NOT_APPLIED_REQUIRES_VERIFIED_MINUTES_AND_FITTED_PLAYER_MODEL')
+
+            # Real fixture validation still works in both leagues without a
+            # box archive. Keep the full-game draws from the existing hierarchy.
+            from hybrid_engine.data import STRICT, feature_cut
+            rows_without_boxes=[[{k:v for k,v in r[0].items() if k!='box'}] for r in deepcopy(rows)]
+            for index,(row,) in enumerate(rows_without_boxes):
+                spread=index%9-4
+                for side in ('home','away'):
+                    row['periods'][side][0]+=spread
+                    row['periods'][side][1]-=spread
+            worker.store=SimpleNamespace(cohort=Mock(return_value=rows_without_boxes))
+            worker.research=AdaptiveResearch(self.root/code/'no-box-v2')
+            worker.research.plan(create=True)
+            fallback=CurrentAssessments(self.root/code/'no-box-current',worker,None)
+            plan=fallback.plan(create=True)
+            fitted=fallback._fit_europe(code,t)
+            self.assertIsNone(fitted['payload']['box_team'])
+            self.assertIs(fallback._fit_europe(code,t),fitted)
+            worker.store.cohort.assert_called_once()
+            p,new=fallback._capture(dict(target=t,original=digest(original)),fitted,plan)
+            self.assertTrue(new)
+            self.assertEqual(p['features']['box_pace'],'NOT_APPLIED_INSUFFICIENT_BOX_HISTORY')
+            _,dist=fallback.market_context(original)
+            original_fit=adaptive_models.hierarchy(fitted['payload']['team'])
+            cut=feature_cut(rows_without_boxes,t,mode=STRICT)
+            base=original_fit.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
+            np.testing.assert_array_equal(base.samples.sum(axis=1),dist.paths.sum(axis=1))
+            self.assertGreater(np.std(dist.paths[:,0,:].sum(axis=1)),np.std(base.samples[:,0,:].sum(axis=1)))
+            self.assertEqual(p['candidate']['winner'],dist.forecast.probabilities())
+            self.assertIn('Box-score temposu için geçmiş veri yetersiz',fallback.render(original))
+
+            missing='ADAPTIVE_SIX_BOX_GAMES_PER_TARGET_TEAM_REQUIRED'
+            per_team=CurrentAssessments(self.root/code/'missing-team-box',worker,None)
+            with patch('hybrid_engine.adaptive_models.predict',side_effect=Abstain(missing)):
+                p,new=per_team._capture(dict(target=t,original=digest(original)),model,per_team.plan(create=True))
+            self.assertTrue(new)
+            self.assertEqual(p['candidate']['metadata']['box_shortage'],missing)
+
+            before_final=self.h.now
+            self.h.now=t['fixture_start_utc']+7200
+            qmc=dict(league=code,model_version='BAYES_QMC',fixture_id=t['fixture_id'],
+                fixture_start_utc=t['fixture_start_utc'],snapshot_sha256=digest(original),
+                label_available_utc=self.h.now,actual=[80,80],actual_periods=dict(home=[20]*4,away=[20]*4),
+                prediction=[82,81],prediction_generated_at_utc=before_final-10,first_archived_at_utc=before_final-9)
+            reference=dict(qmc,model_version='FAZ13_REFERENCE',prediction=[100,100])
+            group=per_team.performance([qmc,reference])['groups'][0]
+            self.assertEqual(group['paired']['first_forecast_total_mae'],3)
+            self.assertFalse(per_team.performance([dict(qmc,label_available_utc=self.h.now+1)])['groups'])
+            self.h.now=before_final
 
 
 class RuleBindingTests(TestCase):

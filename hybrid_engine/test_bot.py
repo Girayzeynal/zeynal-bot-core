@@ -602,10 +602,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         # experiment identity; V3's inherited pins do not cover this module.
         import hashlib as _protocol_hashlib
         assessment_source_pins=dict(assessment_pins())
-        assessment_source_pins['current_assessment_module_sha256']=_protocol_hashlib.sha256(
-            (Path(__file__).parent/'current_assessment.py').read_bytes()).hexdigest()
-        assessment_source_pins['nba_score_fallback_module_sha256']=_protocol_hashlib.sha256(
-            (Path(__file__).parent/'nba_score_fallback.py').read_bytes()).hexdigest()
+        for module_name in ('current_assessment','nba_score_fallback','europe_current_team'):
+            assessment_source_pins[module_name+'_module_sha256']=_protocol_hashlib.sha256(
+                (Path(__file__).parent/(module_name+'.py')).read_bytes()).hexdigest()
         assessment_protocol=namespace(root,'current-assessment',policy=ASSESS_POLICY,
                                       source_pins=assessment_source_pins)
         assessments=CurrentAssessments(assessment_protocol,app.bot_data['adaptive_v2_worker'],app.bot_data.get('issue90_research'))

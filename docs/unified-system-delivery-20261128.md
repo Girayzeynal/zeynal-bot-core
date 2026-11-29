@@ -250,3 +250,70 @@ ilk tahmin kaydıyla çalışır. Fiyat yanıtı temsilidir. Test, aynı aday
 kimliğinin iletildiğini, farklı aday fiyatının reddedildiğini, sayfalama
 ve tekrar tıklamanın isteği çoğaltmadığını ve süre sınırını denetler.
 Canlı kabul için test botunun arşivi ve yetkili sağlayıcı erişimi gerekir.
+
+## 29 Kasım · Avrupa takım hesabı ve ortak periyot dağılımı
+
+Önceki akış, ligde 30 geçerli box-score bulunamadığında veya rakiplerden
+biri için yeterli yakın tarihli box-score olmadığında tüm Avrupa adayını
+durduruyordu. Güncel değerlendirme bu koşullarda lig ve sezona ait resmî
+normal süre sonuçlarıyla mevcut Bayes takım hücumu ve savunma hesabı
+üzerinden yayınlanabilir. NBA katsayısı kullanılmaz. Lig sonuçları veya
+maç kimliği yetersizse yayın engeli geçerlidir.
+
+Eski takım hesabı her simülasyonda maç skorunu sabit oranlarla çeyreklere
+bölüyordu. Yeni hesap, yalnız eğitim kesitinde mevcut olan maçların ev ve
+deplasman çeyrek payı sapmalarını birlikte örnekler. Her örnekte iki
+takımın maç skoru, farkı ve galibi birebir korunur. Çeyrekler ve yarılar
+aynı tamsayı yollarından hesaplanır. Box-score verisi uygun olduğunda
+mevcut tempo hesabı kullanılır. Bu yolun galip olasılıkları, skor ve
+piyasa kartları da aynı saklanan simülasyon örneklerine dayanır.
+
+17 Kasım 16.11 UTC'de arşivlenen resmî lig belgeleri, EuroLeague için 110
+ve EuroCup için 112 eğitim sonucu sağladı. Sonraki resmî FINAL kayıtları
+yalnız ölçümde kullanıldı. Maçlar eğitim belgesindeki başlangıç, takım ve
+lig kimlikleriyle eşleşti. EuroLeague'de bu eşleşmeyi sağlamayan bir maç
+dışlandı. Sonuçlar sabit eğitim kesitli geriye dönük tekrar ölçümüdür.
+
+| Ölçüm | EuroLeague · 29 maç / 6 TSİ günü | EuroCup · 16 maç / 2 TSİ günü |
+| --- | ---: | ---: |
+| %90 çeyrek aralığı kapsaması | 76/116 → 106/116 | 46/64 → 55/64 |
+| Ortalama %90 çeyrek aralık skoru (düşük daha iyi) | 41,13 → 29,88 | 44,38 → 33,81 |
+| %90 ilk yarı aralık skoru | 33,00 → 38,52 | 36,69 → 38,75 |
+| %90 ikinci yarı aralık skoru | 47,72 → 43,48 | 69,38 → 59,25 |
+| Maç toplamı MAE | 12,02 → 12,02 | 13,53 → 13,53 |
+
+Aralık skoru hem aralık genişliğini hem de aralık dışında kalan sonucu
+cezalandırır. Aynı maçın dört çeyreği bağımsız örnek kabul edilmedi.
+Kapsama sonuçları güven endeksine dönüştürülmedi.
+
+NBA'deki lig medyanı düzeltmesi ayrıca Avrupa takım skorlarında sınandı.
+EuroLeague toplam MAE'si 12,02'den 12,22'ye çıktı. EuroCup'ta toplam
+MAE 13,53'ten 13,35'e indi, toplam RMSE 16,78'den 17,50'ye,
+25 ve üzeri hatalı maç sayısı ikiden üçe çıktı. Bu nedenle Avrupa
+maç toplamlarına NBA düzeltmesi uygulanmadı. NBA ağırlığı için daha önce
+aynı maçlarda doğrulanmış iyileşme, 63 maçta 16,45 → 15,91 toplam MAE'dir.
+Daha karmaşık skor katsayıları veya kısa vadeli tek yönlü sapma düzeltmesi
+bağımsız dönemde yeterli iyileşme göstermedi.
+
+Tekrarlama için `python -m hybrid_engine.paired_dynamic_replay --year 2026
+--europe-league LIG --europe-training-receipt ILK_JSON
+--europe-final-receipt SON_JSON` kullanılır. İlk belgeler
+`europe-phase95-native-20261117.tar.gz` içindeki `models/training-*`
+kayıtlarıdır. Son belgeler resmî liglerin sezon fikstürü yanıtlarıdır.
+Makbuz SHA-256 özetleri:
+
+- EuroLeague eğitim `a8ce846768f2218cbb500d555fac9de791b80d909c75cc27641fae5fad152d2d`,
+  sonuç `721d3049c3d00124d7d4cbd517d0ba1f48ff969b3440729f7926ba88f1523997`.
+- EuroCup eğitim `828ea07187c361af9f8db0126b3ba2ad2660c19a4914833acb7ee91a7c79473e`,
+  sonuç `c3ee5674953a4ca892c218b1412fbc69eeabe3eaa1d94cd07aadc5951711cc0f`.
+
+Kod kimliği değiştiği için yeni adaylar yeni değerlendirme kapsamına
+yazılır. İlk tahminler ve önceki aday dosyaları saklanır. Önceki
+protokoller `/test modelaudit` ile okunabilir. Oyuncu dakikası, koç,
+kalibre edilmiş güven, ödeme kapsamı ve gerçek Telegram kabulü ayrı
+doğrulama gerektirir. Üretim yayını yapılmadı.
+
+Avrupa ilk tahmin arşivinde birden fazla model bileşeni aynı snapshot
+SHA'sını paylaşır. Güncel adayın eşleştirilmiş performansında ilk
+Telegram skorunun bileşeni olan Bayes QMC seçilir. Sonuç ancak maçtan
+sonra ve raporlama anına kadar doğrulanmışsa ölçüme katılır.
