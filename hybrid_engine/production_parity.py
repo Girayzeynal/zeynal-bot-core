@@ -14,7 +14,8 @@ import time
 from telegram.ext import CommandHandler
 
 from hybrid_engine.predictions_command import render_predictions, split_plain
-from hybrid_engine.unified_results_view import LEAGUES, render_all, render_performance
+from hybrid_engine.runtime_reports import REPORT_ERRORS, failure
+from hybrid_engine.unified_results_view import LEAGUES, render_all, render_league, render_performance
 
 LOG = logging.getLogger(__name__)
 SUPPORTED = frozenset(LEAGUES)
@@ -47,11 +48,19 @@ async def _read(context, league, fixture=None):
     return result
 
 
-async def _all(context):
-    result = {}
+async def _all(context, validate):
+    reports, unavailable = {}, {}
     for league in LEAGUES:
-        result[league] = await _read(context, league)
-    return result
+        try:
+            report = await _read(context, league)
+            await asyncio.to_thread(validate, report, league)
+        except (*REPORT_ERRORS, asyncio.TimeoutError, IndexError) as exc:
+            issue = failure(exc)
+            LOG.warning("Production report %s unavailable: %s", league, issue)
+            unavailable[league] = issue
+        else:
+            reports[league] = report
+    return reports, unavailable
 
 
 async def features_command(update, context):
@@ -121,11 +130,16 @@ async def results_command(update, context):
     if [v.lower() for v in (context.args or [])] != ["all"]:
         await _send(update, "Kullanım: /results all")
         return
-    try:
-        reports = await _all(context)
-        value = await asyncio.to_thread(render_all, reports, now=int(time.time()), detail=True, source_label="Doğrulanmış üretim arşivi")
-    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
-        value = "Üç ligde doğrulanmış üretim FINAL arşivi tam okunamadı; sonuç veya performans uydurulmadı."
+    now = int(time.time())
+    reports, unavailable = await _all(
+        context, lambda report, league: render_league(report, league, now, all_matches=True))
+    if reports:
+        value = await asyncio.to_thread(
+            render_all, reports, now=now, detail=True, source_label="Doğrulanmış üretim arşivi",
+            unavailable=unavailable)
+    else:
+        value = "Doğrulanmış üretim sonuç arşivi okunamadı.\n" + "\n".join(
+            f"{league} · {issue}" for league, issue in unavailable.items())
     await _send(update, value)
 
 
@@ -135,12 +149,12 @@ async def accuracy_command(update, context):
         from ledger_reports import accuracy_command as legacy_accuracy
         await legacy_accuracy(update, context)
         return
-    try:
-        reports = await _all(context)
-        value = await asyncio.to_thread(render_performance, reports)
-    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
-        value = "Üç ligde doğrulanmış üretim performans arşivi okunamadı; güven veya başarı yüzdesi uydurulmadı."
-    await _send(update, value)
+    reports, unavailable = await _all(
+        context, lambda report, league: render_performance({league: report}))
+    value = (await asyncio.to_thread(render_performance, reports) if reports
+             else "Doğrulanmış üretim performans arşivi okunamadı.")
+    await _send(update, "\n".join([value, *(f"{league} · Arşiv okunamadı · {issue}"
+                                          for league, issue in unavailable.items())]))
 
 
 

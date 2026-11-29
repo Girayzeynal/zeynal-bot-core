@@ -81,19 +81,26 @@ def render_league(report, league, now, *, all_matches=False):
     return lines
 
 
-def render_all(reports, *, now, detail=True, source_label="İzole test arşivi, üretim değil"):
-    if any(k not in reports for k in LEAGUES):
+def render_all(reports, *, now, detail=True, source_label="İzole test arşivi, üretim değil",
+               unavailable=None):
+    unavailable = unavailable or {}
+    if any(k not in reports and k not in unavailable for k in LEAGUES):
         raise ValueError("UNIFIED_THREE_LEAGUE_REPORTS_REQUIRED")
-    normalized = {league: unwrap(reports[league]) for league in LEAGUES}
-    totals = [summary(normalized[league], league, now) for league in LEAGUES]
+    normalized = {league: unwrap(reports[league]) for league in LEAGUES if league in reports}
+    totals = {league: summary(report, league, now) for league, report in normalized.items()}
     lines = ["ZEYNAL | 3 LİG | ORİJİNAL TAHMİN → DOĞRULANMIŞ SONUÇ",
              "Normal süre, Türkiye saati | " + source_label]
-    for row in totals:
+    for league in LEAGUES:
+        if league in unavailable:
+            lines.append(f"{league} · Arşiv okunamadı · {unavailable[league]}")
+            continue
+        row = totals[league]
         lines.append(f"{row['league']}: {row['matched']} doğrulanmış FINAL ile eşleşmiş "
                      f"| {row['started_unverified']} başlamış, FINAL henüz doğrulanmamış")
-    lines.append("TOPLAM: "+str(sum(r["matched"] for r in totals))+" eşleşmiş FINAL")
+    label = "OKUNABİLEN LİGLERİN TOPLAMI" if unavailable else "TOPLAM"
+    lines.append(f"{label}: {sum(r['matched'] for r in totals.values())} eşleşmiş FINAL")
     if detail:
-        for league in LEAGUES:
+        for league in normalized:
             lines.append("")
             lines.extend(render_league(normalized[league], league, now, all_matches=True))
     lines.append("Başlamış ama FINAL doğrulanmamış maçlar hesaplamaya alınmadı; devam ediyor veya kaynak sonucu eksik olabilir.")

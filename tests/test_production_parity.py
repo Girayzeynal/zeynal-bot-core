@@ -1,5 +1,6 @@
 """Fail-closed production command parity tests; no Bot API, disk or provider writes."""
 import asyncio
+import sqlite3
 import unittest
 from types import SimpleNamespace
 
@@ -38,7 +39,7 @@ class ProductionParityTests(unittest.TestCase):
         update, context, msg = fixture(reader, ["all"])
         asyncio.run(parity.results_command(update, context))
         self.assertIn("doğrulanmış", msg.sent[0].lower())
-        self.assertEqual(reader.calls, [("NBA", None)])
+        self.assertEqual(reader.calls, [(league, None) for league in parity.LEAGUES])
         self.assertNotIn("FINAL 0", msg.sent[0])
 
     def test_predictions_missing_never_claims_archive(self):
@@ -50,8 +51,31 @@ class ProductionParityTests(unittest.TestCase):
     def test_accuracy_all_does_not_fabricate_percent(self):
         update, context, msg = fixture(Reader(), ["all"])
         asyncio.run(parity.accuracy_command(update, context))
-        self.assertIn("uydurulmadı", msg.sent[0])
+        self.assertIn("arşivi okunamadı", msg.sent[0])
         self.assertNotIn("100%", msg.sent[0])
+
+    def test_report_timeout_or_sqlite_failure_preserves_other_leagues(self):
+        class PartialReader(Reader):
+            def read(self, league, fixture=None):
+                if league == 'EUROLEAGUE':
+                    raise sqlite3.OperationalError('interrupted')
+                return super().read(league, fixture)
+
+        for command in (parity.accuracy_command, parity.results_command):
+            update, context, msg = fixture(PartialReader("VERIFIED_LIVE_REPORT"), ["all"])
+            asyncio.run(command(update, context))
+            output = "".join(msg.sent)
+            self.assertIn("NBA:", output)
+            self.assertIn("EUROCUP:", output)
+            self.assertIn("EUROLEAGUE · Arşiv okunamadı · SQLITE_INTERRUPT", output)
+            self.assertNotIn("EUROLEAGUE:", output)
+            if command == parity.results_command:
+                self.assertIn("OKUNABİLEN LİGLERİN TOPLAMI", output)
+
+    def test_production_uses_runtime_ledger_reader(self):
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        from ledger_reports import production_reports
+        self.assertIsInstance(production_reports(), RuntimeLedgerReports)
 
     def test_sources_does_not_claim_player_status(self):
         update, context, msg = fixture()

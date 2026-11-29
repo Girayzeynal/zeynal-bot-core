@@ -52,7 +52,9 @@ jobs:
       - name: Compile all Python modules
         run: python -m compileall -q .
       - name: Validate Android isolated launcher syntax
-        run: bash -n scripts/run_isolated_test_bot.sh
+        run: |
+          bash -n scripts/run_isolated_test_bot.sh
+          bash -n scripts/start_unified_staging.sh
       - name: Run regression tests
         run: python -m pytest -q
 
@@ -72,6 +74,8 @@ jobs:
           MKL_NUM_THREADS: '1'
         run: >-
           python -m pytest -q tests/test_runtime_reports.py
+          tests/test_production_parity.py tests/test_unified_staging_launcher.py
+          tests/test_iddaa_bulletin.py
           tests/test_rotation_runtime_reader.py tests/test_sqlite_read_guard.py
           tests/test_rotation_cycle.py tests/test_rotation_report.py
           tests/test_rotation_calibration.py tests/test_rotation_forward_calibration.py

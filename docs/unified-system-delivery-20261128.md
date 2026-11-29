@@ -50,7 +50,8 @@ piyasa/ödeme bağları ham gözlem olarak saklanır.
 Piyasa modeli değişmeden aynı arşivden periyot, yarı, takım toplamı ve
 maç toplamı okunur. İddaa 1H takım ve kazanan referansları aynı NBA
 rotasyon kaydını kullanabilir. Bülten yayın zamanı ve ödeme kuralı
-eksikse bu karşılaştırma kaynak gözlemidir ve yön isabetine yazılmaz.
+eksikse bu karşılaştırma kaynak gözlemidir ve sözleşmeye bağlı yön
+isabetine yazılmaz.
 
 ## Uygulama ve sürüm kabulü
 
@@ -82,6 +83,14 @@ veri dizinindedir. Kurulumda mevcut Python ortamı veya belgelenmiş
 önceki izole venv geçerlidir. Telefon ARM64 çalışması ve gerçek
 Telegram teslimi bu yürütücüde doğrulanamadı.
 
+Eski dalda kalmış veya depo dışında açılmış terminalde
+[`start_unified_staging.sh`](../scripts/start_unified_staging.sh)
+çalıştırılabilir. Ayrı bir `$HOME/zeynal-unified-staging` kopyası açar ve
+PR #165 dalını kullanır. Var olan izole arşiv, sabitlenmiş NBA modeli ve
+test kimliği kendi dizinlerinden okunur. Eski çalışma kopyası yerinde
+kalır. Var olan test botu aynı cihazda açıksa ikinci poller başlatılmaz.
+Yerel sürüm değişiklikleri bulunduğunda başlatma durur ve dosyalar korunur.
+
 Fly.io yapılandırması 8080 `/health` ve `zeynal_data` → `/data`
 kullanır. Yetkili dağıtımda mevcut görüntü ve release SHA'sı, volume
 kimliği ve son snapshot önce kaydedilir. Doğrulama başarısızsa aynı
@@ -104,3 +113,36 @@ Yeni model/piyasa arşiv denetimi yalnız fiyat kararının bağlandığı
 aday SHA'sını ve kalıcı yayın kanıtını açar. Aynı lig adının
 `EuroCup` ve `EUROCUP` biçimleri eşlenir. Eski kayıtlı aday
 politikalarının kimliği kendi arşiv kanıtlarından okunur.
+
+## 29 Kasım · Yetkili, salt okunur sürüm ön kontrolü
+
+- Fly.io [CHECK_ONLY #24](https://github.com/Girayzeynal/zeynal-bot-core/actions/runs/46225986033)
+  mevcut `main` SHA'sını, yetkili bağlantıyı, beklenen makineyi, bağlı
+  `/data` volume'unu ve geri dönüş için mevcut görüntü ile release
+  kimliğini doğruladı. Snapshot, görüntü yayını ve makine güncellemesi
+  adımları atlandı. Üretim değişmedi.
+- Üretim raporları SQLite satırlarını doğrulama başlamadan önce okuyup
+  işlemi kapatan ortak runtime okuyucusuna geçirildi. Bir ligin kilit,
+  sorgu kesintisi veya kanıt hatası diğer iki ligin doğrulanmış
+  raporlarını düşürmez. Kısmi sonuç toplamı yalnız okunabilen ligleri
+  kapsar.
+- İddaa ilk yarı raporu, ilk tahmin ile ilk yerel maç öncesi baremin
+  yönünü doğrulanmış ilk yarı sonucuna karşı ölçüyor. Doğru, yanlış,
+  bareme eşit ve yönsüz karşılaştırmalar ayrı sayılır. İsabet oranının
+  paydası doğru ve yanlış yönlerin toplamıdır. Önceden verilmiş bir
+  bahis kararını veya ödeme doğrulamasını temsil etmez.
+- Son kullanıcı cihaz raporunda NBA toplam MAE 99 maçta 15,92. İlk
+  tahmin ve V3 aynı 16 maçta 16,01 ve 13,46. İddaa ilk yarıda aynı 15
+  maçta model 8,87 ve barem 10,10. Bu teslim skoru yeniden eğitmedi.
+  Yürütücüde cihazın doğrulanmış yerel arşivi bulunmadığından 15 maçın
+  yeni yön sayaçları hesaplanamadı.
+- Aynı raporda 0 doğrulanmış ML veya tam maç Alt/Üst yönü, 56 ödeme
+  kuralı doğrulanmamış satır, 77 eski bağlamsız kayıt ve 2 yayın kanıtı
+  doğrulanmamış aday kaydı görülüyor. Kaynak ve zaman bağları eksik
+  kayıtlar başarı yüzdesine eklenmez. Kullanılacak platform ve piyasa
+  için geçerlilik tarihli kural kanıtı, eşlenmiş native fiyat ve
+  gerekiyorsa doğrulanmış uzatma yolları gerekir.
+- Gerçek kabul için PR başı SHA'sı izolasyonda Telegram üzerinden
+  gözlenmeli. Bu ortamda özel test botu kimlik bilgileri ve telefon
+  arşivi bulunmuyor. PR #165'in tabanındaki #164 ve #162 zinciri
+  açık, üretim dalı `main` ve dağıtım bu kabulün dışındadır.

@@ -219,4 +219,5 @@ async def _reply(update,context,league,fixture,renderer):
 
 
 def production_reports():
-    return LedgerReports(os.getenv('PREDICTION_LEDGER_DB','/data/prediction_ledger.sqlite'))
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    return RuntimeLedgerReports(os.getenv('PREDICTION_LEDGER_DB','/data/prediction_ledger.sqlite'))

@@ -169,6 +169,12 @@ if [[ "$(git branch --show-current)" != "${branch}" ]]; then
   exit 2
 fi
 git merge --ff-only FETCH_HEAD
+if [[ "$branch" == "fix/unified-market-runtime-20261129" ]] &&
+   [[ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ||
+      -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "Birleşik test sürümü yerelde değiştirilmiş. Mevcut dosyalar korundu; bot başlatılmadı." >&2
+  exit 2
+fi
 if [[ "$(sha256sum -- "${launcher_path}")" != "${launcher_before}" ]]; then
   # Bash can keep reading the old inode/buffer after Git replaces this file.
   # Reload before dispatching the requested mode; close the inherited lock so

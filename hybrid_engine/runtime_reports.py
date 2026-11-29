@@ -1,4 +1,5 @@
 """Read live archives without holding SQLite transactions during source validation."""
+import asyncio
 from collections import defaultdict
 from contextlib import closing
 import math
@@ -53,7 +54,7 @@ def failure(exc):
             getattr(sqlite3, 'SQLITE_IOERR', 10): 'SQLITE_IO',
         }.get(primary, 'SQLITE_OTHER')
         return kind + (f' ({name}/{extended})' if type(name) is str and re.fullmatch(r'SQLITE_[A-Z0-9_]+', name) else '')
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return 'REPORT_TIMEOUT'
     if isinstance(exc, OSError):
         return 'REPORT_FILE_ACCESS_OR_IO'

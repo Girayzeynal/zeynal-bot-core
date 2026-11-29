@@ -147,6 +147,29 @@ def test_first_half_benchmark_matches_prematch_observation_only_once_and_verifie
         render_comparison(b.root, report())
 
 
+@pytest.mark.parametrize(('line','model','actual','expected'), [
+    (110.5, 111, 112, 'Doğru 1 · Yanlış 0 · Bareme eşit sonuç 0 · Yönsüz tahmin 0 · İsabet %100,0'),
+    (110.5, 111, 110, 'Doğru 0 · Yanlış 1 · Bareme eşit sonuç 0 · Yönsüz tahmin 0 · İsabet %0,0'),
+    (110.5, 110, 110, 'Doğru 1 · Yanlış 0 · Bareme eşit sonuç 0 · Yönsüz tahmin 0 · İsabet %100,0'),
+    (110, 111, 110, 'Doğru 0 · Yanlış 0 · Bareme eşit sonuç 1 · Yönsüz tahmin 0'),
+    (110.5, 110.5, 111, 'Doğru 0 · Yanlış 0 · Bareme eşit sonuç 0 · Yönsüz tahmin 1'),
+])
+def test_first_half_benchmark_direction(source, line, model, actual, expected):
+    from hybrid_engine.iddaa_comparison import render_comparison
+    bulletin, _, _, event, _ = source
+    event['m'][1]['sov'] = str(line)
+    bulletin.review('NBA')
+    forecast = dict(league='NBA', season='2026/2027', fixture_id='official', model_digest='a'*64,
+                    model_version='v1', home='Golden State Warriors', away='Sacramento Kings',
+                    actual=[110, actual - 25], actual_periods={'home': [28, 30, 28, 24],
+                    'away': [25, actual - 83, 30, 28]}, predicted_halves=[[59, model - 59], [55, 55]],
+                    fixture_start_utc=2000, first_archived_at_utc=950)
+    rendered = render_comparison(bulletin.root, {'NBA': {'forecasts': [forecast]}})
+    assert f'Yön · {expected}' in rendered
+    if 'İsabet' not in expected:
+        assert 'İsabet' not in rendered
+
+
 def test_archive_allows_reading_inside_five_minutes_but_excludes_it_from_performance(source):
     b, state, _, _, _ = source
     state['now'] = 1700
