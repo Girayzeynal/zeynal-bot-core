@@ -92,6 +92,57 @@ class AssessmentTests(TestCase):
         with self.assertRaises(Abstain):self.capture()
         self.assertEqual(self.assess.registry.records(),[])
 
+    def test_box_shortage_publishes_score_correction_and_preserves_original_margin(self):
+        from hybrid_engine import nba_score_fallback
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        self.original.update(scope='REGULATION_ONLY', prediction=dict(home=127.,away=117.))
+        self.case['original']=digest(self.original)
+        self.worker.store=SimpleNamespace(cohort=Mock(return_value=self.rows))
+        self.study.fit=Mock(side_effect=Abstain('DYNAMIC_THIRTY_NATIVE_BOX_GAMES_REQUIRED'))
+        report=self.assess.tick()
+        self.assertEqual(report['candidate_published_count'],1)
+        p=self.assess.latest_display(self.original)
+        self.assertEqual(p['candidate']['model'],nba_score_fallback.VERSION)
+        self.assertEqual(p['features']['box_pace'],'NOT_APPLIED_INSUFFICIENT_BOX_HISTORY')
+        self.assertAlmostEqual(p['candidate']['margin'],10.)
+        league=p['candidate']['metadata']['league_total_median']
+        self.assertAlmostEqual(p['candidate']['total'],(244.+league)/2)
+        self.assertEqual(self.original['prediction'],dict(home=127.,away=117.))
+        self.assertIsNone(IndexedMarketReader(self.assess).available_market_context(self.original))
+        from hybrid_engine.current_assessment_ui import mobile_score
+        context=dict(self.original,home=dict(official_name='Ev sahibi'),away=dict(official_name='Deplasman'))
+        display=mobile_score(context,p,self.h.now)
+        self.assertIn('toplam dengeleme adayı',display)
+        self.assertIn('Box-score geçmişi yetersiz',display)
+        self.assertNotIn('Kayıtlı V3',display)
+
+    def test_recent_box_gap_uses_fallback_but_integrity_failure_does_not(self):
+        from hybrid_engine import nba_score_fallback
+        self.original.update(scope='REGULATION_ONLY', prediction=dict(home=119.,away=115.))
+        self.case['original']=digest(self.original)
+        self.worker.store=SimpleNamespace(cohort=Mock(return_value=self.rows))
+        with patch('hybrid_engine.nba_dynamic.predict',side_effect=ValueError('DYNAMIC_MODEL_PIN')):
+            report=self.assess.tick()
+        self.assertEqual(report['captures'][0]['reason'],'DYNAMIC_MODEL_PIN')
+        self.worker.store.cohort.assert_not_called()
+        with patch('hybrid_engine.nba_dynamic.predict',side_effect=Abstain('DYNAMIC_RECENT_TEAM_HISTORY_REQUIRED')):
+            report=self.assess.tick()
+        self.assertEqual(report['candidate_published_count'],1)
+        self.assertEqual(self.assess.latest_display(self.original)['candidate']['model'],nba_score_fallback.VERSION)
+
+    def test_score_fallback_ignores_post_cutoff_results_and_rejects_five_minute_boundary(self):
+        from hybrid_engine import nba_score_fallback
+        before=nba_score_fallback.fit(self.rows,cutoff_utc=self.h.now)
+        changed=deepcopy(self.rows)
+        for (r,) in changed:
+            if r['ingested_at_utc']>self.h.now:
+                r['periods']['away']=[99]*4
+        self.assertEqual(before,nba_score_fallback.fit(changed,cutoff_utc=self.h.now))
+        target=dict(self.target,fixture_start_utc=self.h.now+300)
+        with self.assertRaisesRegex(Abstain,'PREMATCH_CLOCK'):
+            nba_score_fallback.predict(before,target,[110,120],cutoff_utc=self.h.now,
+                                      reason='DYNAMIC_RECENT_TEAM_HISTORY_REQUIRED')
+
     def test_changed_original_or_samples_are_not_silently_replaced(self):
         p,_=self.capture()
         with self.assertRaisesRegex(Abstain,'ORIGINAL_CONFLICT'):

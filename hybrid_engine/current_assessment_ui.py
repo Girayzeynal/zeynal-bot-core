@@ -16,6 +16,7 @@ CURRENT_READ_DEADLINE_SECONDS=2.0
 from telegram_delivery import tsi
 from hybrid_engine.market_direction_ui import number, line_number
 from hybrid_engine.current_assessment import POLICY
+from hybrid_engine.nba_score_fallback import VERSION as SCORE_FALLBACK
 from hybrid_engine.time_policy import MODEL_AGE_WARNING_SECONDS
 
 
@@ -48,6 +49,14 @@ def two_clock_text(context,assessments,*,now=None):
             'Son değerlendirme üretimi: '+tsi(latest['prediction_generated_at_utc']),
             'Yeni saatli değerlendirme doğrulanmadan eski skor güncel olarak sunulmaz.',
             'Oyuncu ve piyasa gözlemleri ilk tahminin matematiğine uygulanmış sayılmaz.',
+            '']+base)
+    if candidate.get('model')==SCORE_FALLBACK:
+        return '\n'.join([
+            '🏀 GÜNCEL ADAY · LİG SKORUYLA DENGELENEN TOPLAM',
+            f"Ev {candidate['home']:.2f} · Dep {candidate['away']:.2f} · Toplam {candidate['total']:.2f}",
+            'Kayıt zamanı '+tsi(latest['prediction_generated_at_utc']),
+            'Tempo hesabı için box-score geçmişi yetersiz. İlk skor farkı ve doğrulanmış lig sonuçları kullanıldı.',
+            'Kalibrasyon bekliyor. Bu adaydan piyasa yönü çıkarılmıyor.',
             '']+base)
     lines=['🧪 GÜNCEL AYRI ARAŞTIRMA SKORU — NORMAL SÜRE (ÖNCEKİ V3 KAYDINDAN)',
         f"Ev {candidate['home']:.2f} · Dep {candidate['away']:.2f} · Toplam {candidate['total']:.2f}",
@@ -123,7 +132,10 @@ def current_panels(context, assessment, *, now):
                         for i in range(len(quantiles)-1)) for k in required)):
         return unavailable('CURRENT_DISTRIBUTION_NOT_VERIFIED')
     validity=min(stamp+POLICY['candidate_freshness_seconds'],cutoff+POLICY['maximum_model_age_seconds'],tip)
-    model_label = 'V3' if context.get('league', 'NBA') == 'NBA' else 'Avrupa adayı'
+    if candidate.get('model')==SCORE_FALLBACK:
+        model_label='toplam dengeleme adayı'
+    else:
+        model_label='V3' if context.get('league', 'NBA') == 'NBA' else 'Avrupa adayı'
     source = f"Kayıtlı {model_label} · {tsi(stamp)}"
     if now-cutoff >= MODEL_AGE_WARNING_SECONDS:
         source += '\n⚠️ Model eğitim kesiti 6 saatten eski.'
@@ -160,13 +172,17 @@ def mobile_score(context, assessment, now):
     candidate = assessment['candidate']
     band = assessment['intervals']['markets']['TOTAL']
     names = [html.escape(context[side]['official_name']) for side in ('home','away')]
+    fallback=candidate.get('model')==SCORE_FALLBACK
+    source='Kayıtlı toplam dengeleme adayı' if fallback else 'Kayıtlı V3'
     lines = [f'🏀 <b>{names[0]} – {names[1]}</b>',
              'NBA · ' + tsi(context['fixture_start_utc']) + ' · Normal süre', '',
              f"Ev {number(candidate['home'])}   ·   Deplasman {number(candidate['away'])}",
              f"<b>Beklenen toplam  {number(candidate['total'])}</b>",
              f"Orta %50 aralık   {line_number(band['p25'])}–{line_number(band['p75'])}", '',
-             'Kayıtlı V3 · ' + tsi(assessment['prediction_generated_at_utc']),
+             source+' · '+tsi(assessment['prediction_generated_at_utc']),
              'Oyuncu etkisi uygulanmadı · Kalibrasyon bekliyor.']
+    if fallback:
+        lines.append('Box-score geçmişi yetersiz. Toplam, lig skorlarıyla dengelendi.')
     if now-assessment['parameter_fit_cutoff_utc'] >= MODEL_AGE_WARNING_SECONDS:
         lines.append('⚠️ Model eğitim kesiti 6 saatten eski.')
     return '\n'.join(lines)
@@ -182,6 +198,8 @@ def bound_current_market_cards(context, assessment, entry, *, now):
     from core.team_identity import digest
 
     if not isinstance(assessment,dict) or not isinstance(entry,dict):
+        return []
+    if assessment.get('candidate',{}).get('model')==SCORE_FALLBACK:
         return []
     snap=entry.get('research_market_snapshot')
     cards=entry.get('research_market_cards')
@@ -239,6 +257,10 @@ def missing_current_market_card(assessment,entry,panels):
     probability, or a price-derived edge. Never display stale V3 numbers.
     """
     import math
+    if isinstance(assessment,dict) and assessment.get('candidate',{}).get('model')==SCORE_FALLBACK:
+        return ('📈 <b>Piyasa karşılaştırması bekliyor</b>\n'
+                'Lig skoruyla dengelenen aday, skor değerlendirmesi için kayıtlı. '
+                'Bu aday için piyasa yönü veya kazanma olasılığı yayımlanmıyor.')
     statuses={
         'PROVIDER_NOT_CONFIGURED':'Piyasa sağlayıcı adaptörü bu testte bağlı değil.',
         'KEY_NOT_AVAILABLE_IN_TEST_PROCESS':'The Odds API anahtarı bu test sürecinde yok.',
@@ -330,6 +352,13 @@ def bound_audit_provenance(audit, assessment, panels):
         stamp=assessment.get('prediction_generated_at_utc')
         cutoff=assessment.get('parameter_fit_cutoff_utc')
         source=assessment.get('source_available_max_utc')
+        provenance=('Köken · İlk tahminin beklenen farkı ve doğrulanmış lig toplamı. '
+                    'Periyotlar NBA normal süre sonuçlarından dağıtıldı. Piyasa yönü bekliyor.'
+                    if candidate.get('model')==SCORE_FALLBACK else
+                    'KÖKEN: V3 tahmini kendi doğrulanmış aday arşivinden okundu. '
+                    'V1 kaydı maç kimliği/orijinal SHA bağı ve karşılaştırma içindir; '
+                    'V1 skor ve periyot değerleri V3 skoru olarak kopyalanmadı.\n'
+                    'Bu Telegram isteğinde V3 skoru yeniden hesaplanmadı.')
         status=('🧪 <b>AYRI GÜNCEL ARAŞTIRMA ADAYI — '
                 'MODEL/KAYNAK AYRIMI</b>\n'+
                 'Aday model: '+html.escape(str(candidate.get('model','KİMLİK_YOK')))+'\n'+
@@ -340,10 +369,7 @@ def bound_audit_provenance(audit, assessment, panels):
                 'NOT_CALIBRATED · Güncel aday için bağımsız doğrulanmış '
                 'güven/MAE veya oyuncu etkisi kanıtı yok.\n'
                 'İlk V1 sağlık kartı bu adaya taşınmadı.\n'
-                'KÖKEN: V3 tahmini kendi doğrulanmış aday arşivinden okundu. '
-                'V1 kaydı maç kimliği/orijinal SHA bağı ve karşılaştırma içindir; '
-                'V1 skor ve periyot değerleri V3 skoru olarak kopyalanmadı.\n'
-                'Bu Telegram isteğinde V3 skoru yeniden hesaplanmadı.')
+                +provenance)
     else:
         status=('⛔ <b>GÜNCEL ARAŞTIRMA ADAYI DENETİMİ YOK</b>\n'
                 'İlk V1 sağlık kartı güncel adayın hesabı veya güveni değildir.')
@@ -473,7 +499,8 @@ def install_dual_clock_display(state,assessments):
                     original_total = context['prediction'].get('total')
                     if type(original_total) in (int, float):
                         delta = selected['candidate']['total'] - original_total
-                        audit += f'\nV3 toplamının ilk V1 tahmininden farkı: {delta:+.2f} sayı.'
+                        label='Aday' if selected['candidate'].get('model')==SCORE_FALLBACK else 'V3'
+                        audit += f'\n{label} toplamının ilk V1 tahmininden farkı: {delta:+.2f} sayı.'
                 # Model / Kaynak holds model provenance and V1 health evidence,
                 # not all V1 numeric pages. The numerical first forecast is
                 # explicitly navigable under its own archive button.
@@ -535,7 +562,9 @@ def install_dual_clock_display(state,assessments):
                     entry['section_pages']['market']=[entry['sections']['market']]
                     entry['quote_valid_until_utc']=None
                 if panels['fresh'] and '📈 <b>Piyasa gözlemi</b>' not in headline:
-                    headline += '\n\nPiyasa · Doğrulanmış maç toplamı baremi yok.'
+                    headline += ('\n\nPiyasa · Bu aday skor değerlendirmesinde kullanılıyor.'
+                                 if selected['candidate'].get('model')==SCORE_FALLBACK else
+                                 '\n\nPiyasa · Doğrulanmış maç toplamı baremi yok.')
                 # Retain the original independent review pages, with their
                 # own model/date labels. They are never V3-bound by proximity.
                 if original_market_pages:

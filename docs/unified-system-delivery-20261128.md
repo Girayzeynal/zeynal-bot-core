@@ -157,3 +157,47 @@ politikalarının kimliği kendi arşiv kanıtlarından okunur.
   gözlenmeli. Bu ortamda özel test botu kimlik bilgileri ve telefon
   arşivi bulunmuyor. PR #165'in tabanındaki #164 ve #162 zinciri
   açık, üretim dalı `main` ve dağıtım bu kabulün dışındadır.
+
+## 29 Kasım · NBA maç toplamı ve box-score kapsamı
+
+19 Kasım 00.00 UTC eğitim kesitinde, depodaki ESPN arşivinden doğrulanmış
+210 normal süre sonucu kullanılabiliyordu. Bu maçların 70'inde uygun,
+kesitten önce kaydedilmiş box-score vardı. İncelenen sonraki 64 maçın
+63'ünde V3, iki takım için yeterli box-score geçmişi bulamadı.
+
+Güncel NBA değerlendirmesi, bu durumda ilk doğrulanmış tahminin beklenen
+ev–deplasman farkını kullanır. Maç toplamını ilk projeksiyon ile
+doğrulanmış normal süre lig toplamlarının medyanının ortasına taşır.
+Kesitte lig medyanı 225 sayıydı. Çeyrek oranları ve ortak simülasyon
+varyansı aynı geçmişteki gerçek normal süre periyotlarından hesaplanır.
+Önceden alınmış veriler, sağlam ilk kayıt, maç kimliği ve beş dakikalık
+yayın sınırı gerekli. Bot kayıtlı skoru «toplam dengeleme adayı» olarak
+gösterir. Bu aday skor karşılaştırmasına katılır. Piyasa yönü
+yayınlamaz ve kalibre edilmiş kazanma olasılığı taşımaz.
+
+| Geriye dönük karşılaştırma | Eşleşme | Toplam MAE ilk → aday | Toplam sapma ilk → aday |
+| --- | ---: | ---: | ---: |
+| ESPN 19–23 Kasım maç günleri | 35 | 17,92 → 17,65 | +3,10 → +2,73 |
+| ESPN 24–28 Kasım maç günleri | 28 | 14,62 → 13,73 | +9,24 → +9,24 |
+| İki dönem birlikte | 63 | 16,45 → 15,91 | +5,83 → +5,63 |
+
+Toplam RMSE 20,42'den 20,02'ye düştü. Beklenen skor farkı iki tarafta
+aynı kaldı, fark MAE'si 8,90. Sonraki dönemdeki yüksek tahmin eğilimi
+sürdü. Karşılaştırma sabit NBA V1 artefaktının
+`cd1a7e83d87f68036b8a009d8f2984fd70b0d4cebdcdc0691a223f478fcf7982`
+puan hesaplamasını yeniden çalıştırır. Test skorları model girdisi
+olmadı. Sabit eğitim kesiti ve daha sonra alınmış ESPN FINAL sonuçları
+kullanıldı. Telefonda yayımlanan 99 ilk tahminin canlı performansı
+ayrı bir kayıttır. NBA dışında model değişikliği yok.
+
+Tekrarlama için `hybrid_engine.paired_dynamic_replay` aracına
+`--receipts-directory` ile
+`docs/evidence/issue90-chronological-native-20261118.tar.gz` arşivinin
+açıldığı klasör, `--score-fallback-holdout-directory` ile ESPN'in
+19–28 Kasım günlük NBA scoreboard makbuzları verilir.
+`--training-cutoff-utc 1795046400 --year 2026` ve düzenli
+`--frozen-model` dosyası ile
+`--frozen-model-sha256 ae4e578f441770883247e648314c1a7a29c86caa76ab4aa6af006fda4b10254e`
+kullanılır. Dondurulmuş model `nba-phase843-resource-inputs-20261113.tar.gz`
+arşivindedir. Araç kaynak makbuzlarının SHA'larını ve skor bileşenlerini
+yazar.
