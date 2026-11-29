@@ -575,7 +575,13 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             now=int(time.time())
             if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return result
             receipt=await bounded('Rotation receipt',lookup,root,ledger,snapshot,now)
-            if receipt is None:return result
+            if receipt is None:
+                cycle=state.get('rotation_cycle')
+                request=getattr(cycle,'request_fixture',None)
+                if callable(request):
+                    try:request(snapshot)
+                    except (ValueError,KeyError,TypeError,RuntimeError):pass
+                return result
             bulletin=state.get('iddaa_bulletin')
             from hybrid_engine.rotation_direction_evidence import display_rows
             observation,native_rows,paths=await asyncio.gather(
