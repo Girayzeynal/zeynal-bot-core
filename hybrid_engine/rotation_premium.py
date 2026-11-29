@@ -262,6 +262,34 @@ def native_comparison(receipt,rows,now,paths=None):
     return '\n'.join(summary),pages,expiry
 
 
+def factor_input_trace(root,receipt):
+    """Read the actual fitted team/player inputs behind the selected score."""
+    from hybrid_engine.rotation_periods import read
+    p=receipt[3]
+    period=read(Path(root),'period-score-',p['period_sha256'])
+    factor=read(Path(root),'factor-score-',period['factor_sha256'])
+    for v in (period,factor):
+        if (v['fixture_id']!=p['fixture_id'] or
+                v['original_snapshot_sha256']!=p['original_snapshot_sha256']):
+            raise ValueError('ROTATION_FEATURE_TRACE_BINDING')
+    control,player=factor['team_control'],factor['player_candidate']
+    fields=('home','away','total','estimated_shared_possessions','home_points_per_100','away_points_per_100')
+    if not all(type(v[k]) in (int,float) and math.isfinite(v[k]) for v in (control,player) for k in fields):
+        raise ValueError('ROTATION_FEATURE_TRACE_VALUE')
+    return '\n'.join([
+        '<b>Skor hesabına giren sayısal faktörler</b>',
+        'Takım referansı: '+number(control['home'])+' – '+number(control['away']),
+        'Oyuncu terimli model: '+number(player['home'])+' – '+number(player['away']),
+        'Oyuncu terimli model farkı (Ev / Dep / Toplam): '+
+            ' / '.join(number(player[k]-control[k]) for k in ('home','away','total')),
+        'Tahmini pozisyon: '+number(player['estimated_shared_possessions']),
+        '100 pozisyon başına sayı (Ev / Dep): '+number(player['home_points_per_100'])+' / '+number(player['away_points_per_100']),
+        'Eğitim maçları: '+str(factor['training_games'])+' · Oyuncu terimi: '+str(factor['player_terms']),
+        'Modelde temsil edilen dakika (Ev / Dep): '+' / '.join(number(v) for v in player['represented_minutes']),
+        'Bu fark iki fitted modelin karşılaştırmasıdır; bireysel nedensel On/Off etkisi değildir.',
+        'Faktör SHA: '+html.escape(period['factor_sha256'])])
+
+
 def panels(snapshot,receipt,now):
     g,_,pin,p,row=receipt
     tip=snapshot['fixture_start_utc']
@@ -377,13 +405,14 @@ def unique_market_pages(pages):
     return out
 
 
-def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
     old=cache[token]
     if 'archive' not in old['sections']:raise ValueError('ROTATION_UI_ORIGINAL_ARCHIVE_REQUIRED')
     view=panels(snapshot,receipt,now)
+    if input_trace:view['audit']+='\n\n'+input_trace
     valid_until=receipt[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
     entry=dict(old,sections=dict(old['sections']),section_pages=dict(old['section_pages']))
     entry.pop('market_page_valid_until_utc',None)
@@ -434,7 +463,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
     prior.extend(previous('period'));prior.extend(previous('ranges'))
     prior.extend(market_pages)
-    set_pages('audit',[view['audit']+('\n\n'+shadow['audit'] if shadow else ''),*previous('audit'),*[
+    set_pages('audit',[*split_blocks(view['audit'].splitlines(),limit=3000),*previous('audit'),*[
         page for v in prior for page in split_blocks(v.splitlines(),limit=3200)]])
     # Preserve original archive and independent roster context/pages exactly.
     # Existing market and roster source callbacks remain original-model views.
@@ -526,10 +555,12 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
                 bounded('Rotation market display',display_rows,root,receipt,snapshot,bridge,
                         native_pins=result.get('native_price_pins'),default=[]) if bridge else no_source([]),
                 bounded('Rotation exact simulation replay',replay_paths,root,receipt))
-            full_scores=await bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths)
+            full_scores,input_trace=await asyncio.gather(
+                bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths),
+                bounded('Rotation actual feature trace',factor_input_trace,root,receipt))
             try:
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
-                            observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores)
+                            observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores,input_trace=input_trace)
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
                 return result
