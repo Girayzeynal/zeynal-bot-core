@@ -308,6 +308,24 @@ def factor_input_trace(root,receipt):
         'Faktör SHA: '+html.escape(period['factor_sha256'])])
 
 
+def player_term_text(root,snapshot,receipt):
+    from hybrid_engine.rotation_player_trace import player_trace
+    reference,rows,forecast=player_trace(root,snapshot,receipt)
+    lines=['<b>Oyuncu dakika terimleri — seçili skor modeli</b>',
+        'Aynı fitted modelin oyuncu terimleri hariç referansı: '+number(reference[0])+' – '+number(reference[1]),
+        'Oyuncu terimli skor: '+number(forecast['home'])+' – '+number(forecast['away']),
+        'Oyuncu kimliği | Dakika | Tempo terimi | Ev / Dep skor terimi',
+        'Terimler toplamı, iki skor arasındaki farkı verir. Nedensel On/Off, bireysel sayı tahmini veya oyuncu çıkarma senaryosu değildir.']
+    for side in (0,1):
+        lines.append('<b>'+html.escape(snapshot[('home','away')[side]]['official_name'])+'</b>')
+        for r in rows:
+            if r['side']!=side:continue
+            label=' · katsayı yok' if not r['fitted'] else ''
+            lines.append(html.escape(r['player_id'])+' | '+number(r['minutes'])+' | '+number(r['pace_term'])+' | '+
+                number(r['home_points'])+' / '+number(r['away_points'])+label)
+    return '\n'.join(lines)
+
+
 def performance_trace(performance,receipt,now):
     """Show measured archive performance separately from event probabilities."""
     if not isinstance(performance,dict) or performance.get('status')!='OBSERVED':return None
@@ -464,7 +482,7 @@ def unique_market_pages(pages):
     return out
 
 
-def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None,performance=None,secondary_pages=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None,performance=None,secondary_pages=None,player_terms=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -474,6 +492,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     outcome_summary=score_outcome_summary(receipt,full_scores)
     if outcome_summary:view['summary']+='\n\n'+outcome_summary
     if input_trace:view['audit']+='\n\n'+input_trace
+    if player_terms:view['audit']+='\n\n'+player_terms
     history=performance_trace(performance,receipt,now)
     if history:view['audit']+='\n\n'+history
     deadline=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
@@ -669,15 +688,16 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
                 bounded('Rotation market display',display_rows,root,receipt,snapshot,bridge,
                         native_pins=result.get('native_price_pins'),default=[]) if bridge else no_source([]),
                 bounded('Rotation exact simulation replay',replay_paths,root,receipt))
-            full_scores,input_trace=await asyncio.gather(
+            full_scores,input_trace,player_terms=await asyncio.gather(
                 bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths),
-                bounded('Rotation actual feature trace',factor_input_trace,root,receipt))
+                bounded('Rotation actual feature trace',factor_input_trace,root,receipt),
+                bounded('Rotation player term decomposition',player_term_text,root,snapshot,receipt))
             secondary=await bounded('API-Basketball conditional reference',secondary_reference_pages,bridge,
                 result.get('provider_report_pin'),snapshot,paths,full_scores,int(time.time()),default=[]) if bridge else []
             try:
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
                             observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores,input_trace=input_trace,
-                            performance=getattr(state.get('rotation_cycle'),'performance_last',None),secondary_pages=secondary)
+                            performance=getattr(state.get('rotation_cycle'),'performance_last',None),secondary_pages=secondary,player_terms=player_terms)
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
                 return result
