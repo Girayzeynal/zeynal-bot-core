@@ -305,6 +305,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 market_candidate_snapshot=None
                 market_candidate_cards=[]
                 native_price_pins=None
+                provider_report_pin=None
                 provider_source_html=None
                 market_source_status='PROVIDER_NOT_CONFIGURED' if provider_bridge is None else 'PROVIDER_REVIEW_PENDING'
                 if provider_bridge is not None:
@@ -316,6 +317,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         market_lines.append(provider_panel['html'])
                         direction_cards.extend(provider_panel['cards'])
                         native_price_pins=provider_panel.get('native_price_pins')
+                        provider_report_pin=provider_panel.get('provider_report_pin')
                         provider_source_html=provider_panel.get('provider_source_html')
                         market_candidate_snapshot=provider_panel.get('market_candidate_snapshot')
                         market_candidate_cards=provider_panel['cards'][:128] if market_candidate_snapshot else []
@@ -345,7 +347,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except Exception as exc:
                     logging.getLogger(__name__).warning('Market source panel unavailable: %s',type(exc).__name__)
                     market_lines.append('Piyasa kaynak/dağılım denetimi tamamlanamadı; skor tahmini korunuyor. Kod: MARKET_PANEL_UNAVAILABLE')
-                response=dict(response,native_price_pins=native_price_pins,assessment_selection=selection,
+                response=dict(response,native_price_pins=native_price_pins,provider_report_pin=provider_report_pin,assessment_selection=selection,
                               provider_source_html=provider_source_html)
                 from hybrid_engine.telegram_premium_ui import (
                     compact_summary,keyboard,detail_sections,direction_card_matches_snapshot)
