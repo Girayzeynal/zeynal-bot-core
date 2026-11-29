@@ -35,6 +35,36 @@ on:
       - "feat/first-forecast-period-errors-20261124"
 
 jobs:
+  source-handoff:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/unified-market-runtime-20261129'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Package exact tracked source without credentials or runtime state
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          mkdir -p "$RUNNER_TEMP/source-handoff"
+          git archive --format=tar.gz --prefix=zeynal-bot-core/ HEAD > "$RUNNER_TEMP/source-handoff/source.tar.gz"
+          cd "$RUNNER_TEMP/source-handoff"
+          printf '%s\n' "$EXPECTED_SHA" > COMMIT_SHA
+          sha256sum source.tar.gz > SHA256SUMS
+          tar -tzf source.tar.gz | wc -l > ARCHIVE_ENTRY_COUNT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-source-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/source-handoff/
+          retention-days: 3
+          if-no-files-found: error
+
   unit-tests:
     runs-on: ubuntu-latest
     steps:
