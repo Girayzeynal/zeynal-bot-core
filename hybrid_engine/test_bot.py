@@ -1212,6 +1212,26 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                             pages,expires=bound
                         else:
                             pages=['Bu kartın seçili modeline bağlı hesap doğrulanamadı; yalnız kaynak gözlemi.\n\n'+p for p in pages]
+                    elif entry.get('nba_market_binding') or entry.get('assessment_reference') is not None:
+                        try:
+                            from hybrid_engine.current_market_lookup import IndexedMarketReader,bound_iddaa_assessment_pages
+                            from hybrid_engine.player_inputs import load_snapshot
+                            reader=IndexedMarketReader(app.bot_data['current_assessments'])
+                            selected_context=fixture
+                            reference=entry.get('assessment_reference')
+                            if entry.get('nba_market_binding'):
+                                row,reference=entry['nba_market_binding']
+                                selected_context=await asyncio.wait_for(optional_source_thread(
+                                    load_snapshot,nba_service.ledger.path,row['fixture_id'],verified_row=row),timeout=5)
+                            bound=await asyncio.wait_for(optional_source_thread(
+                                bound_iddaa_assessment_pages,reader,selected_context,reference,observed,
+                                model_expiry=entry.get('current_assessment_valid_until_utc')),timeout=15)
+                        except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,asyncio.TimeoutError,TimeoutError):
+                            bound=None
+                        if bound:
+                            pages,expires=bound
+                        else:
+                            pages=['Seçili model ve bülten eşleşmedi; yalnız kaynak gözlemi.\n\n'+p for p in pages]
                     if pages:
                         entry=dict(entry,section_pages=dict(entry['section_pages'],iddaa=pages),
                                    iddaa_bulletin_expires_at_utc=expires)
