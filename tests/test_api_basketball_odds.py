@@ -46,3 +46,17 @@ class BackupPriceTests(TestCase):
     def test_plan_restriction_does_not_guess_game_id(self):
         r,c=self.run_case(blocked=True);self.assertFalse(c)
         self.assertNotIn('backup_prices',r['providers']['API_BASKETBALL'])
+
+
+    def test_reference_mapping_requires_documented_id_label_and_complete_pair(self):
+        from hybrid_engine.api_basketball_odds import reference_offers
+        def row(id,name,value):
+            return dict(bookmaker_id=1,bookmaker_name='Book',native_bet_id=id,
+                        native_bet_name=name,native_value=value,decimal_price=1.9)
+        rows=[row(2,'Home/Away','Home'),row(2,'Home/Away','Away'),
+              row(5,'Over/Under 1st Half','Over 111.5'),row(5,'Over/Under 1st Half','Under 111.5'),
+              row(16,'Over/Under 1st Qtr','Over 55.5'),row(4,'Unknown','Under 220.5')]
+        result=reference_offers(dict(rows=rows))
+        self.assertEqual([(x['period'],x['market'],x['line']) for x in result],
+                         [('FULL','WINNER',0.),('1H','TOTAL',111.5)])
+        self.assertEqual(result[1]['prices'],dict(over=1.9,under=1.9))
