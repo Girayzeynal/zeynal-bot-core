@@ -456,6 +456,8 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
         async def analyze(self,league,*args):
             response=await base.analyze(league,*args)
             if response.get('status') not in ('ANALYSIS_OK','EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK'):return response
+            # A preselected rotation is rendered by the outer wrapper. No V3 re-selection.
+            if response.get('rotation_selection') is not None:return response
             context=response.get('snapshot');entry=None
             keyboard=response.get('reply_markup')
             if keyboard:
