@@ -1497,6 +1497,8 @@ def build_candidate_application(args, build_app, *, staging=False):
                 half_reference_enabled=True,
                 overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1')
             app.bot_data['rotation_cycle']=rotation_cycle
+            if adaptive is not None:
+                adaptive.rotation_wakeup=lambda snapshot:rotation_cycle.request_fixture(snapshot,source_changed=True)
             tasks.append(background_task(rotation_cycle.run()))
         async def collect():
             while True:
