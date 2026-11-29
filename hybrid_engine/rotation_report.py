@@ -12,7 +12,7 @@ from hybrid_engine.rotation_periods import read,capture
 from hybrid_engine.rotation_joint import VERSION,MARKETS,residual_pool,simulate
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 
-def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute_updates=False):
+def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute_updates=False,all_minute_revisions=False):
     from hybrid_engine.runtime_reports import RuntimeLedgerReports
     from hybrid_engine.player_inputs import load_snapshot
     from hybrid_engine.fixture_rotation_input import SOURCE
@@ -123,7 +123,10 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute
             selected.append(first)
             duplicates+=len(first_pool)-1
         if updates:
-            if include_minute_updates:selected.append(max(updates,key=lambda e:e[:3]))
+            if all_minute_revisions:
+                selected.extend(sorted(updates,key=lambda e:e[:3]))
+            elif include_minute_updates:
+                selected.append(max(updates,key=lambda e:e[:3]))
             duplicates+=len(updates)-1
     return sorted(selected,key=lambda x:(x[4]['fixture_start_utc'],x[4]['fixture_id'],x[0])),dict(excluded),duplicates
 
@@ -171,7 +174,8 @@ def render(root,ledger,args=(),*,now=None):
     review=bool(args and args[0] in ('results','calibration','list','forward','selective','audit','refresh','direction'))
     details=[]
     entries,excluded,duplicates=records(root,ledger,now=now,selector=args[0] if args and not review else None,
-        diagnostics=details,include_minute_updates=not args or args[0] not in ('list','refresh','forward','selective','calibration'))
+        diagnostics=details,include_minute_updates=not args or args[0] not in ('list','refresh','forward','selective','calibration'),
+        all_minute_revisions=args==['direction'])
     warning='ARAŞTIRMA • KALİBRE EDİLMEDİ • Normal süre • Eski tahmin değişmedi.'
     if args==['audit']:
         from hybrid_engine.elite_render import split_blocks
@@ -196,8 +200,7 @@ def render(root,ledger,args=(),*,now=None):
         return render_forward(root,entries,now)
     if args==['calibration']:
         from hybrid_engine.rotation_calibration import render as render_calibration
-        from hybrid_engine.rotation_direction_policy import render as render_direction
-        return render_direction(entries,now,folder=root,ledger=ledger)
+        return render_calibration(entries,now,excluded,duplicates)
     if args==['list']:
         lines=[warning,'DOĞRULANMIŞ YAKLAŞAN MAÇLAR']
         for _,_,pin,p,row in entries:
