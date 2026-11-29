@@ -82,6 +82,74 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  runtime-access-preflight:
+    # Same-repository integration branch only. No checkout or repository code
+    # executes in this job. Credentials stay in the GitHub secret store.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/unified-market-runtime-20261129'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - name: Read-only Fly machine and Telegram staging identity verification
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ZEYNAL_TEST_BOT_TOKEN: ${{ secrets.ZEYNAL_TEST_BOT_TOKEN }}
+          ZEYNAL_TEST_BOT_ID: ${{ secrets.ZEYNAL_TEST_BOT_ID }}
+          ZEYNAL_TEST_BOT_USERNAME: ${{ secrets.ZEYNAL_TEST_BOT_USERNAME }}
+          ZEYNAL_TEST_CHAT_ID: ${{ secrets.ZEYNAL_TEST_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request, urllib.parse
+          def read(url, headers=None):
+              try:
+                  req=urllib.request.Request(url,headers=headers or {})
+                  with urllib.request.urlopen(req,timeout=12) as r:
+                      return json.loads(r.read(1048576))
+              except Exception:
+                  return None
+          app='zeynal-bot-core'
+          token=os.environ.get('FLY_API_TOKEN')
+          if token:
+              headers={'Authorization':'Bearer '+token}
+              data=read('https://api.machines.dev/v1/apps/'+app+'/machines',headers)
+              volumes=read('https://api.machines.dev/v1/apps/'+app+'/volumes',headers)
+              print('FLY_MACHINE_READ:', 'OK' if isinstance(data,list) else 'UNVERIFIED')
+              print('FLY_VOLUME_READ:', 'OK' if isinstance(volumes,list) else 'UNVERIFIED')
+              if isinstance(data,list):
+                  for m in data:
+                      if m.get('id')!='830932f77d2598':continue
+                      cfg=m.get('config') or {}
+                      release=(cfg.get('env') or {}).get('ZEYNAL_RELEASE_SHA','')
+                      print('FLY_EXPECTED_MACHINE_FOUND: YES')
+                      print('FLY_MACHINE_STARTED:',m.get('state')=='started')
+                      print('FLY_DATA_MOUNT:',any(x.get('volume')=='vol_4581deoz3xjnp594' and x.get('path')=='/data' for x in (cfg.get('mounts') or [])))
+                      print('FLY_RELEASE_SHA:', release if isinstance(release,str) and re.fullmatch('[a-f0-9]{40}',release) else 'UNVERIFIED')
+                  if isinstance(volumes,list):
+                      print('FLY_VOLUME_ATTACHMENT:',any(v.get('id')=='vol_4581deoz3xjnp594' and v.get('attached_machine_id')=='830932f77d2598' for v in volumes))
+          else:print('FLY_ACCESS: SECRET_NOT_CONFIGURED')
+          ready=read('https://'+app+'.fly.dev/ready')
+          print('PUBLIC_READY:',isinstance(ready,dict) and ready.get('ready') is True)
+          token=os.environ.get('ZEYNAL_TEST_BOT_TOKEN')
+          expected=os.environ.get('ZEYNAL_TEST_BOT_ID')
+          username=os.environ.get('ZEYNAL_TEST_BOT_USERNAME','').lstrip('@')
+          chat=os.environ.get('ZEYNAL_TEST_CHAT_ID')
+          if not all((token,expected,username,chat)):
+              print('TELEGRAM_STAGING_ACCESS: SECRET_NOT_CONFIGURED')
+          elif not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token):
+              print('TELEGRAM_STAGING_ACCESS: INVALID_TOKEN_FORMAT')
+          else:
+              base='https://api.telegram.org/bot'+token+'/'
+              me=read(base+'getMe')
+              identity=(me or {}).get('result',{})
+              ok=(me or {}).get('ok') is True and str(identity.get('id'))==expected and str(identity.get('username','')).casefold()==username.casefold()
+              print('TELEGRAM_STAGING_IDENTITY_MATCH:',ok)
+              if ok:
+                  got=read(base+'getChat?'+urllib.parse.urlencode({'chat_id':chat}))
+                  print('TELEGRAM_STAGING_CHAT_MATCH:',(got or {}).get('ok') is True and str((got or {}).get('result',{}).get('id'))==chat)
+          print('READ_ONLY: no deployment, restart, polling, or Telegram message sent')
+          PY
+
   unit-tests:
     runs-on: ubuntu-latest
     steps:
