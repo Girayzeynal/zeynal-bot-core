@@ -818,7 +818,7 @@ async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNB
     pins=(row.get('discovery_source_pin'),row.get('source_pin')) if observations else None
     source_summary=render(report)
     if not observations:
-        return dict(native_price_pins=pins,provider_source_html=source_summary,html=source_summary,cards=[],market_candidate_snapshot=None,
+        return dict(native_price_pins=pins,provider_report_pin=report.get('source_pin'),provider_source_html=source_summary,html=source_summary,cards=[],market_candidate_snapshot=None,
                     market_source_status=row.get('status') or report.get('status','UNKNOWN'),
                     market_native_observations=0,market_review_status='NO_NATIVE_OBSERVATIONS')
     cancel=threading.Event()
@@ -826,10 +826,10 @@ async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNB
     try:
         result=await asyncio.wait_for(optional_source_thread(nba_provider_panel,snapshot,service,bridge,
             structured=True,source_report=report,cancel=cancel,**binding),timeout=20)
-        return dict(result,native_price_pins=pins,provider_source_html=source_summary)
+        return dict(result,native_price_pins=pins,provider_report_pin=report.get('source_pin'),provider_source_html=source_summary)
     except (asyncio.TimeoutError,TimeoutError):
         cancel.set()
-        return dict(native_price_pins=pins,provider_source_html=source_summary,html=source_summary+'\n\nPiyasa dağılımı süre sınırına ulaştı; kaynak gözlemi korundu.',
+        return dict(native_price_pins=pins,provider_report_pin=report.get('source_pin'),provider_source_html=source_summary,html=source_summary+'\n\nPiyasa dağılımı süre sınırına ulaştı; kaynak gözlemi korundu.',
                     cards=[],market_candidate_snapshot=None,
                     market_source_status=row.get('status') or report.get('status','UNKNOWN'),
                     market_native_observations=len(observations),market_review_status='MARKET_MODEL_REVIEW_TIMEOUT')
