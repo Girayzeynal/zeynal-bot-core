@@ -321,3 +321,17 @@ class PlayerMinutesTests(TestCase):
         data['rosters']['home']['observed_at_utc']=NOW-6
         packet=projection(**data)['payload']
         self.assertEqual(packet['source_available_max_utc'],NOW-6)
+
+
+def test_fresh_revision_selection_does_not_replace_first_training_record(tmp_path):
+    from hybrid_engine.fixture_rotation_input import first_projection_pins,latest_projection_pins
+    key=('future','a'*64)
+    with patch('time.time',return_value=NOW) as clock:
+        first=archive_inputs(tmp_path,inputs(start=NOW+3600))
+        assert latest_projection_pins(tmp_path,{key},asof_utc=NOW)[key][0]==first['projection']['sha256']
+        clock.return_value=NOW+300
+        assert latest_projection_pins(tmp_path,{key},asof_utc=NOW+300)=={}
+        later=archive_inputs(tmp_path,inputs(start=NOW+3600,now=NOW+300))
+        assert first_projection_pins(tmp_path,{key})[key][0]==first['projection']['sha256']
+        assert latest_projection_pins(tmp_path,{key},asof_utc=NOW+300)[key][0]==later['projection']['sha256']
+        assert first['projection']['sha256']!=later['projection']['sha256']
