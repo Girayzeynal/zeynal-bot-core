@@ -46,6 +46,23 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Package offline dependency wheelhouse
+        run: |
+          mkdir -p "$RUNNER_TEMP/offline-runtime/wheels"
+          python -m pip download --only-binary=:all: -r requirements.txt -r requirements-test.txt -d "$RUNNER_TEMP/offline-runtime/wheels"
+          python -c 'import sys; print(sys.version)' > "$RUNNER_TEMP/offline-runtime/PYTHON_VERSION"
+          tar -czf "$RUNNER_TEMP/offline-runtime/python311.tar.gz" -C "$(python -c 'import sys; print(sys.base_prefix)')" .
+          cd "$RUNNER_TEMP/offline-runtime"
+          sha256sum python311.tar.gz wheels/* > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-runtime-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/offline-runtime/
+          retention-days: 3
+          if-no-files-found: error
       - name: Package exact tracked source without credentials or runtime state
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
