@@ -479,6 +479,35 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     cache_report(cache,token,entry)
     return result
 
+def bound_iddaa_pages(root,ledger,context,receipt_sha,observation):
+    """Price refresh must use the exact displayed model, not the latest available one."""
+    from hybrid_engine.player_inputs import load_snapshot
+    from hybrid_engine.iddaa_bulletin import fixture_pages
+    now=int(time.time())
+    if now>=context['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return None
+    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True)
+    receipt=next((r for r in entries if r[2]==receipt_sha and
+                 r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
+    if receipt is None or now>=receipt[3].get('rotation_valid_until_utc',context['fixture_start_utc']):return None
+    snapshot=load_snapshot(ledger,context['fixture_id'],verified_row=receipt[4])
+    if digest(snapshot)!=context['original_snapshot_sha256']:return None
+    paths=replay_paths(root,receipt)
+    full_scores=None
+    try:full_scores=replay_full_with_overtime(receipt,snapshot,paths)
+    except (ValueError,KeyError,TypeError,OSError):pass
+    now=int(time.time())
+    reference=iddaa_summary(snapshot,receipt,observation,now,paths,full_scores)
+    if not reference:return None
+    text,expiry=reference
+    expiry=min(expiry,receipt[3].get('rotation_valid_until_utc',expiry))
+    if now>=expiry:return None
+    event=observation['events'][0]
+    mapped=[q['native_market_id'] for q in event['quotes'] if 'native_market_id' in q]
+    pages=[text,*fixture_pages(observation,mapped_ids=mapped,
+                comparison=lambda offer:iddaa_model_reference(receipt,offer,paths,full_scores))]
+    return pages,expiry
+
+
 def refresh_market(root,ledger,bridge,context,receipt_sha):
     """Refresh only prices for the archived model selected on this card."""
     from hybrid_engine.player_inputs import load_snapshot
