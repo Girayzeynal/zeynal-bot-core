@@ -276,6 +276,19 @@ class SingleSelectionTests(IsolatedAsyncioTestCase):
             self.assertIsNone(await state['rotation_selection_reader'](res['snapshot']))
         request.assert_called_once_with(res['snapshot'])
 
+
+    async def test_unrenderable_rotation_receipt_preserves_v3_selection(self):
+        res,cache,receipt=response()
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),
+                   premium_reports=cache)
+        install(state,'root','ledger')
+        bad=(*receipt[:3],dict(receipt[3],simulation=dict(receipt[3]['simulation'],markets={})),receipt[4])
+        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
+             patch('hybrid_engine.rotation_premium.lookup',return_value=bad):
+            selected=await state['rotation_selection_reader'](res['snapshot'])
+        self.assertIsNone(selected)
+        self.assertNotIn('rotation_selection',res)
+
     async def test_provider_source_only_preserves_native_pins_without_second_distribution(self):
         from hybrid_engine.provider_bridge import nba_provider_review
         from unittest.mock import Mock
