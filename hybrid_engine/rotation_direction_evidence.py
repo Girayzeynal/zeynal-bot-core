@@ -251,7 +251,7 @@ def render_market_rates(folder,ledger,bridge):
         return '\n'.join([*lines,no_matches])
     from hybrid_engine.rotation_report import records
     now=int(time.time())
-    entries,_,_=records(folder,ledger,now=now,include_minute_updates=True)
+    entries,_,_=records(folder,ledger,now=now,include_minute_updates=True,all_minute_revisions=True)
     r=audit(folder,entries,now,bridge=bridge,ledger=ledger)
     if not r['market_rates']:
         lines.append(no_matches)
