@@ -226,3 +226,22 @@ def test_iddaa_quarter_and_team_totals_use_selected_model():
     assert 'Model 200,00 | Barem 201,50 | Fark -1,50 | ALT' in iddaa_model_reference(receipt,offer,None)
     assert 'Model 100,00' in iddaa_model_reference(receipt,dict(offer,market='HOME'),None)
     assert iddaa_model_reference(receipt,dict(offer,include_overtime=True),None)==''
+
+
+def test_current_assessment_iddaa_reuses_bound_distribution_and_scope():
+    import numpy as np
+    from hybrid_engine.current_market_lookup import iddaa_distribution_reference
+    from hybrid_engine.data import Abstain
+
+    class Distribution:
+        def values(self,part,kind,*,include_overtime=False):
+            if include_overtime:raise Abstain('NO_VERIFIED_OVERTIME_SIMULATION_PATHS')
+            assert part=='1Q'
+            return np.array([50,52,54,56])
+
+    offer=dict(period='1Q',market='TOTAL',line=53.5,include_overtime=False)
+    result=iddaa_distribution_reference(Distribution(),offer)
+    assert 'Model 53,00 | Barem 53,50 | Fark -0,50 | ALT' in result
+    assert 'ALT %50,00' in result and 'ÜST %50,00' in result
+    assert iddaa_distribution_reference(Distribution(),dict(offer,include_overtime=True))==''
+    assert iddaa_distribution_reference(Distribution(),dict(offer,market='HANDICAP'))==''
