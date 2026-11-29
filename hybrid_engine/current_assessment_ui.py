@@ -243,6 +243,29 @@ def bound_current_market_cards(context, assessment, entry, *, now):
     return chosen
 
 
+def current_period_market_summary(cards):
+    """Compact seven-period reference, not a cross-source ranking or a new model."""
+    from hybrid_engine.market_direction_ui import direction,order
+    chosen={}
+    for card in order(cards):
+        chosen.setdefault((card['period'],card['market']),card)
+    lines=['📊 <b>Periyot / piyasa · normal süre</b>',
+           'Kaynak sırasındaki ilk eşleşme; kalibre edilmiş güven yok.']
+    for part,label in (('1Q','1Ç'),('2Q','2Ç'),('3Q','3Ç'),('4Q','4Ç'),
+                       ('1H','İY'),('2H','2Y'),('FULL','MS')):
+        bits=[]
+        for kind,name in (('TOTAL','Toplam'),('HOME_HANDICAP','Hcp')):
+            card=chosen.get((part,kind))
+            if card is None:
+                bits.append(name+' barem yok')
+                continue
+            line=card['line'];mean=card['mean']
+            delta=mean+line if kind=='HOME_HANDICAP' else mean-line
+            bits.append(f'{name} {number(mean)}/{line_number(line)} Δ {number(delta)} {html.escape(direction(card))}')
+        lines.append(label+' · '+' | '.join(bits))
+    return '\n'.join(lines)
+
+
 def current_price_pages(ranked, valid_until):
     from hybrid_engine.market_direction_ui import render
 
@@ -576,6 +599,13 @@ def install_dual_clock_display(state,assessments):
                                 entry['quote_valid_until_utc']=min(panels['valid_until'],total['valid_until_utc'])
                         except (KeyError,TypeError,ValueError):
                             pass
+                    if ranked:
+                        period_summary=current_period_market_summary(ranked)
+                        if len((headline+'\n\n'+period_summary).encode('utf-16-le'))//2<=3500:
+                            headline+='\n\n'+period_summary
+                            entry['quote_valid_until_utc']=min(panels['valid_until'],*(c['valid_until_utc'] for c in ranked))
+                        entry['sections']['period']+='\n\n'+period_summary
+                        entry['section_pages']['period'].append(period_summary)
                 else:
                     entry['sections']['market']=missing_current_market_card(selected,entry,panels)
                     source_report=response.get('provider_source_html')
