@@ -31,14 +31,14 @@ def publish(folder,prefix,payload,tip):
     publish_json(folder/(prefix+pin+'.json'),dict(payload=payload,sha256=pin))
     return pin
 
-def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=None,overtime_cache=None):
+def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=None,overtime_cache=None,projection_pin=None):
     from hybrid_engine import rotation_efficiency as factor
     from hybrid_engine import rotation_periods as period
     from hybrid_engine import rotation_joint as joint
     from hybrid_engine.adaptive_data import FeatureStore
     from hybrid_engine.historical_five import collect_historical
     from hybrid_engine.boxes import collect_boxes
-    from hybrid_engine.fixture_rotation_input import SOURCE, current_rotation, first_projection_pin
+    from hybrid_engine.fixture_rotation_input import SOURCE, current_rotation, latest_projection_pins
     from hybrid_engine.player_inputs import load_snapshot
     root=local_path(root);folder=root/'player-shadow'
     tip=row['fixture_start_utc'];fid=row['fixture_id']
@@ -66,7 +66,9 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=Non
     now=int(time.time())
     result=None
     try:
-        pin=minute_update[0] if minute_update else first_projection_pin(folder,snapshot)
+        key=(snapshot['fixture_id'],digest(snapshot))
+        available=latest_projection_pins(folder,{key},asof_utc=now).get(key) if not minute_update and not projection_pin else None
+        pin=minute_update[0] if minute_update else projection_pin or (available[0] if available else None)
         if pin:
             rotations,valid_until=current_rotation(folder,snapshot,pin,asof_utc=now)
             prospective=factor.compare_exposures(rotations,pin,snapshot,control,candidate,now)
@@ -111,7 +113,8 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=Non
     if rotation_basis is not None:
         if not decision<=int(time.time())<rotation_expiry:
             raise Abstain('ROTATION_MINUTES_REVIEW_EXPIRED')
-        receipt.update(rotation_source=rotation_basis,rotation_valid_until_utc=rotation_expiry)
+        receipt.update(rotation_source=rotation_basis,rotation_valid_until_utc=rotation_expiry,
+                       rotation_input_sha256=pin)
         if minute_update:
             receipt.update(rotation_minutes_sha256=pin,rotation_predecessor_sha256=minute_update[1])
     if overtime is not None:receipt['overtime_research']=overtime
@@ -121,7 +124,7 @@ class RotationCycle:
     def __init__(self,root,ledger,transport,*,capture=capture_one,clock=time.time,forward_enabled=False,selective_enabled=False,refresh_enabled=False,half_reference_enabled=False,overtime_research=False):
         self.root=local_path(root);self.ledger=local_path(ledger);self.transport=transport
         self.selective_enabled=False;self.forward_enabled=False;self.capture=capture;self.clock=clock;self.retry={};self.attempted={};self.completed=set()
-        self.minute_updates=set()
+        self.minute_updates={}
         self.overtime_cache={} if overtime_research else None
         self.refresh_enabled=False;self.refresh_turn=True;self.refresh_last=None
         # Legacy flags cannot override direction-first policy.
@@ -154,7 +157,7 @@ class RotationCycle:
     def tick(self):
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
         from hybrid_engine.rotation_report import records
-        from hybrid_engine.fixture_rotation_input import SOURCE,first_projection_pins
+        from hybrid_engine.fixture_rotation_input import SOURCE,latest_projection_pins
         now=int(self.clock())
         if not self.ledger.is_file():return dict(status='LEDGER_NOT_PRESENT',eligible=0)
         report=RuntimeLedgerReports(self.ledger).read('NBA',summarize=False)
@@ -165,9 +168,9 @@ class RotationCycle:
             self.requested={k:v for k,v in self.requested.items() if now<v}
             requested=set(self.requested)
         self.completed.intersection_update(keys)
-        self.minute_updates.intersection_update(keys)
+        self.minute_updates={k:v for k,v in self.minute_updates.items() if k in keys}
         try:
-            minutes=first_projection_pins(self.root/'player-shadow',keys)
+            minutes=latest_projection_pins(self.root/'player-shadow',keys,asof_utc=now)
         except (ValueError,OSError) as exc:
             log.warning('Prospective minute index unavailable: %s',error_reason(exc))
             minutes={}
@@ -208,29 +211,30 @@ class RotationCycle:
                                                   r['fixture_id'] not in requested,r['fixture_start_utc'],r['fixture_id'])):
             key=(row['fixture_id'],row['snapshot_sha256'])
             late=row['fixture_start_utc']-now<=START_LEAD_SECONDS
-            if self.retry.get(key,0)>now or key in self.minute_updates:continue
+            if self.retry.get(key,0)>now:continue
+            if key in self.minute_updates and (key not in minutes or self.minute_updates[key]==minutes[key][0]):continue
             if (late or key in self.completed) and key not in minutes:continue
-            # Keep the first receipt. A later verified minute package can add
-            # one independent score without changing the historical record.
+            # Keep the first receipt; each newer fresh package may add a revision.
             existing,_,_=records(self.root/'player-shadow',self.ledger,now=now,selector=row['fixture_id'],include_minute_updates=True)
             prior=[e for e in existing if e[4]['snapshot_sha256']==key[1]]
             minute_update=None
             if prior:
                 self.completed.add(key)
-                if any(e[3].get('rotation_source')==SOURCE for e in prior):
-                    self.minute_updates.add(key)
-                    continue
                 first=min(prior,key=lambda e:e[:3])
-                if key not in minutes or minutes[key][1]<first[0]:continue
+                latest=max(prior,key=lambda e:e[:3])
+                if key not in minutes or minutes[key][1]<latest[0]:continue
+                if latest[3].get('rotation_source')==SOURCE:
+                    used=latest[3].get('rotation_input_sha256') or latest[3].get('rotation_minutes_sha256')
+                    if used==minutes[key][0] or (used is None and minutes[key][1]<=latest[0]):continue
                 minute_update=(minutes[key][0],first[2])
             if late and not minute_update:continue
             try:
                 self.attempted[key]=now
-                options={'minute_update':minute_update} if minute_update else {}
+                options={'minute_update':minute_update} if minute_update else ({'projection_pin':minutes[key][0]} if key in minutes else {})
                 if self.overtime_cache is not None:options['overtime_cache']=self.overtime_cache
                 pin=self.capture(self.root,self.ledger,row,report['forecasts'],self.transport,source_cutoff=now,**options)
                 self.completed.add(key)
-                if minute_update:self.minute_updates.add(key)
+                if minute_update:self.minute_updates[key]=minute_update[0]
                 self.minute_failures.pop(key,None)
                 self._forget_request(key[0])
                 forward=dict(status='DISABLED')
