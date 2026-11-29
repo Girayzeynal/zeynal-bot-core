@@ -327,6 +327,28 @@ def performance_trace(performance,receipt,now):
         'Bu geçmiş hata ölçümüdür; bu maçın güven endeksi veya kazanma olasılığı değildir.'])
 
 
+def score_outcome_summary(receipt, full_scores=None):
+    """Read the selected receipt's real scenario outcomes, not a new forecast."""
+    sim=receipt[3]['simulation']
+    outcome=sim.get('regulation_outcomes')
+    if not isinstance(outcome,dict) or set(outcome)!= {'home','tie','away'}:return ''
+    if not all(type(v) in (int,float) and math.isfinite(v) and 0<=v<=1 for v in outcome.values()):return ''
+    if not math.isclose(sum(outcome.values()),1.,abs_tol=1e-9):return ''
+    margin=sim['markets']['FULL']['margin']['mean']
+    lines=[f"Model ev farkı {number(margin)} · {sim['scenarios']} ortak senaryo",
+        'Normal süre ham: Ev %'+number(100*outcome['home'])+' | X %'+number(100*outcome['tie'])+' | Dep %'+number(100*outcome['away'])]
+    if full_scores is not None:
+        import numpy as np
+        scores=np.asarray(full_scores)
+        if scores.shape!=(sim['scenarios'],2) or not np.isfinite(scores).all() or (scores<0).any():
+            raise ValueError('ROTATION_OVERTIME_SUMMARY_SCHEMA')
+        mean=scores.mean(axis=0);m=scores[:,0]-scores[:,1]
+        lines.extend(['Uzatma dahil: '+number(mean[0])+' – '+number(mean[1])+' | Toplam '+number(float(mean.sum())),
+            'Ham sonuç: Ev %'+number(100*float((m>0).mean()))+' | X %'+number(100*float((m==0).mean()))+' | Dep %'+number(100*float((m<0).mean()))])
+    lines.append('Olay frekansı ≠ kalibre edilmiş güven endeksi.')
+    return '\n'.join(lines)
+
+
 def panels(snapshot,receipt,now):
     g,_,pin,p,row=receipt
     tip=snapshot['fixture_start_utc']
@@ -449,10 +471,13 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     old=cache[token]
     if 'archive' not in old['sections']:raise ValueError('ROTATION_UI_ORIGINAL_ARCHIVE_REQUIRED')
     view=panels(snapshot,receipt,now)
+    outcome_summary=score_outcome_summary(receipt,full_scores)
+    if outcome_summary:view['summary']+='\n\n'+outcome_summary
     if input_trace:view['audit']+='\n\n'+input_trace
     history=performance_trace(performance,receipt,now)
     if history:view['audit']+='\n\n'+history
-    valid_until=receipt[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
+    deadline=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
+    valid_until=min(deadline,receipt[3].get('rotation_valid_until_utc',deadline))
     entry=dict(old,sections=dict(old['sections']),section_pages=dict(old['section_pages']))
     entry.pop('market_page_valid_until_utc',None)
     entry.pop('nba_market_binding',None)
@@ -467,7 +492,9 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
         view['market']+='\n\n'+reference
         entry['rotation_iddaa_valid_until_utc']=min(expiry,valid_until)
     native_summary,native_pages,native_expiry=native_comparison(receipt,native_rows,now,paths)
-    view['summary']+='\n\n'+native_summary
+    if len((view['summary']+'\n\n'+native_summary).encode('utf-16-le'))//2<=3500:
+        view['summary']+='\n\n'+native_summary
+    else:view['summary']+='\n\nPeriyot ve piyasa karşılaştırmaları: Periyotlar / Piyasa.'
     if native_expiry is not None:entry['rotation_native_valid_until_utc']=min(native_expiry,valid_until)
     # Source-only pages must not inherit an old model's current-price claim.
     entry['rotation_source_observation']=True
@@ -592,6 +619,20 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             logging.getLogger(__name__).warning('%s unavailable: %s',label,type(exc).__name__)
             return default
 
+    async def select_rotation(snapshot):
+        now=int(time.time())
+        if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return None
+        receipt=await bounded('Rotation receipt',lookup,root,ledger,snapshot,now)
+        if receipt is None:
+            cycle=state.get('rotation_cycle')
+            request=getattr(cycle,'request_fixture',None)
+            if callable(request):
+                try:request(snapshot)
+                except (ValueError,KeyError,TypeError,RuntimeError):pass
+        return receipt
+
+    state['rotation_selection_reader']=select_rotation
+
     async def capture_evidence(receipt,snapshot,result):
         if bridge is not None:
             from hybrid_engine.rotation_direction_evidence import capture
@@ -614,14 +655,12 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             if not isinstance(snapshot,dict) or not result.get('reply_markup'):return result
             now=int(time.time())
             if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return result
-            receipt=await bounded('Rotation receipt',lookup,root,ledger,snapshot,now)
-            if receipt is None:
-                cycle=state.get('rotation_cycle')
-                request=getattr(cycle,'request_fixture',None)
-                if callable(request):
-                    try:request(snapshot)
-                    except (ValueError,KeyError,TypeError,RuntimeError):pass
-                return result
+            receipt=result.get('rotation_selection')
+            if receipt is None:receipt=await select_rotation(snapshot)
+            if receipt is None:return result
+            # Do not reselect a newer model between price retrieval and render.
+            try:panels(snapshot,receipt,int(time.time()))
+            except (ValueError,TypeError,KeyError):return result
             bulletin=state.get('iddaa_bulletin')
             from hybrid_engine.rotation_direction_evidence import display_rows
             observation,native_rows,paths=await asyncio.gather(
