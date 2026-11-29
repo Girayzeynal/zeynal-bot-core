@@ -243,6 +243,13 @@ def bound_current_market_cards(context, assessment, entry, *, now):
     return chosen
 
 
+def current_price_pages(ranked, valid_until):
+    from hybrid_engine.market_direction_ui import render
+
+    header=('📈 <b>V3 ARAŞTIRMA ADAYI | ZAMAN DAMGALI FİYAT GÖZLEMİ</b>\n'
+            'Ham NORMAL SÜRE simülasyonu · uzatma ve ödeme kuralları doğrulanmadı.')
+    return ([header+'\n\n'+render(card) for card in ranked],
+            [min(valid_until,card['valid_until_utc']) for card in ranked])
 
 
 def missing_current_market_card(assessment,entry,panels):
@@ -535,16 +542,19 @@ def install_dual_clock_display(state,assessments):
                 entry.pop('research_market_cards',None)
                 entry['market_page_valid_until_utc']=[None]
                 entry['quote_valid_until_utc']=None
+                reference=selection.reference if panels['fresh'] else None
+                if (reference is not None and selected['candidate'].get('model')!=SCORE_FALLBACK
+                        and context.get('model_digest')):
+                    entry['nba_market_binding']=(dict(
+                        league='NBA',fixture_id=context['fixture_id'],model_digest=context['model_digest'],
+                        snapshot_sha256=selected['original_snapshot_sha256']),reference)
                 if matching:
-                    from hybrid_engine.market_direction_ui import render as market_render,order as market_order
+                    from hybrid_engine.market_direction_ui import order as market_order
                     ranked=market_order(matching)
-                    header=('📈 <b>V3 ARAŞTIRMA ADAYI | ZAMAN DAMGALI FİYAT GÖZLEMİ</b>\n'
-                            'Ham NORMAL SÜRE simülasyonu · uzatma ve ödeme kuralları doğrulanmadı.')
-                    market_pages=[header+'\n\n'+market_render(card) for card in ranked]
+                    market_pages,expiries=current_price_pages(ranked,panels['valid_until'])
                     entry['section_pages']['market']=market_pages
                     entry['sections']['market']='\n\n'.join(market_pages)
-                    entry['market_page_valid_until_utc']=[
-                        min(panels['valid_until'], card['valid_until_utc']) for card in ranked]
+                    entry['market_page_valid_until_utc']=expiries
                     # Restore the concise direction on the score headline only
                     # for a FULL TOTAL card bound to this exact V3 model.
                     total=next((c for c in ranked if c['period']=='FULL' and c['market']=='TOTAL'),None)

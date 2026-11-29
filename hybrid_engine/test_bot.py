@@ -40,6 +40,33 @@ def failure_report(exc):
         reason=text if text in SAFE_FAILURE_CODES else 'ISOLATED_TEST_BOT_FAILED',actual_telegram_delivery_verified=False)
 
 
+async def _refresh_open_nba_market(entry, service, bridge, deadline):
+    from hybrid_engine.current_assessment_ui import bound_current_market_cards, current_price_pages
+    from hybrid_engine.current_market_lookup import IndexedMarketReader
+    from hybrid_engine.isolated_execution import optional_source_thread
+    from hybrid_engine.market_direction_ui import order
+    from hybrid_engine.market_turkish import message
+    from hybrid_engine.player_inputs import load_snapshot
+    from hybrid_engine.provider_bridge import nba_provider_review
+
+    row,reference=entry['nba_market_binding']
+    snapshot=await optional_source_thread(load_snapshot,service.ledger.path,row['fixture_id'],verified_row=row)
+    selected=await optional_source_thread(IndexedMarketReader(bridge.assessments,reference).latest,snapshot)
+    if int(time.time())>=deadline:
+        return None,'Bu kartın güncel piyasa kontrol süresi doldu.'
+    review=await nba_provider_review(snapshot,service,bridge,assessment_reference=reference)
+    now=int(time.time())
+    if now>=deadline:
+        return None,'Bu kartın güncel piyasa kontrol süresi doldu.'
+    matching=bound_current_market_cards(snapshot,selected,dict(
+        research_market_snapshot=review['market_candidate_snapshot'],research_market_cards=review['cards']),now=now)
+    if not matching:
+        status=review['market_review_status']
+        source=(review['market_source_status'] if status=='NO_NATIVE_OBSERVATIONS' else status)
+        return None,'Bu kart için doğrulanmış yeni fiyat yok. '+message(source)+'.'
+    return current_price_pages(order(matching),deadline),None
+
+
 def configuration(env):
     missing=[n for n in REQUIRED if not env.get(n)]
     if missing:return dict(status='NOT_CONFIGURED',missing=missing,actual_telegram_delivery_verified=False)
@@ -1215,6 +1242,39 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             else:
                 entry=dict(entry,rotation_market_retry_at_utc=int(time.time())+60)
             cache_report(cache,token,entry)
+        if (section=='market' and len(parts)==3 and not replay_only and provider_bridge is not None
+                and nba_service is not None and entry.get('nba_market_binding')
+                and not entry.get('restored_archive_session')):
+            expiries=entry.get('market_page_valid_until_utc') or []
+            deadline=min(entry['current_assessment_valid_until_utc'],
+                         entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
+            if (stamp<deadline and stamp>=entry.get('nba_market_retry_at_utc',0)
+                    and (not expiries or any(expiry is None or stamp>=expiry for expiry in expiries))):
+                entry['nba_market_retry_at_utc']=stamp+60
+                await query.answer('Bu modelin piyasa fiyatları kontrol ediliyor…')
+                answered=True
+                try:
+                    fresh,note=await asyncio.wait_for(
+                        _refresh_open_nba_market(entry,nba_service,provider_bridge,deadline),
+                        timeout=min(28,max(0,deadline-time.time())))
+                except (asyncio.TimeoutError,TimeoutError):
+                    fresh,note=None,'Piyasa kontrolü süre sınırına ulaştı.'
+                except (ValueError,KeyError,TypeError,OSError,sqlite3.Error) as exc:
+                    logging.getLogger(__name__).warning('NBA market refresh unavailable: %s',type(exc).__name__)
+                    fresh,note=None,'Bu kartın tahmin veya fiyat kaydı doğrulanamadı.'
+                latest=cache.get(token)
+                if latest is not None and latest.get('nba_market_binding')==entry['nba_market_binding']:
+                    entry=latest
+                    if fresh:
+                        from hybrid_engine.telegram_premium_ui import cache_report
+                        pages,expiries=fresh
+                        entry=dict(entry,sections=dict(entry['sections'],market='\n\n'.join(pages)),
+                                   section_pages=dict(entry['section_pages'],market=pages),
+                                   market_page_valid_until_utc=expiries)
+                        entry.pop('nba_market_refresh_note',None)
+                        cache_report(cache,token,entry)
+                    else:
+                        entry['nba_market_refresh_note']=note
         if section in ('market','roster') and page==0 and entry.get('europe_context'):
             await query.answer('Güncel Avrupa kaynakları kontrol ediliyor…')
             answered=True
@@ -1292,8 +1352,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         try:
             body,page_count=page_view(entry,section,page,now=int(time.time()))
         except ValueError:
-            await query.answer('Sayfa bulunamadı. Bölümü yeniden açın.',show_alert=True)
+            if not answered:await query.answer('Sayfa bulunamadı. Bölümü yeniden açın.',show_alert=True)
             return
+        if section=='market' and page==0 and entry.get('nba_market_refresh_note'):
+            from html import escape
+            body=escape(entry['nba_market_refresh_note'])+'\n\n'+body
         if not answered:await query.answer()
         try:
             await query.edit_message_text(body,parse_mode='HTML',

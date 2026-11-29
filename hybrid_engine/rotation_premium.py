@@ -326,6 +326,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     view=panels(snapshot,receipt,now)
     entry=dict(old,sections=dict(old['sections']),section_pages=dict(old['section_pages']))
     entry.pop('market_page_valid_until_utc',None)
+    entry.pop('nba_market_binding',None)
     entry['quote_valid_until_utc']=None
     # Retired numerical candidates are visible only in /rotation refresh.
     shadow=None

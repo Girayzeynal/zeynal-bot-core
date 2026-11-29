@@ -448,6 +448,105 @@ class BridgeTests(unittest.TestCase):
 
 
 class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
+    async def test_open_nba_market_refreshes_only_its_pinned_assessment(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from telegram.ext import Application, CallbackQueryHandler
+        from hybrid_engine.assessment_selection import AssessmentSelection
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        from hybrid_engine.frozen_archive import FrozenArchive
+        from hybrid_engine.test_bot import install_isolated_services
+        from live_analysis_ledger import LiveAnalysisLedger
+        from tests.test_current_assessment_ui import CurrentPanelsTests
+
+        with TemporaryDirectory() as tmp, patch('time.time',return_value=NOW) as clock:
+            root=Path(tmp)
+            ledger=LiveAnalysisLedger(root/'nba.sqlite')
+            snapshot,_=ledger.commit(SNAPSHOT)
+            original_pin=digest(snapshot)
+            _,selected=CurrentPanelsTests().setup_case()
+            candidate_time=NOW-5
+            selected.update(version='protocol:1',prediction_generated_at_utc=candidate_time,
+                original_snapshot_sha256=original_pin,fixture=dict(
+                    league='NBA',season=snapshot['season'],fixture_start_utc=snapshot['fixture_start_utc'],
+                    home_team_id=snapshot['home']['provider_id'],away_team_id=snapshot['away']['provider_id']))
+            reference=AssessmentSelection(selected).reference
+            registry=SimpleNamespace(for_version=Mock(return_value={'payload':selected}),validate_assets=Mock())
+            bridge=SimpleNamespace(assessments=SimpleNamespace(root=root,registry=registry,worker=None,study=None))
+            service=SimpleNamespace(ledger=ledger,analyze=AsyncMock(side_effect=AssertionError('NO_REANALYSIS')))
+            app=Application.builder().token('123456:SYNTHETIC_LOCAL_ONLY').build()
+            install_isolated_services(app,FrozenArchive(ROOT/'docs/prospective/euroleague-20261112'),
+                                      root/'isolated',chat_id=17,nba_service=service,provider_bridge=bridge)
+            handler=next(h for h in app.handlers[-50] if isinstance(h,CallbackQueryHandler))
+            token='b'*12
+            row=dict(league='NBA',fixture_id=snapshot['fixture_id'],model_digest=snapshot['model_digest'],
+                     snapshot_sha256=original_pin)
+            entry=dict(chat_id=17,summary='PINNED SCORE',sections={'market':'OLD MARKET','archive':'FIRST FORECAST'},
+                section_pages={'market':['OLD MARKET'],'archive':['FIRST FORECAST']},tipoff_utc=snapshot['fixture_start_utc'],
+                market_page_valid_until_utc=[NOW],current_assessment_valid_until_utc=NOW+200,
+                nba_market_binding=(row,reference))
+            cache=app.bot_data['premium_reports']
+            cache[token]=entry
+            book=dict(id='fixture-book',name='Fixture Book')
+            card=dict(current=True,period='FULL',market='TOTAL',line=219.5,mean=218.,
+                available_at_utc=NOW-1,asof_utc=NOW,valid_until_utc=NOW+40, fixture_id=snapshot['fixture_id'],
+                tipoff_utc=snapshot['fixture_start_utc'],model_digest='b'*64,prediction_utc=candidate_time,
+                prices=dict(under=1.91,over=1.91),probabilities=dict(under=.53,push=0.,over=.47),
+                side='under',probability=.53,bookmaker=book,provider='The Odds API',method='NATIVE_RETRIEVAL',
+                post_tipoff=False,observation_sha256='c'*64,decision_sha256='d'*64)
+            evaluated=dict(current_assessment_sha256=reference.sha256,linked_original_snapshot_sha256=original_pin,
+                fixture_id=snapshot['fixture_id'],fixture_start_utc=snapshot['fixture_start_utc'],
+                prediction_generated_at_utc=candidate_time,model_digest='b'*64)
+            review=dict(market_candidate_snapshot=evaluated,cards=[card],
+                        market_review_status='REVIEW_ARCHIVED',market_source_status='FRESH')
+
+            async def click(section='market'):
+                query=SimpleNamespace(data=f'zui:{token}:{section}',answer=AsyncMock(),edit_message_text=AsyncMock())
+                update=SimpleNamespace(callback_query=query,effective_chat=SimpleNamespace(id=17))
+                await handler.callback(update,None)
+                query.answer.assert_awaited_once()
+                return query.edit_message_text.call_args.args[0]
+
+            with patch.object(IndexedMarketReader,'plan',return_value={'sha256':'protocol'}), \
+                    patch('hybrid_engine.provider_bridge.nba_provider_review',new=AsyncMock(return_value=review)) as prices:
+                self.assertIn('FIRST FORECAST',await click('archive'))
+                self.assertIn('ARŞİV PİYASA GÖZLEMİ',await click('market:0'))
+                prices.assert_not_awaited()
+                self.assertIn('Fixture Book',await click())
+                registry.for_version.assert_called_once_with(snapshot['fixture_id'],reference.version)
+                prices.assert_awaited_once_with(snapshot,service,bridge,assessment_reference=reference)
+                self.assertEqual(cache[token]['market_page_valid_until_utc'],[NOW+40])
+                self.assertEqual(cache[token]['summary'],'PINNED SCORE')
+                self.assertEqual(cache[token]['sections']['archive'],'FIRST FORECAST')
+                self.assertIn('Fixture Book',await click())
+                prices.assert_awaited_once()
+
+                clock.return_value=NOW+61
+                prices.return_value=dict(review,market_candidate_snapshot=dict(
+                    evaluated,current_assessment_sha256='e'*64))
+                archived=await click()
+                self.assertIn('doğrulanmış yeni fiyat yok',archived)
+                self.assertIn('ARŞİV PİYASA GÖZLEMİ',archived)
+                self.assertEqual(prices.await_count,2)
+                self.assertIn('ARŞİV PİYASA GÖZLEMİ',await click())
+                self.assertEqual(prices.await_count,2)
+
+                deadline=snapshot['fixture_start_utc']-300
+                cache[token]['current_assessment_valid_until_utc']=deadline+30
+                clock.return_value=deadline-5
+
+                async def arrives_at_cutoff(*_args,**_kwargs):
+                    clock.return_value=deadline
+                    return review
+
+                prices.side_effect=arrives_at_cutoff
+                self.assertIn('kontrol süresi doldu',await click())
+                self.assertEqual(cache[token]['market_page_valid_until_utc'],[NOW+40])
+                self.assertIn('kontrol süresi doldu',await click())
+                self.assertEqual(prices.await_count,3)
+            service.analyze.assert_not_awaited()
+            self.assertEqual(digest(ledger.get('NBA',snapshot['fixture_id'],snapshot['model_digest'])),original_pin)
+
     async def test_ptb_analyze_and_market_callback_use_provider_without_altering_forecast(self):
         import importlib
         from types import SimpleNamespace

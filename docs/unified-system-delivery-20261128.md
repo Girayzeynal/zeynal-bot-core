@@ -227,3 +227,26 @@ gönderim için hazırlanmış güncel aday veya rotasyon kimliğini belirtir.
 Bu kimlik gerçek Telegram teslimi yerine geçmez. Bilimsel model ve
 kalibrasyon dosyaları, ilk tahminler, mevcut aday protokolü ve fiyat
 makbuzları bu değişiklikte korunur.
+
+## 29 Kasım · NBA Piyasa düğmesinden fiyat yenileme
+
+Standart NBA kartında Piyasa düğmesi, ekrandaki V3 kaydı geçerliyse
+ve en az bir fiyat eskimişse ya da fiyat yoksa güncel kaynak kontrolü
+yapar. Sayfalar arasında ilerlemek yeni sorgu başlatmaz. Kontrol, ilk
+tahmini SQLite'tan maç ve model kimliğiyle salt okunur açar. Başka bir
+aday yayımlanmış olsa da fiyatı açık kartın model ve kayıt SHA'sı ile
+eşleştirir. Başarılı kontrolde yalnız Piyasa bölümünün sayfaları yenilenir.
+
+Yenileme mevcut sağlayıcı kotasını ve önbelleğini kullanır. Aynı kart
+için art arda denemeler en az 60 saniye arayla yapılır. Modelin süresi
+veya maçtan beş dakika önceki sınır dolduğunda yeni kontrol yapılmaz.
+Sınırda gelen sonuç ekrana alınmaz. Kaynak boşsa, doğrulama başarısızsa
+veya süre aşılırsa ekranda kısa neden ve varsa arşiv fiyatı görünür.
+İlk tahmin, aday skor, kalıcı fiyat kanıtı ve rotasyonun ayrı fiyat
+işleyişi korunur.
+
+Otomatik kabul testi kayıtlı Telegram düğme işleyicisi ve gerçek SQLite
+ilk tahmin kaydıyla çalışır. Fiyat yanıtı temsilidir. Test, aynı aday
+kimliğinin iletildiğini, farklı aday fiyatının reddedildiğini, sayfalama
+ve tekrar tıklamanın isteği çoğaltmadığını ve süre sınırını denetler.
+Canlı kabul için test botunun arşivi ve yetkili sağlayıcı erişimi gerekir.

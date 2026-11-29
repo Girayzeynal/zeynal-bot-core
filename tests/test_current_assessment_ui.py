@@ -491,9 +491,10 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         context.update(league='NBA',fixture_id='x',season='2026/2027',
             home=dict(provider_id='1',official_name='Home'),
             away=dict(provider_id='2',official_name='Away'),
-            prediction_generated_at_utc=NOW-86400,
+            prediction_generated_at_utc=NOW-86400,model_digest='original-model',
             prediction=dict(home=105.,away=115.,total=220.))
         token='b'*12
+        current.update(version='test:1',original_snapshot_sha256=digest(context))
         row=dict(current=True,fixture_id='x',tipoff_utc=context['fixture_start_utc'],
             period='FULL',market='TOTAL',line=219.5,mean=218.,
             model_digest='bound-research-model',prediction_utc=current['prediction_generated_at_utc'],
@@ -510,6 +511,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
             html_parts=['FIRST 220'],reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton('Piyasa',callback_data='zui:'+token+':market')]]))
         entry=dict(chat_id=17,summary='FIRST 220',
+            tipoff_utc=context['fixture_start_utc'],
             sections=dict(audit='HEALTH CARD',period='FIRST 1Q',ranges='FIRST RANGES',
                 market='FIRST MARKET'),section_pages=dict(audit=['HEALTH CARD']),
             research_market_snapshot=market_snapshot,research_market_cards=[
@@ -542,11 +544,15 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('FIRST MARKET',state['premium_reports'][token]['sections']['archive'])
         self.assertNotIn('FIRST MARKET',market)
         self.assertEqual(state['premium_reports'][token]['quote_valid_until_utc'],NOW+60)
+        self.assertEqual(entry['nba_market_binding'],(
+            dict(league='NBA',fixture_id='x',model_digest='original-model',snapshot_sha256=digest(context)),
+            AssessmentSelection(current).reference))
         later, count=page_view(entry,'market',0,now=NOW+11)
         early, _=page_view(entry,'market',1,now=NOW+11)
         self.assertEqual(count,2)
         self.assertNotIn('ARŞİV PİYASA GÖZLEMİ',later)
         self.assertIn('ARŞİV PİYASA GÖZLEMİ',early)
+        self.assertIn('Piyasa düğmesini açın',early)
         a.latest.assert_not_called()
 
     async def test_telegram_cached_buttons_are_rebound_to_same_new_candidate(self):

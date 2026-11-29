@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime,timezone
 from zoneinfo import ZoneInfo
+from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from telegram_delivery import tsi
 
 def direction_card_matches_snapshot(snapshot,card):
@@ -168,8 +169,13 @@ def page_view(entry,section,page,*,now):
                 text=text.replace('Güncel piyasa kaynak gözlemleri Piyasa düğmesinde; kapsam ve kalibrasyon durumuna bakın.',
                     'Piyasa gözlemi eskidi; Piyasa düğmesiyle yeniden kontrol edin.')
                 return text,len(values)
+            detail='Arşiv görünümü · Ölçüm önceki kontrolden, fiyat yeniden sorgulanmadı. Güncellemek için /analyze kullanın.'
+            if section=='market' and entry.get('nba_market_binding'):
+                deadline=min(entry['current_assessment_valid_until_utc'],entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
+                detail=('Fiyat önceki kontrolde gözlendi. '+('Yeniden kontrol için Piyasa düğmesini açın.'
+                        if now<deadline else 'Bu kartın güncel piyasa kontrol süresi doldu.'))
             text=('⛔ <b>ARŞİV PİYASA GÖZLEMİ — GÜNCEL ORAN DEĞİL</b>\n'
-                  'Arşiv görünümü · Ölçüm önceki kontrolden, fiyat yeniden sorgulanmadı. Güncellemek için /analyze kullanın.\n\n'+text)
+                  +detail+'\n\n'+text)
     return text,len(values)
 
 def period_table(section_html):
