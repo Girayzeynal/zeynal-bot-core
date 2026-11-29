@@ -64,6 +64,12 @@ def cards(view,forecast,*,tipoff_utc,fixture_id,batch=None):
         side=None if abs(p['under']-p['over'])<1e-12 or p['push']>=max(p['under'],p['over']) else 'over' if p['over']>p['under'] else 'under'
         native=current and 'NATIVE_PRICE_EVIDENCE_REQUIRED' not in row.get('reasons',[])
         expiry=min(deadline,captured+POLICY['quote_max_age_seconds'],published+POLICY['quote_max_age_seconds']) if native else None
+        contract=None
+        if (row.get('conditional_probability_is_contract_settlement') is True
+                and (row.get('price_benchmarks') or {}).get('settlement_scope_verified') is True
+                and type(row.get('contract_includes_overtime')) is bool and row.get('rule_sha256')):
+            contract=dict(probabilities=dict(row['raw_contract_probabilities']),
+                          includes_overtime=row['contract_includes_overtime'])
         out.append(dict(fixture_id=fixture_id,tipoff_utc=tipoff_utc,model_digest=view['model_digest'],
             league=league,regulation_minutes=minutes,
             period=row['period'],market=row['market'],line=row['line'],prices=dict(row['prices']),
@@ -72,7 +78,7 @@ def cards(view,forecast,*,tipoff_utc,fixture_id,batch=None):
             current=native,valid_until_utc=expiry,post_tipoff=asof>=deadline,available_at_utc=available,asof_utc=asof,
             prediction_utc=view['prediction_utc'],observation_sha256=view['observation_sha256'],
             decision_sha256=None if batch is None else batch['sha256'],
-            calibration_status='NOT_CALIBRATED',confidence_index=None,selection_enabled=False))
+            calibration_status='NOT_CALIBRATED',confidence_index=None,selection_enabled=False,contract=contract))
     return out
 
 def labels(card):
@@ -117,10 +123,17 @@ def render(card):
     if p['push']>0:lines.append(('Normal süre eşitliği' if kind=='WINNER' else 'Baremle eşit skor')+': %'+number(100*p['push']))
     minutes=card.get('regulation_minutes')
     duration=(' ('+str(minutes)+' dk)') if minutes in (40,48) else ''
-    lines.append('⚠️ SÖZLEŞME UYUMU DOĞRULANMADI: Model NORMAL SÜRE'+duration+' hesaplar; '
-                 'bahis şirketinin uzatma dahil olma ve ödeme kuralları bu model yüzdelerine '
-                 'eşlenmedi. Yüzde, doğrulanmış bahis kazanma olasılığı değildir.')
-    if kind=='WINNER':
+    contract=card.get('contract')
+    if contract:
+        scope='uzatma dahil' if contract['includes_overtime'] else 'normal süre'
+        mass=contract['probabilities']
+        lines.append(f"Kuralı eşleşmiş ham ödeme ({scope}): {under} %{number(100*mass['under'])} · "
+                     f"İADE %{number(100*mass['push'])} · {over} %{number(100*mass['over'])}")
+    else:
+        lines.append('⚠️ SÖZLEŞME UYUMU DOĞRULANMADI: Model NORMAL SÜRE'+duration+' hesaplar; '
+                     'bahis şirketinin uzatma dahil olma ve ödeme kuralları bu model yüzdelerine '
+                     'eşlenmedi. Yüzde, doğrulanmış bahis kazanma olasılığı değildir.')
+    if kind=='WINNER' and not contract:
         lines.append('Maç sonucu: Normal süre beraberliği modelde ayrı tutulur; '
                      'iki yönlü bahis piyasasındaki uzatma sonucuna otomatik aktarılmaz.')
     if card['prices']:lines.append('Oranlar: '+', '.join((under if side=='under' else over)+' '+line_number(price) for side,price in card['prices'].items()))

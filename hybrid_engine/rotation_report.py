@@ -49,6 +49,11 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None):
                 or not period['generated_at_utc']<=period_path.stat().st_mtime<g+1):
                 raise ValueError('ROTATION_PERIOD_CLOCK_OR_IDENTITY')
             factor=read(root,'factor-score-',period['factor_sha256'])
+            if (p.get('rotation_source')!=factor.get('rotation_source') or
+                    p.get('rotation_valid_until_utc')!=factor.get('rotation_valid_until_utc')):
+                raise ValueError('ROTATION_INPUT_SOURCE_BINDING')
+            if p.get('rotation_source') and not path.stat().st_mtime<p['rotation_valid_until_utc']:
+                raise ValueError('ROTATION_MINUTES_REVIEW_EXPIRED')
             a=read(root,'period-model-',period['control_sha256'])
             b=read(root,'period-model-',period['model_sha256'])
             if counts[row['fixture_id']]!=1:raise ValueError('EXACTLY_ONE_ARCHIVED_NBA_MODEL_REQUIRED')
@@ -89,9 +94,10 @@ def actual_periods(row,now):
 def result_metrics(entries,now):
     groups=defaultdict(list);pending=Counter()
     for _,_,_,p,row in entries:
+        strategy=row['season']+(' · Maç önü dakika projeksiyonu' if p.get('rotation_source') else '')
         actual=actual_periods(row,now)
-        if actual is None:pending[row['season']]+=1;continue
-        groups[row['season']].append((p,row,actual))
+        if actual is None:pending[strategy]+=1;continue
+        groups[strategy].append((p,row,actual))
     out={}
     for season in sorted(set(groups)|set(pending)):
         rows=groups[season];markets={}
@@ -182,7 +188,9 @@ def render(root,ledger,args=(),*,now=None):
         full=sim['markets']['FULL']['total']
         lines.extend([f"Maç nominal %90: {full['p05']:.0f}–{full['p95']:.0f}",
             'Eski modelin hata dağılımı aktarıldı; yeni modelin olasılık doğruluğu kanıtlanmadı.',
-            'Kesin kadro veya güncel sakatlık teyidi değildir.',f'Kayıt: {pin[:16]}'])
+            ('Kadro kaynaklarıyla doğrulanmış maç önü dakika projeksiyonu kullanıldı.'
+             if p.get('rotation_source')=='CORROBORATED_PREMATCH_MINUTES'
+             else 'Girdi geçmiş rotasyon dakikalarıdır.'),f'Kayıt: {pin[:16]}'])
         if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:lines.append('Maç öncesi yayın penceresi kapalı; yalnız tarihsel kayıt.')
         messages.append('\n'.join(lines))
     if not messages:return [warning+'\nUygun doğrulanmış kayıt yok. Yeni tahmin üretilmedi. /rotation results ile denetimi aç.']

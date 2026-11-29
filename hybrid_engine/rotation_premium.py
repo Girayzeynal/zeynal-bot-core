@@ -24,7 +24,8 @@ def lookup(root,ledger,snapshot,now):
     bound=[e for e in entries if e[4]['fixture_id']==snapshot['fixture_id']
         and e[4]['snapshot_sha256']==digest(snapshot)
         and e[3]['original_snapshot_sha256']==digest(snapshot)
-        and e[3]['fixture_start_utc']==snapshot['fixture_start_utc']]
+        and e[3]['fixture_start_utc']==snapshot['fixture_start_utc']
+        and now<e[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc'])]
     return bound[0] if len(bound)==1 else None
 
 def lookup_refresh(root,ledger,snapshot,raw,now):
@@ -213,19 +214,24 @@ def panels(snapshot,receipt,now):
     if (row['fixture_id']!=snapshot['fixture_id'] or row['snapshot_sha256']!=digest(snapshot)
         or p['fixture_id']!=snapshot['fixture_id'] or p['original_snapshot_sha256']!=digest(snapshot)
         or p['fixture_start_utc']!=tip or p['generated_at_utc']!=g or not g<=now<tip-PREMATCH_MINIMUM_LEAD_SECONDS
+        or now>=p.get('rotation_valid_until_utc',tip)
         or p['production_enabled'] or p['forecast_changed'] or p['calibrated']):
         raise ValueError('ROTATION_UI_IDENTITY_OR_CLOCK')
     sim=p['simulation'];markets=sim['markets'];full=markets['FULL']
     home=html.escape(snapshot['home']['official_name']);away=html.escape(snapshot['away']['official_name'])
     stamp='Kayıtlı rotasyon araştırması · '+tsi(g)+'\nYeni canlı hesap değil · Kalibre edilmedi.'
+    prospective=p.get('rotation_source')=='CORROBORATED_PREMATCH_MINUTES'
+    minutes=('Maç öncesi kadro kaynaklarıyla doğrulanmış dakika projeksiyonu' if prospective
+             else 'Geçmiş oyuncu dakika dağılımı')
     def band(v):
         return f"Nominal %80 {v['p10']:.0f}–{v['p90']:.0f} · %90 {v['p05']:.0f}–{v['p95']:.0f}"
     summary='\n'.join([f'🏀 <b>{home} – {away}</b>','NBA · '+tsi(tip)+' · Normal süre','',
         f"Ev {number(full['home']['mean'])}   ·   Deplasman {number(full['away']['mean'])}",
         f"<b>Beklenen toplam  {number(full['total']['mean'])}</b>",band(full['total']),'',stamp,
-        'Girdi: geçmiş oyuncu dakikaları, takım/rakip verimliliği, tahmini tempo ve ev avantajı.',
-        'Uygulanmadı: güncel sakatlık etkisi, gerçek saha içi/dışı ölçüm, koç taktikleri, seyahat/yorgunluk.',
-        'Güncel sakatlık ve kesin ilk beş teyitli değil.',
+        minutes+' · Takım ve rakip verimliliği · Tahmini tempo',
+        ('Doğrulanmış yokluklar dakika tahminine işlendi. İlk beş tahmini yok.' if prospective
+         else 'Güncel sakatlık durumu ve ilk beş hesaba uygulanmadı.'),
+        'Saha içi/dışı ölçüm, koç taktikleri ve seyahat hesaba uygulanmadı.',
         'Piyasa karşılaştırması aynı rotasyon kaydına bağlanır.',
         'Yön öncelikli öğrenme · ortak sayı düzeltmesi kapalı.',
         'Önceki modelin kayıtları Model / Kaynak ve V1 Arşiv düğmelerinde.'])
@@ -248,7 +254,7 @@ def panels(snapshot,receipt,now):
         'Model referansı bahis baremi değildir. Oyuncu özel tahmini üretilmedi.'])
     audit='\n'.join(['🛡 <b>ROTASYON ARAŞTIRMASI — MODEL / KAYNAK</b>',stamp,
         f"{sim['scenarios']} senaryo · {p['residual_games']} geçmiş hata kaydı",
-        'Geçmiş oyuncu dakika dağılımı vekili; gerçek maç kadrosu veya çeyrek dakikaları değildir.',
+        minutes+' · Dakika belirsizliği kalibre edilmedi.',
         'Eski modelin merkezlenmiş hata dağılımı aktarıldı; bağımsız olasılık kalibrasyonu kanıtlanmadı.',
         'İlk tahmin ve önceki V3 raporları ayrı arşiv/kaynak sayfalarında korunur.',
         'Kayıt SHA: '+html.escape(pin)])
@@ -324,6 +330,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     old=cache[token]
     if 'archive' not in old['sections']:raise ValueError('ROTATION_UI_ORIGINAL_ARCHIVE_REQUIRED')
     view=panels(snapshot,receipt,now)
+    valid_until=receipt[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
     entry=dict(old,sections=dict(old['sections']),section_pages=dict(old['section_pages']))
     entry.pop('market_page_valid_until_utc',None)
     entry.pop('nba_market_binding',None)
@@ -336,10 +343,10 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
         reference,expiry=market_reference
         view['summary']+='\n\n'+reference
         view['market']+='\n\n'+reference
-        entry['rotation_iddaa_valid_until_utc']=expiry
+        entry['rotation_iddaa_valid_until_utc']=min(expiry,valid_until)
     native_summary,native_pages,native_expiry=native_comparison(receipt,native_rows,now,paths)
     view['summary']+='\n\n'+native_summary
-    if native_expiry is not None:entry['rotation_native_valid_until_utc']=native_expiry
+    if native_expiry is not None:entry['rotation_native_valid_until_utc']=min(native_expiry,valid_until)
     # Source-only pages must not inherit an old model's current-price claim.
     entry['rotation_source_observation']=True
     entry['summary']=view['summary']
@@ -378,7 +385,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     # Preserve original archive and independent roster context/pages exactly.
     # Existing market and roster source callbacks remain original-model views.
     entry['current_assessment_panels']=True
-    entry['current_assessment_valid_until_utc']=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
+    entry['current_assessment_valid_until_utc']=valid_until
     entry['rotation_research_receipt_sha256']=receipt[2]
     if shadow:entry['rotation_refresh_receipt_sha256']=refresh[2]
     # The old Iddaa model reference must not be attributed to rotation.
@@ -401,7 +408,7 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
     entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'])
     receipt=next((r for r in entries if r[2]==receipt_sha and
                   r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
-    if receipt is None:
+    if receipt is None or now>=receipt[3].get('rotation_valid_until_utc',tip):
         return None
     snapshot=load_snapshot(ledger,context['fixture_id'],verified_row=receipt[4])
     if digest(snapshot)!=context['original_snapshot_sha256'] or snapshot['fixture_start_utc']!=tip:

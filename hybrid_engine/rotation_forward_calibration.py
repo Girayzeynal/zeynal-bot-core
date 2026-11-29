@@ -26,6 +26,7 @@ def candidate(entries,target,decision):
     for h,_,rp,base,r in sorted(entries,key=lambda e:(e[0],e[4]['fixture_id'],e[2])):
         fid=r['fixture_id']
         if (fid==row['fixture_id'] or r['season']!=row['season']
+            or base.get('rotation_source')!=p.get('rotation_source')
             or base['original_model_version']!=p['original_model_version'] or h>=g):continue
         label=r.get('label_available_utc')
         # Freeze the observation cutoff at the raw prediction decision,

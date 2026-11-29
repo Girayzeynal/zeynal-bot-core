@@ -130,6 +130,7 @@ def evaluate(observation,distribution,*,asof_utc,native_quotes=(),rules=None):
                 mass=dict(under=float(np.mean(contract<threshold)),push=float(np.mean(contract==threshold)),over=float(np.mean(contract>threshold)))
                 ev={s:mass[s]*(price-1)-mass['under' if s=='over' else 'over'] for s,price in row['prices'].items()}
                 item.update(raw_contract_probabilities=mass,conditional_probability_is_contract_settlement=True,
+                    contract_includes_overtime=rule.payload['include_overtime'],
                     expected_value=ev,status='NO_EDGE' if max(ev.values())<=0 else 'UNCALIBRATED')
                 item['price_benchmarks']['settlement_scope_verified']=True
                 no_push=1-mass['push'];bench=item['price_benchmarks']['no_vig']

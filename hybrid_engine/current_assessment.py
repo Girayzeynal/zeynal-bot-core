@@ -141,11 +141,13 @@ class AssessmentRegistry(Registry):
 
 
 class CurrentAssessments:
-    def __init__(self,directory,worker,study):
+    def __init__(self,directory,worker,study,*,overtime_research=False):
         self.root=local_path(directory);self.registry=AssessmentRegistry(self.root/'records')
         self.worker=worker;self.study=study;self.last_report=None;self.attempted={}
         self.score_fit=None
         self.europe_fits={}
+        self.overtime_research=overtime_research
+        self.overtime_fits={}
 
     def plan(self,create=False):
         path=self.root/'policy.json'
@@ -246,6 +248,16 @@ class CurrentAssessments:
             if europe_box_shortage is not None:
                 forecast=europe_current_team.predict(model,target,cutoff_utc=now,box_reason=europe_box_shortage)
         cutoff=model['payload']['cutoff_utc']
+        overtime=None
+        overtime_status='NO_VERIFIED_PATHS'
+        if self.overtime_research and forecast.model!=nba_score_fallback.VERSION:
+            from hybrid_engine.overtime_market_input import prepare
+            try:
+                overtime=prepare(self.worker.store,target,forecast.samples,asof_utc=int(time.time()),
+                                cache=self.overtime_fits)
+                overtime_status='EMPIRICAL_RESEARCH_PATHS_NOT_CALIBRATED'
+            except (ValueError,KeyError,TypeError,OSError,TimeoutError) as exc:
+                overtime_status=reason(exc)
         final=self.worker.verify(target);generated=int(time.time())
         if generated>=target['fixture_start_utc']-POLICY['minimum_lead_seconds']:raise Abstain('CURRENT_ASSESSMENT_SAFE_WINDOW_CLOSED')
         files=[f for f in self.registry.root.iterdir() if f.is_file()]
@@ -254,6 +266,7 @@ class CurrentAssessments:
         bands=prediction_intervals(forecast);q=forecast.summary()
         paths=dict(encode_paths(forecast.samples),summary=q,intervals=bands,
             model_artifact_sha256=model['sha256'],feature_cutoff_utc=now)
+        if overtime is not None:paths['overtime_research']=overtime
         refs=[self.registry.asset('model',model),self.registry.asset('native-source',native_asset(first)),
               self.registry.asset('native-source',native_asset(final)),self.registry.asset('joint-paths',paths)]
         m=q['metadata'];features=dict(team_efficiency='APPLIED',
@@ -262,7 +275,7 @@ class CurrentAssessments:
             periods='STOCHASTIC_CORRELATED' if m.get('deterministic_period_allocation') is False else 'MODEL_PERIOD_PATHS',
             players='NOT_APPLIED_REQUIRES_VERIFIED_MINUTES_AND_FITTED_PLAYER_MODEL',
             news='OBSERVATION_ONLY_NOT_PLAYER_EFFECT',rest_travel='NOT_APPLIED',
-            overtime='NO_VERIFIED_PATHS',market='SEPARATE_CURRENT_PRICE_REVIEW')
+            overtime=overtime_status,market='SEPARATE_CURRENT_PRICE_REVIEW')
         if box_shortage is not None:
             features.update(team_efficiency='ORIGINAL_MARGIN_AND_LEAGUE_TOTAL',
                 box_pace='NOT_APPLIED_INSUFFICIENT_BOX_HISTORY',opponent_form='ORIGINAL_MARGIN_ONLY',
@@ -554,7 +567,15 @@ class CurrentAssessments:
             linked_original_snapshot_sha256=p['original_snapshot_sha256'],current_assessment_sha256=digest(p))
         from hybrid_engine.decision_audit import trace_for
         from hybrid_engine.decision_layer import DecisionDistribution
-        return snap,DecisionDistribution(forecast,trace_for(snap))
+        overtime=None
+        if 'overtime_research' in asset:
+            from hybrid_engine.overtime_market_input import replay
+            evidence=asset['overtime_research']
+            overtime=replay(evidence,p['fixture'],samples,
+                            regulation_issued_utc=p['prediction_generated_at_utc'])
+            snap['overtime_research_sample_sha256']=evidence['overtime_sample_sha256']
+            snap['overtime_research_model_sha256']=evidence['model']['sha256']
+        return snap,DecisionDistribution(forecast,trace_for(snap),overtime_paths=overtime)
 
     def available_market_context(self,context):
         try:return self.market_context(context)

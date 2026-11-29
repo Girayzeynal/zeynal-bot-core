@@ -95,6 +95,36 @@ class AssessmentTests(TestCase):
         self.h.now+=V3_REFRESH_SECONDS
         self.assertIsNone(reader.bound_market_context(self.original,reference))
 
+    def test_current_market_replays_overtime_only_from_the_archived_pregame_attachment(self):
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        from hybrid_engine.assessment_selection import AssessmentSelection
+        from tests.test_overtime_research import cohort
+
+        self.assess.overtime_research=True
+        self.worker.store=SimpleNamespace()
+        with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=(cohort(self.h.now),1,0)):
+            stored,new=self.capture()
+        self.assertTrue(new)
+        self.assertEqual(stored['features']['overtime'],'EMPIRICAL_RESEARCH_PATHS_NOT_CALIBRATED')
+        market=IndexedMarketReader(self.assess)
+        _,distribution=market.bound_market_context(self.original,AssessmentSelection(stored).reference)
+        regulation=distribution.paths.sum(axis=1)
+        tie=regulation[:,0]==regulation[:,1]
+        self.assertTrue(tie.any())
+        self.assertTrue(np.all(distribution.overtime[~tie]==0))
+        self.assertTrue(np.all(distribution.values('FULL','WINNER',include_overtime=True)!=0))
+        np.testing.assert_array_equal(distribution.values('FULL','TOTAL'),regulation.sum(axis=1))
+
+    def test_missing_overtime_data_does_not_stop_a_regulation_forecast(self):
+        self.assess.overtime_research=True
+        self.worker.store=SimpleNamespace()
+        with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=([],0,0)):
+            stored,new=self.capture()
+        self.assertTrue(new)
+        self.assertEqual(stored['features']['overtime'],'OVERTIME_INSUFFICIENT_NATIVE_PAST_GAMES')
+        _,dist=self.assess.market_context(self.original)
+        self.assertIsNone(dist.overtime)
+
     def test_retry_and_hourly_refresh_preserve_first_record_and_original(self):
         p,new=self.capture();before=self.files();self.h.now+=1
         q,new=self.capture();self.assertFalse(new);self.assertEqual(p,q);self.assertEqual(before,self.files())

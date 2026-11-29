@@ -111,7 +111,7 @@ def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pendin
     try:rules=bridge.rule_book.rules(decision)
     except (ValueError,KeyError,TypeError,OSError):
         rules={};rules_issue='CONFIGURED_SETTLEMENT_RULES_INVALID'
-    parsed={};rows=[];excluded=Counter();sample_paths=None
+    parsed={};rows=[];excluded=Counter();sample_paths=None;overtime_pin=None
     for review in p['reviews']:
         require(review['fixture']==f and review['decision_utc']==decision and
                 review['prediction_utc']==p['prediction_utc'] and
@@ -163,6 +163,9 @@ def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pendin
                         (rp['effective_until_utc'] is None or decision<rp['effective_until_utc']),
                         'SETTLEMENT_RULE_SCOPE_OR_PIN_MISMATCH')
                 mass=row.get('raw_contract_probabilities')
+                if 'contract_includes_overtime' in row:
+                    require(row['contract_includes_overtime'] is rp['include_overtime'],
+                            'SETTLEMENT_RULE_SCOPE_OR_PIN_MISMATCH')
                 if rp['include_overtime'] and mass is None and 'NO_VERIFIED_OVERTIME_SIMULATION_PATHS' in row.get('reasons',[]):
                     raise ValueError('NO_VERIFIED_OVERTIME_SIMULATION_PATHS')
                 require(row.get('conditional_probability_is_contract_settlement') is True and
@@ -175,6 +178,11 @@ def audit_batch(path,bridge,labels,*,candidate_lookup=None,now=None,allow_pendin
                 require('contract_sample_evidence' in p,'CONTRACT_SAMPLE_EVIDENCE_MISSING')
                 if sample_paths is None:
                     sample_paths=replay(p['contract_sample_evidence'],p['sample_sha256'])
+                    if sample_paths[1] is not None:
+                        overtime_pin=digest(sample_paths[1].tolist())
+                if rp['include_overtime'] and p.get('forecast_record_type'):
+                    require(overtime_pin is not None and overtime_pin==evaluation.get('overtime_research_sample_sha256'),
+                            'OVERTIME_RESEARCH_SAMPLE_PIN_MISMATCH')
                 require(review['sample_count']==len(sample_paths[0]),'CONTRACT_SAMPLE_COUNT_MISMATCH')
                 calculated=contract_mass(sample_paths,row['market'],row['line'],rp['include_overtime'])
                 require(all(abs(mass[k]-calculated[k])<=1e-12 for k in mass),
@@ -246,8 +254,13 @@ def candidate_checker(assessments, root):
             require(receipt['forecast_sha256']==pin and
                     receipt['publication_sha256']==digest(entry['publication']) and receipt['eligible'] is True,
                     'CANDIDATE_COMMIT_PIN_CONFLICT')
-            checked[pin]=(entry,asset['model_artifact_sha256'],receipt['completed_at_utc'])
-        entry, model_pin, committed = checked[pin]
+            overtime=asset.get('overtime_research')
+            ot_pins=(overtime['model']['sha256'],overtime['overtime_sample_sha256']) if overtime else (None,None)
+            checked[pin]=(entry,asset['model_artifact_sha256'],receipt['completed_at_utc'],ot_pins)
+        entry, model_pin, committed, ot_pins = checked[pin]
+        require(ot_pins==(evaluation.get('overtime_research_model_sha256'),
+                         evaluation.get('overtime_research_sample_sha256')),
+                'CANDIDATE_OVERTIME_EVIDENCE_MISMATCH')
         c=entry['payload'];f=c['fixture']
         require(c['original_snapshot_sha256']==p['linked_original_snapshot_sha256'] and
                 f['fixture_id']==evaluation['fixture_id'] and

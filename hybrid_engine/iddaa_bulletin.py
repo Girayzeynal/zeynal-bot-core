@@ -40,6 +40,12 @@ MARKET_SCHEMAS = {
     (2, 747): ('Deplasman 1. Yarı Altı/Üstü {0}', '1H', 'AWAY', False),
     (2, 776): ('{0}. Çeyrek Sonucu', None, 'WINNER', None),
 }
+# Public rules are references for the matching native offer, not price
+# publication timestamps or settlement receipts for a particular fixture.
+FULL_GAME_HELP = {
+    (1,2,'WINNER'): 'https://www.iddaa.com/yardim/basketbol/detay/mac-sonucu-283',
+    (2,114,'TOTAL'): 'https://www.iddaa.com/yardim/basketbol/detay/toplam-sayi-a-u-284',
+}
 # Only explicit native city labels. Never use prefixes or an unordered team match.
 NBA_CITIES = dict(pair.split('|') for pair in (
     'Atlanta|Atlanta Hawks', 'Boston|Boston Celtics', 'Brooklyn|Brooklyn Nets',
@@ -220,6 +226,9 @@ def fixture_pages(record, *, mapped_ids=(), comparison=None):
         if offer is not None:
             if offer['include_overtime'] is True:
                 status = 'Uzatma dahil'
+                help_url = FULL_GAME_HELP.get((offer.get('native_type'),offer.get('native_subtype'),offer['market']))
+                if offer['period']=='FULL' and help_url:
+                    status += f' · <a href="{help_url}">İddaa oyun kuralı</a>'
             elif offer['include_overtime'] is False:
                 status = 'Normal süre bölümü'
             if offer['market'] == 'HANDICAP':

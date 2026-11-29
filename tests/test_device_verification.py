@@ -34,6 +34,22 @@ def suite():
 class DeliveryBindingTests(TestCase):
     def report(self,events):return evidence_report(events,asof_utc=200)
 
+    def test_release_acceptance_requires_complete_official_analysis_per_league(self):
+        from hybrid_engine.accuracy_delivery import read_analysis
+        events=suite()
+        command,ack,part=[e for e in events if e.get('update_id')==2]
+        part['release_acceptance']=dict(league='NBA',release_sha='b'*40,report_status='ANALYSIS_OK',has_buttons=True)
+        key=digest(dict(update_id=2,chat=17,kind='ANALYZE'))
+        events_by_key={key+':part:0:result':part,'received:2':command,digest(dict(chat=17,message=2)):ack}
+        with patch.dict('os.environ',{'ZEYNAL_RELEASE_SHA':'b'*40}):
+            r=read_analysis(events_by_key,{'NBA':(2,1)},17)
+            self.assertEqual(r['NBA']['status'],'LOCAL_OFFICIAL_API_RECEIPTS_VERIFIED')
+            self.assertEqual(r['EUROCUP']['status'],'NOT_OBSERVED')
+            wrong=read_analysis(events_by_key,{'EUROLEAGUE':(2,1)},17)
+            self.assertEqual(wrong['EUROLEAGUE']['status'],'RELEASE_UNCONFIRMED')
+            ack['transport']='MOCK_OR_UNATTESTED_ENDPOINT'
+            self.assertEqual(read_analysis(events_by_key,{'NBA':(2,1)},17)['NBA']['status'],'UNCONFIRMED')
+
     def test_complete_scope_requires_hash_bound_analysis_same_chat_and_bot(self):
         r=self.report(suite());self.assertTrue(r['complete_command_suite_verified'])
         self.assertEqual(r['complete_analysis_updates'],[2]);self.assertFalse(r['independent_server_signature'])

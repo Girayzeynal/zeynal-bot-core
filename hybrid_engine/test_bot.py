@@ -602,12 +602,13 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         # experiment identity; V3's inherited pins do not cover this module.
         import hashlib as _protocol_hashlib
         assessment_source_pins=dict(assessment_pins())
-        for module_name in ('current_assessment','nba_score_fallback','europe_current_team'):
+        for module_name in ('current_assessment','nba_score_fallback','europe_current_team','overtime_market_input','overtime_research'):
             assessment_source_pins[module_name+'_module_sha256']=_protocol_hashlib.sha256(
                 (Path(__file__).parent/(module_name+'.py')).read_bytes()).hexdigest()
         assessment_protocol=namespace(root,'current-assessment',policy=ASSESS_POLICY,
                                       source_pins=assessment_source_pins)
-        assessments=CurrentAssessments(assessment_protocol,app.bot_data['adaptive_v2_worker'],app.bot_data.get('issue90_research'))
+        assessments=CurrentAssessments(assessment_protocol,app.bot_data['adaptive_v2_worker'],app.bot_data.get('issue90_research'),
+            overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1')
         app.bot_data['research_protocol_directories']=dict(
             adaptive_v2=str(adaptive_protocol),nba_v3=str(v3_protocol) if app.bot_data['adaptive_v2_worker'].nba is not None else None,
             current_assessment=str(assessment_protocol))
@@ -690,14 +691,19 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 await message.reply_text(part,parse_mode=None)
             raise ApplicationHandlerStop
         if mode=='acceptance' and len(args)==2:
-            from hybrid_engine.accuracy_delivery import read_accuracy, release_sha
+            from hybrid_engine.accuracy_delivery import read_accuracy, read_analysis, release_sha
             from hybrid_engine.runtime_reports import REPORT_ERRORS
             try:
                 status=await asyncio.to_thread(read_accuracy,journal,app.bot_data.get('last_accuracy_all_update'))
             except REPORT_ERRORS as exc:
                 status=dict(status='JOURNAL_READ_FAILED', error=failure(exc))
+            try:
+                analyses=await asyncio.to_thread(read_analysis,journal,
+                    dict(app.bot_data.get('last_analysis_delivery_updates',{})),chat_id)
+            except REPORT_ERRORS as exc:
+                analyses=dict(status='JOURNAL_READ_FAILED',error=failure(exc))
             report=dict(format='ISOLATED_ACCURACY_ACCEPTANCE_V1',running_release_sha=release_sha(),
-                        entry_profile=app.bot_data.get('entry_profile'),accuracy=status)
+                        entry_profile=app.bot_data.get('entry_profile'),accuracy=status,analysis_by_league=analyses)
             await message.reply_text(json.dumps(report,ensure_ascii=False,indent=2))
             raise ApplicationHandlerStop
         if mode not in ('all','nba','euroleague','eurocup','roster','research','data','providers','runtime','integrations','engines','predictions','playerimpact'):

@@ -28,6 +28,7 @@ def observations(entries,target,decision):
     out=[];seen=set()
     for h,mtime,pin,b,r in sorted(entries,key=lambda e:(e[0],e[4]['fixture_id'],e[2])):
         if (r['fixture_id']==row['fixture_id'] or r['season']!=row['season']
+            or b.get('rotation_source')!=p.get('rotation_source')
             or b['original_model_version']!=p['original_model_version']
             or b.get('format')!=p.get('format') or h>=decision or mtime>=decision):continue
         label=r.get('label_available_utc')

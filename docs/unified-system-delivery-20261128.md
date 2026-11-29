@@ -317,3 +317,71 @@ Avrupa ilk tahmin arşivinde birden fazla model bileşeni aynı snapshot
 SHA'sını paylaşır. Güncel adayın eşleştirilmiş performansında ilk
 Telegram skorunun bileşeni olan Bayes QMC seçilir. Sonuç ancak maçtan
 sonra ve raporlama anına kadar doğrulanmışsa ölçüme katılır.
+
+## 29 Kasım · Oyuncu girdisi, uzatma sözleşmesi ve Telegram kabulü
+
+- NBA rotasyon hesabı, ilk maç önü değerlendirmesi sırasında geçerli
+  bir dakika projeksiyonu varsa onu kullanır. İlk tahmin SHA'sı, lig,
+  sezon, maç, iki takım, ilk kalıcı kayıt ve kadro gözleminin geçerliliği
+  tekrar denetlenir. Kaynak tanıklarıyla doğrulanmış bir OUT kaydının
+  dakikası sıfırlanır ve 240 takım dakikası mevcut projeksiyon kuralıyla
+  paylaştırılır. Aynı dakika paketi tempo, verimlilik ve periyot hesabına
+  girer. Kayıtlı rotasyonun yeniden denetimi aynı paketi karar saatiyle
+  açar. Süresi dolan model kartı güncel teklif olarak kullanılmaz.
+- Önceden tamamlanan tarihsel rotasyon kayıtları arşivde kalır. Yeni
+  maç önü dakika kullanan kayıtlar performans ve sapma düzeltmesinde
+  tarihsel rotasyonla aynı gruba alınmaz. Doğrulanmış paket bulunamazsa
+  tarihsel rotasyon değerlendirilebilir. İlk kayıt oluştuktan sonra
+  gelen bir dakika paketi için otomatik yeni rotasyon yayını bu
+  adımda açılmadı. Dakikalar projeksiyondur, gerçekleşen süre veya
+  doğrulanmış ilk beş değildir. Karşılaştırma modelin çağrı zincirini
+  kanıtlar. Oyuncu katsayısının canlı isabet katkısı henüz ölçülmedi.
+- İzole süreçte `ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH=1` ile güncel
+  NBA dinamik, EuroLeague ve EuroCup adayları kendi lig ve sezonlarının
+  kaynakla doğrulanmış uzatma bloklarını normal süre beraberliği olan
+  simülasyonlara ekleyebilir. Normal süre yolları korunur. Maç öncesi
+  model ve uzatma örneği SHA'ları karara bağlanır. Sonuç denetimi,
+  sözleşme kapsamını ve uzatma örneği özetini yeniden doğrular.
+  Varsayılan kapalıdır. Uygun geçmiş bulunamazsa normal süre tahmini
+  çalışır. Bu yöntem kalibrasyon, bahis önerisi veya canlı başarı
+  garantisi vermez. Daha eski uzatma denetiminde NBA ve EuroLeague
+  bağımsız örneklemleri ikişer maçtı. Takım veya koç bazlı uzatma
+  katsayısı uygulanmaz.
+- İddaa'nın basketbol Maç Sonucu ve tam maç Alt/Üst kuralları uzatmayı
+  içeriyor. İlgili İddaa bülteni satırı kendi resmî kuralına bağlanır.
+  Canlı anonim bülten bu kontrolde 10 NBA maçı döndürdü. Yayın saati ve
+  açılış kanıtı sağlanmadı. EuroLeague ve EuroCup için uygun toplam
+  bulunmadı. Bu okuma geçmiş veya güncel doğrulanmış bahis kararına
+  çevrilmedi. BetOnline kendi sitesinde otomatik bahis önerisini
+  kısıtlıyor. Bu platform için otomatik kural bağlantısı açılmadı.
+  [İddaa Maç Sonucu](https://www.iddaa.com/yardim/basketbol/detay/mac-sonucu-283)
+  · [İddaa Alt/Üst](https://www.iddaa.com/yardim/basketbol/detay/toplam-sayi-a-u-284)
+  · [BetOnline kullanım kuralları](https://help.betonline.ag/en/articles/185155-betonline-rules)
+- `/test acceptance`, üç lig için son `/analyze` yanıtlarını
+  ve `/accuracy all` raporunu aynı sürüm kimliğiyle denetler.
+  Yetkili sohbetin komutu, bütün parçaların içerik özetleri ve resmî
+  Bot API makbuzu eşleşirse teslim doğrulanır. Loopback yanıtı, eski
+  SHA, eksik parça veya yanlış lig canlı kabul sayılmaz. Düğmenin
+  yanıtta bulunması, düğmeye gerçek cihazdan basıldığının kanıtı
+  değildir. Bu ortamda test botunun özel kimliği, cihaz arşivi ve
+  yetkili fiyat anahtarları yok. GitHub entegrasyonu gizli ayarların
+  listesini okumaya da izin vermedi.
+- Koç verisi için Washington'ın resmî takım dizini ve aynı günkü
+  resmî duyuru HTTP 200 döndürdü. Dizin Brian Keefe'yi başantrenör
+  olarak göstermeye devam ediyordu. Duyuru görev değişikliğini ve
+  Adam Caporn'un geçici başantrenörlüğünü bildiriyordu. Bir takım
+  dizini maç bazlı görev kaydı yerine kullanılmadı. Eski maçların
+  geçerli koç atamalarını ve bağımsız sonuçları bağlayan eğitim
+  geçmişi doğrulanmadığından sayısal koç katsayısı uygulanmadı.
+  [NBA takım dizini](https://www.nba.com/team/1610612764/wizards)
+  · [Resmî görev değişikliği](https://www.nba.com/news/wizards-relieve-brian-keefe-of-coaching-duties)
+
+Tam sürüm kabulü açık. Bu commit için gerçek Telegram komut/düğme
+teslimi ve üretim dağıtımı yapılmadı. Ödeme kapsamı doğrulanmış,
+yayımlanmış ve sonuca bağlanmış yeni ML veya Alt/Üst gözlemi elde
+edilmedi. Piyasa isabeti ancak yayımlanmış kararlar doğrulanmış
+sonuçlarla eşleştirildiğinde ölçülebilir.
+
+Yerel Python regresyonu 2.467 testin tamamını geçti. Yerel Docker
+soketine erişim yok. Docker işinin durumu PR #165'in commit
+kontrollerinden izlenir.

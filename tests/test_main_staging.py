@@ -165,6 +165,9 @@ class MainStagingTests(IsolatedAsyncioTestCase):
                         self.assertEqual(proof['returned_parts'],proof['expected_parts'])
                         self.assertEqual(proof['verified_parts'],0)
                         self.assertEqual(proof['status'],'UNCONFIRMED')  # loopback API
+                        self.assertEqual(set(result['analysis_by_league']),{'NBA','EUROLEAGUE','EUROCUP'})
+                        self.assertTrue(all(row['status']!='LOCAL_OFFICIAL_API_RECEIPTS_VERIFIED'
+                            for row in result['analysis_by_league'].values()))
                         await command('/test modelaudit',92)
                         audit_message=responses[-1]['text']
                         self.assertIn('YAYIMLANMIŞ ADAYLARIN EŞLEŞTİRİLMİŞ HATA DENETİMİ',audit_message)

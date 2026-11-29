@@ -37,6 +37,7 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
     from hybrid_engine.adaptive_data import FeatureStore
     from hybrid_engine.historical_five import collect_historical
     from hybrid_engine.boxes import collect_boxes
+    from hybrid_engine.fixture_rotation_input import SOURCE, current_rotation, first_projection_pin
     from hybrid_engine.player_inputs import load_snapshot
     root=local_path(root);folder=root/'player-shadow'
     tip=row['fixture_start_utc'];fid=row['fixture_id']
@@ -60,12 +61,25 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
     b=period.fit(pgames,cutoff,players_enabled=True)
     if int(time.time())>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
         raise Abstain('ROTATION_AUTO_PUBLICATION_WINDOW_CLOSED')
-    # Existing box collector retains its cache, source cooldown and native identity checks.
-    # No current injury index or roster source calls are needed.
-    rotation=collect_historical(snapshot,root/'live-nba/assets',folder,
-        box_collector=partial(collect_boxes,fetcher=transport))
-    rotation={k:v for k,v in rotation.items() if k!='sha256'}
-    result=factor.compare(rotation,snapshot,control,candidate,int(time.time()))
+    now=int(time.time())
+    result=None
+    try:
+        pin=first_projection_pin(folder,snapshot)
+        if pin:
+            rotations,valid_until=current_rotation(folder,snapshot,pin,asof_utc=now)
+            prospective=factor.compare_exposures(rotations,pin,snapshot,control,candidate,now)
+            if min(prospective['player_candidate']['represented_minutes'])<=0:
+                raise Abstain('ROTATION_NO_FITTED_MINUTES_FOR_ONE_TEAM')
+            result=dict(prospective,rotation_source=SOURCE,rotation_valid_until_utc=valid_until)
+    except (ValueError,KeyError,TypeError,OSError) as exc:
+        log.info('Prospective rotation input unavailable: %s',error_reason(exc))
+    if result is None:
+        rotation=collect_historical(snapshot,root/'live-nba/assets',folder,
+            box_collector=partial(collect_boxes,fetcher=transport))
+        rotation={k:v for k,v in rotation.items() if k!='sha256'}
+        result=factor.compare(rotation,snapshot,control,candidate,int(time.time()))
+    rotation_basis=result.get('rotation_source')
+    rotation_expiry=result.get('rotation_valid_until_utc')
     for model in (control,candidate):
         publish(folder,'factor-model-',model['payload'],tip)
     factor_pin=publish(folder,'factor-score-',result,tip)
@@ -83,6 +97,10 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
         residual_games=len(pool),residual_pool_sha256=pool_pin,residual_cutoff_utc=source_cutoff,
         residual_model_digests=len({v['model_digest'] for v in pool}),simulation=sim,
         production_enabled=False,forecast_changed=False,calibrated=False)
+    if rotation_basis is not None:
+        if not decision<=int(time.time())<rotation_expiry:
+            raise Abstain('ROTATION_MINUTES_REVIEW_EXPIRED')
+        receipt.update(rotation_source=rotation_basis,rotation_valid_until_utc=rotation_expiry)
     return publish(folder,'joint-score-',receipt,tip)
 
 class RotationCycle:

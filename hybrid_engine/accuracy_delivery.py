@@ -115,3 +115,36 @@ def read_accuracy(journal, update_id):
     acknowledgments = [journal.get(digest(dict(chat=record['chat_id'], message=p['message_id'])))
                        for p in record['parts'][:100]]
     return inspect_accuracy(record, command, acknowledgments, expected_release=release_sha(), now=int(time.time()))
+
+
+def read_analysis(journal, updates, chat_id):
+    """Bind each Analyze response to the running release and official Bot API."""
+    result={}
+    release=release_sha()
+    now=int(time.time())
+    for league in ('NBA','EUROLEAGUE','EUROCUP'):
+        result[league]=dict(status='NOT_OBSERVED')
+        if league not in updates:
+            continue
+        update_id,count=updates[league]
+        key=digest(dict(update_id=update_id,chat=chat_id,kind='ANALYZE'))
+        parts=[journal.get(key+':part:'+str(i)+':result') for i in range(min(count,100))]
+        result[league]=dict(status='UNCONFIRMED',expected_parts=count)
+        if not 0<count<=100 or not all(parts):
+            continue
+        metadata=parts[0].get('release_acceptance',{})
+        if (not release or metadata.get('release_sha')!=release or metadata.get('league')!=league
+                or any(p.get('release_acceptance')!=metadata or p.get('update_id')!=update_id
+                       or p.get('part_count')!=count for p in parts)):
+            result[league]['status']='RELEASE_UNCONFIRMED'
+            continue
+        command=journal.get(f'received:{update_id}')
+        if not command or command.get('command','').lower()!='/analyze' or command.get('chat_id')!=chat_id:
+            continue
+        acknowledged=[journal.get(digest(dict(chat=chat_id,message=p.get('telegram_message_id')))) for p in parts]
+        evidence=evidence_report([command,*parts,*(a for a in acknowledged if a)],asof_utc=now)
+        confirmed=update_id in evidence['complete_analysis_updates']
+        result[league].update(status='LOCAL_OFFICIAL_API_RECEIPTS_VERIFIED' if confirmed else 'UNCONFIRMED',
+            report_status=metadata['report_status'],buttons_in_report=metadata['has_buttons'],
+            verified_parts=evidence['api_verified_messages'])
+    return result

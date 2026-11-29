@@ -383,6 +383,11 @@ class CurrentReviewTests(unittest.TestCase):
                 ot[reg[:,0]==reg[:,1],0]=1
                 distribution=DecisionDistribution(self.dist.forecast,self.dist.trace,overtime_paths=ot)
             review=evaluate(self.obs,distribution,asof_utc=NOW,native_quotes=self.quotes,rules=rules)
+            from hybrid_engine.market_direction_ui import cards, render
+            card,=cards(review,distribution.forecast,tipoff_utc=start,fixture_id=self.snap['fixture_id'])
+            self.assertIs(card['contract']['includes_overtime'],include_ot)
+            scope='uzatma dahil' if include_ot else 'normal süre'
+            self.assertIn(f'Kuralı eşleşmiş ham ödeme ({scope})',render(card))
             directory=self.root/('ot' if include_ot else 'reg')
             w=CurrentReviewJournal(directory).record(self.snap,distribution,[review],
                 decision_utc=NOW,native_context=self.snap)

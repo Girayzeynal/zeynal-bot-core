@@ -246,9 +246,10 @@ def bound_current_market_cards(context, assessment, entry, *, now):
 def current_price_pages(ranked, valid_until):
     from hybrid_engine.market_direction_ui import render
 
-    header=('📈 <b>V3 ARAŞTIRMA ADAYI | ZAMAN DAMGALI FİYAT GÖZLEMİ</b>\n'
-            'Ham NORMAL SÜRE simülasyonu · uzatma ve ödeme kuralları doğrulanmadı.')
-    return ([header+'\n\n'+render(card) for card in ranked],
+    header='📈 <b>V3 ARAŞTIRMA ADAYI | ZAMAN DAMGALI FİYAT GÖZLEMİ</b>\n'
+    return ([header+('Ham simülasyon · Ödeme kapsamı satırda.'
+                     if card.get('contract') else 'Ham NORMAL SÜRE simülasyonu · uzatma ve ödeme kuralları doğrulanmadı.')
+             +'\n\n'+render(card) for card in ranked],
             [min(valid_until,card['valid_until_utc']) for card in ranked])
 
 
@@ -568,7 +569,8 @@ def install_dual_clock_display(state,assessments):
                                          '\nModel yönü: '+model_direction(total))
                             if total['probability'] is not None:
                                 direction += '   ·   Ham %'+number(100*total['probability'])
-                            direction += '\nNormal süre · Ödeme kapsamı doğrulanmadı.'
+                            direction += ('\nNormal süre · Sözleşme hesabı Piyasa bölümünde.'
+                                          if total.get('contract') else '\nNormal süre · Ödeme kapsamı doğrulanmadı.')
                             if len((headline+direction).encode('utf-16-le'))//2<=3500:
                                 headline+=direction
                                 entry['quote_valid_until_utc']=min(panels['valid_until'],total['valid_until_utc'])

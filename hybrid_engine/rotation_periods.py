@@ -137,13 +137,21 @@ def capture(folder,factor,pin,snapshot,control,candidate,now):
         or a['training_sha256']!=b['training_sha256'] or a['training_fixture_ids']!=b['training_fixture_ids']
         or not a['cutoff_utc']==b['cutoff_utc']<=now or fid in b['training_fixture_ids']):
         raise ValueError('PERIOD_TRAINING_BINDING')
-    rotation=read(folder,'historical-five-',factor['rotation_sha256'])
-    if (rotation['fixture_id']!=fid or rotation['original_snapshot_sha256']!=digest(snapshot)
-        or not rotation['generated_at_utc']<=factor['generated_at_utc']):
-        raise ValueError('PERIOD_ROTATION_BINDING')
     teams=[snapshot[s]['provider_id'] for s in ('home','away')]
-    if teams!=[rotation['teams'][s]['team_id'] for s in ('home','away')]:raise ValueError('PERIOD_TEAM_BINDING')
-    rotations=[rotation_from_summary(rotation['teams'][s]) for s in ('home','away')]
+    from hybrid_engine.fixture_rotation_input import SOURCE,current_rotation
+    if factor.get('rotation_source')==SOURCE:
+        rotations,valid_until=current_rotation(folder,snapshot,factor['rotation_sha256'],asof_utc=factor['generated_at_utc'])
+        if valid_until!=factor.get('rotation_valid_until_utc'):
+            raise ValueError('PERIOD_ROTATION_EXPIRY_BINDING')
+    elif 'rotation_source' not in factor:
+        rotation=read(folder,'historical-five-',factor['rotation_sha256'])
+        if (rotation['fixture_id']!=fid or rotation['original_snapshot_sha256']!=digest(snapshot)
+            or not rotation['generated_at_utc']<=factor['generated_at_utc']):
+            raise ValueError('PERIOD_ROTATION_BINDING')
+        if teams!=[rotation['teams'][s]['team_id'] for s in ('home','away')]:raise ValueError('PERIOD_TEAM_BINDING')
+        rotations=[rotation_from_summary(rotation['teams'][s]) for s in ('home','away')]
+    else:
+        raise ValueError('PERIOD_ROTATION_SOURCE')
     if set(rotations[0])&set(rotations[1]):raise Abstain('PERIOD_DUPLICATE_PLAYER_TEAM')
     fm=read(folder,'factor-model-',factor['model_sha256'])
     if fid in fm['training_fixture_ids'] or fm['season']!=snapshot['season'] or fm['cutoff_utc']>factor['generated_at_utc']:
