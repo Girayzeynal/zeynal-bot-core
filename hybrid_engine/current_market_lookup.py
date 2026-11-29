@@ -37,3 +37,70 @@ class IndexedMarketReader(CurrentAssessments):
 
     def bound_market_context(self, context, reference):
         return IndexedMarketReader(self, reference).available_market_context(context)
+
+
+def iddaa_distribution_reference(distribution, offer):
+    """Read the selected model's existing joint paths; no fitting or settlement claim."""
+    import math
+    import numpy as np
+    from hybrid_engine.data import Abstain
+    from hybrid_engine.market_direction_ui import number
+    kind,part,ot=offer['market'],offer['period'],offer['include_overtime']
+    if type(ot) is not bool or kind not in ('TOTAL','HOME','AWAY','WINNER','WINNER_TOTAL'):
+        return ''
+    scope='Uzatma dahil' if ot else 'Normal süre'
+    line=offer['line']
+    if kind!='WINNER' and (type(line) not in (int,float) or not math.isfinite(line)):
+        return ''
+    try:
+        if kind=='WINNER_TOTAL':
+            margin=distribution.values(part,'WINNER',include_overtime=ot)
+            total=distribution.values(part,'TOTAL',include_overtime=ot)
+            masks=[('EV+ALT',(margin>0)&(total<line)),('EV+ÜST',(margin>0)&(total>line)),
+                   ('DEP+ALT',(margin<0)&(total<line)),('DEP+ÜST',(margin<0)&(total>line))]
+            counts=[(label,int(np.count_nonzero(mask))) for label,mask in masks]
+            n=len(total)
+            return scope+' · Ham ortak senaryo: '+' / '.join(label+' %'+number(100*k/n,2) for label,k in counts)+                ' · Diğer/eşit %'+number(100*(n-sum(k for _,k in counts))/n,2)
+        v=distribution.values(part,kind,include_overtime=ot)
+    except Abstain:
+        return ''
+    mean=float(v.mean())
+    threshold=0 if kind=='WINNER' else line
+    gap=mean-threshold
+    a,b,c=(100*float(np.mean(x)) for x in (v<threshold,v==threshold,v>threshold))
+    if kind=='WINNER':
+        left,right='DEP','EV'
+        text=scope+' · Model ev farkı '+number(mean,2)
+    else:
+        left,right='ALT','ÜST'
+        side=right if gap>0 else left if gap<0 else 'EŞİT'
+        text=scope+' · Model '+number(mean,2)+' | Barem '+number(line,2)+' | Fark '+number(gap,2)+' | '+side
+    return text+'\nHam simülasyon: '+left+' %'+number(a,2)+' · Eşit %'+number(b,2)+' · '+right+' %'+number(c,2)
+
+
+def bound_iddaa_assessment_pages(reader, context, reference, observation, *, model_expiry):
+    """Same immutable candidate across NBA, EuroLeague and EuroCup price callbacks."""
+    import time
+    from hybrid_engine.iddaa_bulletin import matching,fixture_pages
+    from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+    if reference is None or not isinstance(observation,dict):return None
+    now=int(time.time())
+    stamp=observation.get('observed_at_utc')
+    tip=context['fixture_start_utc']
+    if (observation.get('platform')!='İddaa' or observation.get('league')!=context['league'].upper()
+            or observation.get('fixture_id')!=context['fixture_id'] or type(stamp) is not int
+            or not 0<=now-stamp<60 or type(model_expiry) is not int):return None
+    expiry=min(model_expiry,stamp+60,tip-PREMATCH_MINIMUM_LEAD_SECONDS)
+    if now>=expiry:return None
+    events=observation.get('events')
+    if not isinstance(events,list) or len(events)!=1:return None
+    event=events[0]
+    if not matching(dict(d=event['start'],hn=event['home'],an=event['away']),context):return None
+    bound=reader.bound_market_context(context,reference)
+    if bound is None:return None
+    snap,distribution=bound
+    if snap.get('current_assessment_sha256')!=reference.sha256:return None
+    pages=fixture_pages(observation,comparison=lambda offer:iddaa_distribution_reference(distribution,offer))
+    if not pages or int(time.time())>=expiry:return None
+    header='Seçili model: '+reference.sha256[:16]+' · Ham simülasyon; güven endeksi kalibre edilmedi.\n'
+    return [header+page for page in pages],expiry
