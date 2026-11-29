@@ -487,3 +487,50 @@ korundu.
   ödeme kapsamında ileri tarihli ML ve Alt/Üst sonuçları, maç bazında
   koç etkisi ve Avrupa oyuncu dakikalarının ileriye dönük doğrulaması
   açık kalır. Bu değişiklik kalibrasyon terfisi yapmaz.
+
+## 29 Kasım · Model seçimi, maç eşleştirmesi ve piyasa denetimi
+
+`/analyze` yalnız geçerli maç önü dakika kanıtına bağlı NBA rotasyonunu
+güncel takım adayının önüne alır. Geçmiş dakika rotasyonu `/rotation`
+arşivinde kalır. Seçili kaydın 8.192 tamsayı skoru bir kez yeniden
+doğrulanır. İddaa, API-Basketball ve The Odds API karşılaştırmaları
+bu skor dizisini paylaşır. Ortak yol doğrulanamazsa aynı maçın takım
+adayına geçilir. Bu geçiş ilk tahmini ve mevcut fiyat makbuzunu korur.
+Uzatma örneklerinin okunamaması normal süre satırlarını engellemez.
+Uzatmalı baremin yanında normal süre farkı gösterilmez. API-Basketball
+kaynak makbuzu aynı ilk tahmin saatine bağlanır. Yayın saati bilinmeyen
+fiyat araştırma referansı olarak kalır.
+
+`/rotation results` aynı maçlarda ilk tahmin ile rotasyonun ev,
+deplasman, toplam ve fark MAE değerlerini ve değişimini gösterir.
+`/accuracy market NBA` yürürlükteki kuralı doğrulanmış ML ve Alt/Üst
+yönlerinde ilk tekil baremi kullanır. İadeler ve eşzamanlı belirsiz
+baremler ayrı sayılır. Rotasyonun ve piyasa favorisindeki kısa oranın
+isabeti, aynı maç ve baremler üzerinde karşılaştırılır. Bu raporun
+uygun canlı maçları, kullanıcının cihazındaki fiyat ve tahmin arşivine
+bağlıdır. Son paylaşılan cihaz raporunda iki piyasa için de doğrulanmış
+ML/Alt/Üst yönü sıfırdı. Bir başarı yüzdesi hesaplanamadı.
+
+Arşiv makbuzlarıyla `hybrid_engine.paired_dynamic_replay` üç lig için
+yeniden çalıştırıldı. Bunlar normal süre ve eşleştirilmiş geriye dönük
+ölçümlerdir. Bu PR'daki Telegram seçiminin canlı hata değişimini
+ölçmek için o seçimle yayımlanmış yeni kayıtlar gerekir.
+
+| Lig | Eşleşmiş maç | İlk → aday maç toplamı MAE | Değişim |
+| --- | ---: | ---: | ---: |
+| NBA, takım toplamı dengeleme adayı | 63 | 16,45 → 15,91 | −0,54 |
+| EuroLeague, ortak çeyrek yolları | 29 | 12,02 → 12,02 | 0,00 |
+| EuroCup, ortak çeyrek yolları | 16 | 13,53 → 13,53 | 0,00 |
+
+NBA toplam RMSE 20,42 → 20,02, toplam sapma +5,83 → +5,63 ve skor
+farkı MAE 8,90 → 8,90. EuroLeague ve EuroCup maç toplamı korunarak
+çeyrek dağılımı değiştirildi. Hesaplar test sonuçlarını eğitim girdisi
+olarak kullanmadı.
+
+Avrupa dakika ve koç denetiminde `E2026_129` ve `U2026_128` için
+resmî `/stats` ve resmî alternatif `Boxscore` istekleri HTTP 403 verdi.
+Erişilebilen arşivdeki 380 EuroLeague ve 224 EuroCup fikstür kaydı
+oyuncu dakikası veya maça atanmış koç alanı içermiyor. NBA ESPN
+`401909317` özetinde de maç koçu alanı bulunmadı. Avrupa maç önü
+dakikaları ve maç bazlı koç etkisi için ölçülebilir doğrulanmış örnek
+elde edilmedi. Skor katsayıları bu inceleme sonucunda değiştirilmedi.

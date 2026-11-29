@@ -8,6 +8,8 @@ from pathlib import Path
 import time
 
 from core.team_identity import digest
+from hybrid_engine.fixture_rotation_input import SOURCE as PREMATCH_MINUTES
+from hybrid_engine.rotation_joint import RotationMarketPaths
 from hybrid_engine.rotation_report import records
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from hybrid_engine.elite_render import split_blocks
@@ -20,14 +22,13 @@ LABELS=(('1Q','1. çeyrek'),('2Q','2. çeyrek'),('3Q','3. çeyrek'),('4Q','4. ç
 READ_TIMEOUT_SECONDS=15
 
 def lookup(root,ledger,snapshot,now):
-    from hybrid_engine.fixture_rotation_input import SOURCE
     entries,_,_=records(root,ledger,now=now,selector=snapshot['fixture_id'],include_minute_updates=True)
     bound=[e for e in entries if e[4]['fixture_id']==snapshot['fixture_id']
         and e[4]['snapshot_sha256']==digest(snapshot)
         and e[3]['original_snapshot_sha256']==digest(snapshot)
         and e[3]['fixture_start_utc']==snapshot['fixture_start_utc']
         and now<e[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc'])]
-    return max(bound,key=lambda e:(e[3].get('rotation_source')==SOURCE,e[:3]),default=None)
+    return max(bound,key=lambda e:(e[3].get('rotation_source')==PREMATCH_MINUTES,e[:3]),default=None)
 
 def lookup_refresh(root,ledger,snapshot,raw,now):
     # Refresh replay needs every earlier settled raw receipt, not just the
@@ -204,7 +205,10 @@ def native_comparison(receipt,rows,now,paths=None):
         bar=f'{line:+.2f}'.replace('.',',') if kind=='HOME_HANDICAP' else number(line)
         if kind=='WINNER':bar='—'
         scope=' (uzatma dahil)' if with_ot else ''
-        line_text=f'{book} · Barem {bar} | Model{scope} {number(mean)} | Fark {gap:+.2f}'.replace('.',',')
+        if status=='OVERTIME_MODEL_UNAVAILABLE':
+            line_text=f'{book} · Barem {bar} (uzatma dahil) | Uzatma modeli kullanılamıyor'
+        else:
+            line_text=f'{book} · Barem {bar} | Model{scope} {number(mean)} | Fark {gap:+.2f}'.replace('.',',')
         # A point difference is not a settlement direction when overtime applies.
         detail=line_text+' · Sayısal yön: '+direction
         prices=row.get('prices',{})
@@ -593,12 +597,15 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
     if int(time.time())>=model_expiry:return None
     observed=source.get('providers',{}).get('THE_ODDS_API') or {}
     pins=(observed['discovery_source_pin'],observed['source_pin']) if observed.get('observations') else None
-    rows=display_rows(root,receipt,snapshot,bridge,native_pins=pins)
     paths=replay_paths(root,receipt)
+    try:
+        full_scores=replay_full_with_overtime(receipt,snapshot,paths)
+    except (ValueError,KeyError,TypeError,OSError):full_scores=None
+    rows=display_rows(root,receipt,snapshot,bridge,native_pins=pins,
+                      distribution=RotationMarketPaths(paths,full_scores))
     now=int(time.time())
     _,pages,expiry=native_comparison(receipt,rows,now,paths)
     try:
-        full_scores=replay_full_with_overtime(receipt,snapshot,paths)
         secondary=secondary_reference_pages(bridge,source.get('source_pin'),snapshot,paths,full_scores,now)
     except (ValueError,KeyError,TypeError,OSError):secondary=[]
     if now>=model_expiry or (expiry is None and not secondary):return None
@@ -628,17 +635,18 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
         now=int(time.time())
         if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return None
         receipt=await bounded('Rotation receipt',lookup,root,ledger,snapshot,now)
-        if receipt is None:
+        if receipt is None or receipt[3].get('rotation_source')!=PREMATCH_MINUTES:
             cycle=state.get('rotation_cycle')
             request=getattr(cycle,'request_fixture',None)
             if callable(request):
                 try:request(snapshot)
                 except (ValueError,KeyError,TypeError,RuntimeError):pass
+            return None
         if receipt is not None:
             # The V3 wrapper must not be suppressed by a receipt that cannot
             # actually render. Validate the selected model before publication.
             try:
-                panels(snapshot,receipt,now)
+                panels(snapshot,receipt,int(time.time()))
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning(
                     'Rotation selection not presentable; V3 fallback retained: %s',
@@ -687,18 +695,20 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             except (ValueError,TypeError,KeyError):return await fallback(result)
             bulletin=state.get('iddaa_bulletin')
             from hybrid_engine.rotation_direction_evidence import display_rows
-            observation,native_rows,paths=await asyncio.gather(
+            observation,paths,input_trace,player_terms=await asyncio.gather(
                 bounded('Rotation current Iddaa',bulletin.review,'NBA',dict(snapshot,league='NBA'),
                         return_observation=True) if bulletin else no_source(None),
-                bounded('Rotation market display',display_rows,root,receipt,snapshot,bridge,
-                        native_pins=result.get('native_price_pins'),default=[]) if bridge else no_source([]),
-                bounded('Rotation exact simulation replay',replay_paths,root,receipt))
-            full_scores,input_trace,player_terms=await asyncio.gather(
-                bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths),
+                bounded('Rotation exact simulation replay',replay_paths,root,receipt),
                 bounded('Rotation actual feature trace',factor_input_trace,root,receipt),
                 bounded('Rotation player term decomposition',player_term_text,root,snapshot,receipt))
-            secondary=await bounded('API-Basketball conditional reference',secondary_reference_pages,bridge,
-                result.get('provider_report_pin'),snapshot,paths,full_scores,int(time.time()),default=[]) if bridge else []
+            if paths is None:return await fallback(result)
+            full_scores=await bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths)
+            native_rows,secondary=await asyncio.gather(
+                bounded('Rotation market display',display_rows,root,receipt,snapshot,bridge,
+                        native_pins=result.get('native_price_pins'),
+                        distribution=RotationMarketPaths(paths,full_scores),default=[]) if bridge else no_source([]),
+                bounded('API-Basketball conditional reference',secondary_reference_pages,bridge,
+                        result.get('provider_report_pin'),snapshot,paths,full_scores,int(time.time()),default=[]) if bridge else no_source([]))
             try:
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
                             observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores,input_trace=input_trace,

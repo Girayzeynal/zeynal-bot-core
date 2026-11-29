@@ -10,7 +10,8 @@ class RotationReportTests(TestCase):
         self.assertIn('Kullanım',render('/tmp/a','/tmp/b',['x','y'])[0])
     def test_final_metrics_and_pending(self):
         from hybrid_engine.rotation_joint import MARKETS
-        p=dict(simulation=dict(markets={k:dict(total=dict(mean=50*len(v),p10=40*len(v),p90=60*len(v),p05=35*len(v),p95=65*len(v))) for k,v in MARKETS.items()}))
+        p=dict(simulation=dict(markets={k:dict(total=dict(mean=50*len(v),p10=40*len(v),p90=60*len(v),p05=35*len(v),p95=65*len(v)),
+            home=dict(mean=26*len(v)),away=dict(mean=24*len(v))) for k,v in MARKETS.items()}))
         r=dict(season='2026/2027',actual=[100,100],actual_periods=dict(home=[25]*4,away=[25]*4),
             label_available_utc=20,fixture_start_utc=10,prediction=[101,100])
         entries=[(1,1,'x',p,r),(2,2,'y',p,dict(r,actual=None))]
@@ -18,6 +19,11 @@ class RotationReportTests(TestCase):
         self.assertEqual((m['matched'],m['pending']),(1,1))
         self.assertEqual(m['markets']['FULL']['mae'],0)
         self.assertEqual(m['original_total_mae'],1)
+        self.assertEqual(m['paired']['TOTAL']['mae_delta'],-1)
+        self.assertEqual(m['paired']['HOME']['mae_delta'],3)
+        self.assertEqual(m['paired']['AWAY']['mae_delta'],4)
+        self.assertEqual(m['paired']['MARGIN']['mae_delta'],7)
+        self.assertEqual(m['day_clusters'],1)
 
     def test_audit_reason_visible(self):
         def fake(*args,diagnostics,**kwargs):

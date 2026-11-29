@@ -143,6 +143,10 @@ class CurrentReviewTests(unittest.TestCase):
         self.assertEqual(build(*args,folder=self.root)['rows'][0]['status'],'OVERTIME_MODEL_UNAVAILABLE')
         with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=(cohort(NOW),1,0)):
             p['overtime_research']=prepare(None,self.snap,paths,asof_utc=NOW,cache={})
+        with patch('hybrid_engine.rotation_premium.replay_full_with_overtime',side_effect=ValueError('damaged sample')):
+            unavailable=build(*args,folder=self.root,presentation=True)['rows'][0]
+        self.assertEqual(unavailable['status'],'OVERTIME_MODEL_UNAVAILABLE')
+        self.assertNotIn('raw_contract_probabilities',unavailable)
         market=build(*args,folder=self.root,presentation=True)['rows'][0]
         self.assertEqual(market['status'],'VERIFIED_OVERTIME_POINT_DIRECTION')
         self.assertGreater(market['point_mean'],sim['markets']['FULL']['total']['mean'])
@@ -160,7 +164,13 @@ class CurrentReviewTests(unittest.TestCase):
             final_with_ot=[114,113],label_available_utc=completed)
         with patch('hybrid_engine.player_inputs.load_snapshot',return_value=self.snap):
             measured=audit(self.root,[raw],completed,bridge=bridge)
-            self.assertEqual(measured['market_rates'][0]['outcomes'],{'WIN':1})
+            rate=measured['market_rates'][0]
+            self.assertEqual(rate['outcomes'],{'WIN':1})
+            prices=market['prices']
+            expected_paired=int(prices['under']!=prices['over'])
+            self.assertEqual(rate['paired'],expected_paired)
+            self.assertEqual(rate['rotation_hits'],expected_paired)
+            self.assertEqual(rate['market_hits'],int(prices['over']<prices['under']))
             row['final_with_ot']=[114,100]
             denied=audit(self.root,[raw],completed,bridge=bridge)
             self.assertEqual(denied['excluded'],{'ROTATION_NATIVE_FINAL_SCORE_CONFLICT':1})

@@ -133,7 +133,10 @@ def model_reference_pages(bridge,report_pin,snapshot,distribution,*,now):
     from telegram_delivery import tsi
     if not isinstance(report_pin,str) or now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return []
     report=bridge.read_receipt(report_pin)
-    if digest(report)!=report_pin or report.get('fixture_id')!=snapshot['fixture_id']:return []
+    if (digest(report)!=report_pin or report.get('format')!='ISOLATED_PROVIDER_REVIEW_V1'
+            or report.get('fixture_id')!=snapshot['fixture_id']
+            or type(report.get('prediction_utc')) is not int
+            or report['prediction_utc']!=snapshot.get('prediction_generated_at_utc')):return []
     backup=report.get('providers',{}).get('API_BASKETBALL',{}).get('backup_prices',{})
     if backup.get('status')!='BACKUP_NATIVE_LABELS_OBSERVED_TIME_UNVERIFIED':return []
     f=bridge.read_receipt(backup['fixture_source_pin']);p=bridge.read_receipt(backup['source_pin'])
@@ -148,7 +151,8 @@ def model_reference_pages(bridge,report_pin,snapshot,distribution,*,now):
         if not text:continue
         title=html.escape(offer['bookmaker']+' · '+offer['period']+' · '+offer['market'])
         prices=offer['prices']
-        lines.extend([title+f" · Kaynak oranları {prices['under']:.2f} / {prices['over']:.2f}",text])
+        lower,upper=('DEP','EV') if offer['market']=='WINNER' else ('ALT','ÜST')
+        lines.extend([title+f" · {lower} {prices['under']:.2f} / {upper} {prices['over']:.2f}",text])
         if offer['period']=='FULL':
             extra=iddaa_distribution_reference(distribution,dict(offer,include_overtime=True))
             if extra:lines.append(extra)

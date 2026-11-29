@@ -149,6 +149,7 @@ def result_metrics(entries,now):
     out={}
     for season in sorted(set(groups)|set(pending)):
         rows=groups[season];markets={}
+        from hybrid_engine.evaluation import point_metrics
         for label,idx in MARKETS.items():
             errors=[];hits80=[];hits90=[];width80=[]
             for p,row,q in rows:
@@ -161,8 +162,19 @@ def result_metrics(entries,now):
                 markets[label]=dict(mae=float(np.mean(np.abs(errors))),rmse=float(np.sqrt(np.mean(np.square(errors)))),
                     bias=float(np.mean(errors)),coverage80=sum(hits80)/len(errors),coverage90=sum(hits90)/len(errors),
                     mean_width80=float(np.mean(width80)))
-        out[season]=dict(matched=len(rows),pending=pending[season],markets=markets,
-            original_total_mae=float(np.mean([abs(sum(r['prediction'])-q.sum()) for p,r,q in rows])) if rows else None)
+        components={}
+        if rows:
+            baseline=np.array([r['prediction'] for _,r,_ in rows])
+            actual=np.array([q.sum(axis=0) for _,_,q in rows])
+            candidate=np.array([[p['simulation']['markets']['FULL'][side]['mean'] for side in ('home','away')]
+                                for p,_,_ in rows])
+            for label,weights in (('HOME',(1,0)),('AWAY',(0,1)),('TOTAL',(1,1)),('MARGIN',(1,-1))):
+                original=point_metrics((baseline-actual)@weights)
+                current=point_metrics((candidate-actual)@weights)
+                components[label]=dict(original=original,rotation=current,mae_delta=current['mae']-original['mae'])
+        out[season]=dict(matched=len(rows),pending=pending[season],markets=markets,paired=components,
+            day_clusters=len({(r['fixture_start_utc']+10800)//86400 for _,r,_ in rows}),
+            original_total_mae=components['TOTAL']['original']['mae'] if components else None)
     return out
 
 def render(root,ledger,args=(),*,now=None):
@@ -219,7 +231,11 @@ def render(root,ledger,args=(),*,now=None):
             lines.append(f"{season}: {v['matched']} sonuçlandı / {v['pending']} bekliyor")
             for k,m in v['markets'].items():
                 lines.append(f"{k}: MAE {m['mae']:.2f} | RMSE {m['rmse']:.2f} | Bias {m['bias']:+.2f} | gözlenen %80 kapsama {m['coverage80']:.1%}")
-            if v['original_total_mae'] is not None:lines.append(f"İlk model aynı maçlarda toplam MAE {v['original_total_mae']:.2f}")
+            if v['paired']:
+                lines.append(f"Aynı {v['matched']} maç · {v['day_clusters']} TSİ günü · İlk tahmin → rotasyon MAE")
+                for key,label in (('HOME','Ev'),('AWAY','Deplasman'),('TOTAL','Toplam'),('MARGIN','Ev farkı')):
+                    m=v['paired'][key]
+                    lines.append(f"{label} {m['original']['mae']:.2f} → {m['rotation']['mae']:.2f} (Δ {m['mae_delta']:+.2f})")
         if not entries:lines.append('Doğrulanmış araştırma kaydı yok.')
         if not any(v['matched'] for v in metrics.values()):lines.append('Henüz gerçek hata veya kapsama ölçülemedi.')
         return ['\n'.join(lines)]

@@ -24,6 +24,14 @@ def response():
     markup=SimpleNamespace(inline_keyboard=[[SimpleNamespace(callback_data='zui:123456789abc:period')]])
     return dict(status='ANALYSIS_OK',snapshot=s,reply_markup=markup,html='OLD',html_parts=['OLD']),{'123456789abc':old},r
 
+def prematch_minutes(receipt):
+    from hybrid_engine.fixture_rotation_input import SOURCE
+    return (*receipt[:3],dict(receipt[3],rotation_source=SOURCE,rotation_valid_until_utc=NOW+60),receipt[4])
+
+def sample_paths():
+    import numpy as np
+    return np.full((8192,4,2),25,dtype=np.int32)
+
 class PremiumTests(TestCase):
     def test_active_late_minutes_use_new_score_and_expiry_restores_history(self):
         from hybrid_engine.fixture_rotation_input import SOURCE
@@ -108,6 +116,8 @@ class PremiumTests(TestCase):
             bookmaker_name='Test Book',status='OVERTIME_MODEL_UNAVAILABLE')
         out=present(res,cache,r,NOW,native_rows=[row])
         self.assertIn('uzatma uyumsuz',out['html'])
+        self.assertIn('Barem 199,50 (uzatma dahil) | Uzatma modeli kullanılamıyor',cache['123456789abc']['sections']['market'])
+        self.assertNotIn('Barem 199,50 | Model 200,00',cache['123456789abc']['sections']['market'])
         self.assertIn('Hcp barem yok',out['html'])
         self.assertIn('1. çeyrek · Model',out['html'])
         self.assertIn('Eşleşen güncel piyasa baremi yok',cache['123456789abc']['sections']['period'])
@@ -123,7 +133,9 @@ class PremiumInstallTests(IsolatedAsyncioTestCase):
         res,cache,r=response();base=SimpleNamespace(analyze=AsyncMock(return_value=res))
         state=dict(verified_analysis_service=base,premium_reports=cache)
         install(state,'root','ledger')
-        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.lookup',return_value=r):
+        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
+             patch('hybrid_engine.rotation_premium.lookup',return_value=prematch_minutes(r)), \
+             patch('hybrid_engine.rotation_premium.replay_paths',return_value=sample_paths()):
             out=await state['verified_analysis_service'].analyze('NBA','date','home','away')
         self.assertIn('200,00',out['html'])
         with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.lookup',side_effect=ValueError('bad')):
@@ -275,7 +287,9 @@ class SingleSelectionTests(IsolatedAsyncioTestCase):
         fallback=AsyncMock(return_value=expected)
         state=dict(verified_analysis_service=SimpleNamespace(analyze=original,present=fallback),premium_reports=cache)
         install(state,'root','ledger')
-        with patch('time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.present',side_effect=ValueError('expired')):
+        with patch('time.time',return_value=NOW), \
+             patch('hybrid_engine.rotation_premium.replay_paths',return_value=sample_paths()), \
+             patch('hybrid_engine.rotation_premium.present',side_effect=ValueError('expired')):
             self.assertIs(await state['verified_analysis_service'].analyze('NBA'),expected)
         original.assert_awaited_once_with('NBA')
         prepared=fallback.await_args.args[0]
@@ -293,7 +307,8 @@ class SingleSelectionTests(IsolatedAsyncioTestCase):
         install_dual_clock_display(state,reader)
         install(state,'root','ledger')
         with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
-             patch('hybrid_engine.rotation_premium.lookup',side_effect=AssertionError('Must not reselect')) as lookup:
+             patch('hybrid_engine.rotation_premium.lookup',side_effect=AssertionError('Must not reselect')) as lookup, \
+             patch('hybrid_engine.rotation_premium.replay_paths',return_value=sample_paths()):
             out=await state['verified_analysis_service'].analyze('NBA','date','home','away')
         self.assertEqual(out['presented_model']['projection_sha256'],r[2])
         lookup.assert_not_called()
@@ -317,12 +332,43 @@ class SingleSelectionTests(IsolatedAsyncioTestCase):
         state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),
                    premium_reports=cache)
         install(state,'root','ledger')
+        receipt=prematch_minutes(receipt)
         bad=(*receipt[:3],dict(receipt[3],simulation=dict(receipt[3]['simulation'],markets={})),receipt[4])
         with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
              patch('hybrid_engine.rotation_premium.lookup',return_value=bad):
             selected=await state['rotation_selection_reader'](res['snapshot'])
         self.assertIsNone(selected)
         self.assertNotIn('rotation_selection',res)
+
+    async def test_historical_rotation_cannot_displace_current_team_model(self):
+        res,cache,receipt=response()
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),
+                   premium_reports=cache)
+        install(state,'root','ledger')
+        with patch('time.time',return_value=NOW),patch('hybrid_engine.rotation_premium.lookup',return_value=receipt):
+            self.assertIsNone(await state['rotation_selection_reader'](res['snapshot']))
+            self.assertIs(await state['verified_analysis_service'].analyze('NBA'),res)
+
+    async def test_only_one_rotation_replay_feeds_all_market_views(self):
+        res,cache,receipt=response()
+        receipt=prematch_minutes(receipt)
+        res['rotation_selection']=receipt
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),premium_reports=cache)
+        paths=sample_paths()
+        install(state,'root','ledger',bridge=object())
+        with patch('time.time',return_value=NOW), \
+             patch('hybrid_engine.rotation_premium.replay_paths',return_value=paths) as replay, \
+             patch('hybrid_engine.rotation_direction_evidence.display_rows',return_value=[]) as native, \
+             patch('hybrid_engine.rotation_premium.secondary_reference_pages',return_value=[]) as secondary, \
+             patch('hybrid_engine.rotation_direction_evidence.capture'), \
+             patch('hybrid_engine.rotation_iddaa_direction.capture_one'), \
+             patch('hybrid_engine.rotation_premium.iddaa_summary',return_value=None) as iddaa:
+            out=await state['verified_analysis_service'].analyze('NBA')
+        replay.assert_called_once_with('root',receipt)
+        self.assertIs(native.call_args.kwargs['distribution'].paths,paths)
+        self.assertIs(secondary.call_args.args[3],paths)
+        self.assertIs(iddaa.call_args.args[4],paths)
+        self.assertEqual(out['presented_model']['projection_sha256'],receipt[2])
 
     async def test_provider_source_only_preserves_native_pins_without_second_distribution(self):
         from hybrid_engine.provider_bridge import nba_provider_review

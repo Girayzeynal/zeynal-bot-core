@@ -1,7 +1,7 @@
 from copy import deepcopy
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from core.team_identity import digest
 from hybrid_engine.provider_access import ProviderAccess
@@ -60,3 +60,13 @@ class BackupPriceTests(TestCase):
         self.assertEqual([(x['period'],x['market'],x['line']) for x in result],
                          [('FULL','WINNER',0.),('1H','TOTAL',111.5)])
         self.assertEqual(result[1]['prices'],dict(over=1.9,under=1.9))
+
+    def test_reference_refuses_a_valid_receipt_from_a_different_forecast_clock(self):
+        from hybrid_engine.api_basketball_odds import model_reference_pages
+        report=dict(format='ISOLATED_PROVIDER_REVIEW_V1',fixture_id=SNAPSHOT['fixture_id'],
+                    prediction_utc=SNAPSHOT['prediction_generated_at_utc']-1,
+                    providers={'API_BASKETBALL':dict(backup_prices=dict(status='BACKUP_NATIVE_LABELS_OBSERVED_TIME_UNVERIFIED'))})
+        bridge=Mock()
+        bridge.read_receipt.return_value=report
+        self.assertEqual(model_reference_pages(bridge,digest(report),SNAPSHOT,Mock(),now=NOW),[])
+        bridge.read_receipt.assert_called_once_with(digest(report))
