@@ -421,5 +421,19 @@ takvim kaynaklarından sekiz belgeyle bir sonraki NBA maçının iki takım
 için başlangıç aralığı ve arka arkaya gün durumu üretildi. Kaynak
 salon koordinatı, gerçek seyahat veya ölçülmüş dinlenme sağlamadı.
 
+Son izole kaynak denemelerinde ilk skor ve arşiv sırasıyla Cleveland–Miami
+`401910054`, Anadolu Efes–Valencia `E2026_142` ve Bahçeşehir–Balkan
+`U2026_142` için üretildi. NBA güncel değerlendirmesi de kaydedildi;
+yerel box-score kapsamı yetersiz olduğu için takım skoruna dayanan
+yedeği seçti. NBA'nin 24 Kasım resmî PDF'si 103 satır verdi. Canlı
+kadro kontrolü üç eksik yokluk doğrulaması gördü ve belirsiz katılım
+nedeniyle dakika paketi yayımlamadı. Bu denemelerin arşivleri geçiciydi.
+
+CI #2245'in 256 MiB Docker kontrolünde yeni başlatıcı testinin Bash
+taklidi `noexec` bağlı `/tmp` altında çalışmadı. Test, gerçek Python
+çalıştırıcısını ve yalnız paket kurulum çağrısını taklit eden giriş
+modülünü kullanacak şekilde düzeltildi. Hafıza sınırı ve kabul denetimi
+korundu.
+
 [İddaa çeyrek galibi kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-sonucu-24602)
 · [İddaa çeyrek toplamı kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-toplam-sayi-alti-ustu-1-24603)
