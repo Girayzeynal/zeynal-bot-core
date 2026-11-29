@@ -184,6 +184,24 @@ def iddaa_model_reference(receipt,offer,paths,full_scores=None):
     return text+('\n'+prob if prob else '')
 
 
+def secondary_reference_pages(bridge,pin,snapshot,paths,full_scores,now):
+    if paths is None:return []
+    from hybrid_engine.api_basketball_odds import model_reference_pages
+    from hybrid_engine.rotation_joint import MARKETS
+    from hybrid_engine.data import Abstain
+    class Distribution:
+        def values(self,part,kind,*,include_overtime=False):
+            if include_overtime:
+                if part!='FULL' or full_scores is None:raise Abstain('NO_VERIFIED_OVERTIME_SIMULATION_PATHS')
+                scores=full_scores
+            else:scores=paths[:,MARKETS[part],:].sum(axis=1)
+            if kind=='TOTAL':return scores.sum(axis=1)
+            if kind=='HOME':return scores[:,0]
+            if kind=='AWAY':return scores[:,1]
+            return scores[:,0]-scores[:,1]
+    return model_reference_pages(bridge,pin,snapshot,Distribution(),now=now)
+
+
 def native_comparison(receipt,rows,now,paths=None):
     """One model's all-period reference grid. No calibrated odds or picks."""
     markets=receipt[3]['simulation']['markets']
@@ -424,7 +442,7 @@ def unique_market_pages(pages):
     return out
 
 
-def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None,performance=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None,performance=None,secondary_pages=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -480,7 +498,7 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
                      for page in fixture_pages(observation,mapped_ids=mapped,
                          comparison=lambda offer:iddaa_model_reference(receipt,offer,paths,full_scores))]
     entry['rotation_market_fixed_pages']=[view['market'],*iddaa_extra]
-    set_pages('market',[view['market'],*native_pages,*iddaa_extra,*source_pages])
+    set_pages('market',[view['market'],*native_pages,*(secondary_pages or []),*iddaa_extra,*source_pages])
     prior=['<b>ÖNCEKİ MODEL ÖZETİ — ROTASYON DEĞİL</b>\n'+old['summary']]
     prior.extend(previous('period'));prior.extend(previous('ranges'))
     prior.extend(market_pages)
@@ -548,17 +566,18 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
         raise ValueError('ROTATION_MARKET_ORIGINAL_BINDING')
     source=bridge.collect(snapshot,primary_priority=True)
     observed=source.get('providers',{}).get('THE_ODDS_API') or {}
-    if not observed.get('observations'):
-        return None
-    pins=(observed['discovery_source_pin'],observed['source_pin'])
+    pins=(observed['discovery_source_pin'],observed['source_pin']) if observed.get('observations') else None
     rows=display_rows(root,receipt,snapshot,bridge,native_pins=pins)
-    if not rows:
-        return None
     paths=replay_paths(root,receipt)
     now=int(time.time())
     _,pages,expiry=native_comparison(receipt,rows,now,paths)
-    if expiry is None or now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
-        return None
+    try:
+        full_scores=replay_full_with_overtime(receipt,snapshot,paths)
+        secondary=secondary_reference_pages(bridge,source.get('source_pin'),snapshot,paths,full_scores,now)
+    except (ValueError,KeyError,TypeError,OSError):secondary=[]
+    if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS or (expiry is None and not secondary):return None
+    if expiry is None:expiry=min(now+60,tip-PREMATCH_MINIMUM_LEAD_SECONDS)
+    pages.extend(secondary)
     pages.extend(split_blocks(render_provider(source).splitlines(),limit=3000))
     return pages,expiry
 
@@ -614,10 +633,12 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             full_scores,input_trace=await asyncio.gather(
                 bounded('Rotation overtime replay',replay_full_with_overtime,receipt,snapshot,paths),
                 bounded('Rotation actual feature trace',factor_input_trace,root,receipt))
+            secondary=await bounded('API-Basketball conditional reference',secondary_reference_pages,bridge,
+                result.get('provider_report_pin'),snapshot,paths,full_scores,int(time.time()),default=[]) if bridge else []
             try:
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
                             observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores,input_trace=input_trace,
-                            performance=getattr(state.get('rotation_cycle'),'performance_last',None))
+                            performance=getattr(state.get('rotation_cycle'),'performance_last',None),secondary_pages=secondary)
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
                 return result
