@@ -1195,7 +1195,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             expires = entry.get('iddaa_bulletin_expires_at_utc',0)
             now = int(time.time())
             await query.answer()
-            if page==0 and not replay_only and fixture and (not pages or now>=expires):
+            if page==0 and not replay_only and fixture and not entry.get('restored_archive_session') and (not pages or now>=expires):
                 observed = await read_bulletin(fixture['league'],fixture,return_observation=True)
                 if isinstance(observed,dict):
                     pages = fixture_pages(observed)
@@ -1245,7 +1245,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     reply_markup=keyboard(token,include_iddaa=True,include_archive='archive' in entry['sections']))
                 return
             body=pages[page]
-            if expires and int(time.time())>=expires:
+            if entry.get('restored_archive_session') or (expires and int(time.time())>=expires):
                 body='Arşiv bülteni · Fiyatlar önceki okumaya ait.\n\n'+body
             try:
                 await query.edit_message_text(body, parse_mode='HTML',
