@@ -197,3 +197,32 @@ def test_opening_market_refresh_validates_card_and_does_not_refresh_other_sectio
                rotation_native_valid_until_utc=NOW-1,rotation_market_refresh_expires_at_utc=NOW+60)
     assert 'ARŞİV' in page_view(entry,'summary',0,now=NOW)[0]
     assert 'ARŞİV' not in page_view(entry,'market',0,now=NOW)[0]
+
+
+def test_iddaa_uses_existing_overtime_paths_and_joint_outcomes():
+    import numpy as np
+    from hybrid_engine.rotation_premium import iddaa_model_reference,iddaa_summary
+    snapshot,receipt=packet()
+    scores=np.array([[105,100],[98,101],[112,110],[96,104]])
+    offer=dict(period='FULL',market='TOTAL',line=201.5,include_overtime=True)
+    assert iddaa_model_reference(receipt,offer,None)==''
+    result=iddaa_model_reference(receipt,offer,None,scores)
+    assert 'Uzatma dahil' in result and 'ALT %50,00' in result
+    combo=iddaa_model_reference(receipt,dict(offer,market='WINNER_TOTAL'),None,scores)
+    assert 'EV+ÜST %50,00' in combo and 'DEP+ALT %50,00' in combo
+    assert iddaa_model_reference(receipt,dict(offer,market='HANDICAP'),None,scores)==''
+    observation=dict(platform='İddaa',league='NBA',fixture_id='f',observed_at_utc=NOW-1,
+        events=[dict(start=snapshot['fixture_start_utc'],home=snapshot['home']['official_name'],
+                     away=snapshot['away']['official_name'],quotes=[dict(period='FULL_OT',line=201.5)])])
+    text,_=iddaa_summary(snapshot,receipt,observation,NOW,full_scores=scores)
+    assert 'Model 206,50' in text and 'ALT %50,00' in text
+    assert 'Kalibrasyon kanıtı yok' in text
+
+
+def test_iddaa_quarter_and_team_totals_use_selected_model():
+    from hybrid_engine.rotation_premium import iddaa_model_reference
+    _,receipt=packet()
+    offer=dict(period='3Q',market='TOTAL',line=201.5,include_overtime=False)
+    assert 'Model 200,00 | Barem 201,50 | Fark -1,50 | ALT' in iddaa_model_reference(receipt,offer,None)
+    assert 'Model 100,00' in iddaa_model_reference(receipt,dict(offer,market='HOME'),None)
+    assert iddaa_model_reference(receipt,dict(offer,include_overtime=True),None)==''
