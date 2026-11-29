@@ -78,6 +78,7 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
             self.assertEqual(r['details']['admitted_observations'],1,r['html'])
             self.assertIn('GÜNCEL PİYASA DEĞERLENDİRMESİ',r['html']);self.assertIn('Native Book',r['html'])
             self.assertIn('170.5',r['html']);self.assertIn('NOT_CALIBRATED',r['html'])
+            self.assertEqual(r['html'].count('170.5'),1)
             self.assertFalse(r['forecast_changed']);self.assertFalse(r['eligible_for_original_forecast_metrics'])
             self.assertEqual(r['source_context']['current_team_identity']['status'],'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
             self.assertEqual(before,self.originals())
@@ -99,6 +100,27 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         self.assertIn('Temel sorgu: periyot',r['html'])
         self.assertIn('FULL/TOTAL',r['html'])
         self.assertEqual(self.reviewer.review(ctx,'market'),r);self.assertEqual(len(self.calls),n)
+
+    async def test_market_cache_is_partitioned_by_open_assessment_and_expires_with_quote(self):
+        from hybrid_engine.assessment_selection import AssessmentReference
+        ctx=self.contexts['EUROLEAGUE']
+        first=AssessmentReference('protocol:1','a'*64)
+        second=AssessmentReference('protocol:2','b'*64)
+
+        def calculate(_ctx,_owner,_record,*,assessment_reference):
+            return assessment_reference.version,dict(
+                current_assessment_sha256=assessment_reference.sha256,quote_valid_until_utc=self.now+5)
+
+        with patch.object(self.reviewer,'market',side_effect=calculate) as market:
+            a=self.reviewer.review(ctx,'market',assessment_reference=first)
+            b=self.reviewer.review(ctx,'market',assessment_reference=second)
+            self.assertEqual(self.reviewer.review(ctx,'market',assessment_reference=first),a)
+            self.assertEqual(market.call_count,2)
+            self.assertNotEqual(a['html'],b['html'])
+            self.assertEqual(a['valid_until_utc'],self.now+5)
+            self.now+=5
+            self.reviewer.review(ctx,'market',assessment_reference=first)
+            self.assertEqual(market.call_count,3)
 
     async def test_current_official_aliases_reach_native_quote_admission_without_forecast_changes(self):
         ctx=self.contexts['EUROLEAGUE'];before=deepcopy(ctx);originals=self.originals()

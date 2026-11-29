@@ -210,7 +210,9 @@ EuroLeague ve EuroCup Piyasa düğmesi açıldığında, açık rapordaki kayıt
 kimliğine bağlı değerlendirme okunur. Arka planda yeni aday yayımlansa
 bile eski raporda başka bir modelin fiyat yönü görünmez. Seçili
 dağılım doğrulanamaz veya eskirse kaynak gözlemi ve neden gösterilir.
-İlk model ayrı arşivden okunabilir.
+İlk model ayrı arşivden okunabilir. Avrupa fiyat incelemesi, aynı
+oranı özet ve ayrıntı olarak iki kez çoğaltmadan ödeme hesabıyla
+birlikte tek kez listeler.
 
 NBA piyasa sayfası hem kendi fiyatının hem de seçili skorun süresine
 bağlıdır. Süresi dolan bir yarı fiyatı başka bir platformun geçerli maç

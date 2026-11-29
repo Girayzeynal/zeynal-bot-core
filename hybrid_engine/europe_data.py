@@ -181,7 +181,7 @@ class EuropeanDataReview:
         report=self.bridge.collect(ctx);parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
         accepted=0;quote_expiry=None;assessment_sha256=None
         if observations:
-            from hybrid_engine.current_market_review import admit_odds,evaluate,CurrentReviewJournal
+            from hybrid_engine.current_market_review import admit_odds,CurrentReviewJournal
             from hybrid_engine.current_market_render import render_batch
             row=report['providers']['THE_ODDS_API']
             try:
@@ -209,17 +209,13 @@ class EuropeanDataReview:
                     native_quotes=admit_odds(o,ctx,discovery,detail)) for o in observations]
                 if int(self.clock())>=ctx['fixture_start_utc']:raise ValueError('TIPOFF_DURING_PROVIDER_REVIEW')
                 batch=CurrentReviewJournal(self.root/'market').record(evaluation_context,distribution,reviews,decision_utc=now,native_context=ctx)
-                from hybrid_engine.market_direction_ui import cards,order,render
-                ranked=order([card for review in reviews for card in cards(review,distribution.forecast,
-                    tipoff_utc=ctx['fixture_start_utc'],fixture_id=ctx['fixture_id'],batch=batch)])
+                from hybrid_engine.market_direction_ui import cards
+                displayed=[card for review in reviews for card in cards(review,distribution.forecast,
+                    tipoff_utc=ctx['fixture_start_utc'],fixture_id=ctx['fixture_id'],batch=batch)]
                 label=('GÜNCEL AVRUPA TEMPO/VERİMLİLİK ADAYI' if assessment else 'İLK KAYITLI AVRUPA BAYES MODELİ')
                 parts.append('<b>'+label+' | PİYASA KARŞILAŞTIRMASI</b>\n'
                              'Ham normal süre model yönü; kalibre güven endeksi değildir.')
-                parts.extend(render(card) for card in ranked[:12])
-                if len(ranked)>12:
-                    parts.append('Özet kart sınırı: 12 / '+str(len(ranked))+
-                                 ' satır; kabul edilen diğer satırlar ayrıntılı değerlendirmede.')
-                expiries=[card['valid_until_utc'] for card in ranked
+                expiries=[card['valid_until_utc'] for card in displayed
                           if card['current'] and type(card['valid_until_utc']) is int]
                 quote_expiry=min(expiries) if expiries else now
                 if assessment:
