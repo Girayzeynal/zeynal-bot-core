@@ -145,6 +145,15 @@ MARKET_AXES=dict(TOTAL='total',HOME='home',AWAY='away',HOME_HANDICAP='margin',WI
 def iddaa_model_reference(receipt,offer,paths,full_scores=None):
     """Descriptive comparison for witnessed native scopes; no settlement or calibrated claim."""
     part,kind=offer['period'],offer['market']
+    if kind=='HANDICAP':
+        from hybrid_engine.current_market_lookup import iddaa_handicap_reference
+        ot=offer['include_overtime']
+        if part=='FULL' and ot is True and full_scores is not None:
+            score=full_scores
+        elif part=='1H' and ot is False and paths is not None:
+            score=paths[:,:2,:].sum(axis=1)
+        else:return ''
+        return iddaa_handicap_reference(offer,score[:,0]-score[:,1])
     if kind not in ('TOTAL','HOME','AWAY','WINNER','WINNER_TOTAL'):return ''
     if part not in receipt[3]['simulation']['markets']:return ''
     ot=offer['include_overtime']
