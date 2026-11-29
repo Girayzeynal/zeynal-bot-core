@@ -280,8 +280,15 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 import html as _html
                 from datetime import datetime, timezone
                 snapshot=response['snapshot']
+                # Resolve the existing rotation before expensive provider/model work.
+                # The outer presenter receives this exact choice; an absent receipt
+                # wakes the worker early while other inputs are collected.
+                rotation_selection=None
+                rotation_reader=app.bot_data.get('rotation_selection_reader')
+                if callable(rotation_reader):
+                    rotation_selection=await rotation_reader(snapshot)
                 assessments=app.bot_data.get('current_assessments')
-                selection=await select_assessment(assessments,snapshot) if assessments is not None else None
+                selection=await select_assessment(assessments,snapshot) if assessments is not None and rotation_selection is None else None
                 try:
                     evidence=observed_market_evidence(
                         nba_service.assets,
@@ -313,6 +320,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     try:
                         from hybrid_engine.provider_bridge import nba_provider_review
                         binding={} if selection is None else dict(assessment_reference=selection.reference)
+                        if rotation_selection is not None:binding['source_only']=True
                         provider_panel=await nba_provider_review(snapshot,nba_service,provider_bridge,**binding)
                         market_lines.append(provider_panel['html'])
                         direction_cards.extend(provider_panel['cards'])
@@ -348,6 +356,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     logging.getLogger(__name__).warning('Market source panel unavailable: %s',type(exc).__name__)
                     market_lines.append('Piyasa kaynak/dağılım denetimi tamamlanamadı; skor tahmini korunuyor. Kod: MARKET_PANEL_UNAVAILABLE')
                 response=dict(response,native_price_pins=native_price_pins,provider_report_pin=provider_report_pin,assessment_selection=selection,
+                              rotation_selection=rotation_selection,
                               provider_source_html=provider_source_html)
                 from hybrid_engine.telegram_premium_ui import (
                     compact_summary,keyboard,detail_sections,direction_card_matches_snapshot)
