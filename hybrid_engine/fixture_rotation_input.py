@@ -74,3 +74,38 @@ def first_projection_pin(folder, snapshot):
     key=(snapshot['fixture_id'],digest(snapshot))
     item=first_projection_pins(folder,{key}).get(key)
     return item[0] if item else None
+
+
+def latest_projection_pins(folder, originals, *, asof_utc):
+    """Select a currently valid source package without replacing the first training record.
+
+    This is a bounded locator scan. current_rotation still independently replays
+    the entire minute witness before using it as a score input.
+    """
+    root=local_path(folder)
+    if not (root/'minutes').is_dir():return {}
+    archive=MinutesArchive(root/'minutes')
+    selected={}
+    conflicts=set()
+    for count,path in enumerate(archive.root.glob('minutes-*.json'),1):
+        if count>2048:raise ValueError('ROTATION_MINUTES_ARCHIVE_BUDGET')
+        try:
+            pub=archive.read(path)
+            wrapped=pub['projection'];p=wrapped['payload'];pin=wrapped['sha256']
+            key=(p['fixture_id'],p['original_snapshot_sha256'])
+            stamp=pub['first_archived_at_utc']
+            if key not in originals or not stamp<=asof_utc<p['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+                continue
+            witness=root/('inputs-'+pin+'.json')
+            if witness.stat().st_size>16*1024*1024:continue
+            w=json.loads(witness.read_text());b=w['payload'];review=b['review']
+            if (digest(b)!=w['sha256'] or b['projection_sha256']!=pin or
+                    digest(review)!=p['source_review_sha256'] or
+                    not p['generated_at_utc']<=stamp<=asof_utc<review['valid_until_utc']):
+                continue
+            old=selected.get(key)
+            if old is None or stamp>old[1]:
+                selected[key]=(pin,stamp);conflicts.discard(key)
+            elif stamp==old[1] and old[0]!=pin:conflicts.add(key)
+        except (ValueError,KeyError,TypeError,OSError):continue
+    return {k:v for k,v in selected.items() if k not in conflicts}
