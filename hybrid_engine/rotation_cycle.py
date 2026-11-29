@@ -134,6 +134,8 @@ class RotationCycle:
         self.request_lock=threading.Lock()
         self.requested={}
         self.request_event=asyncio.Event()
+        self.performance_last=None
+        self.performance_attempt_at=None
 
     def request_fixture(self,snapshot,*,source_changed=False):
         """Wake the serial rotation worker, without fitting in the Telegram handler."""
@@ -266,6 +268,17 @@ class RotationCycle:
                     retry_at_utc=self.retry[key],completed=len(self.completed))
         return dict(status='IDLE',eligible=len(rows),completed=len(self.completed),
                     retrying=sum(v>now for v in self.retry.values()),refresh=self.refresh_last)
+    def review_performance(self):
+        """Run the existing chronological result audit without changing a forecast."""
+        from hybrid_engine.rotation_report import records,result_metrics
+        from hybrid_engine.rotation_calibration import audit
+        now=int(self.clock())
+        folder=self.root/'player-shadow'
+        entries,excluded,duplicates=records(folder,self.ledger,now=now)
+        return dict(status='OBSERVED' if entries else 'NO_VERIFIED_RECORDS',
+            observed_at_utc=now,metrics=result_metrics(entries,now),
+            calibration=audit(entries,now),excluded=excluded,duplicates=duplicates)
+
     async def run(self):
         while True:
             self.request_event.clear()
@@ -275,6 +288,14 @@ class RotationCycle:
                 self.last=dict(status='ABSTAIN',reason=error_reason(exc),eligible=self.last.get('eligible',0),
                     completed=self.last.get('completed',0),counts_stale=True,retry_at_utc=int(self.clock())+RETRY_SECONDS)
                 log.warning('Rotation cycle tick failed: %s',error_reason(exc))
+            now=int(self.clock())
+            if (not self.request_event.is_set() and self.last.get('status')=='IDLE' and
+                    (self.performance_attempt_at is None or now-self.performance_attempt_at>=900)):
+                self.performance_attempt_at=now
+                try:self.performance_last=await asyncio.to_thread(self.review_performance)
+                except asyncio.CancelledError:raise
+                except Exception as exc:
+                    self.performance_last=dict(status='ABSTAIN',observed_at_utc=now,reason=error_reason(exc))
             try:await asyncio.wait_for(self.request_event.wait(),timeout=RETRY_SECONDS)
             except (asyncio.TimeoutError,TimeoutError):pass
 
@@ -288,6 +309,13 @@ class RotationCycle:
             'Durum: '+r['status'], 'Uygun maç: '+str(r.get('eligible',0)),
             'Doğrulanmış/üretilmiş kayıt: '+str(r.get('completed',0))]
         if self.half_reference_enabled:lines.append('İddaa ilk yarı referansı: '+self.half_last)
+        if self.performance_last:
+            lines.append('Otomatik sonuç/kalibrasyon denetimi: '+self.performance_last['status'])
+            lines.append('Denetim zamanı: '+datetime.fromtimestamp(self.performance_last['observed_at_utc'],ZoneInfo('Europe/Istanbul')).strftime('%d.%m.%Y %H:%M TSİ'))
+            if self.performance_last.get('reason'):lines.append('Denetim engeli: '+self.performance_last['reason'])
+            for scope,m in self.performance_last.get('metrics',{}).items():
+                full=m.get('markets',{}).get('FULL')
+                if full:lines.append(f"{scope} · n={m['matched']} · Toplam MAE {full['mae']:.2f} · Bias {full['bias']:+.2f}")
         if r.get('counts_stale'):lines.append('Sayılar son başarılı döngüden; güncel okuma başarısız.')
         if r.get('reason'):lines.append('Engel: '+r['reason'])
         if r.get('status')=='ABSTAIN' and r.get('fixture_id'):lines.append('Engellenen hedef maç: '+r['fixture_id'])
