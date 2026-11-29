@@ -1200,6 +1200,18 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 if isinstance(observed,dict):
                     pages = fixture_pages(observed)
                     expires = min(observed['observed_at_utc']+60,fixture['fixture_start_utc'])
+                    if entry.get('rotation_research_receipt_sha256') and nba_service is not None:
+                        try:
+                            from hybrid_engine.rotation_premium import bound_iddaa_pages
+                            bound=await asyncio.wait_for(optional_source_thread(bound_iddaa_pages,
+                                root/'player-shadow',nba_service.ledger.path,fixture,
+                                entry['rotation_research_receipt_sha256'],observed),timeout=15)
+                        except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,asyncio.TimeoutError,TimeoutError):
+                            bound=None
+                        if bound:
+                            pages,expires=bound
+                        else:
+                            pages=['Bu kartın seçili modeline bağlı hesap doğrulanamadı; yalnız kaynak gözlemi.\n\n'+p for p in pages]
                     if pages:
                         entry=dict(entry,section_pages=dict(entry['section_pages'],iddaa=pages),
                                    iddaa_bulletin_expires_at_utc=expires)
