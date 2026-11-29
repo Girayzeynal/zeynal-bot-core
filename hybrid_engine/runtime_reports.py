@@ -3,6 +3,7 @@ import asyncio
 from collections import defaultdict
 from contextlib import closing
 import math
+import os
 import re
 import sqlite3
 import time
@@ -168,3 +169,7 @@ class RuntimeLedgerReports(LedgerReports):
         return dict(status='VERIFIED_LIVE_REPORT', scope='REGULATION_ONLY', groups=groups, forecasts=forecasts,
             unique_fixtures=len(fixtures), pending=sum(r['actual'] is None for r in forecasts),
             research_backtests_included=False, query_read_only=True)
+
+
+def production_reports():
+    return RuntimeLedgerReports(os.getenv('PREDICTION_LEDGER_DB', '/data/prediction_ledger.sqlite'))

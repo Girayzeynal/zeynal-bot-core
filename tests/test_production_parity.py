@@ -74,7 +74,7 @@ class ProductionParityTests(unittest.TestCase):
 
     def test_production_uses_runtime_ledger_reader(self):
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
-        from ledger_reports import production_reports
+        from main import production_reports
         self.assertIsInstance(production_reports(), RuntimeLedgerReports)
 
     def test_sources_does_not_claim_player_status(self):

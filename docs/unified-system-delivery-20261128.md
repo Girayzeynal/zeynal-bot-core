@@ -125,7 +125,8 @@ politikalarının kimliği kendi arşiv kanıtlarından okunur.
   işlemi kapatan ortak runtime okuyucusuna geçirildi. Bir ligin kilit,
   sorgu kesintisi veya kanıt hatası diğer iki ligin doğrulanmış
   raporlarını düşürmez. Kısmi sonuç toplamı yalnız okunabilen ligleri
-  kapsar.
+  kapsar. Tarihsel model denetimi için SHA'sı sabitlenmiş eski okuyucu
+  aynen korunur.
 - İddaa ilk yarı raporu, ilk tahmin ile ilk yerel maç öncesi baremin
   yönünü doğrulanmış ilk yarı sonucuna karşı ölçüyor. Doğru, yanlış,
   bareme eşit ve yönsüz karşılaştırmalar ayrı sayılır. İsabet oranının
@@ -142,6 +143,16 @@ politikalarının kimliği kendi arşiv kanıtlarından okunur.
   kayıtlar başarı yüzdesine eklenmez. Kullanılacak platform ve piyasa
   için geçerlilik tarihli kural kanıtı, eşlenmiş native fiyat ve
   gerekiyorsa doğrulanmış uzatma yolları gerekir.
+- İddaa Yardım Merkezi basketbol [Maç Sonucu](https://www.iddaa.com/yardim/basketbol/detay/mac-sonucu-283?category=sporlar)
+  ve [Toplam Sayı Alt/Üst](https://www.iddaa.com/yardim/basketbol/detay/toplam-sayi-a-u-284)
+  için uzatmaları dahil eder. [İlk Yarı Toplamı](https://www.iddaa.com/yardim/basketbol/detay/ilk-yari-toplam-sayi-a-u-290)
+  ilk iki çeyreği kapsar. [Handikap](https://www.iddaa.com/yardim/basketbol/detay/handikapli-mac-sonucu-291?category=sporlar)
+  sayısı aksi belirtilmedikçe ev sahibine aittir. Bu belgeler, başka
+  bir platform veya geçmiş bir fiyat için geriye dönük karar kanıtı
+  olarak kullanılmaz.
+- Avrupa resmî haber sayfası denemesinde HTTP 403 alındı. Aynı alan
+  adı için bekleme kuralı diğer çağrıları durdurdu. Önceden doğrulanmış
+  fikstür ve FINAL API okumaları farklı kaynaktır.
 - Gerçek kabul için PR başı SHA'sı izolasyonda Telegram üzerinden
   gözlenmeli. Bu ortamda özel test botu kimlik bilgileri ve telefon
   arşivi bulunmuyor. PR #165'in tabanındaki #164 ve #162 zinciri
