@@ -141,7 +141,7 @@ def render_performance(reports):
 
 
 
-def accuracy_sections(reader, *, candidate=None, market=None, market_directions=None, receipt=None):
+def accuracy_sections(reader, *, candidate=None, market=None, market_directions=None, rotation_directions=None, receipt=None):
     """One league or optional performance section can fail independently."""
     import logging
     import time
@@ -172,7 +172,8 @@ def accuracy_sections(reader, *, candidate=None, market=None, market_directions=
     for key, label, render, args in (
             ('candidate', 'Güncel aday performansı', candidate, ()),
             ('iddaa', 'İddaa ilk yarı karşılaştırması', market, (verified,)),
-            ('market_directions', 'Maç sonucu / Alt-Üst yön denetimi', market_directions, (verified,))):
+            ('market_directions', 'Maç sonucu / Alt-Üst yön denetimi', market_directions, (verified,)),
+            ('rotation_directions', 'NBA rotasyon piyasa yönü denetimi', rotation_directions, ())):
         if render is None:
             optional[key] = dict(status='UNAVAILABLE')
             continue

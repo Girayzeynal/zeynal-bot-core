@@ -1122,42 +1122,46 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         candidate=app.bot_data.get('current_assessments')
         reader=app.bot_data['ledger_reports']
         from hybrid_engine.runtime_reports import REPORT_ERRORS
+        bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
+        rotation_root=root/'player-shadow'
+        has_rotation=nba_service is not None and rotation_root.is_dir()
 
-        def review_market_directions(reports, *, include_rotation=True):
+        def review_market_directions(reports):
             from hybrid_engine.market_direction_results import render
-            bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
-            try:
-                base=render(root,reports,bridge=bridge,assessments=candidate)
-            except REPORT_ERRORS as exc:
-                base='Takım modeli piyasa arşivi okunamadı · '+failure(exc)
-            rotation_root=root/'player-shadow'
-            if include_rotation and nba_service is not None and rotation_root.is_dir():
-                from hybrid_engine.rotation_direction_evidence import render_market_rates
-                try:
-                    rotation=render_market_rates(rotation_root,nba_service.ledger.path,bridge)
-                except REPORT_ERRORS as exc:
-                    rotation='NBA rotasyon piyasa arşivi okunamadı · '+failure(exc)
-                return base+'\n\n'+rotation
-            return base
+            return render(root,reports,bridge=bridge,assessments=candidate)
+
+        def review_rotation_directions():
+            from hybrid_engine.rotation_direction_evidence import render_market_rates
+            return render_market_rates(rotation_root,nba_service.ledger.path,bridge)
 
         if args and args[0]=='market':
             if len(args)>2 or len(args)==2 and args[1].upper() not in LEAGUES:
                 await update.effective_message.reply_text('Kullanım · /accuracy market [NBA | EUROLEAGUE | EUROCUP]')
                 raise ApplicationHandlerStop
             leagues=(args[1].upper(),) if len(args)==2 else LEAGUES
-            def market_report():
+            def team_market_report():
                 reports, errors = {}, []
                 for league in leagues:
                     try:
                         reports[league]=reader.read(league,None)
                     except REPORT_ERRORS as exc:
                         errors.append(f'{league} · Arşiv okunamadı · {failure(exc)}')
-                base=review_market_directions(reports,include_rotation='NBA' in leagues)
+                try:
+                    base=review_market_directions(reports)
+                except REPORT_ERRORS as exc:
+                    base='Takım modeli piyasa arşivi okunamadı · '+failure(exc)
                 return '\n\n'.join([base,*errors])
-            try:
-                value=await optional_source_thread(market_report)
-            except REPORT_ERRORS as exc:
-                value='Piyasa yönü denetimi tamamlanamadı · '+failure(exc)
+
+            async def report_section(render,label):
+                try:
+                    return await optional_source_thread(render)
+                except REPORT_ERRORS as exc:
+                    return label+' · Okunamadı · '+failure(exc)
+
+            sections=[report_section(team_market_report,'Takım modeli piyasa yönü denetimi')]
+            if 'NBA' in leagues and has_rotation:
+                sections.append(report_section(review_rotation_directions,'NBA rotasyon piyasa yönü denetimi'))
+            value='\n\n'.join(await asyncio.gather(*sections))
             for part in split_plain(value,limit=3200):
                 await update.effective_message.reply_text(part,parse_mode=None,disable_web_page_preview=True)
             raise ApplicationHandlerStop
@@ -1172,7 +1176,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         value=await asyncio.to_thread(accuracy_sections,reader,
             candidate=candidate.render_performance if candidate else None,
             market=review_iddaa if (bulletin.root/'first-half').is_dir() else None,
-            market_directions=review_market_directions, receipt=receipt)
+            market_directions=review_market_directions,
+            rotation_directions=review_rotation_directions if has_rotation else None, receipt=receipt)
         app.bot_data['last_accuracy_all_update']=update.update_id
         await send_accuracy(update,update.effective_message,list(split_plain(value,limit=3200)),receipt,journal_write)
         raise ApplicationHandlerStop

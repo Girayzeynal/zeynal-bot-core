@@ -88,12 +88,22 @@ def test_accuracy_isolates_native_reader_candidate_and_market_failures(tmp_path)
         assert set(reports) == {'NBA', 'EUROCUP'}
         return 'İddaa örnek raporu'
 
-    text = accuracy_sections(Reader(), candidate=candidate, market=market)
+    def team_directions(reports):
+        raise sqlite3.OperationalError('database is locked')
+
+    receipt = {}
+    text = accuracy_sections(Reader(), candidate=candidate, market=market,
+                             market_directions=team_directions,
+                             rotation_directions=lambda: 'Rotasyon yönü örnek raporu', receipt=receipt)
     assert 'NBA: 1 model' in text
     assert 'EUROCUP: 0 model' in text
     assert 'EUROLEAGUE · Arşiv okunamadı · REPORT_NATIVE_SCORE_CONFLICT' in text
     assert 'Güncel aday performansı · Okunamadı · REPORT_TIMEOUT' in text
     assert 'İddaa örnek raporu' in text
+    assert 'Maç sonucu / Alt-Üst yön denetimi · Okunamadı · SQLITE_BUSY' in text
+    assert 'Rotasyon yönü örnek raporu' in text
+    assert receipt['optional']['market_directions'] == {'status': 'FAILED', 'error': 'SQLITE_BUSY'}
+    assert receipt['optional']['rotation_directions'] == {'status': 'RENDERED'}
 
 
 def test_gateway_html_error_preserves_native_http_status_and_delivery_is_unconfirmed(tmp_path):

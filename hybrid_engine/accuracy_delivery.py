@@ -66,7 +66,7 @@ def inspect_accuracy(record, command, acknowledgments, *, expected_release, now)
         leagues[league] = details
     optional = {}
     names=['candidate','iddaa']
-    if 'market_directions' in record['report']['optional']:names.append('market_directions')
+    names.extend(name for name in ('market_directions','rotation_directions') if name in record['report']['optional'])
     for name in names:
         row = record['report']['optional'][name]
         if row['status'] not in ('RENDERED','FAILED','UNAVAILABLE'):

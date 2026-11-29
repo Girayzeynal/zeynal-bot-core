@@ -166,7 +166,9 @@ class DeviceReviewTests(TestCase):
                              'EUROLEAGUE':dict(status='FAILED',error='SQLITE_BUSY (SQLITE_BUSY/5)',elapsed_ms=200),
                              'EUROCUP':dict(status='READ',matched=13,eligible=12,elapsed_ms=55)},
                     optional={'candidate':dict(status='FAILED',error='REPORT_TIMEOUT'),
-                              'iddaa':dict(status='UNAVAILABLE')})
+                              'iddaa':dict(status='UNAVAILABLE'),
+                              'market_directions':dict(status='RENDERED'),
+                              'rotation_directions':dict(status='FAILED',error='REPORT_TIMEOUT')})
         record = dict(kind='ACCURACY_ALL_DELIVERY',update_id=command['update_id'],
                       chat_id=17,request_sha256=command['request_sha256'],release_sha=release,
                       prepared_at_utc=100,completed_at_utc=103,report=data,
@@ -180,6 +182,8 @@ class DeviceReviewTests(TestCase):
         self.assertEqual(good['report_status'],'PARTIAL_REPORT')
         self.assertEqual(good['leagues']['NBA']['matched'],74)
         self.assertEqual(good['leagues']['EUROLEAGUE']['error'],'SQLITE_BUSY (SQLITE_BUSY/5)')
+        self.assertEqual(good['optional']['market_directions'],dict(status='RENDERED'))
+        self.assertEqual(good['optional']['rotation_directions'],dict(status='FAILED',error='REPORT_TIMEOUT'))
         for altered in ([ack], [ack,dict(ack2,transport='MOCK_OR_UNATTESTED_ENDPOINT')],
                         [ack,dict(ack2,request_text_sha256='a'*64)], [ack,dict(ack2,bot_id=222)],
                         [ack,dict(ack2,ack_at_utc=104)]):

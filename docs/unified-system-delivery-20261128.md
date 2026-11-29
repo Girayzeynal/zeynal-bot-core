@@ -480,7 +480,9 @@ korundu.
   geçerliliğini ve maçtan önceki 300 saniyelik sınırı birlikte uygular.
   `/accuracy all` ve `/accuracy market` takım ve rotasyon kararlarını
   bağımsız okuyup aynı rapora ekler. Her grubun doğrulanmış maç sayısı
-  ve veri okuma hatası ayrı görünür.
+  ve veri okuma hatası ayrı görünür. `/test acceptance` teslim kaydında
+  bu iki bölümün durumunu ayrı gösterir. İsteğe bağlı fiyat
+  okuması Telegram komut işçisinden ayrı yürür.
 - Canlı kabulde yetkili sohbetten gelen komut ve düğme akışı, doğrulanmış
   ödeme kapsamında ileri tarihli ML ve Alt/Üst sonuçları, maç bazında
   koç etkisi ve Avrupa oyuncu dakikalarının ileriye dönük doğrulaması

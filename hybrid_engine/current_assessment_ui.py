@@ -488,6 +488,7 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                     and context.get('league')=='NBA'):
                 from hybrid_engine.current_market_lookup import IndexedMarketReader, review_saved_nba_source
                 from hybrid_engine.api_basketball_odds import model_reference_pages
+                from hybrid_engine.isolated_execution import optional_source_thread
 
                 def secondary():
                     bound=IndexedMarketReader(assessments,reference).available_market_context(context)
@@ -499,7 +500,7 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                 cancel=Event()
                 async def read_prices(fn,*args):
                     try:
-                        return await asyncio.wait_for(asyncio.to_thread(fn,*args),timeout=5)
+                        return await asyncio.wait_for(optional_source_thread(fn,*args),timeout=5)
                     except (ValueError,KeyError,TypeError,OSError,TimeoutError,asyncio.TimeoutError):
                         return None
 

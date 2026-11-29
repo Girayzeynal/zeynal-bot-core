@@ -620,6 +620,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_fallback_uses_publication_clock_after_archived_price_review(self):
         from telegram import InlineKeyboardButton,InlineKeyboardMarkup
         from hybrid_engine.current_assessment import POLICY
+        from hybrid_engine.isolated_execution import OPTIONAL_SOURCE
         context,latest=CurrentPanelsTests().setup_case()
         context.update(league='NBA',fixture_id='x',
             home=dict(official_name='Home'),away=dict(official_name='Away'))
@@ -637,6 +638,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         timestamp=NOW
         def read_saved(*args):
             nonlocal timestamp
+            self.assertTrue(OPTIONAL_SOURCE.get())
             timestamp=NOW+1
             return dict(market_candidate_snapshot={},cards=[],market_review_status='REVIEW_ARCHIVED')
         with patch('hybrid_engine.current_market_lookup.IndexedMarketReader') as index, \
