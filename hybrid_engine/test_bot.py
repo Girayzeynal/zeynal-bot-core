@@ -249,9 +249,12 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     return dict(status='ABSTAIN',html=render_health(health)+'\nVar olan tahminler değiştirilmedi; sağlık denetimi bu analiz yayını durdurdu.')
                 response=dict(response,quality_audit=quality,html_parts=[*response['html_parts'],render_source_annotation(quality)])
                 from hybrid_engine.market_evidence_report import observed_market_evidence, render_quote_line
+                from hybrid_engine.assessment_selection import select_assessment
                 import html as _html
                 from datetime import datetime, timezone
                 snapshot=response['snapshot']
+                assessments=app.bot_data.get('current_assessments')
+                selection=await select_assessment(assessments,snapshot) if assessments is not None else None
                 try:
                     evidence=observed_market_evidence(
                         nba_service.assets,
@@ -281,7 +284,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     started=time.monotonic()
                     try:
                         from hybrid_engine.provider_bridge import nba_provider_review
-                        provider_panel=await nba_provider_review(snapshot,nba_service,provider_bridge)
+                        binding={} if selection is None else dict(assessment_reference=selection.reference)
+                        provider_panel=await nba_provider_review(snapshot,nba_service,provider_bridge,**binding)
                         market_lines.append(provider_panel['html'])
                         direction_cards.extend(provider_panel['cards'])
                         native_price_pins=provider_panel.get('native_price_pins')
@@ -314,7 +318,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except Exception as exc:
                     logging.getLogger(__name__).warning('Market source panel unavailable: %s',type(exc).__name__)
                     market_lines.append('Piyasa kaynak/dağılım denetimi tamamlanamadı; skor tahmini korunuyor. Kod: MARKET_PANEL_UNAVAILABLE')
-                response=dict(response,native_price_pins=native_price_pins,
+                response=dict(response,native_price_pins=native_price_pins,assessment_selection=selection,
                               provider_source_html=provider_source_html)
                 from hybrid_engine.telegram_premium_ui import (
                     compact_summary,keyboard,detail_sections,direction_card_matches_snapshot)
@@ -348,6 +352,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     home_team_id=str(snapshot['home'].get('team_id') or snapshot['home'].get('official_name')),
                     away_team_id=str(snapshot['away'].get('team_id') or snapshot['away'].get('official_name')))
                 market_pages=direction_pages(direction_cards)
+                first_market_pages=direction_pages([card for card in direction_cards
+                                                    if card not in market_candidate_cards])
                 market_html=market_pages[0] if market_pages else '<b>PİYASA</b>\nDoğrulanabilir barem yok; yön veya yüzde üretilmedi.\nSağlayıcı ayrıntıları: Model / Kaynak düğmesi.'
                 if len(bound_totals)!=len(current_totals):
                     market_html=('⚠️ <b>AYRI ARAŞTIRMA MODELİ</b>\n'
@@ -369,6 +375,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     tipoff_utc=snapshot['fixture_start_utc'],quote_valid_until_utc=min(expiry) if expiry else None,
                     research_market_snapshot=market_candidate_snapshot,
                     research_market_cards=market_candidate_cards,
+                    first_model_market_pages=first_market_pages or [
+                        'İlk tahminle eşleşen kayıtlı piyasa kartı yok. Kaynak denetimi Model / Kaynak bölümündedir.'],
                     research_market_source_status=market_source_status)
                 try:
                     from hybrid_engine.current_roster import context_for
@@ -1214,7 +1222,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 reviewer=app.bot_data['europe_data_review']
                 # First market review may retrieve two bounded official club
                 # catalog receipts before the provider's 12s admission window.
-                review=await asyncio.wait_for(asyncio.to_thread(reviewer.review,entry['europe_context'],section),
+                binding=({'assessment_reference':entry['assessment_reference']}
+                         if section=='market' and 'assessment_reference' in entry else {})
+                review=await asyncio.wait_for(asyncio.to_thread(reviewer.review,entry['europe_context'],section,**binding),
                                             timeout=45 if section=='market' else 20)
                 if review['original_forecast_sha256']!=entry['europe_forecast_sha256'] or review['section']!=section:
                     raise ValueError('EUROPE_SOURCE_REVIEW_BINDING')
@@ -1222,10 +1232,16 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 from hybrid_engine.telegram_premium_ui import cache_report
                 entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
                 original=entry.get('europe_original_sections',{}).get(section,'')
-                entry['sections'][section]=review['html']+'\n\n<b>İLK TAHMİN / ARŞİV KANITI</b>\n'+original
+                entry['sections'][section]=review['html']
+                if section=='roster' or 'archive' not in entry['sections']:
+                    entry['sections'][section]+='\n\n<b>İLK TAHMİN / ARŞİV KANITI</b>\n'+original
                 entry['section_pages'][section]=split_blocks(entry['sections'][section].splitlines(),limit=3200)
                 if section=='market':
                     details=review.get('details',{})
+                    reference=binding.get('assessment_reference')
+                    reported=details.get('current_assessment_sha256')
+                    if binding and reported is not None and (reference is None or reference.sha256!=reported):
+                        raise ValueError('EUROPE_MARKET_ASSESSMENT_BINDING')
                     # 120-second review cache TTL is not the native price expiry.
                     entry['quote_valid_until_utc']=details.get('quote_valid_until_utc',review['valid_until_utc'])
                     if details.get('admitted_observations'):

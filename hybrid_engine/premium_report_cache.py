@@ -15,6 +15,7 @@ import time
 _TOKEN=re.compile(r"[0-9a-f]{12}\Z")
 _FIELDS=("chat_id","summary","sections","section_pages","tipoff_utc",
          "quote_valid_until_utc","current_assessment_panels",
+         "market_page_valid_until_utc",
          "current_assessment_valid_until_utc","roster_review_at_utc",
          "roster_valid_until_utc","original_roster_html")
 _MAX_BYTES=8*1024*1024

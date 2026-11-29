@@ -339,8 +339,8 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
             awaitable.close()  # Simulated wait_for never scheduled the read.
             raise LegacyAsyncioTimeout('EXPIRED')
 
-        with patch('hybrid_engine.current_assessment_ui.asyncio.TimeoutError',LegacyAsyncioTimeout), \
-                patch('hybrid_engine.current_assessment_ui.asyncio.wait_for',legacy_timeout), \
+        with patch('hybrid_engine.assessment_selection.asyncio.TimeoutError',LegacyAsyncioTimeout), \
+                patch('hybrid_engine.assessment_selection.asyncio.wait_for',legacy_timeout), \
                 patch('hybrid_engine.current_assessment_ui.time.time',return_value=NOW):
             out=await state['verified_analysis_service'].analyze('NBA','day','Home','Away')
         self.assertIn('CURRENT_READ_TIMEOUT',out['html'])
@@ -484,6 +484,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_candidate_price_appears_in_telegram_market_button(self):
         from core.team_identity import digest
+        from hybrid_engine.assessment_selection import AssessmentSelection
         from telegram import InlineKeyboardButton,InlineKeyboardMarkup
         context,current=CurrentPanelsTests().setup_case()
         current['source_available_max_utc']=NOW-70
@@ -505,15 +506,17 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
             prediction_generated_at_utc=current['prediction_generated_at_utc'],
             model_digest='bound-research-model')
         response=dict(status='ANALYSIS_OK',snapshot=context,html='FIRST 220',
+            assessment_selection=AssessmentSelection(current),
             html_parts=['FIRST 220'],reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton('Piyasa',callback_data='zui:'+token+':market')]]))
         entry=dict(chat_id=17,summary='FIRST 220',
             sections=dict(audit='HEALTH CARD',period='FIRST 1Q',ranges='FIRST RANGES',
                 market='FIRST MARKET'),section_pages=dict(audit=['HEALTH CARD']),
-            research_market_snapshot=market_snapshot,research_market_cards=[row])
+            research_market_snapshot=market_snapshot,research_market_cards=[
+                row,dict(row,period='1H',mean=109.,line=109.5,valid_until_utc=NOW+10)])
         state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=response)),
             premium_reports={token:entry})
-        a=SimpleNamespace(latest=Mock(return_value=current))
+        a=SimpleNamespace(latest=Mock(side_effect=AssertionError('PROJECTION_MUST_NOT_BE_RESELECTED')))
         install_dual_clock_display(state,a)
         with patch('hybrid_engine.current_assessment_ui.time.time',return_value=NOW), \
                 patch('hybrid_engine.market_direction_ui.render',return_value='<b>VERIFIED 219.5</b>'), \
@@ -537,9 +540,14 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('DOĞRULANMIŞ FİYATLAR',market)
         self.assertNotIn('EŞLEŞMİŞ PİYASA HESABI YOK',market)
         self.assertIn('FIRST MARKET',state['premium_reports'][token]['sections']['archive'])
-        self.assertIn('FIRST MARKET',market)
-        self.assertIn('BAĞIMSIZ ÖNCEKİ MODEL / PİYASA İNCELEMESİ',market)
+        self.assertNotIn('FIRST MARKET',market)
         self.assertEqual(state['premium_reports'][token]['quote_valid_until_utc'],NOW+60)
+        later, count=page_view(entry,'market',0,now=NOW+11)
+        early, _=page_view(entry,'market',1,now=NOW+11)
+        self.assertEqual(count,2)
+        self.assertNotIn('ARŞİV PİYASA GÖZLEMİ',later)
+        self.assertIn('ARŞİV PİYASA GÖZLEMİ',early)
+        a.latest.assert_not_called()
 
     async def test_telegram_cached_buttons_are_rebound_to_same_new_candidate(self):
         from telegram import InlineKeyboardButton,InlineKeyboardMarkup
@@ -585,8 +593,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('ORIGINAL P50 220',entry['sections']['audit'])
         self.assertIn('ORIGINAL OLD PRICE',entry['sections']['archive'])
         self.assertNotIn('ORIGINAL OLD PRICE',entry['sections']['audit'])
-        self.assertIn('BAĞIMSIZ ÖNCEKİ MODEL / PİYASA İNCELEMESİ',entry['sections']['market'])
-        self.assertIn('ORIGINAL OLD PRICE',entry['sections']['market'])
+        self.assertNotIn('ORIGINAL OLD PRICE',entry['sections']['market'])
         self.assertTrue(entry['section_pages']['audit'][0].startswith('🛡 <b>TAHMİN SAĞLIK KARTI</b>'))
         self.assertIn('EŞLEŞMİŞ PİYASA HESABI YOK',entry['sections']['market'])
         self.assertIn('KEY_NOT_AVAILABLE_IN_TEST_PROCESS',entry['sections']['market'])
@@ -762,4 +769,6 @@ class EuropeCurrentDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('OLD RANGE',entry['sections']['ranges'])
         self.assertIn('OLD Q',entry['sections']['archive'])
         self.assertIn('OLD RANGE',entry['sections']['archive'])
-        self.assertEqual(entry['sections']['market'],'OLD PRICE')
+        self.assertIn('OLD PRICE',entry['sections']['archive'])
+        self.assertNotIn('OLD PRICE',entry['sections']['market'])
+        self.assertNotIn('ORIGINAL BAYES',out['html'])

@@ -76,6 +76,25 @@ class AssessmentTests(TestCase):
         self.assertEqual(snap['linked_original_snapshot_sha256'],digest(self.original))
         self.assertEqual(dist.paths.shape,(10000,4,2))
 
+    def test_pinned_market_reader_keeps_open_report_on_same_record_after_refresh(self):
+        from hybrid_engine.assessment_selection import AssessmentSelection, AssessmentReference
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        from hybrid_engine.time_policy import V3_REFRESH_SECONDS
+        first,_=self.capture()
+        reference=AssessmentSelection(first).reference
+        self.h.now+=V3_REFRESH_SECONDS
+        second,_=self.capture()
+        reader=IndexedMarketReader(self.assess)
+        latest,_=reader.available_market_context(self.original)
+        pinned,_=reader.bound_market_context(self.original,reference)
+        self.assertEqual(latest['current_assessment_sha256'],digest(second))
+        self.assertEqual(pinned['current_assessment_sha256'],digest(first))
+        self.assertEqual(pinned['prediction_generated_at_utc'],first['prediction_generated_at_utc'])
+        with self.assertRaisesRegex(ValueError,'REFERENCE_MISMATCH'):
+            reader.bound_market_context(self.original,AssessmentReference(reference.version,'f'*64))
+        self.h.now+=V3_REFRESH_SECONDS
+        self.assertIsNone(reader.bound_market_context(self.original,reference))
+
     def test_retry_and_hourly_refresh_preserve_first_record_and_original(self):
         p,new=self.capture();before=self.files();self.h.now+=1
         q,new=self.capture();self.assertFalse(new);self.assertEqual(p,q);self.assertEqual(before,self.files())

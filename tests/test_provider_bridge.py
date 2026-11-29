@@ -674,6 +674,27 @@ def test_provider_panel_refuses_bad_native_admission_without_model_replay():
     assert SECRET not in json.dumps(report)
 
 
+def test_selected_forecast_cannot_fall_back_to_a_different_market_distribution():
+    from types import SimpleNamespace
+    from hybrid_engine.assessment_selection import AssessmentReference
+    from hybrid_engine.provider_bridge import nba_provider_panel
+
+    reference=AssessmentReference('current:1','a'*64)
+    reader=SimpleNamespace(bound_market_context=Mock(return_value=None),available_market_context=Mock())
+    bridge=SimpleNamespace(assessments=reader,read_receipt=lambda pin:{},
+        collect=lambda snapshot:dict(status='OBSERVED',providers={'THE_ODDS_API':dict(
+            observations=[{}],discovery_source_pin='a',source_pin='b')}))
+    with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
+         patch('hybrid_engine.current_market_review.admit_odds',return_value={}), \
+         patch('hybrid_engine.market_views.replay_nba') as replay:
+        view=nba_provider_panel({},None,bridge,structured=True,assessment_reference=reference)
+    reader.bound_market_context.assert_called_once_with({},reference)
+    reader.available_market_context.assert_not_called()
+    replay.assert_not_called()
+    assert view['market_review_status']=='MODEL_DISTRIBUTION_UNAVAILABLE'
+    assert view['cards']==[] and 'NATIVE_SOURCE_REPORT' in view['html']
+
+
 def test_two_stage_review_keeps_native_evidence_on_model_timeout():
     import asyncio
     from types import SimpleNamespace

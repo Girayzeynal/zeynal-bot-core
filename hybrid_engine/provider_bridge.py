@@ -15,6 +15,7 @@ from urllib.parse import parse_qs,urlsplit
 
 from core.league_identity import normalize_name
 from core.team_identity import digest
+from hybrid_engine.assessment_selection import UNBOUND
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import local_path
 from hybrid_engine.market_observations import VERSION, fixture_identity, quote_rows, validate
@@ -727,7 +728,8 @@ def render(report):
     return '\n'.join(lines)
 
 
-def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_report=None, cancel=None):
+def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_report=None, cancel=None,
+                       assessment_reference=UNBOUND):
     """Keep native retrieval evidence independent of downstream model failures."""
     from hybrid_engine.market_views import replay_nba
     from hybrid_engine.current_market_review import admit_odds,CurrentReviewJournal
@@ -747,7 +749,14 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
             quotes=[admit_odds(o,snapshot,discovery,detail) for o in observations]
             stage='MODEL_DISTRIBUTION'
             assessment=None
-            if getattr(bridge,'assessments',None):
+            reader=getattr(bridge,'assessments',None)
+            if assessment_reference is not UNBOUND and assessment_reference is not None:
+                if reader is None:
+                    raise ValueError('CURRENT_MARKET_PINNED_READER_UNAVAILABLE')
+                assessment=reader.bound_market_context(snapshot,assessment_reference)
+                if assessment is None:
+                    raise ValueError('CURRENT_MARKET_SELECTED_DISTRIBUTION_UNAVAILABLE')
+            elif assessment_reference is UNBOUND and reader is not None:
                 try:assessment=bridge.assessments.available_market_context(snapshot)
                 except Exception:
                     # The external exception may contain a secret or private path.
@@ -791,7 +800,7 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
             if structured else full)
 
 
-async def nba_provider_review(snapshot,service,bridge):
+async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNBOUND):
     """Two independently bounded stages; never re-fetch a collected source report.
 
     Source access keeps the shared quota/cache/cooldown. If model computation
@@ -813,9 +822,10 @@ async def nba_provider_review(snapshot,service,bridge):
                     market_source_status=row.get('status') or report.get('status','UNKNOWN'),
                     market_native_observations=0,market_review_status='NO_NATIVE_OBSERVATIONS')
     cancel=threading.Event()
+    binding={} if assessment_reference is UNBOUND else dict(assessment_reference=assessment_reference)
     try:
         result=await asyncio.wait_for(optional_source_thread(nba_provider_panel,snapshot,service,bridge,
-            structured=True,source_report=report,cancel=cancel),timeout=20)
+            structured=True,source_report=report,cancel=cancel,**binding),timeout=20)
         return dict(result,native_price_pins=pins,provider_source_html=source_summary)
     except (asyncio.TimeoutError,TimeoutError):
         cancel.set()

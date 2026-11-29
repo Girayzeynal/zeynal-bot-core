@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 from bs4 import BeautifulSoup
 from core.team_identity import digest
+from hybrid_engine.assessment_selection import UNBOUND
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import Cut,local_path
 from hybrid_engine.europe_source_probe import fetch,inspect,PATHS,BASE
@@ -176,9 +177,9 @@ class EuropeanDataReview:
         from hybrid_engine.decision_layer import DecisionDistribution
         return DecisionDistribution(forecast,trace_for(ctx))
 
-    def market(self,ctx,owner,p):
+    def market(self,ctx,owner,p,*,assessment_reference=UNBOUND):
         report=self.bridge.collect(ctx);parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
-        accepted=0;quote_expiry=None
+        accepted=0;quote_expiry=None;assessment_sha256=None
         if observations:
             from hybrid_engine.current_market_review import admit_odds,evaluate,CurrentReviewJournal
             from hybrid_engine.current_market_render import render_batch
@@ -187,12 +188,19 @@ class EuropeanDataReview:
                 discovery=self.bridge.read_receipt(row['discovery_source_pin'])
                 detail=self.bridge.read_receipt(row['source_pin'])
                 assessment=None
-                if getattr(self.bridge,'assessments',None):
+                reader=getattr(self.bridge,'assessments',None)
+                if assessment_reference is not UNBOUND and assessment_reference is not None:
+                    if reader is None:
+                        raise ValueError('EUROPE_PINNED_MARKET_READER_UNAVAILABLE')
+                    assessment=reader.bound_market_context(ctx,assessment_reference)
+                    if assessment is None:
+                        raise ValueError('EUROPE_SELECTED_MARKET_CONTEXT_UNAVAILABLE')
+                elif assessment_reference is UNBOUND and reader is not None:
                     try:assessment=self.bridge.assessments.available_market_context(ctx)
                     except (ValueError,KeyError,TypeError,OSError,TimeoutError):
                         parts.append('Güncel aday bağlamı doğrulanamadı: EUROPE_CURRENT_MODEL_CONTEXT_UNAVAILABLE. '
                                      'Bağımsız ilk model fiyat karşılaştırması korunuyor.')
-                if getattr(self.bridge,'assessments',None) and assessment is None:
+                if reader is not None and assessment is None:
                     parts.append('Güncel değerlendirme yolları hazır/güncel değil; ilk tahminin dağılımı ayrı referans olarak kullanıldı.')
                 evaluation_context,distribution=assessment if assessment else (ctx,self.distribution(owner,p,ctx))
                 now=int(self.clock())
@@ -219,13 +227,14 @@ class EuropeanDataReview:
                     quote_expiry=min(quote_expiry,
                         evaluation_context['prediction_generated_at_utc']+V3_FRESHNESS_SECONDS,
                         evaluation_context['parameter_fit_cutoff_utc']+MAXIMUM_V3_MODEL_AGE_SECONDS)
+                    assessment_sha256=evaluation_context['current_assessment_sha256']
                 parts.append('Ortak fiyat/model görünümü son geçerlilik: '+tsi(quote_expiry))
                 parts.append(render_batch(batch));accepted=len(observations)
             except (ValueError,KeyError,TypeError,OSError):
                 parts.append('Kaynak fiyatı veya arşiv dağılımı doğrulanamadı; yüzde/edge üretilmedi. Kod: EUROPE_MARKET_REPLAY_OR_ADMISSION_BLOCKED')
         if not accepted:parts.append('Doğrulanmış ve eşleşmiş piyasa değerlendirmesi yok; barem veya olasılık uydurulmadı.')
         return '\n\n'.join(parts),dict(provider_report=report,admitted_observations=accepted,
-            quote_valid_until_utc=quote_expiry)
+            quote_valid_until_utc=quote_expiry,current_assessment_sha256=assessment_sha256)
 
     def roster(self,ctx):
         # Telegram's European roster callback has a 20s ceiling. Reserve
@@ -357,10 +366,12 @@ class EuropeanDataReview:
             raise EuropeanEvidenceCapacityError('EUROPE_SOURCE_STORAGE_BUDGET')
         publish_json(target,dict(payload=p,sha256=digest(p)))
 
-    def review(self,ctx,section):
+    def review(self,ctx,section,*,assessment_reference=UNBOUND):
         if section not in ('market','roster'):raise ValueError('EUROPE_CURRENT_SECTION')
         if ctx['league'] not in self.services:raise ValueError('EUROPE_CURRENT_LEAGUE')
         owner,p=self.resolve(ctx);now=int(self.clock());key=(ctx['original_forecast_sha256'],section)
+        if section=='market' and assessment_reference is not UNBOUND:
+            key=(*key,assessment_reference)
         old=self.cache.get(key)
         if now>=ctx['fixture_start_utc'] or ctx['prediction_generated_at_utc'] is None:
             return dict(original_forecast_sha256=ctx['original_forecast_sha256'],section=section,observed_at_utc=now,
@@ -372,7 +383,11 @@ class EuropeanDataReview:
         try:
             if section=='market':ctx=self.current_identity_context(ctx,owner)
             try:
-                body,details=self.market(ctx,owner,p) if section=='market' else self.roster(ctx)
+                if section=='market':
+                    binding={} if assessment_reference is UNBOUND else dict(assessment_reference=assessment_reference)
+                    body,details=self.market(ctx,owner,p,**binding)
+                else:
+                    body,details=self.roster(ctx)
             except EuropeanEvidenceCapacityError:
                 body='Yerel Avrupa kaynak kanıtı deposu dolu; yeni kaynak belgesi arşivlenemedi. Eski kayıtlar korundu.'
                 details=dict(local_status='LOCAL_EUROPE_SOURCE_STORAGE_FULL')
@@ -383,6 +398,9 @@ class EuropeanDataReview:
                    context_sha256=digest(ctx),source_context=deepcopy(ctx),
                    valid_until_utc=min(now+120,ctx['fixture_start_utc']),status='CURRENT_OBSERVATIONS_ONLY',
                    html=body,details=details,forecast_changed=False,eligible_for_original_forecast_metrics=False)
+            quote_expiry=details.get('quote_valid_until_utc')
+            if type(quote_expiry) is int:
+                r['valid_until_utc']=min(r['valid_until_utc'],quote_expiry)
             if details.get('local_status'):r['status']=details['local_status']
             root=self.root/'reviews';root.mkdir(parents=True,exist_ok=True)
             files=list(root.glob('review-*.json'));size=len(json.dumps(r).encode())

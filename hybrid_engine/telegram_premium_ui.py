@@ -102,11 +102,15 @@ def page_view(entry,section,page,*,now):
     if type(page) is not int or not 0<=page<len(values):raise ValueError('PREMIUM_PAGE_NOT_FOUND')
     text=values[page]
     tipoff_expired=(entry.get('tipoff_utc') is not None and now>=entry['tipoff_utc'])
-    quote_expired=(entry.get('quote_valid_until_utc') is not None and now>=entry['quote_valid_until_utc'])
+    market_expiries=entry.get('market_page_valid_until_utc')
+    expiry=entry.get('quote_valid_until_utc')
+    if section=='market' and isinstance(market_expiries,list) and len(market_expiries)==len(values):
+        expiry=market_expiries[page]
+    quote_expired=type(expiry) is int and now>=expiry
     compact_market = '📈 <b>Piyasa gözlemi</b>'
     if section=='summary' and (quote_expired or tipoff_expired or entry.get('restored_archive_session')):
         text=text.replace(compact_market, '📈 <b>Arşiv fiyatı</b>')
-    if section=='market' and (tipoff_expired or quote_expired):
+    if section=='archive' or (section=='market' and (tipoff_expired or quote_expired or entry.get('restored_archive_session'))):
         # Re-label text only; do not alter immutable quote/decision records.
         text=text.replace('GÜNCEL ARAŞTIRMA ADAYI | DOĞRULANMIŞ FİYATLAR',
                           'ARŞİV ARAŞTIRMA ADAYI | ÖNCEKİ FİYAT GÖZLEMİ')
@@ -154,7 +158,7 @@ def page_view(entry,section,page,*,now):
     if section in ('summary','market'):
         if entry.get('tipoff_utc') is not None and now>=entry['tipoff_utc']:
             text='Maç başladı; yalnız arşiv görünümü.\n\n'+text
-        elif entry.get('quote_valid_until_utc') is not None and now>=entry['quote_valid_until_utc']:
+        elif quote_expired:
             if section=='summary' and (compact_market in values[page] or
                     'Piyasa · Doğrulanmış maç toplamı baremi yok.' in values[page]):
                 return text,len(values)

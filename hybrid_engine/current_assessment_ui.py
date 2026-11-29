@@ -4,16 +4,11 @@ This module never trains, fetches a source, promotes a candidate, or edits the
 original prediction. A later research candidate appears only with its native
 publication clock; player and bookmaker inputs are NOT represented as applied.
 """
-import asyncio
 import html
 import time
-import logging
-
-# A price-provider timeout must not consume the Telegram command's remaining
-# wall-clock budget on a full authenticated V3 archive scan.
-CURRENT_READ_DEADLINE_SECONDS=2.0
 
 from telegram_delivery import tsi
+from hybrid_engine.assessment_selection import READ_SECONDS as CURRENT_READ_DEADLINE_SECONDS, select_assessment
 from hybrid_engine.market_direction_ui import number, line_number
 from hybrid_engine.current_assessment import POLICY
 from hybrid_engine.nba_score_fallback import VERSION as SCORE_FALLBACK
@@ -369,7 +364,7 @@ def bound_audit_provenance(audit, assessment, panels):
                 'NOT_CALIBRATED · Güncel aday için bağımsız doğrulanmış '
                 'güven/MAE veya oyuncu etkisi kanıtı yok.\n'
                 'İlk V1 sağlık kartı bu adaya taşınmadı.\n'
-                +provenance)
+                +provenance+'\n'+model_inputs(assessment))
     else:
         status=('⛔ <b>GÜNCEL ARAŞTIRMA ADAYI DENETİMİ YOK</b>\n'
                 'İlk V1 sağlık kartı güncel adayın hesabı veya güveni değildir.')
@@ -378,6 +373,29 @@ def bound_audit_provenance(audit, assessment, panels):
     else:
         audit+='\n\n'+status
     return audit
+
+
+def model_inputs(assessment):
+    features=assessment.get('features') or {}
+    used=[label for field,value,label in (
+        ('team_efficiency','APPLIED','Takım verimliliği'),
+        ('team_efficiency','ORIGINAL_MARGIN_AND_LEAGUE_TOTAL','İlk skor farkı ve lig medyanı'),
+        ('box_pace','APPLIED_BOX_ESTIMATE_NOT_MEASURED_PBP','Box-score tempo tahmini'),
+        ('opponent_form','APPLIED','Rakip ve form'),
+        ('periods','STOCHASTIC_CORRELATED','Ortak periyot simülasyonu'),
+    ) if features.get(field)==value]
+    missing=[label for field,value,label in (
+        ('players','NOT_APPLIED_REQUIRES_VERIFIED_MINUTES_AND_FITTED_PLAYER_MODEL','Oyuncu etkisi'),
+        ('news','OBSERVATION_ONLY_NOT_PLAYER_EFFECT','Haber etkisi'),
+        ('rest_travel','NOT_APPLIED','Dinlenme ve seyahat'),
+        ('overtime','NO_VERIFIED_PATHS','Uzatma'),
+        ('market','SEPARATE_CURRENT_PRICE_REVIEW','Piyasa fiyatı'),
+        ('market','NOT_APPLIED_SCORE_FALLBACK_ONLY','Piyasa fiyatı'),
+    ) if features.get(field)==value]
+    lines=['Hesaba giren · '+(', '.join(used) or 'Kayıtta bu ayrıntı yok')]
+    if missing:
+        lines.append('Hesaba girmeyen · '+', '.join(missing))
+    return '\n'.join(lines)
 
 
 
@@ -417,35 +435,20 @@ def install_dual_clock_display(state,assessments):
             if context is None:return response
             if entry and entry.get('europe_context'):
                 context=entry['europe_context']
-            # /analyze must not run slow model fits. The serial research
-            # cycle publishes its own verified candidates independently.
-            # A failed/missing read is a visible blocker, never a fallback V1
-            # score represented as current.
-            selected=None
-            update_issue=None
-            try:
-                # Use the same authenticated SHA+receipt+asset checks, but
-                # only inspect this fixture's two recent hourly publication
-                # slots. Existing test doubles keep the historical interface.
-                read_recent=getattr(assessments,'latest_display',None)
-                lookup=read_recent if callable(read_recent) else assessments.latest
-                selected=await asyncio.wait_for(
-                    asyncio.to_thread(lookup,context),
-                    timeout=CURRENT_READ_DEADLINE_SECONDS)
-                from types import SimpleNamespace
-                content=two_clock_text(context,SimpleNamespace(latest=lambda _:selected),
-                                       now=int(time.time()))
-            # Before Python 3.11 asyncio.TimeoutError is NOT the built-in
-            # TimeoutError. UserLAnd can run Python 3.10; catch both explicitly.
-            except (ValueError,KeyError,TypeError,OSError,asyncio.TimeoutError,TimeoutError) as exc:
-                selected=None
-                logging.getLogger(__name__).warning(
-                    'Current V3 read unavailable after bounded lookup: %s',
-                    type(exc).__name__)
-                update_issue=('CURRENT_READ_TIMEOUT' if isinstance(exc,(asyncio.TimeoutError,TimeoutError)) else
-                              'CURRENT_RESEARCH_RECORD_UNAVAILABLE')
+            # NBA resolves the revision before price retrieval. Reuse it even
+            # if it timed out or the worker has archived a new revision since.
+            selection=response.get('assessment_selection')
+            if selection is None:
+                selection=await select_assessment(assessments,context,timeout=CURRENT_READ_DEADLINE_SECONDS)
+            selected=selection.record
+            update_issue=selection.issue
+            now=int(time.time())
+            if update_issue:
                 content=('⚠️ GÜNCEL TAHMİN DOĞRULANAMADI. '
                          'Eski kayıt arşivde korundu; güncel skor yayımlanmıyor.')
+            else:
+                from types import SimpleNamespace
+                content=two_clock_text(context,SimpleNamespace(latest=lambda _:selected),now=now)
             if selected is None and context.get('league')=='NBA':
                 update_issue=update_issue or pending_issue(assessments,context,int(time.time()))
             if update_issue:
@@ -454,7 +457,7 @@ def install_dual_clock_display(state,assessments):
             # is from one fresh candidate, rather than mixed first-record rows.
             panels=None
             if entry and context.get('league')=='NBA':
-                panels=current_panels(context,selected,now=int(time.time()))
+                panels=current_panels(context,selected,now=now)
                 if not panels['fresh']:
                     # Queue this fixture for the next serial background cycle.
                     # No fit/source fetch or unbounded wait inside /analyze.
@@ -464,7 +467,7 @@ def install_dual_clock_display(state,assessments):
                         try:request(context)
                         except (ValueError,KeyError,TypeError,RuntimeError):pass
                 content=content.partition('\n🔒 İLK TAHMİN — SADECE ARŞİV')[0]
-                if not panels['fresh'] and 'GÜNCEL AYRI ARAŞTIRMA SKORU' in content:
+                if not panels['fresh'] and selected is not None:
                     content=('⚠️ GÜNCEL MODEL SAYISAL PAKETİ DOĞRULANMADI. '
                              'Özet, periyotlar ve aralıklar aynı kayıtla doğrulanmadan '
                              'güncel skor yayımlanmıyor.\n'+panels['period'])
@@ -484,10 +487,8 @@ def install_dual_clock_display(state,assessments):
                                 html.escape(str(context['away']['official_name']))+'\n\n'+prefix)
                 original_period=entry['sections'].get('period','')
                 original_ranges=entry['sections'].get('ranges','')
-                original_market=entry['sections'].get('market','')
-                original_market_pages=list(entry['section_pages'].get('market') or
-                    split_blocks(original_market.splitlines(),limit=3000))
-                original_quote_expiry=entry.get('quote_valid_until_utc')
+                original_market=entry.pop('first_model_market_pages',None) or entry['section_pages'].get('market') or [
+                    entry['sections'].get('market','')]
                 # Preserve the usable prior presentation when V3 is pending.
                 # Never advertise its immutable score as a freshly calculated V3.
                 if not panels['fresh'] and old:
@@ -513,7 +514,7 @@ def install_dual_clock_display(state,assessments):
                     '<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV | SKOR</b>\n'+old,
                     '<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV | PERİYOTLAR</b>\n'+original_period,
                     '<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV | ARALIKLAR</b>\n'+original_ranges,
-                    '<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV | PİYASA</b>\n'+original_market]
+                    *['<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV | PİYASA</b>\n'+page for page in original_market]]
                 entry['sections']['archive']='\n\n'.join(archive_blocks)
                 entry['section_pages']['archive']=[
                     page for block in archive_blocks
@@ -528,19 +529,22 @@ def install_dual_clock_display(state,assessments):
                             entry['sections'][section]+='\n\n'+fallback
                             entry['section_pages'][section].extend(
                                 split_blocks(fallback.splitlines(),limit=3200))
-                # Keep independently labelled prior price cards accessible.
-                # Only a matching model/clock can be a V3 price comparison.
-                matching=(bound_current_market_cards(context,selected,entry,now=int(time.time()))
+                matching=(bound_current_market_cards(context,selected,entry,now=now)
                           if panels['fresh'] else [])
+                entry.pop('research_market_snapshot',None)
+                entry.pop('research_market_cards',None)
+                entry['market_page_valid_until_utc']=[None]
+                entry['quote_valid_until_utc']=None
                 if matching:
                     from hybrid_engine.market_direction_ui import render as market_render,order as market_order
-                    ranked=market_order(matching)[:32]
+                    ranked=market_order(matching)
                     header=('📈 <b>V3 ARAŞTIRMA ADAYI | ZAMAN DAMGALI FİYAT GÖZLEMİ</b>\n'
                             'Ham NORMAL SÜRE simülasyonu · uzatma ve ödeme kuralları doğrulanmadı.')
                     market_pages=[header+'\n\n'+market_render(card) for card in ranked]
                     entry['section_pages']['market']=market_pages
                     entry['sections']['market']='\n\n'.join(market_pages)
-                    entry['quote_valid_until_utc']=min(card['valid_until_utc'] for card in ranked)
+                    entry['market_page_valid_until_utc']=[
+                        min(panels['valid_until'], card['valid_until_utc']) for card in ranked]
                     # Restore the concise direction on the score headline only
                     # for a FULL TOTAL card bound to this exact V3 model.
                     total=next((c for c in ranked if c['period']=='FULL' and c['market']=='TOTAL'),None)
@@ -555,29 +559,21 @@ def install_dual_clock_display(state,assessments):
                             direction += '\nNormal süre · Ödeme kapsamı doğrulanmadı.'
                             if len((headline+direction).encode('utf-16-le'))//2<=3500:
                                 headline+=direction
+                                entry['quote_valid_until_utc']=min(panels['valid_until'],total['valid_until_utc'])
                         except (KeyError,TypeError,ValueError):
                             pass
                 else:
                     entry['sections']['market']=missing_current_market_card(selected,entry,panels)
-                    entry['section_pages']['market']=[entry['sections']['market']]
-                    entry['quote_valid_until_utc']=None
+                    source_report=response.get('provider_source_html')
+                    source_pages=split_blocks(source_report.splitlines(),limit=3000) if source_report else []
+                    market_pages=[entry['sections']['market'],*source_pages]
+                    entry['section_pages']['market']=market_pages
+                    entry['sections']['market']='\n\n'.join(market_pages)
+                    entry['market_page_valid_until_utc']=[None]*len(market_pages)
                 if panels['fresh'] and '📈 <b>Piyasa gözlemi</b>' not in headline:
                     headline += ('\n\nPiyasa · Bu aday skor değerlendirmesinde kullanılıyor.'
                                  if selected['candidate'].get('model')==SCORE_FALLBACK else
                                  '\n\nPiyasa · Doğrulanmış maç toplamı baremi yok.')
-                # Retain the original independent review pages, with their
-                # own model/date labels. They are never V3-bound by proximity.
-                if original_market_pages:
-                    legacy_header=('📈 <b>BAĞIMSIZ ÖNCEKİ MODEL / PİYASA İNCELEMESİ</b>\n'
-                        'Bu kart V3 ile eşleştirilmiş sayılmaz. Kendi model ve fiyat zamanını esas alın.\n\n')
-                    legacy_pages=[page for old_page in original_market_pages
-                        for page in split_blocks((legacy_header+old_page).splitlines(),limit=3200)]
-                    entry['section_pages']['market'].extend(legacy_pages)
-                    entry['sections']['market']='\n\n'.join(entry['section_pages']['market'])
-                    expiries=[x for x in (entry.get('quote_valid_until_utc'),original_quote_expiry)
-                              if type(x) is int]
-                    # Earliest expiry is conservative for mixed pages.
-                    entry['quote_valid_until_utc']=min(expiries) if expiries else None
                 entry['summary']=headline
                 entry['current_assessment_valid_until_utc']=panels['valid_until']
                 entry['current_assessment_panels']=panels['fresh']
@@ -593,23 +589,30 @@ def install_dual_clock_display(state,assessments):
                 parts=[headline]
             elif entry and context.get('league') in ('EUROLEAGUE','EUROCUP'):
                 from hybrid_engine.elite_render import split_blocks
-                panels=current_panels(context,selected,now=int(time.time()))
+                panels=current_panels(context,selected,now=now)
+                entry['assessment_reference']=selection.reference if panels['fresh'] else None
                 if panels['fresh']:
                     q=selected['candidate']
-                    extra=('🧪 <b>AVRUPA GÜNCEL TEMPO / VERİMLİLİK ADAYI</b>\n'
+                    names=[context.get(side,{}).get('official_name') for side in ('home','away')]
+                    match=('🏀 <b>'+html.escape(' – '.join(names))+'</b>\n' if all(names) else '')
+                    extra=(match+context['league']+' · '+tsi(context['fixture_start_utc'])+' · Normal süre\n\n'
+                           +'🧪 <b>AVRUPA GÜNCEL TEMPO / VERİMLİLİK ADAYI</b>\n'
                            +html.escape(str(q.get('model','')))+'\n'
                            +f"Ev {q['home']:.2f} · Dep {q['away']:.2f} · Toplam {q['total']:.2f}\n"
                            +'Hesap: '+tsi(selected['prediction_generated_at_utc'])+'\n'
                            +'NBA V3 değildir; oyuncu etkisi ve kalibrasyon doğrulanmadı.\n'
                            +f"Güncel toplam P25–P75: {selected['intervals']['markets']['TOTAL']['p25']:.1f}–{selected['intervals']['markets']['TOTAL']['p75']:.1f}\n"
-                           +f"Güncel toplam P05–P95: {selected['intervals']['markets']['TOTAL']['p05']:.1f}–{selected['intervals']['markets']['TOTAL']['p95']:.1f}\n"
-                           +'İlk kayıtlı Bayes tahmini aşağıda ayrı referanstır.\n\n')
+                           +f"Güncel toplam P05–P95: {selected['intervals']['markets']['TOTAL']['p05']:.1f}–{selected['intervals']['markets']['TOTAL']['p95']:.1f}")
                     old_summary=entry.get('summary','')
-                    parts[0]=parts[0].replace('TOPLAM SAYI ARALIKLARI','İLK BAYES TOPLAM SAYI ARALIKLARI')
                     archive_blocks=['<b>İLK KAYITLI BAYES — ARŞİV</b>\n'+old_summary]
-                    for section in ('period','ranges'):
+                    for section in ('period','ranges','market'):
                         prior=entry['sections'][section]
                         archive_blocks.append('<b>İLK KAYITLI BAYES — ARŞİV</b>\n'+prior)
+                        if section=='market':
+                            value='📈 Seçili maç değerlendirmesinin kaynak fiyatları Piyasa düğmesinde kontrol edilir.'
+                            entry['section_pages'][section]=[value]
+                            entry['sections'][section]=value
+                            continue
                         value=panels[section].replace('V3 aday','Avrupa aday').replace('Model / Kaynak arşivindedir','İlk Tahmin — Arşiv düğmesindedir')
                         entry['section_pages'][section]=panels['range_pages'] if section=='ranges' else [value]
                         entry['sections'][section]=value
@@ -620,6 +623,8 @@ def install_dual_clock_display(state,assessments):
                     result['reply_markup']=premium_keyboard(token,include_archive=True)
                     entry['current_assessment_panels']=True
                     entry['current_assessment_valid_until_utc']=panels['valid_until']
+                    parts=[extra]
+                    entry['summary']=extra
                 else:
                     extra=('⚠️ <b>AVRUPA GÜNCEL ARAŞTIRMA ADAYI YAYIMLANMADI</b>\n'
                            'İlk kayıtlı Bayes tahmini korunuyor. NBA V3 bu ligin modeli değildir.\n\n')
@@ -628,10 +633,12 @@ def install_dual_clock_display(state,assessments):
                     if callable(request):
                         try:request(context)
                         except (ValueError,KeyError,TypeError,RuntimeError):pass
-                if len((extra+parts[0]).encode('utf-16-le'))//2<=3500:
-                    parts[0]=extra+parts[0];entry['summary']=parts[0]
-                else:parts.insert(0,extra)
+                    if len((extra+parts[0]).encode('utf-16-le'))//2<=3500:
+                        parts[0]=extra+parts[0];entry['summary']=parts[0]
+                    else:parts.insert(0,extra)
                 entry['sections']['audit']+='\n\n'+extra
+                if panels['fresh']:
+                    entry['sections']['audit']+='\n'+model_inputs(selected)
                 entry['section_pages']['audit']=split_blocks(entry['sections']['audit'].splitlines(),limit=3200)
                 try:
                     from hybrid_engine.telegram_premium_ui import cache_report
@@ -641,6 +648,13 @@ def install_dual_clock_display(state,assessments):
             elif len((prefix+parts[0]).encode('utf-16-le'))//2<=3500:
                 parts[0]=prefix+parts[0]
             else:parts.insert(0,prefix)
+            if panels and panels['fresh']:
+                from core.team_identity import digest
+                result['presented_model']=dict(role='CURRENT_ASSESSMENT',
+                    version=selected['candidate'].get('model'),
+                    projection_sha256=digest(selected),
+                    generated_at_utc=selected['prediction_generated_at_utc'])
+            result.pop('assessment_selection',None)
             result['html_parts']=parts;result['html']=parts[0]
             return result
     state['verified_analysis_service']=Display()

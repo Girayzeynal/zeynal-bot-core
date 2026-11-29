@@ -44,13 +44,21 @@ class ObservedAnalysis:
                 ctx=entry.get('europe_context',{})
                 if ctx.get('original_forecast_sha256')==pin:
                     version=ctx['model_version'];model=ctx['model_digest'];break
-        self.state.setdefault('last_analysis_identity',{})[code]=dict(
+        identity=dict(
             observed_at_utc=int(time.time()),service_class=_class(self.base),status=_label(report.get('status')),
             model_version=_label(version),model_digest=_pin(model,64),snapshot_sha256=_pin(pin,64),
             reason=_label(report.get('reason') or (report.get('preflight') or {}).get('reason')),
             fixture_id=_label(p.get('fixture_id') or (p.get('fixture') or {}).get('canonical_id')),
             new_record=report.get('new_record') is True,
             evidence='LAST_REPORT_RETURNED_TO_HANDLER_NOT_TELEGRAM_DELIVERY',actual_telegram_delivery_verified=False)
+        presented=report.get('presented_model')
+        if isinstance(presented,dict) and _pin(presented.get('projection_sha256'),64):
+            stamp=presented.get('generated_at_utc')
+            identity['presented_model']=dict(
+                role=_label(presented.get('role')),version=_label(presented.get('version')),
+                projection_sha256=presented['projection_sha256'],
+                generated_at_utc=stamp if type(stamp) is int and 0<stamp<=identity['observed_at_utc'] else None)
+        self.state.setdefault('last_analysis_identity',{})[code]=identity
 
 
 def describe(state):

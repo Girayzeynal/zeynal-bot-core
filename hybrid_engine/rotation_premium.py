@@ -325,6 +325,8 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     if 'archive' not in old['sections']:raise ValueError('ROTATION_UI_ORIGINAL_ARCHIVE_REQUIRED')
     view=panels(snapshot,receipt,now)
     entry=dict(old,sections=dict(old['sections']),section_pages=dict(old['section_pages']))
+    entry.pop('market_page_valid_until_utc',None)
+    entry['quote_valid_until_utc']=None
     # Retired numerical candidates are visible only in /rotation refresh.
     shadow=None
     if shadow:view['summary']+='\n\n'+shadow['summary']
@@ -380,7 +382,9 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     if shadow:entry['rotation_refresh_receipt_sha256']=refresh[2]
     # The old Iddaa model reference must not be attributed to rotation.
     entry['iddaa_first_half_total']=None
-    result=dict(response,html=view['summary'],html_parts=[view['summary']],compact_candidate_summary=True)
+    result=dict(response,html=view['summary'],html_parts=[view['summary']],compact_candidate_summary=True,
+                presented_model=dict(role='ROTATION_ASSESSMENT',version=receipt[3].get('format'),
+                                     projection_sha256=receipt[2],generated_at_utc=receipt[0]))
     cache_report(cache,token,entry)
     return result
 

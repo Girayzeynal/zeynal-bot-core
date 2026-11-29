@@ -201,3 +201,27 @@ açıldığı klasör, `--score-fallback-holdout-directory` ile ESPN'in
 kullanılır. Dondurulmuş model `nba-phase843-resource-inputs-20261113.tar.gz`
 arşivindedir. Araç kaynak makbuzlarının SHA'larını ve skor bileşenlerini
 yazar.
+
+## 29 Kasım · Aynı maç raporunda tek değerlendirme
+
+NBA `/analyze` seçili aday kaydını fiyat işlemi başlamadan sabitler.
+Özet, periyot, aralık ve piyasa hesabı aynı kayıt kimliğini kullanır.
+EuroLeague ve EuroCup Piyasa düğmesi açıldığında, açık rapordaki kayıt
+kimliğine bağlı değerlendirme okunur. Arka planda yeni aday yayımlansa
+bile eski raporda başka bir modelin fiyat yönü görünmez. Seçili
+dağılım doğrulanamaz veya eskirse kaynak gözlemi ve neden gösterilir.
+İlk model ayrı arşivden okunabilir.
+
+NBA piyasa sayfası hem kendi fiyatının hem de seçili skorun süresine
+bağlıdır. Süresi dolan bir yarı fiyatı başka bir platformun geçerli maç
+toplamı fiyatını arşivlemez. Önceki modelin fiyat kartları Arşiv
+bölümünde, kaynak durumu Model / Kaynak bölümünde görülebilir. Yeniden
+başlatmadan sonra geri yüklenen kartlar arşiv olarak gözükür. Rotasyon
+seçilirse kendi doğrulanmış makbuzu ve fiyat süreleri kullanılır.
+
+Model / Kaynak, kayıtta yer alan hesap girdilerini ve uygulama
+durumlarını gösterir. `/test runtime`, ilk kayıt kimliğinin yanında
+gönderim için hazırlanmış güncel aday veya rotasyon kimliğini belirtir.
+Bu kimlik gerçek Telegram teslimi yerine geçmez. Bilimsel model ve
+kalibrasyon dosyaları, ilk tahminler, mevcut aday protokolü ve fiyat
+makbuzları bu değişiklikte korunur.
