@@ -202,6 +202,43 @@ jobs:
           subprocess.run(["flyctl","ssh","console","--app","zeynal-bot-core","--machine","830932f77d2598","--command",cmd],check=True,timeout=100)
           PY
 
+  telegram-archive-delivery-once:
+    # Explicit one-shot marker, same repository and dedicated staging branch.
+    # No Fly credentials and no incoming update or persistent poller.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/unified-market-runtime-20261129' && github.run_attempt == 1 && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Require exact explicitly authorized commit marker
+        id: permit
+        run: |
+          if git log -1 --format=%B | grep -Fxq '[telegram-archive-delivery-once]'; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.permit.outputs.allowed == 'true'
+        with:
+          python-version: "3.11"
+      - name: Install runtime dependencies
+        if: steps.permit.outputs.allowed == 'true'
+        run: python -m pip install -r requirements.txt
+      - name: Send the actual archive analysis through the existing bot service
+        if: steps.permit.outputs.allowed == 'true'
+        env:
+          ZEYNAL_TEST_BOT_TOKEN: ${{ secrets.ZEYNAL_TEST_BOT_TOKEN }}
+          ZEYNAL_TEST_BOT_ID: ${{ secrets.ZEYNAL_TEST_BOT_ID || '9126277519' }}
+          ZEYNAL_TEST_BOT_USERNAME: ${{ secrets.ZEYNAL_TEST_BOT_USERNAME || 'ZeynalEliteTestBot' }}
+          ZEYNAL_TEST_CHAT_ID: ${{ secrets.ZEYNAL_TEST_CHAT_ID || '7032156495' }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python -m hybrid_engine.staging_delivery_once
+
   unit-tests:
     runs-on: ubuntu-latest
     steps:
