@@ -435,5 +435,30 @@ taklidi `noexec` bağlı `/tmp` altında çalışmadı. Test, gerçek Python
 modülünü kullanacak şekilde düzeltildi. Hafıza sınırı ve kabul denetimi
 korundu.
 
+## 29 Kasım · Güncel PR başı, Telegram ve seçili model girdileri
+
+- `9acabc6` için #2246 Python, Python 3.10 ve 256 MiB Docker
+  kontrolleri geçti. Daha sonra PR #165'in `73f5932` başı; birden çok
+  maç önü dakika güncellemesini, isteğin rotasyon işçisini uyandırmasını,
+  aynı dağılımdan İddaa ve API-Basketball referanslarını ve seçilen
+  rotasyonun oyuncu katsayısı dökümünü ekledi. #2294 aynı otomatik
+  kontrolleri geçti.
+- #2294'ün tek seferlik Telegram arşiv adımı başarılı. İş akışındaki
+  adım, özel test botu ve sohbet kimliğini, içerik eşleşmesini ve Bot API
+  teslim makbuzunu gerektirir. Arşiv gönderimi yapıldı. Gelen kullanıcı
+  komutu, düğme callback'i ve canlı maç skoru bu adımın kapsamı dışında.
+  SSH işi mevcut Fly makinesinde salt okunur kontrolü tamamladı.
+  Üretim terfisi ve dağıtım yapılmadı.
+- `/test runtime` ve `/test engines` artık son hazırlanan seçili skorun
+  kayıt kimliğini, geçerlilik süresini, dakika temelini ve model girdilerini
+  gösterir. İlk arşiv veya cevap yoksa durum ayrı görünür. Süresi dolan
+  kayıt son hazırlanan skor olarak okunabilir ve güncelliği kapalı gösterilir.
+  Üretim ana modeli için mevcut durum ayrı kapsamda durur. Bu rapor
+  veri kaynağına istek atmaz ve yeni skor hesaplamaz.
+
+[CI #2246](https://github.com/Girayzeynal/zeynal-bot-core/actions/runs/46284245545)
+· [CI #2294](https://github.com/Girayzeynal/zeynal-bot-core/actions/runs/46300439722)
+· [Telegram arşiv işi](https://github.com/Girayzeynal/zeynal-bot-core/actions/runs/46300439722/job/141463859265)
+
 [İddaa çeyrek galibi kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-sonucu-24602)
 · [İddaa çeyrek toplamı kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-toplam-sayi-alti-ustu-1-24603)

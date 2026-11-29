@@ -720,7 +720,8 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                 result['presented_model']=dict(role='CURRENT_ASSESSMENT',
                     version=selected['candidate'].get('model'),
                     projection_sha256=digest(selected),
-                    generated_at_utc=selected['prediction_generated_at_utc'])
+                    generated_at_utc=selected['prediction_generated_at_utc'],valid_until_utc=panels['valid_until'],
+                    score_inputs=selected.get('features',{}))
             result.pop('assessment_selection',None)
             result['html_parts']=parts;result['html']=parts[0]
             return result

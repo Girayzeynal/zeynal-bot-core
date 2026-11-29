@@ -567,9 +567,16 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     if shadow:entry['rotation_refresh_receipt_sha256']=refresh[2]
     # The old Iddaa model reference must not be attributed to rotation.
     entry['iddaa_first_half_total']=None
+    player_minutes=('CORROBORATED_PREMATCH_MINUTES' if receipt[3].get('rotation_source')=='CORROBORATED_PREMATCH_MINUTES'
+                    else 'HISTORICAL_ROTATION_MINUTES')
+    score_inputs=dict(team_efficiency='APPLIED',box_pace='FITTED_ROTATION_PACE',periods='JOINT_ROTATION_PATHS',
+        player_minutes=player_minutes,players='FITTED_ROTATION_TERMS',coach='NOT_APPLIED',rest_travel='NOT_APPLIED',
+        overtime='EMPIRICAL_RESEARCH_PATHS_NOT_CALIBRATED' if receipt[3].get('overtime_research') else 'NO_VERIFIED_PATHS',
+        market='SEPARATE_CURRENT_PRICE_REVIEW')
     result=dict(response,html=view['summary'],html_parts=[view['summary']],compact_candidate_summary=True,
                 presented_model=dict(role='ROTATION_ASSESSMENT',version=receipt[3].get('format'),
-                                     projection_sha256=receipt[2],generated_at_utc=receipt[0]))
+                                     projection_sha256=receipt[2],generated_at_utc=receipt[0],
+                                     valid_until_utc=valid_until,score_inputs=score_inputs))
     cache_report(cache,token,entry)
     return result
 

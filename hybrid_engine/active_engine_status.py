@@ -7,6 +7,8 @@ verified numerical input to the main Telegram score.
 from pathlib import Path
 import time
 
+from hybrid_engine.runtime_identity import observed_scores
+
 VERSION="ACTUAL_NBA_PLAYER_ADAPTIVE_ENGINE_RUNTIME_V1"
 
 
@@ -101,7 +103,8 @@ def describe(state, root, *, now=None):
                        last_error_type=report.get("error_type"),
                        last_check_utc=last_check,
                        competition_groups=teams)),
-        scoring=dict(main_model_uses_verified_player_minutes=False,
+        last_presented_scores=observed_scores(state,now),
+        scoring=dict(scope='PRODUCTION_MAIN_MODEL',main_model_uses_verified_player_minutes=False,
                      main_model_uses_player_shadow_coefficients=False,
                      main_model_automatically_selects_adaptive_model=False,
                      match_specific_coach_effect_verified=False,

@@ -47,6 +47,7 @@ class PremiumTests(TestCase):
         self.assertEqual(e['sections']['roster'],before['123456789abc']['sections']['roster'])
         self.assertNotIn('OLD market',e['sections']['market']);self.assertIn('OLD market',e['sections']['audit']);self.assertIn('OLD SUMMARY',e['sections']['audit'])
         self.assertIsNone(e['iddaa_first_half_total'])
+        self.assertEqual(out['presented_model']['score_inputs']['player_minutes'],'HISTORICAL_ROTATION_MINUTES')
         self.assertEqual(out['snapshot'],snapshot);self.assertEqual(res['html'],'OLD')
         self.assertIn('ARTIK GÜNCEL DEĞİL',page_view(e,'period',0,now=snapshot['fixture_start_utc']-300)[0])
     def test_iddaa_same_rotation_and_own_expiry(self):
