@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import partial
 import time
 import logging
+import threading
 from core.team_identity import digest
 from hybrid_engine.data import Abstain,local_path
 from hybrid_engine.sqlite_read_guard import error_reason
@@ -127,6 +128,29 @@ class RotationCycle:
         self.half_reference_enabled=half_reference_enabled;self.half_attempted={};self.half_last='WAITING'
         self.minute_failures={}
         self.last=dict(status='WAITING',enabled=True)
+        self.request_lock=threading.Lock()
+        self.requested={}
+        self.request_event=asyncio.Event()
+
+    def request_fixture(self,snapshot):
+        """Wake the serial rotation worker, without fitting in the Telegram handler."""
+        now=int(self.clock())
+        if not isinstance(snapshot,dict) or snapshot.get('league')!='NBA':return False
+        fid,tip=snapshot.get('fixture_id'),snapshot.get('fixture_start_utc')
+        if (not isinstance(fid,str) or not 0<len(fid)<=160 or type(tip) is not int
+                or not now+PREMATCH_MINIMUM_LEAD_SECONDS<tip<=now+HORIZON_SECONDS):return False
+        with self.request_lock:
+            self.requested={k:v for k,v in self.requested.items() if now<v}
+            new=fid not in self.requested
+            self.requested[fid]=tip-PREMATCH_MINIMUM_LEAD_SECONDS
+            self.requested=dict(sorted(self.requested.items(),key=lambda x:(x[1],x[0]))[:16])
+            accepted=fid in self.requested
+        if new and accepted:self.request_event.set()
+        return accepted
+
+    def _forget_request(self,fid):
+        with self.request_lock:self.requested.pop(fid,None)
+
     def tick(self):
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
         from hybrid_engine.rotation_report import records
@@ -137,6 +161,9 @@ class RotationCycle:
         if report['status']!='VERIFIED_LIVE_REPORT':raise ValueError('ROTATION_AUTO_LEDGER_UNVERIFIED')
         rows=eligible(report['forecasts'],now,minimum_lead=PREMATCH_MINIMUM_LEAD_SECONDS+1)
         keys={(r['fixture_id'],r['snapshot_sha256']) for r in rows}
+        with self.request_lock:
+            self.requested={k:v for k,v in self.requested.items() if now<v}
+            requested=set(self.requested)
         self.completed.intersection_update(keys)
         self.minute_updates.intersection_update(keys)
         try:
@@ -177,7 +204,8 @@ class RotationCycle:
                 if self.refresh_last['status']=='CAPTURED_REFRESH':
                     return dict(status='REFRESHED',eligible=len(rows),completed=len(self.completed),refresh=self.refresh_last)
         # Never let a repeatedly failing earliest fixture monopolize the lane.
-        for row in sorted(rows,key=lambda r:(self.attempted.get((r['fixture_id'],r['snapshot_sha256']),-1),r['fixture_start_utc'],r['fixture_id'])):
+        for row in sorted(rows,key=lambda r:(self.attempted.get((r['fixture_id'],r['snapshot_sha256']),-1),
+                                                  r['fixture_id'] not in requested,r['fixture_start_utc'],r['fixture_id'])):
             key=(row['fixture_id'],row['snapshot_sha256'])
             late=row['fixture_start_utc']-now<=START_LEAD_SECONDS
             if self.retry.get(key,0)>now or key in self.minute_updates:continue
@@ -204,6 +232,7 @@ class RotationCycle:
                 self.completed.add(key)
                 if minute_update:self.minute_updates.add(key)
                 self.minute_failures.pop(key,None)
+                self._forget_request(key[0])
                 forward=dict(status='DISABLED')
                 if self.forward_enabled:
                     try:
@@ -235,13 +264,15 @@ class RotationCycle:
                     retrying=sum(v>now for v in self.retry.values()),refresh=self.refresh_last)
     async def run(self):
         while True:
+            self.request_event.clear()
             try:self.last=await asyncio.to_thread(self.tick)
             except asyncio.CancelledError:raise
             except Exception as exc:
                 self.last=dict(status='ABSTAIN',reason=error_reason(exc),eligible=self.last.get('eligible',0),
                     completed=self.last.get('completed',0),counts_stale=True,retry_at_utc=int(self.clock())+RETRY_SECONDS)
                 log.warning('Rotation cycle tick failed: %s',error_reason(exc))
-            await asyncio.sleep(RETRY_SECONDS)
+            try:await asyncio.wait_for(self.request_event.wait(),timeout=RETRY_SECONDS)
+            except (asyncio.TimeoutError,TimeoutError):pass
 
     def render_status(self):
         from datetime import datetime
