@@ -77,3 +77,21 @@ class RotationCycleTests(TestCase):
                 self.assertIn('Oyuncu: 42',cycle.render_status())
                 self.assertIn('Engellenen hedef maç: 1',cycle.render_status())
                 self.assertEqual(cycle.tick()['fixture_id'],'2')
+
+
+    def test_requested_fixture_wakes_and_prioritizes_existing_rotation_worker(self):
+        rows=[self.row(1),self.row(2,6000)]
+        capture=Mock(return_value='a'*64)
+        with TemporaryDirectory() as tmp:
+            ledger=Path(tmp)/'ledger';ledger.touch()
+            cycle=RotationCycle(tmp,ledger,None,capture=capture,clock=lambda:1000)
+            self.assertFalse(cycle.request_fixture(self.row(3,1300)))
+            self.assertTrue(cycle.request_fixture(rows[1]))
+            self.assertTrue(cycle.request_event.is_set())
+            with patch('hybrid_engine.runtime_reports.RuntimeLedgerReports.read',
+                       return_value=dict(status='VERIFIED_LIVE_REPORT',forecasts=rows)), \
+                 patch('hybrid_engine.rotation_report.records',return_value=([],{},0)):
+                self.assertEqual(cycle.tick()['fixture_id'],'2')
+                self.assertEqual(cycle.tick()['fixture_id'],'1')
+                self.assertEqual(capture.call_count,2)
+                self.assertNotIn('2',cycle.requested)
