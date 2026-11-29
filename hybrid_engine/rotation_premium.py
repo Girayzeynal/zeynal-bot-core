@@ -664,6 +664,16 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
             if callable(request):
                 try:request(snapshot)
                 except (ValueError,KeyError,TypeError,RuntimeError):pass
+        if receipt is not None:
+            # The V3 wrapper must not be suppressed by a receipt that cannot
+            # actually render. Validate the selected model before publication.
+            try:
+                panels(snapshot,receipt,now)
+            except (ValueError,TypeError,KeyError,OSError) as exc:
+                logging.getLogger(__name__).warning(
+                    'Rotation selection not presentable; V3 fallback retained: %s',
+                    type(exc).__name__)
+                return None
         return receipt
 
     state['rotation_selection_reader']=select_rotation
