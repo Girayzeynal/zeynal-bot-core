@@ -302,3 +302,32 @@ class SingleSelectionTests(IsolatedAsyncioTestCase):
         self.assertIn('Normal süre ham: Ev %50,00 | X %25,00 | Dep %25,00',result)
         self.assertIn('Uzatma dahil: 102,00 – 100,50 | Toplam 202,50',result)
         self.assertIn('Ham sonuç: Ev %50,00 | X %0,00 | Dep %50,00',result)
+
+
+def test_iddaa_conditional_handicap_uses_same_paths_across_models():
+    import numpy as np
+    from hybrid_engine.current_market_lookup import iddaa_distribution_reference
+    from hybrid_engine.rotation_premium import iddaa_model_reference
+    _,receipt=packet()
+    paths=np.array([[[30,25],[30,30],[25,25],[25,25]],
+                    [[25,30],[25,30],[25,25],[25,25]]])
+    full=paths.sum(axis=1)
+    class Distribution:
+        def values(self,part,kind,*,include_overtime=False):
+            assert kind=='HOME_HANDICAP'
+            scores=full if include_overtime else paths[:,:2,:].sum(axis=1)
+            return scores[:,0]-scores[:,1]
+    half=dict(native_type=2,native_subtype=115,period='1H',market='HANDICAP',
+              line=3.5,prices={'home':1.9,'away':1.9},include_overtime=False)
+    first=iddaa_model_reference(receipt,half,paths)
+    assert first==iddaa_distribution_reference(Distribution(),half)
+    assert 'Düzeltilmiş fark 1,00 | Koşullu yön: EV' in first
+    assert 'EV %50,00 · DEP %50,00' in first
+    assert 'barem tarafı teyitsiz' in first
+    game=dict(half,native_subtype=113,period='FULL',line=-3.5,include_overtime=True)
+    assert iddaa_model_reference(receipt,game,paths)==''
+    result=iddaa_model_reference(receipt,game,paths,full)
+    assert result==iddaa_distribution_reference(Distribution(),game)
+    assert 'Düzeltilmiş fark -6,00 | Koşullu yön: DEP' in result
+    for bad in (dict(half,line=3),dict(half,native_subtype=999),dict(half,prices={'home':1.9})):
+        assert iddaa_model_reference(receipt,bad,paths)==''
