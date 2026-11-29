@@ -290,6 +290,25 @@ def factor_input_trace(root,receipt):
         'Faktör SHA: '+html.escape(period['factor_sha256'])])
 
 
+def performance_trace(performance,receipt,now):
+    """Show measured archive performance separately from event probabilities."""
+    if not isinstance(performance,dict) or performance.get('status')!='OBSERVED':return None
+    stamp=performance.get('observed_at_utc')
+    if type(stamp) is not int or not 0<=now-stamp<=1800:return None
+    p,row=receipt[3],receipt[4]
+    # First-forecast cohorts are not interchangeable with later player revisions.
+    if p.get('rotation_predecessor_sha256'):return None
+    scope=row['season']+(' · Maç önü dakika projeksiyonu' if p.get('rotation_source') else '')
+    group=performance.get('metrics',{}).get(scope,{})
+    full=group.get('markets',{}).get('FULL')
+    if not full or not group.get('matched'):return None
+    return '\n'.join(['<b>Ölçülen geçmiş performans</b> · '+tsi(stamp),
+        f"İlk rotasyon kayıtları: n={group['matched']} · Sezon/kadro kapsamı; tüm model sürümleri",
+        f"Maç toplamı MAE {number(full['mae'])} · Bias {number(full['bias'])}",
+        f"Nominal %80 aralığın gözlenen kapsaması %{number(full['coverage80']*100)}",
+        'Bu geçmiş hata ölçümüdür; bu maçın güven endeksi veya kazanma olasılığı değildir.'])
+
+
 def panels(snapshot,receipt,now):
     g,_,pin,p,row=receipt
     tip=snapshot['fixture_start_utc']
@@ -405,7 +424,7 @@ def unique_market_pages(pages):
     return out
 
 
-def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None):
+def present(response,cache,receipt,now,refresh=None,observation=None,native_rows=None,paths=None,full_scores=None,input_trace=None,performance=None):
     snapshot=response['snapshot']
     keyboard=response['reply_markup']
     token=keyboard.inline_keyboard[0][0].callback_data.split(':')[1]
@@ -413,6 +432,8 @@ def present(response,cache,receipt,now,refresh=None,observation=None,native_rows
     if 'archive' not in old['sections']:raise ValueError('ROTATION_UI_ORIGINAL_ARCHIVE_REQUIRED')
     view=panels(snapshot,receipt,now)
     if input_trace:view['audit']+='\n\n'+input_trace
+    history=performance_trace(performance,receipt,now)
+    if history:view['audit']+='\n\n'+history
     valid_until=receipt[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
     entry=dict(old,sections=dict(old['sections']),section_pages=dict(old['section_pages']))
     entry.pop('market_page_valid_until_utc',None)
@@ -595,7 +616,8 @@ def install(state,root,ledger,bridge=None,*,spawn=None):
                 bounded('Rotation actual feature trace',factor_input_trace,root,receipt))
             try:
                 out=present(result,state['premium_reports'],receipt,int(time.time()),
-                            observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores,input_trace=input_trace)
+                            observation=observation,native_rows=native_rows,paths=paths,full_scores=full_scores,input_trace=input_trace,
+                            performance=getattr(state.get('rotation_cycle'),'performance_last',None))
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 logging.getLogger(__name__).warning('Rotation premium view unavailable: %s',type(exc).__name__)
                 return result
