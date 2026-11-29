@@ -167,6 +167,12 @@ class EuroleagueTests(TestCase):
             self.assertAlmostEqual(b['pace_term']+b['efficiency_term'],153-b['possession_baseline_total'])
             self.assertGreater(b['actual_estimated_pace'],b['possession_baseline_pace'])
             self.assertFalse(b['used_for_pregame_forecast'])
+            for side,coach in (('home','TFT'),('away','CAG')):
+                observed=b['teams'][side]
+                self.assertEqual(observed['player_seconds_reported'],12000)
+                self.assertTrue(observed['player_seconds_verified'])
+                self.assertEqual(observed['postgame_coach_id'],coach)
+                self.assertIsNone(observed['coach_effect'])
 
 
 class ForwardTests(TestCase):

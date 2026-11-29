@@ -531,6 +531,14 @@ Avrupa dakika ve koç denetiminde `E2026_129` ve `U2026_128` için
 resmî `/stats` ve resmî alternatif `Boxscore` istekleri HTTP 403 verdi.
 Erişilebilen arşivdeki 380 EuroLeague ve 224 EuroCup fikstür kaydı
 oyuncu dakikası veya maça atanmış koç alanı içermiyor. NBA ESPN
-`401909317` özetinde de maç koçu alanı bulunmadı. Avrupa maç önü
-dakikaları ve maç bazlı koç etkisi için ölçülebilir doğrulanmış örnek
-elde edilmedi. Skor katsayıları bu inceleme sonucunda değiştirilmedi.
+`401909317` özetinde de maç koçu alanı bulunmadı.
+
+Depodaki dondurulmuş EuroLeague box-score arşivinden 102 benzersiz maç
+ve 2.440 oyuncu satırı yeniden denetlendi. 2.304 satırda oynama süresi
+pozitifti. 204 takım-maç toplamı, normal süre ve varsa uzatma için
+beklenen saniye bütçesiyle birebir uyuştu. Ayrı resmî ham makbuzlarda
+`E2026_103` ve `E2026_106` için dört maç sonrası koç ataması doğrulandı.
+EuroLeague maç sonrası hata denetimi artık dakika kapsamını ve koç
+kimliğini doğrudan bu makbuzdan gösterir. EuroCup maç önü dakika kanıtı,
+EuroLeague maç önü dakika isabeti ve maç bazında sayısal koç etkisi
+henüz ölçülemedi. [Resmî arşiv](evidence/phase845-euroleague-native-20261113.json.gz)
