@@ -111,6 +111,8 @@ def page_view(entry,section,page,*,now):
     compact_market = '📈 <b>Piyasa gözlemi</b>'
     if section=='summary' and (quote_expired or tipoff_expired or entry.get('restored_archive_session')):
         text=text.replace(compact_market, '📈 <b>Arşiv fiyatı</b>')
+    if section in ('summary','period') and (quote_expired or tipoff_expired or entry.get('restored_archive_session')):
+        text=text.replace('Periyot / piyasa · normal süre','ARŞİV periyot / piyasa · önceki fiyatlar')
     if section=='archive' or (section=='market' and (tipoff_expired or quote_expired or entry.get('restored_archive_session'))):
         # Re-label text only; do not alter immutable quote/decision records.
         text=text.replace('GÜNCEL ARAŞTIRMA ADAYI | DOĞRULANMIŞ FİYATLAR',
