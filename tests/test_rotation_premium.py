@@ -245,3 +245,60 @@ def test_current_assessment_iddaa_reuses_bound_distribution_and_scope():
     assert 'ALT %50,00' in result and 'ÜST %50,00' in result
     assert iddaa_distribution_reference(Distribution(),dict(offer,include_overtime=True))==''
     assert iddaa_distribution_reference(Distribution(),dict(offer,market='HANDICAP'))==''
+
+
+class SingleSelectionTests(IsolatedAsyncioTestCase):
+    async def test_pinned_rotation_bypasses_later_v3_and_rotation_lookup(self):
+        from hybrid_engine.current_assessment_ui import install_dual_clock_display
+        res,cache,r=response()
+        res['rotation_selection']=r
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),premium_reports=cache)
+        reader=SimpleNamespace(latest=AsyncMock(side_effect=AssertionError('V3 must not be selected')))
+        install_dual_clock_display(state,reader)
+        install(state,'root','ledger')
+        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
+             patch('hybrid_engine.rotation_premium.lookup',side_effect=AssertionError('Must not reselect')) as lookup:
+            out=await state['verified_analysis_service'].analyze('NBA','date','home','away')
+        self.assertEqual(out['presented_model']['projection_sha256'],r[2])
+        lookup.assert_not_called()
+        reader.latest.assert_not_called()
+
+    async def test_early_selection_requests_existing_worker_when_absent(self):
+        from unittest.mock import Mock
+        res,cache,r=response()
+        request=Mock(return_value=True)
+        state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=res)),
+                   premium_reports=cache,rotation_cycle=SimpleNamespace(request_fixture=request))
+        install(state,'root','ledger')
+        with patch('hybrid_engine.rotation_premium.time.time',return_value=NOW), \
+             patch('hybrid_engine.rotation_premium.lookup',return_value=None):
+            self.assertIsNone(await state['rotation_selection_reader'](res['snapshot']))
+        request.assert_called_once_with(res['snapshot'])
+
+    async def test_provider_source_only_preserves_native_pins_without_second_distribution(self):
+        from hybrid_engine.provider_bridge import nba_provider_review
+        from unittest.mock import Mock
+        report=dict(source_pin='a'*64,providers={'THE_ODDS_API':dict(observations=[{}],
+                    discovery_source_pin='b'*64,source_pin='c'*64,status='SOURCE_OK')})
+        bridge=SimpleNamespace(collect=Mock(return_value=report))
+        with patch('hybrid_engine.provider_bridge.render',return_value='SOURCE'), \
+             patch('hybrid_engine.provider_bridge.nba_provider_panel',side_effect=AssertionError('No second model')) as panel:
+            out=await nba_provider_review({},None,bridge,source_only=True)
+        self.assertEqual(out['native_price_pins'],('b'*64,'c'*64))
+        self.assertEqual(out['provider_report_pin'],'a'*64)
+        self.assertEqual(out['cards'],[])
+        self.assertEqual(out['market_review_status'],'SOURCE_ONLY_SELECTED_ROTATION')
+        bridge.collect.assert_called_once_with({},primary_priority=True)
+        panel.assert_not_called()
+
+    def test_same_receipt_outcome_summary_and_overtime(self):
+        import numpy as np
+        from hybrid_engine.rotation_premium import score_outcome_summary
+        _,r=packet()
+        sim=r[3]['simulation'];sim['scenarios']=4
+        sim['regulation_outcomes']=dict(home=.5,tie=.25,away=.25)
+        scores=np.array([[106,100],[100,101],[103,100],[99,101]])
+        result=score_outcome_summary(r,scores)
+        self.assertIn('Normal süre ham: Ev %50,00 | X %25,00 | Dep %25,00',result)
+        self.assertIn('Uzatma dahil: 102,00 – 100,50 | Toplam 202,50',result)
+        self.assertIn('Ham sonuç: Ev %50,00 | X %0,00 | Dep %50,00',result)
