@@ -800,7 +800,7 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
             if structured else full)
 
 
-async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNBOUND):
+async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNBOUND,source_only=False):
     """Two independently bounded stages; never re-fetch a collected source report.
 
     Source access keeps the shared quota/cache/cooldown. If model computation
@@ -817,6 +817,13 @@ async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNB
     # Consumers independently re-admit the actual native documents.
     pins=(row.get('discovery_source_pin'),row.get('source_pin')) if observations else None
     source_summary=render(report)
+    if source_only:
+        # The caller has already pinned a rotation receipt. Do not calculate a
+        # second V1/V3 distribution just to hand prices to that model.
+        return dict(native_price_pins=pins,provider_report_pin=report.get('source_pin'),
+                    provider_source_html=source_summary,html=source_summary,cards=[],
+                    market_candidate_snapshot=None,market_source_status=row.get('status') or report.get('status','UNKNOWN'),
+                    market_native_observations=len(observations),market_review_status='SOURCE_ONLY_SELECTED_ROTATION')
     if not observations:
         return dict(native_price_pins=pins,provider_report_pin=report.get('source_pin'),provider_source_html=source_summary,html=source_summary,cards=[],market_candidate_snapshot=None,
                     market_source_status=row.get('status') or report.get('status','UNKNOWN'),
