@@ -149,6 +149,35 @@ class LauncherUpdateTests(TestCase):
         self.assertEqual(r['cwd'],str(self.checkout));self.assertEqual(r['release'],head)
         self.assertNotIn('SYNTHETIC_NOT_A_REAL_TOKEN',p.stdout+p.stderr)
 
+    def test_staging_prepares_injury_decoder_once_and_continues_when_install_fails(self):
+        self.branch='fix/unified-market-runtime-20261129'
+        self.setup_installation(self.current);self.bootstrap_bot_shim()
+        binary=self.checkout/'.venv/bin/python'
+        binary.unlink()
+        binary.write_text('''#!/usr/bin/env bash
+if [[ "$2" == "-c" ]]; then
+    [[ -f "$HOME/pdf-installed" ]]
+elif [[ "$2" == "-m" && "$3" == "pip" ]]; then
+    [[ "$*" == *requirements-injury-research.txt && -z "${ZEYNAL_TEST_BOT_TOKEN:-}" ]] || exit 3
+    echo installed >> "$HOME/pdf-install-log"
+    [[ ! -f "$HOME/simulate-install-error" ]] || exit 1
+    touch "$HOME/pdf-installed"
+elif [[ "$2" == "main.py" ]]; then
+    echo '{"module":"main.py"}'
+else
+    exit 2
+fi
+''')
+        binary.chmod(0o700)
+        for _ in range(2):
+            self.assertEqual(self.json_reply(self.call('--staging'))['module'],'main.py')
+        self.assertEqual((self.home/'pdf-install-log').read_text(),'installed\n')
+        (self.home/'pdf-installed').unlink()
+        (self.home/'simulate-install-error').touch()
+        failure=self.call('--staging')
+        self.assertEqual(self.json_reply(failure)['module'],'main.py')
+        self.assertIn('NBA_INJURY_PDF_DECODER_UNAVAILABLE',failure.stderr)
+
     def test_extra_arguments_do_not_silently_start_a_different_mode(self):
         self.setup_installation(self.current); self.bootstrap_bot_shim()
         for args in (('--player-inputs-plan','unexpected'),('--player-shadow-results','unexpected'),

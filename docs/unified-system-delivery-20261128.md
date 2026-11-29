@@ -409,5 +409,17 @@ yeniden okundu. Uzatmalı 12 maç eğitim girişini sağladı. Kaynakların
 mevcut gözlem saatleriyle bu pakette bağımsız uzatma testi 0 maçtır.
 Bu nedenle eğitim ve hesap akışı çalışıyor, kalibrasyon hâlâ açık.
 
+Tek komutlu izole başlatıcı `pdfplumber` kurulumunu kontrol eder.
+Eksikse mevcut izole Python ortamına resmî sakatlık PDF ayrıştırıcısını
+hazırlar. Kurulum süre sınırı veya ağ hatasıyla biterse bot diğer
+kaynaklarla çalışmaya devam eder ve eksik bileşeni bildirir. Hazır
+ayrıştırıcı için yeniden kurulum ve ikinci Telegram işlemi açılmaz.
+
+Canlı anonim Nesine bülten sayfası normal bir HTTP 200 yanıtı verdi.
+Doğrudan belge maç fiyatı veya yayın saati sağlamadı. İzinli ESPN
+takvim kaynaklarından sekiz belgeyle bir sonraki NBA maçının iki takım
+için başlangıç aralığı ve arka arkaya gün durumu üretildi. Kaynak
+salon koordinatı, gerçek seyahat veya ölçülmüş dinlenme sağlamadı.
+
 [İddaa çeyrek galibi kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-sonucu-24602)
 · [İddaa çeyrek toplamı kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-toplam-sayi-alti-ustu-1-24603)

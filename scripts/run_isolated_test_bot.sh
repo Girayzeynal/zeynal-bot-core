@@ -287,6 +287,13 @@ if [[ ! -f "${model}" ]]; then
   echo "PINNED_MODEL_FILE_MISSING" >&2
   exit 2
 fi
+if [[ "${1:-}" == "--staging" ]] && ! "${test_python}" -B -c 'import pdfplumber' >/dev/null 2>&1; then
+  if ! timeout 90s "${test_python}" -B -m pip --disable-pip-version-check install \
+      --timeout 8 --retries 1 -r requirements-injury-research.txt ||
+     ! "${test_python}" -B -c 'import pdfplumber' >/dev/null 2>&1; then
+    echo "NBA_INJURY_PDF_DECODER_UNAVAILABLE: isolated bot will start without PDF extraction" >&2
+  fi
+fi
 export ZEYNAL_TEST_BOT_TOKEN="$(cat "${HOME}/.zeynal-elite-test-token")"
 # Dedicated isolated bot identity. Allow private environment overrides.
 export ZEYNAL_TEST_BOT_ID="${ZEYNAL_TEST_BOT_ID:-9126277519}"
