@@ -39,6 +39,31 @@ class IndexedMarketReader(CurrentAssessments):
         return IndexedMarketReader(self, reference).available_market_context(context)
 
 
+def iddaa_handicap_reference(offer, margin):
+    """Conditional reading of two exact Iddaa native handicap schemas.
+
+    General public rule is home adjustment; native program exceptions and
+    settlement remain unverified. No calibrated or contract decision.
+    """
+    import math
+    import numpy as np
+    from hybrid_engine.market_direction_ui import number
+    scope=(offer.get('native_type'),offer.get('native_subtype'),offer.get('period'),offer.get('include_overtime'))
+    if scope not in ((2,113,'FULL',True),(2,115,'1H',False)) or offer.get('market')!='HANDICAP':return ''
+    if type(offer.get('include_overtime')) is not bool or set(offer.get('prices',{}))!={'home','away'}:return ''
+    line=offer.get('line')
+    if type(line) not in (int,float) or not math.isfinite(line) or abs(line)>=1000 or abs(line)%1!=.5:return ''
+    v=np.asarray(margin,dtype=float)
+    if v.ndim!=1 or not v.size or not np.isfinite(v).all():return ''
+    mean=float(v.mean());adjusted=v+line;gap=mean+line
+    side='EV' if gap>0 else 'DEP' if gap<0 else 'EŞİT'
+    title='Uzatma dahil' if scope[-1] else 'İlk yarı · Normal süre'
+    return (title+' · Ev handikabı varsayımı (İddaa genel kuralı; barem tarafı teyitsiz)'
+            +'\nModel ev farkı '+number(mean,2)+' | Ev baremi '+number(line,2)+' | Düzeltilmiş fark '+number(gap,2)+' | Koşullu yön: '+side
+            +'\nHam senaryo: EV %'+number(100*float((adjusted>0).mean()),2)+' · DEP %'+number(100*float((adjusted<0).mean()),2)
+            +' · Eşit %'+number(100*float((adjusted==0).mean()),2))
+
+
 def iddaa_distribution_reference(distribution, offer):
     """Read the selected model's existing joint paths; no fitting or settlement claim."""
     import math
@@ -46,6 +71,11 @@ def iddaa_distribution_reference(distribution, offer):
     from hybrid_engine.data import Abstain
     from hybrid_engine.market_direction_ui import number
     kind,part,ot=offer['market'],offer['period'],offer['include_overtime']
+    if kind=='HANDICAP':
+        if type(ot) is not bool or (part,ot) not in (('FULL',True),('1H',False)):return ''
+        try:margin=distribution.values(part,'HOME_HANDICAP',include_overtime=ot)
+        except Abstain:return ''
+        return iddaa_handicap_reference(offer,margin)
     if type(ot) is not bool or kind not in ('TOTAL','HOME','AWAY','WINNER','WINNER_TOTAL'):
         return ''
     scope='Uzatma dahil' if ot else 'Normal süre'
