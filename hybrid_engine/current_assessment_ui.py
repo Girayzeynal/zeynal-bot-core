@@ -601,7 +601,8 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                             pass
                     if ranked:
                         period_summary=current_period_market_summary(ranked)
-                        if len((headline+'\n\n'+period_summary).encode('utf-16-le'))//2<=3500:
+                        if (len({c['period'] for c in ranked})>=3 and
+                                len((headline+'\n\n'+period_summary).encode('utf-16-le'))//2<=3500):
                             headline+='\n\n'+period_summary
                             entry['quote_valid_until_utc']=min(panels['valid_until'],*(c['valid_until_utc'] for c in ranked))
                         entry['sections']['period']+='\n\n'+period_summary
