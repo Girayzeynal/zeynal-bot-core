@@ -135,7 +135,7 @@ class RotationCycle:
         self.requested={}
         self.request_event=asyncio.Event()
 
-    def request_fixture(self,snapshot):
+    def request_fixture(self,snapshot,*,source_changed=False):
         """Wake the serial rotation worker, without fitting in the Telegram handler."""
         now=int(self.clock())
         if not isinstance(snapshot,dict) or snapshot.get('league')!='NBA':return False
@@ -148,7 +148,7 @@ class RotationCycle:
             self.requested[fid]=tip-PREMATCH_MINIMUM_LEAD_SECONDS
             self.requested=dict(sorted(self.requested.items(),key=lambda x:(x[1],x[0]))[:16])
             accepted=fid in self.requested
-        if new and accepted:self.request_event.set()
+        if (new or source_changed) and accepted:self.request_event.set()
         return accepted
 
     def _forget_request(self,fid):
