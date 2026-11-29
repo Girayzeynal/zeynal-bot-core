@@ -20,13 +20,14 @@ LABELS=(('1Q','1. çeyrek'),('2Q','2. çeyrek'),('3Q','3. çeyrek'),('4Q','4. ç
 READ_TIMEOUT_SECONDS=15
 
 def lookup(root,ledger,snapshot,now):
-    entries,_,_=records(root,ledger,now=now,selector=snapshot['fixture_id'])
+    from hybrid_engine.fixture_rotation_input import SOURCE
+    entries,_,_=records(root,ledger,now=now,selector=snapshot['fixture_id'],include_minute_updates=True)
     bound=[e for e in entries if e[4]['fixture_id']==snapshot['fixture_id']
         and e[4]['snapshot_sha256']==digest(snapshot)
         and e[3]['original_snapshot_sha256']==digest(snapshot)
         and e[3]['fixture_start_utc']==snapshot['fixture_start_utc']
         and now<e[3].get('rotation_valid_until_utc',snapshot['fixture_start_utc'])]
-    return bound[0] if len(bound)==1 else None
+    return max(bound,key=lambda e:(e[3].get('rotation_source')==SOURCE,e[:3]),default=None)
 
 def lookup_refresh(root,ledger,snapshot,raw,now):
     # Refresh replay needs every earlier settled raw receipt, not just the
@@ -45,20 +46,13 @@ def number(v):
 
 def replay_paths(root,receipt):
     """Read the exact immutable simulation, not an independently re-seeded model."""
-    import numpy as np
     from hybrid_engine.rotation_periods import read
-    from hybrid_engine.rotation_joint import SEED,SCENARIOS
+    from hybrid_engine.rotation_joint import SEED,SCENARIOS,draw_paths
     p=receipt[3];sim=p['simulation']
     pool=read(Path(root),'joint-pool-',p['residual_pool_sha256'])
-    q=np.asarray(sim['point_quarters'],dtype=float)
-    e=np.asarray([r['errors'] for r in pool],dtype=float)
-    if (q.shape!=(4,2) or e.ndim!=3 or e.shape[1:]!=(4,2) or len(e)<2
-        or not np.isfinite(q).all() or not np.isfinite(e).all()
-        or sim['seed']!=SEED or sim['scenarios']!=SCENARIOS):
+    if sim['seed']!=SEED or sim['scenarios']!=SCENARIOS:
         raise ValueError('ROTATION_PRESENTATION_PATH_SCHEMA')
-    rng=np.random.default_rng(SEED)
-    raw=q[None,:,:]+(e[rng.integers(len(e),size=SCENARIOS)]-e.mean(axis=0))
-    paths=np.rint(np.maximum(raw,0)).astype(np.int32)
+    _,paths,_,_=draw_paths(sim['point_quarters'],pool)
     if digest(paths.tolist())!=sim['scenario_sha256']:
         raise ValueError('ROTATION_PRESENTATION_PATH_PIN')
     return paths
@@ -150,7 +144,14 @@ def native_comparison(receipt,rows,now,paths=None):
         part=row['period'];kind=row['market'];line=row['line']
         if part not in markets or kind not in MARKET_AXES:continue
         until=row['valid_until_utc']
-        mean=markets[part][MARKET_AXES[kind]]['mean']
+        contract=row.get('raw_contract_probabilities')
+        with_ot=contract is not None
+        if with_ot:
+            evidence=receipt[3].get('overtime_research',{})
+            if (part!='FULL' or not evidence or row.get('overtime_sample_sha256')!=evidence['overtime_sample_sha256']
+                    or row['status'] not in ('VERIFIED_OVERTIME_POINT_DIRECTION','NO_DISTINCT_POINT_DIRECTION')):
+                continue
+        mean=row['point_mean'] if with_ot else markets[part][MARKET_AXES[kind]]['mean']
         if (type(until) is not int or now>=until or
             not math.isfinite(line) or not math.isfinite(mean) or
             abs(row['point_mean']-mean)>1e-8):continue
@@ -161,12 +162,13 @@ def native_comparison(receipt,rows,now,paths=None):
             else ('ÜST' if gap>0 else 'ALT'))
         status=row['status']
         if status=='OVERTIME_MODEL_UNAVAILABLE':direction='— (uzatma uyumsuz)'
-        elif status not in ('VERIFIED_REGULATION_POINT_DIRECTION','NO_DISTINCT_POINT_DIRECTION'):
+        elif status not in ('VERIFIED_REGULATION_POINT_DIRECTION','VERIFIED_OVERTIME_POINT_DIRECTION','NO_DISTINCT_POINT_DIRECTION'):
             direction+=' (normal süre; ödeme teyitsiz)'
         book=html.escape(str(row['bookmaker_name'])[:80])
         bar=f'{line:+.2f}'.replace('.',',') if kind=='HOME_HANDICAP' else number(line)
         if kind=='WINNER':bar='—'
-        line_text=f'{book} · Barem {bar} | Model {number(mean)} | Fark {gap:+.2f}'.replace('.',',')
+        scope=' (uzatma dahil)' if with_ot else ''
+        line_text=f'{book} · Barem {bar} | Model{scope} {number(mean)} | Fark {gap:+.2f}'.replace('.',',')
         # A point difference is not a settlement direction when overtime applies.
         detail=line_text+' · Sayısal yön: '+direction
         prices=row.get('prices',{})
@@ -174,14 +176,17 @@ def native_comparison(receipt,rows,now,paths=None):
             labels=('DEP','EV') if kind in ('HOME_HANDICAP','WINNER') else ('ALT','ÜST')
             detail+=f" · {labels[0]} {number(prices['under'])} / {labels[1]} {number(prices['over'])}"
         detail+=' · Yayın '+tsi(row['published_at_utc'])
-        if status!='OVERTIME_MODEL_UNAVAILABLE':
+        if with_ot:
+            lower,upper=('DEP','EV') if kind in ('HOME_HANDICAP','WINNER') else ('ALT','ÜST')
+            detail+=f" · Ham simülasyon {lower} %{number(100*contract['under'])} / {upper} %{number(100*contract['over'])} / İade %{number(100*contract['push'])}"
+        elif status!='OVERTIME_MODEL_UNAVAILABLE':
             frequency=raw_frequency(paths,part,kind,boundary)
             if frequency:detail+=' · '+frequency
-        short=f'{bar} / {direction} / {book}'
+        short=f'{bar} / {direction}{scope} / {book}'
         groups.setdefault((part,kind),[]).append((book,line,detail,short))
         expiry=until if expiry is None else min(expiry,until)
     heading='📈 <b>ROTASYON / PİYASA</b>'
-    summary=[heading,'The Odds API · Normal süre sayısal karşılaştırma · Güven endeksi kalibre edilmedi.']
+    summary=[heading,'The Odds API · Uzatma dahil satırlar işaretli · Güven endeksi kalibre edilmedi.']
     pages=[]
     for part,label in LABELS:
         m=markets[part]
@@ -405,7 +410,7 @@ def refresh_market(root,ledger,bridge,context,receipt_sha):
     tip=context['fixture_start_utc']
     if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
         return None
-    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'])
+    entries,_,_=records(root,ledger,now=now,selector=context['fixture_id'],include_minute_updates=True)
     receipt=next((r for r in entries if r[2]==receipt_sha and
                   r[4]['snapshot_sha256']==context['original_snapshot_sha256']),None)
     if receipt is None or now>=receipt[3].get('rotation_valid_until_utc',tip):

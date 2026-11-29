@@ -385,3 +385,29 @@ sonuçlarla eşleştirildiğinde ölçülebilir.
 Yerel Python regresyonu 2.467 testin tamamını geçti. Yerel Docker
 soketine erişim yok. Docker işinin durumu PR #165'in commit
 kontrollerinden izlenir.
+
+## 29 Kasım · Geç gelen kadro verisi ve aynı modelle piyasa hesabı
+
+| Madde | Bu sürümün durumu |
+| --- | --- |
+| İlk rotasyondan sonra gelen doğrulanmış dakika paketi | İzole NBA işçisi geçmiş dakikayla yayımlanmış ilk kaydı saklar ve ilk doğrulanmış maç önü paketinden tek ayrı güncelleme oluşturur. Kaynak, önceki kayıt ve maç SHA'ları ile her iki yayın saati yeniden denetlenir. Güncelleme T−300'e kadar yapılabilir. |
+| Telegram ve arşivde güncel rotasyon | Geçerli kadro paketiyle hesaplanan güncel rotasyon önceliklidir. Süresi dolduğunda güncel seçimden çıkar. Açık Piyasa düğmesi, bağlı olduğu model ve kayıt kimliğiyle yenilenir. Sonuçlar geçmiş rotasyon ve maç önü dakika gruplarında ayrı ölçülür. |
+| NBA rotasyonu ve uzatma | İzole UserLAnd başlatıcısında ortak uzatma yolu etkin. Aynı 8.192 örnek kullanılır. Yeterli, zamanında edinilmiş kaynak geçmişi ve geçerli ödeme kuralı varsa tam maç karşılaştırması uzatma yollarıyla hesaplanır. Normal süre skorları ve depodaki ilk tahminler korunur. |
+| ML ve Alt/Üst isabet raporu | `/accuracy market NBA` rotasyonun kendi karar kayıtlarını da denetler. Sağlayıcı, kural, normal süre/uzatma ve dakika kaynağı ayrı gösterilir. Aynı maçın ilk tekil baremi ağırlık alır. Belirsiz eşzamanlı ilk çizgiler, iadeler ve eksik sonuçlar başarı oranının dışında kalır. |
+| İddaa çeyrek piyasası | Mevcut canlı katalog, sabit çeyrek galibi ve toplamı kodlarını tanımladı. Ayrıştırıcı yalnız aktif, tam alan ve fiyat şemasıyla gelen satırı eşler. Çeyrek ve yarı tekliflerine kendi resmî kural bağlantısı eklendi. Bu okumada yeni sabit çeyrek teklifleri yayımlanmamıştı. |
+| Piyasa kaynağı ve ödeme kabulü | İddaa bülteninde NBA 10, EuroLeague ve EuroCup 0 maça ait aktif teklif görüldü. Aynı katalog `9460c4bb937e`, son bülten `cc74c62ff662`. İddaa yayın saati ve açılış bilgisi bu belgelerde yok. Ayrı Nesine fiyat erişimi, yetkili The Odds API/API-Basketball fiyatları ve gerçek ML/Alt/Üst başarı yüzdesi doğrulanmadı. |
+| Oyuncu, koç, tempo ve dinlenme | İlk doğrulanmış NBA dakika paketinin sonradan işlenmesi tamamlandı. Sonraki sakatlık paketlerinin sürekli yenilenmesi, Avrupa oyuncu katsayıları, maç bazlı koç atamaları ve bağımsız sayısal koç etkisi açık. Seyahat mesafesi ve dinlenme aralığı göstergeleri için mevcut araştırma bağımsız iyileşme göstermeden ana skora bağlanmadı. |
+| Canlı kabul ve kalibrasyon | Test botunun kimliği, sohbet erişimi ve cihaz arşivi bu ortamda yok. Gerçek Telegram düğme teslimi, Android ARM64 cihaz çalışması, piyasa isabeti ve canlı kalibrasyon kabulü açık. |
+
+Rotasyonun ham uzatma olasılığı kalibre güven endeksi değildir. Testte
+aynı model yollarından alınan Alt/Üst kararı uzatma dahil sentetik FINAL
+ile sonuçlandırıldı. Dört çeyrek ve uzatma skorları FINAL toplamıyla
+çeliştiğinde ölçüm reddedildi.
+
+Depodaki ESPN kaynak paketinde 29 belge ve 210 doğrulanmış NBA sonucu
+yeniden okundu. Uzatmalı 12 maç eğitim girişini sağladı. Kaynakların
+mevcut gözlem saatleriyle bu pakette bağımsız uzatma testi 0 maçtır.
+Bu nedenle eğitim ve hesap akışı çalışıyor, kalibrasyon hâlâ açık.
+
+[İddaa çeyrek galibi kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-sonucu-24602)
+· [İddaa çeyrek toplamı kuralı](https://www.iddaa.com/yardim/basketbol/detay/-0-ceyrek-toplam-sayi-alti-ustu-1-24603)

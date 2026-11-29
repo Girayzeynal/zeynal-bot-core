@@ -25,6 +25,17 @@ def response():
     return dict(status='ANALYSIS_OK',snapshot=s,reply_markup=markup,html='OLD',html_parts=['OLD']),{'123456789abc':old},r
 
 class PremiumTests(TestCase):
+    def test_active_late_minutes_use_new_score_and_expiry_restores_history(self):
+        from hybrid_engine.fixture_rotation_input import SOURCE
+        from hybrid_engine.rotation_premium import lookup
+
+        snapshot,first=packet()
+        updated=(*first[:2],'b'*64,dict(first[3],rotation_source=SOURCE,
+            rotation_valid_until_utc=NOW+20),first[4])
+        with patch('hybrid_engine.rotation_premium.records',return_value=([first,updated],{},0)):
+            self.assertEqual(lookup('root','ledger',snapshot,NOW),updated)
+            self.assertEqual(lookup('root','ledger',snapshot,NOW+20),first)
+
     def test_coherent_archive_and_preserved_legacy(self):
         res,cache,r=response();before=deepcopy(cache);snapshot=deepcopy(res['snapshot'])
         out=present(res,cache,r,NOW)

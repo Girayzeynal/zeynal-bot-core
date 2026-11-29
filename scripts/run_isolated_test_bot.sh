@@ -308,6 +308,7 @@ if [[ "${1:-}" == "--staging" ]]; then
   if [[ "$(git branch --show-current)" == "fix/unified-market-runtime-20261129" || "${ZEYNAL_ROTATION_STAGING_SHA:-}" == "$(git rev-parse HEAD)" ]]; then
     export ZEYNAL_TEST_ROTATION_AUTO_ENABLED="${ZEYNAL_TEST_ROTATION_AUTO_ENABLED:-1}"
     export ZEYNAL_TEST_ROTATION_PREMIUM="${ZEYNAL_TEST_ROTATION_PREMIUM:-1}"
+    export ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH="${ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH:-1}"
   fi
   exec "${test_python}" -B main.py --staging "${candidate_args[@]}"
 fi

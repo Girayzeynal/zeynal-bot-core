@@ -44,7 +44,7 @@ def render(entries,now,*,folder=None,ledger=None):
         for k,n in sorted(evidence['excluded'].items()):lines.append(f'Dışlanan: {k} ({n})')
         for f in evidence['failures'][:30]:
             lines.append(f"İNCELE: {f['home']} – {f['away']} | {f['period']} {f['market']} | {f['bookmaker_id']} {f['line']} | model {f['point_mean']:.2f} | gerçek {f['actual']} | kök neden henüz kanıtlanmadı.")
-        if not any(c.get(k,0) for k in ('WIN','LOSS','PUSH','PENDING_FINAL')):lines.append('HOLD_UNVERIFIED — uygun doğrulanmış normal süre karar kaydı yok.')
+        if not any(c.get(k,0) for k in ('WIN','LOSS','PUSH','PENDING_FINAL')):lines.append('HOLD_UNVERIFIED — ödeme kapsamına uygun doğrulanmış karar kaydı yok.')
     else:
         lines.extend(['Doğrulanmış başarılı yön: 0 | Başarısız yön: 0 | İade: 0',
             f"Yönü belirsiz sonuçlanan maç: {r['settled']}",

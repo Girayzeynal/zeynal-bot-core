@@ -115,6 +115,57 @@ class CurrentReviewTests(unittest.TestCase):
         row=self.review(rules=self.with_rule(self.rule(overtime=True)))['rows'][0]
         self.assertEqual(row['status'],'NO_VERIFIED_OVERTIME_SIMULATION_PATHS');self.assertIsNone(row['expected_value'])
 
+    def test_rotation_uses_its_archived_overtime_with_a_matched_native_rule(self):
+        import os
+        from types import SimpleNamespace
+        from hybrid_engine.boxes import publish_json
+        from hybrid_engine.overtime_market_input import prepare
+        from hybrid_engine.rotation_direction_evidence import audit,capture,build
+        from hybrid_engine.rotation_joint import simulate
+        from hybrid_engine.rotation_premium import native_comparison
+        from tests.test_overtime_research import cohort
+
+        rule=self.rule(overtime=True)
+        bridge=ProviderBridge(ProviderAccess({}),self.root/'prices',
+            rule_book=SimpleNamespace(rules=lambda at:self.with_rule(rule)))
+        bridge._save(self.catalog);bridge._save(self.detail)
+        quarters=[[25,25]]*4
+        pool=[dict(errors=np.full((4,2),offset).tolist()) for offset in (-1,1)]
+        sim,paths=simulate(quarters,pool,with_paths=True)
+        pool_pin=digest(pool)
+        publish_json(self.root/('joint-pool-'+pool_pin+'.json'),dict(payload=pool,sha256=pool_pin))
+        row=dict(fixture_id=self.snap['fixture_id'],league='NBA',season=self.snap['season'],
+            fixture_start_utc=self.snap['fixture_start_utc'],snapshot_sha256=digest(self.snap))
+        p=dict(simulation=sim,residual_pool_sha256=pool_pin,original_snapshot_sha256=digest(self.snap),
+            fixture_start_utc=row['fixture_start_utc'],calibrated=False,forecast_changed=False,production_enabled=False)
+        raw=(NOW,NOW,'a'*64,p,row)
+        args=(raw,self.snap,bridge,digest(self.catalog),digest(self.detail),NOW)
+        self.assertEqual(build(*args,folder=self.root)['rows'][0]['status'],'OVERTIME_MODEL_UNAVAILABLE')
+        with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=(cohort(NOW),1,0)):
+            p['overtime_research']=prepare(None,self.snap,paths,asof_utc=NOW,cache={})
+        market=build(*args,folder=self.root,presentation=True)['rows'][0]
+        self.assertEqual(market['status'],'VERIFIED_OVERTIME_POINT_DIRECTION')
+        self.assertGreater(market['point_mean'],sim['markets']['FULL']['total']['mean'])
+        self.assertAlmostEqual(sum(market['raw_contract_probabilities'].values()),1.)
+        summary,pages,_=native_comparison(raw,[market],NOW,paths)
+        self.assertIn('uzatma dahil',summary)
+        self.assertIn('Ham simülasyon',pages[-1])
+        row['actual']=None
+        self.assertEqual(capture(self.root,raw,self.snap,bridge,
+            native_pins=(digest(self.catalog),digest(self.detail))),'CAPTURED_DIRECTION_OBSERVATION')
+        for path in (*self.root.glob('rotation-direction-*.json'),*self.root.glob('direction-commit-*.json')):
+            os.utime(path,(NOW,NOW))
+        completed=row['fixture_start_utc']+3600
+        row.update(actual=[100,100],actual_periods=dict(home=[25]*4+[14],away=[25]*4+[13]),
+            final_with_ot=[114,113],label_available_utc=completed)
+        with patch('hybrid_engine.player_inputs.load_snapshot',return_value=self.snap):
+            measured=audit(self.root,[raw],completed,bridge=bridge)
+            self.assertEqual(measured['market_rates'][0]['outcomes'],{'WIN':1})
+            row['final_with_ot']=[114,100]
+            denied=audit(self.root,[raw],completed,bridge=bridge)
+            self.assertEqual(denied['excluded'],{'ROTATION_NATIVE_FINAL_SCORE_CONFLICT':1})
+            self.assertEqual(denied['market_rates'],[])
+
     def test_rule_for_other_book_or_future_effective_date_not_accepted(self):
         for c in [dict(bookmaker_id='OTHER'),dict(effective_from_utc=NOW+1),dict(effective_until_utc=NOW)]:
             with self.subTest(c=c):

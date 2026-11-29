@@ -2,10 +2,10 @@
 
 Reuse native provider documents, not legacy V1/V3 model directions.
 No network, odds recommendation, probability or coefficient mutation.
-Only independently configured regulation settlement rules admit a result.
+Only independently configured settlement rules and matching samples admit a result.
 """
 import time
-from collections import Counter
+from collections import Counter,defaultdict
 from pathlib import Path
 import math
 from core.team_identity import digest
@@ -25,6 +25,7 @@ VERSION='ROTATION_POINT_DIRECTION_V1'
 PREFIX='rotation-direction-'
 MAX_FILES=512
 AXIS={'TOTAL':'total','HOME':'home','AWAY':'away','HOME_HANDICAP':'margin','WINNER':'margin'}
+VERIFIED_DIRECTIONS={'VERIFIED_REGULATION_POINT_DIRECTION','VERIFIED_OVERTIME_POINT_DIRECTION'}
 
 def direction(mean,line,market):
     if market not in AXIS or not math.isfinite(mean) or not math.isfinite(line):
@@ -32,11 +33,12 @@ def direction(mean,line,market):
     boundary=-line if market=='HOME_HANDICAP' else line
     return 'over' if mean>boundary else 'under' if mean<boundary else 'none'
 
-def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=False):
+def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=False,folder=None):
     g,mtime,pin,p,row=raw
     if (type(decision) is not int or not g<=mtime<=decision<row['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
         or p['original_snapshot_sha256']!=digest(snapshot) or row['snapshot_sha256']!=digest(snapshot)
         or row['fixture_id']!=snapshot['fixture_id'] or p['fixture_start_utc']!=snapshot['fixture_start_utc']
+        or decision>=p.get('rotation_valid_until_utc',row['fixture_start_utc'])
         or p['calibrated'] or p['forecast_changed'] or p['production_enabled']):
         raise ValueError('ROTATION_DIRECTION_RAW_BINDING')
     discovery=bridge.read_receipt(discovery_pin);detail=bridge.read_receipt(detail_pin)
@@ -44,7 +46,7 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=F
     with archived_price_clock(decision):
         observations,_=odds_observations(detail,snapshot,discovery=discovery)
         rules=bridge.rule_book.rules(decision)
-        rows=[];seen=set();deadline=row['fixture_start_utc']
+        rows=[];seen=set();deadline=row['fixture_start_utc'];ot_values=None
         for obs in observations:
             source=obs['payload']['source'];binding=source['event_clock_binding']
             cutoff=binding['payload']['prematch_deadline_utc'];deadline=min(deadline,cutoff)
@@ -61,7 +63,7 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=F
                 mean=p['simulation']['markets'][v['period']][AXIS[v['market']]]['mean']
                 side=direction(mean,v['line'],v['market'])
                 rule=rules.get((v['bookmaker_id'],row['league'],v['period'],v['market']))
-                reason='SETTLEMENT_RULE_UNVERIFIED';rule_pin=None
+                reason='SETTLEMENT_RULE_UNVERIFIED';rule_pin=None;contract={}
                 if isinstance(rule,RuleEvidence):
                     rp=rule.payload;RuleEvidence.validate(rp)
                     if (digest(rp)!=rule.sha256 or
@@ -70,14 +72,33 @@ def build(raw,snapshot,bridge,discovery_pin,detail_pin,decision,*,presentation=F
                         or rp['effective_from_utc']>decision or rp['effective_until_utc'] is not None and decision>=rp['effective_until_utc']):
                         raise ValueError('ROTATION_DIRECTION_RULE_PIN')
                     rule_pin=rule.sha256
-                    reason='OVERTIME_MODEL_UNAVAILABLE' if rp['include_overtime'] else 'NO_DISTINCT_POINT_DIRECTION' if side=='none' else 'VERIFIED_REGULATION_POINT_DIRECTION'
+                    if not rp['include_overtime']:
+                        reason='NO_DISTINCT_POINT_DIRECTION' if side=='none' else 'VERIFIED_REGULATION_POINT_DIRECTION'
+                    else:
+                        reason='OVERTIME_MODEL_UNAVAILABLE'
+                        evidence=p.get('overtime_research')
+                        if folder is not None and evidence and v['period']=='FULL':
+                            if ot_values is None:
+                                from hybrid_engine.overtime_market_input import replay
+                                from hybrid_engine.rotation_premium import replay_paths
+                                paths=replay_paths(folder,raw)
+                                ot=replay(evidence,snapshot,paths,regulation_issued_utc=g)
+                                full=paths.sum(axis=1)+ot
+                                ot_values=dict(home=full[:,0],away=full[:,1],total=full.sum(axis=1),margin=full[:,0]-full[:,1])
+                            values=ot_values[AXIS[v['market']]]
+                            mean=float(values.mean());side=direction(mean,v['line'],v['market'])
+                            boundary=-v['line'] if v['market']=='HOME_HANDICAP' else v['line']
+                            contract=dict(overtime_sample_sha256=evidence['overtime_sample_sha256'],
+                                raw_contract_probabilities=dict(under=float((values<boundary).mean()),
+                                    push=float((values==boundary).mean()),over=float((values>boundary).mean())))
+                            reason='NO_DISTINCT_POINT_DIRECTION' if side=='none' else 'VERIFIED_OVERTIME_POINT_DIRECTION'
                 rows.append(dict(bookmaker_id=v['bookmaker_id'],period=v['period'],market=v['market'],line=v['line'],
                     quote_sha256=q.sha256,observation_sha256=obs['sha256'],rule_sha256=rule_pin,
-                    point_mean=mean,point_direction=side,status=reason))
+                    point_mean=mean,point_direction=side,status=reason,**contract))
                 if presentation:
                     rows[-1].update(bookmaker_name=obs['payload']['bookmaker']['name'],
                         published_at_utc=stamps[0],captured_at_utc=stamps[1],prices=dict(v['prices']),
-                        valid_until_utc=min(cutoff-PREMATCH_MINIMUM_LEAD_SECONDS,
+                        valid_until_utc=min(p.get('rotation_valid_until_utc',deadline),cutoff-PREMATCH_MINIMUM_LEAD_SECONDS,
                             stamps[0]+POLICY['quote_max_age_seconds'],stamps[1]+POLICY['quote_max_age_seconds']))
     if not rows:raise ValueError('ROTATION_DIRECTION_NO_FRESH_NATIVE_QUOTES')
     return dict(format=VERSION,fixture_id=row['fixture_id'],season=row['season'],raw_receipt_sha256=pin,
@@ -121,7 +142,7 @@ def display_rows(folder,raw,snapshot,bridge,*,native_pins=None):
     except (ValueError,KeyError,TypeError,OSError):
         pass
     for d,s in dict.fromkeys(pairs):
-        try:p=build(raw,snapshot,bridge,d,s,now,presentation=True)
+        try:p=build(raw,snapshot,bridge,d,s,now,presentation=True,folder=folder)
         except (ValueError,KeyError,TypeError,OSError):continue
         for v in p['rows']:
             if now>=v['valid_until_utc']:continue
@@ -143,7 +164,7 @@ def capture(folder,raw,snapshot,bridge,*,native_pins=None):
     try:pairs.extend((d,s) for _,d,s in source_pairs(folder.parent,snapshot,now))
     except (ValueError,KeyError,TypeError,OSError):pass
     for d,s in dict.fromkeys(pairs):
-        try:p=build(raw,snapshot,bridge,d,s,now)
+        try:p=build(raw,snapshot,bridge,d,s,now,folder=folder)
         except (ValueError,KeyError,TypeError,OSError):continue
         key=digest(dict(raw=raw[2],discovery=d,detail=s,rules=[(v['quote_sha256'],v['rule_sha256'],v['status']) for v in p['rows']]))
         path=folder/(PREFIX+key+'.json')
@@ -177,24 +198,69 @@ def audit(folder,entries,now,bridge=None,ledger=None):
                 or proof['eligible'] is not True or proof['payload_sha256']!=w['sha256']):
                 raise ValueError('ROTATION_DIRECTION_DURABLE_CLOCK')
             snapshot=load_snapshot(ledger,t[4]['fixture_id'],verified_row=t[4])
-            if build(t,snapshot,bridge,p['discovery_pin'],p['detail_pin'],g)!=p:raise ValueError('ROTATION_DIRECTION_REPLAY')
+            if build(t,snapshot,bridge,p['discovery_pin'],p['detail_pin'],g,folder=folder)!=p:raise ValueError('ROTATION_DIRECTION_REPLAY')
             for v in p['rows']:
-                scope=(p['fixture_id'],v['bookmaker_id'],v['period'],v['market'],v['line'])
+                scope=(p['fixture_id'],t[3].get('rotation_source'),v['bookmaker_id'],v['period'],v['market'],v['line'],v['rule_sha256'])
                 order=(g,completed,w['sha256'])
                 if scope not in chosen or order<chosen[scope][0]:chosen[scope]=(order,v,t)
         except (ValueError,KeyError,TypeError,OSError,AttributeError,IndexError) as exc:excluded[error_reason(exc)]+=1
-    counts=Counter();fixtures=set();failures=[]
-    for _,v,t in chosen.values():
+    counts=Counter();fixtures=set();failures=[];first_directions=defaultdict(dict)
+    for order,v,t in chosen.values():
         row=t[4];fixtures.add(row['fixture_id'])
-        if v['status']!='VERIFIED_REGULATION_POINT_DIRECTION':counts[v['status']]+=1;continue
-        if actual_periods(row,now) is None:counts['PENDING_FINAL']+=1;continue
-        actual=settled_value(row['actual_periods'],v['period'],v['market'],include_overtime=False)
+        if v['status'] not in VERIFIED_DIRECTIONS:counts[v['status']]+=1;continue
+        overtime=v['status']=='VERIFIED_OVERTIME_POINT_DIRECTION'
+        try:
+            if actual_periods(row,now) is None:counts['PENDING_FINAL']+=1;continue
+            if overtime:
+                totals=[sum(row['actual_periods'][s]) for s in ('home','away')]
+                if totals!=row.get('final_with_ot') or totals[0]==totals[1]:
+                    raise ValueError('ROTATION_NATIVE_FINAL_SCORE_CONFLICT')
+            actual=settled_value(row['actual_periods'],v['period'],v['market'],include_overtime=overtime)
+        except (ValueError,KeyError,TypeError) as exc:
+            excluded[error_reason(exc)]+=1
+            continue
         side=direction(actual,v['line'],v['market'])
         outcome='PUSH' if side=='none' else 'WIN' if side==v['point_direction'] else 'LOSS'
         counts[outcome]+=1
+        if v['period']=='FULL' and v['market'] in ('TOTAL','WINNER'):
+            cohort=(row['season'],t[3].get('rotation_source'),v['bookmaker_id'],v['market'],overtime,v['rule_sha256'])
+            starts=first_directions[cohort].setdefault(row['fixture_id'],{})
+            starts.setdefault(order[0],{})[v['line']]=outcome
         if action(outcome,verified=True)=='INVESTIGATE_FAILURE':
             failures.append(dict(fixture_id=row['fixture_id'],home=row['home'],away=row['away'],
                 period=v['period'],market=v['market'],line=v['line'],bookmaker_id=v['bookmaker_id'],
                 direction=v['point_direction'],actual=actual,point_mean=v['point_mean'],
                 cause='UNDETERMINED_REQUIRES_EVIDENCE'))
-    return dict(fixtures=len(fixtures),observations=len(chosen),counts=dict(counts),excluded=dict(excluded),failures=failures)
+    market_rates=[]
+    for (season,basis,book,market,overtime,rule),games in sorted(first_directions.items(),key=lambda kv:str(kv[0])):
+        outcomes=Counter()
+        for starts in games.values():
+            earliest=starts[min(starts)]
+            if len(earliest)==1:outcomes[next(iter(earliest.values()))]+=1
+            else:outcomes['AMBIGUOUS_INITIAL_LINE']+=1
+        market_rates.append(dict(season=season,minutes_basis=basis,book=book,market=market,
+            overtime=overtime,rule=rule,outcomes=dict(outcomes)))
+    return dict(fixtures=len(fixtures),observations=len(chosen),counts=dict(counts),excluded=dict(excluded),
+        failures=failures,market_rates=market_rates)
+
+
+def render_market_rates(folder,ledger,bridge):
+    lines=['NBA ROTASYON | MAÇ SONUCU VE ALT/ÜST']
+    no_matches='Ödeme kapsamı doğrulanmış ve sonucu eşleşmiş rotasyon yönü yok.'
+    if not any(local_path(folder).glob(PREFIX+'*.json')):
+        return '\n'.join([*lines,no_matches])
+    from hybrid_engine.rotation_report import records
+    now=int(time.time())
+    entries,_,_=records(folder,ledger,now=now,include_minute_updates=True)
+    r=audit(folder,entries,now,bridge=bridge,ledger=ledger)
+    if not r['market_rates']:
+        lines.append(no_matches)
+    for row in r['market_rates']:
+        c=row['outcomes'];wins=c.get('WIN',0);losses=c.get('LOSS',0);n=wins+losses
+        market='ML' if row['market']=='WINNER' else 'Alt/Üst'
+        source='Maç önü kadro' if row['minutes_basis'] else 'Geçmiş rotasyon'
+        scope='Uzatma dahil' if row['overtime'] else 'Normal süre'
+        rate=f'%{100*wins/n:.1f}' if n else '—'
+        lines.append(f"{row['season']} · {market} · {row['book']} · {scope} · {source} · Kural {row['rule'][:8]}")
+        lines.append(f"{wins}/{n} doğru · {rate} · İade {c.get('PUSH',0)} · Belirsiz ilk barem {c.get('AMBIGUOUS_INITIAL_LINE',0)}")
+    return '\n'.join(lines)

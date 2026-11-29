@@ -236,6 +236,8 @@ def test_normalize_live_catalog_shapes_and_paginate_without_synthetic_odds(sourc
         (2,115,'Handikaplı 1. Yarı Sonucu {h}','-3.5',['1','2']),
         (2,776,'{0}. Çeyrek Sonucu','3',['1','0','2']),
         (2,746,'Ev Sahibi 1. Yarı Altı/Üstü {0}','52.5',['Alt','Üst']),
+        (2,757,'4. Çeyrek Sonucu',None,['1','0','2']),
+        (2,760,'4. Çeyrek Altı/Üstü {0}','52.5',['Alt','Üst']),
     ]
     for t,st,label,line,opts in rows:
         specs[f'{t}_{st}']=dict(st=2,mt=t,mst=st,n=label)
@@ -246,13 +248,16 @@ def test_normalize_live_catalog_shapes_and_paginate_without_synthetic_odds(sourc
     assert by[2]['include_overtime'] is True and by[2]['prices']=={'home':1.8,'away':1.8}
     assert by[115]['line']==-3.5 and by[115]['handicap_orientation']=='UNVERIFIED'
     assert by[776]['period']=='3Q' and by[776]['prices']['draw']==1.8
-    assert by[776]['include_overtime'] is None
+    assert by[776]['include_overtime'] is False
     assert by[746]['period']=='1H' and by[746]['market']=='HOME'
+    assert by[757]['period']=='4Q' and by[757]['prices']['draw']==1.8
+    assert by[760]['period']=='4Q' and by[760]['include_overtime'] is False
     assert all(o['price_published_at_utc'] is None and not o['model_matched'] for o in by.values())
     pages=fixture_pages(snapshot)
     assert all(len(p.encode('utf-16-le'))//2<=3650 for p in pages)
     assert '\n'.join(pages).count('#1776')==1
     assert 'Barem tarafı teyitsiz' in '\n'.join(pages)
+    assert 'ceyrek-toplam-sayi-alti-ustu-1-24603' in '\n'.join(pages)
 
 
 def test_catalog_labels_and_partial_outcomes_cannot_create_a_normalized_row(source):

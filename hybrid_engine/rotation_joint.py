@@ -46,7 +46,7 @@ def residual_pool(rows,target,cutoff):
     if len(out)<2:raise Abstain('JOINT_RESIDUAL_HISTORY_INSUFFICIENT')
     return out
 
-def simulate(quarters,pool):
+def draw_paths(quarters,pool):
     q=np.asarray(quarters,dtype=float);e=np.asarray([r['errors'] for r in pool],dtype=float)
     if (q.shape!=(4,2) or not np.isfinite(q).all() or (q<0).any() or (q.sum(axis=0)<=0).any()
         or e.ndim!=3 or e.shape[1:]!=(4,2) or len(e)<2 or not np.isfinite(e).all()):
@@ -58,6 +58,10 @@ def simulate(quarters,pool):
     raw=q[None,:,:]+draw
     clipped=int((raw<0).any(axis=(1,2)).sum())
     paths=np.rint(np.maximum(raw,0)).astype(np.int32)
+    return q,paths,mean,clipped
+
+def simulate(quarters,pool,*,with_paths=False):
+    q,paths,mean,clipped=draw_paths(quarters,pool)
     report={}
     for label,idx in MARKETS.items():
         scores=paths[:,idx,:].sum(axis=1)
@@ -67,12 +71,13 @@ def simulate(quarters,pool):
             for k,v in cols.items()}
     totals=paths.sum(axis=1);margin=totals[:,0]-totals[:,1]
     if np.unique(totals.sum(axis=1)).size<2:raise Abstain('JOINT_TOTAL_VARIATION_UNSUPPORTED')
-    return dict(markets=report,scenarios=len(paths),seed=SEED,unique_game_totals=int(np.unique(totals.sum(axis=1)).size),
+    result=dict(markets=report,scenarios=len(paths),seed=SEED,unique_game_totals=int(np.unique(totals.sum(axis=1)).size),
         regulation_outcomes=dict(home=float(np.mean(margin>0)),tie=float(np.mean(margin==0)),away=float(np.mean(margin<0))),
         negative_path_clips=clipped,source_mean_residual=mean.tolist(),point_quarters=q.tolist(),
         point_team_scores=q.sum(axis=0).tolist(),point_total=float(q.sum()),
         scenario_sha256=digest(paths.tolist()),calibrated=False,
         uncertainty_scope='TRANSFERRED_CENTERED_ORIGINAL_FORECAST_ERRORS_NOT_CANDIDATE_CALIBRATION')
+    return (result,paths) if with_paths else result
 
 def main():
     from ledger_reports import LedgerReports

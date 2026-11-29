@@ -38,13 +38,32 @@ MARKET_SCHEMAS = {
     (2, 622): ('Maç Sonucu ve Alt/Üst (Uzt. Dahil) {0}', 'FULL', 'WINNER_TOTAL', True),
     (2, 746): ('Ev Sahibi 1. Yarı Altı/Üstü {0}', '1H', 'HOME', False),
     (2, 747): ('Deplasman 1. Yarı Altı/Üstü {0}', '1H', 'AWAY', False),
-    (2, 776): ('{0}. Çeyrek Sonucu', None, 'WINNER', None),
+    (2, 739): ('1. Çeyrek Sonucu', '1Q', 'WINNER', False),
+    (2, 749): ('1. Çeyrek Altı/Üstü {0}', '1Q', 'TOTAL', False),
+    (2, 755): ('2. Çeyrek Sonucu', '2Q', 'WINNER', False),
+    (2, 756): ('3. Çeyrek Sonucu', '3Q', 'WINNER', False),
+    (2, 757): ('4. Çeyrek Sonucu', '4Q', 'WINNER', False),
+    (2, 758): ('2. Çeyrek Altı/Üstü {0}', '2Q', 'TOTAL', False),
+    (2, 759): ('3. Çeyrek Altı/Üstü {0}', '3Q', 'TOTAL', False),
+    (2, 760): ('4. Çeyrek Altı/Üstü {0}', '4Q', 'TOTAL', False),
+    (2, 776): ('{0}. Çeyrek Sonucu', None, 'WINNER', False),
 }
 # Public rules are references for the matching native offer, not price
 # publication timestamps or settlement receipts for a particular fixture.
-FULL_GAME_HELP = {
-    (1,2,'WINNER'): 'https://www.iddaa.com/yardim/basketbol/detay/mac-sonucu-283',
-    (2,114,'TOTAL'): 'https://www.iddaa.com/yardim/basketbol/detay/toplam-sayi-a-u-284',
+HELP_BASE = 'https://www.iddaa.com/yardim/basketbol/detay/'
+MARKET_HELP = {
+    (1,2): 'mac-sonucu-283',
+    (2,113): 'handikapli-mac-sonucu-291',
+    (2,114): 'toplam-sayi-a-u-284',
+    (2,115): 'handikapli-ilk-yari-sonucu-285',
+    (2,116): 'ilk-yari-toplam-sayi-a-u-290',
+    (2,619): 'ev-sahibi-takim-alti-ustu-toplam-sayi-292',
+    (2,620): 'deplasman-takim-alti-ustu-toplam-sayi-293',
+    (2,621): 'ilk-yari-sonucu-286',
+    (2,622): 'mac-sonucu-ve-a-u-295',
+    (2,746): 'ev-sahibi-ilk-yari-alti-ustu-7463',
+    (2,747): 'deplasman-ilk-yari-alti-ustu-7464',
+    (2,776): '-0-ceyrek-sonucu-24602',
 }
 # Only explicit native city labels. Never use prefixes or an unordered team match.
 NBA_CITIES = dict(pair.split('|') for pair in (
@@ -226,11 +245,13 @@ def fixture_pages(record, *, mapped_ids=(), comparison=None):
         if offer is not None:
             if offer['include_overtime'] is True:
                 status = 'Uzatma dahil'
-                help_url = FULL_GAME_HELP.get((offer.get('native_type'),offer.get('native_subtype'),offer['market']))
-                if offer['period']=='FULL' and help_url:
-                    status += f' · <a href="{help_url}">İddaa oyun kuralı</a>'
             elif offer['include_overtime'] is False:
                 status = 'Normal süre bölümü'
+            help_path = MARKET_HELP.get((offer.get('native_type'),offer.get('native_subtype')))
+            if not help_path and offer['period'].endswith('Q'):
+                help_path = {'WINNER':'ceyrek-sonucu-7462','TOTAL':'-0-ceyrek-toplam-sayi-alti-ustu-1-24603'}.get(offer['market'])
+            if help_path:
+                status += f' · <a href="{HELP_BASE + help_path}">İddaa oyun kuralı</a>'
             if offer['market'] == 'HANDICAP':
                 status += ' · Barem tarafı teyitsiz'
         label, = raw_market_text([row])

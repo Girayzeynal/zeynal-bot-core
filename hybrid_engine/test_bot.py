@@ -1125,7 +1125,18 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         reports[league]=reader.read(league,None)
                     except REPORT_ERRORS as exc:
                         errors.append(f'{league} · Arşiv okunamadı · {failure(exc)}')
-                return '\n'.join([render(root,reports,bridge=bridge,assessments=candidate),*errors])
+                try:
+                    base=render(root,reports,bridge=bridge,assessments=candidate)
+                except REPORT_ERRORS as exc:
+                    base='Takım modeli piyasa arşivi okunamadı · '+failure(exc)
+                rotation_root=root/'player-shadow'
+                if 'NBA' in leagues and nba_service is not None and rotation_root.is_dir():
+                    from hybrid_engine.rotation_direction_evidence import render_market_rates
+                    try:
+                        errors.append(render_market_rates(rotation_root,nba_service.ledger.path,bridge))
+                    except REPORT_ERRORS as exc:
+                        errors.append('NBA rotasyon piyasa arşivi okunamadı · '+failure(exc))
+                return '\n\n'.join([base,*errors])
             try:
                 value=await optional_source_thread(market_report)
             except REPORT_ERRORS as exc:
@@ -1451,7 +1462,8 @@ def build_candidate_application(args, build_app, *, staging=False):
                 forward_enabled=os.getenv('ZEYNAL_TEST_ROTATION_FORWARD_CALIBRATION','0')=='1',
                 selective_enabled=os.getenv('ZEYNAL_TEST_ROTATION_SELECTIVE','0')=='1',
                 refresh_enabled=os.getenv('ZEYNAL_TEST_ROTATION_REFRESH','0')=='1',
-                half_reference_enabled=True)
+                half_reference_enabled=True,
+                overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1')
             app.bot_data['rotation_cycle']=rotation_cycle
             tasks.append(background_task(rotation_cycle.run()))
         async def collect():

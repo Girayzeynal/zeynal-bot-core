@@ -40,14 +40,37 @@ def current_rotation(folder, snapshot, projection_pin, *, asof_utc):
              for side in ('home','away')], valid_until)
 
 
-def first_projection_pin(folder, snapshot):
+def first_projection_pins(folder, originals):
+    """Select the first preserved minute package for each exact original."""
     folder = local_path(folder)/'minutes'
     if not folder.is_dir():
-        return None
-    if sum(1 for _ in folder.glob('minutes-*.json')) > 2048:
-        raise ValueError('ROTATION_MINUTES_ARCHIVE_BUDGET')
-    for pub in MinutesArchive(folder).first():
+        return {}
+    archive=MinutesArchive(folder)
+    selected={}
+    conflicts=set()
+    for count,path in enumerate(folder.glob('minutes-*.json'),1):
+        if count>2048:
+            raise ValueError('ROTATION_MINUTES_ARCHIVE_BUDGET')
+        try:
+            pub=archive.read(path)
+        except (ValueError,TypeError,KeyError,OSError):
+            continue
         p = pub['projection']
-        if p['payload']['fixture_id'] == snapshot['fixture_id'] and p['payload']['league'] == 'NBA':
-            return p['sha256']
-    return None
+        payload=p['payload']
+        key=(payload['fixture_id'],payload['original_snapshot_sha256'])
+        if key not in originals or payload['league']!='NBA':
+            continue
+        stamp=pub['first_archived_at_utc']
+        prior=selected.get(key)
+        if prior is None or stamp<prior[1]:
+            selected[key]=(p['sha256'],stamp)
+            conflicts.discard(key)
+        elif stamp==prior[1] and p['sha256']!=prior[0]:
+            conflicts.add(key)
+    return {key:item for key,item in selected.items() if key not in conflicts}
+
+
+def first_projection_pin(folder, snapshot):
+    key=(snapshot['fixture_id'],digest(snapshot))
+    item=first_projection_pins(folder,{key}).get(key)
+    return item[0] if item else None
