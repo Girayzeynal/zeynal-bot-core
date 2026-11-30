@@ -130,6 +130,40 @@ class TeamIdentityTests(TestCase):
         with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
             self.registry.resolve('EUROCUP','2026/2027','TWO',asof_utc=NOW)
 
+    def test_real_eurocup_code_collision_is_resolved_only_in_source_field(self):
+        from team_identity_audit import code_coverage
+        rows=[dict(code='BUR',name='Tofas Bursa',tvCode='TOF',isVirtual=False),
+              dict(code='BGS',name='Recoletas Salud San Pablo Burgos',tvCode='BUR',isVirtual=False)]
+        b=snapshot('EUROCUP',rows=rows);before=deepcopy(b)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        def resolve(value,field,league='EUROCUP',at=NOW):
+            return self.registry.resolve_source_code(league,'2026/2027',value,source_field=field,asof_utc=at)
+        self.assertEqual(resolve('BUR','provider_id').provider_ids,(('EUROLEAGUE_LIVE','BUR'),))
+        self.assertEqual(resolve('BUR','tvCode').provider_ids,(('EUROLEAGUE_LIVE','BGS'),))
+        for command,pid in [('club:BUR','BUR'),('tv:BUR','BGS')]:
+            self.assertEqual(self.registry.resolve_command_name('EUROCUP','2026/2027',command,
+                asof_utc=NOW).provider_ids,(('EUROLEAGUE_LIVE',pid),))
+        with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
+            self.registry.resolve_command_name('EUROCUP','2026/2027','BUR',asof_utc=NOW)
+        with self.assertRaisesRegex(IdentityRefusal,'UNAVAILABLE'):
+            resolve('BUR','provider_id',at=NOW-2)
+        with self.assertRaisesRegex(IdentityRefusal,'UNSUPPORTED'):
+            resolve('BUR','nba_pdf_code')
+        with self.assertRaisesRegex(IdentityRefusal,'NOT_REGISTERED'):
+            resolve('BGS','tvCode')
+        teams=self.registry.participants('EUROCUP','2026/2027',asof_utc=NOW)
+        audit=code_coverage(self.registry,teams,asof_utc=NOW)
+        self.assertEqual(audit['matched'],0)
+        self.assertEqual(audit['source_field_matched'],2)
+        self.assertTrue(audit['all_source_fields_matched'])
+        self.assertEqual(b,before)
+        # Duplicate TV codes remain unsafe even with an explicit namespace.
+        rows[0]['tvCode']='BUR'
+        b=snapshot('EUROCUP',at=NOW,rows=rows)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
+            resolve('BUR','tvCode')
+
     def test_ids_come_from_provider_identity_not_mutable_sponsor_names(self):
         old=self.resolve('Fenerbahçe Beko');changed=clubs();changed[1]['name']='Fenerbahce Another Sponsor Istanbul'
         new=snapshot(at=NOW,rows=changed);self.registry.ingest(new,trusted_sha256=new['sha256'])
