@@ -260,7 +260,8 @@ def _official_pdf_abbreviation(team):
     known={('newyorkknicks','NY'):'NYK',
            ('neworleanspelicans','NO'):'NOP',
            ('sanantoniospurs','SA'):'SAS',
-           ('goldenstatewarriors','GS'):'GSW'}
+           ('goldenstatewarriors','GS'):'GSW',
+           ('washingtonwizards','WSH'):'WAS'}
     return known.get((team_key(team['name']),team['abbreviation']),
                      team['abbreviation'])
 
@@ -726,7 +727,9 @@ def render_review(review):
         lines.append('NBA dizini 403 verdi; açıkça eklenen taze resmî PDF bağlantısı kullanıldı. En güncel rapor olduğu doğrulanmadı.')
     elif review.get('official_discovery_mode')=='BOUNDED_PUBLIC_OFFICIAL_CDN':
         if review.get('official_pdf_clock_verified') is True and review.get('official_stage')=='FIXTURE_ROWS':
-            lines.append('İki resmî rapor dizini 403 verdi; resmî CDN üzerindeki sınırlı otomatik kontrolde PDF başlığı, yayın saati ve maç eşleşmesi doğrulandı. En son yayımlanan rapor olduğu ayrıca doğrulanmadı.')
+            matched=review.get('official_fixture_rows',0)>0
+            scope='maç oyuncu satırları eşleşti' if matched else 'bu maçın oyuncu satırları eşleşmedi'
+            lines.append('İki resmî rapor dizini 403 verdi; resmî CDN üzerindeki sınırlı otomatik kontrolde PDF başlığı ve yayın saati doğrulandı; '+scope+'. En son yayımlanan rapor olduğu ayrıca doğrulanmadı.')
         else:
             lines.append('İki resmî dizin 403 verdi; resmî CDN yedek erişimi denendi ancak rapor içeriğinin güvenilir maç doğrulaması tamamlanmadı.')
     if review.get('official_stage'):
