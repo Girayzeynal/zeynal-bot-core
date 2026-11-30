@@ -774,7 +774,7 @@ def test_provider_panel_preserves_native_status_when_distribution_fails():
                                        discovery_source_pin='a',source_pin='b')}),
         read_receipt=lambda pin:{})
     with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
-         patch('hybrid_engine.current_market_review.admit_odds',return_value={}), \
+         patch('hybrid_engine.current_market_review.admit_odds_batch',return_value=[[]]), \
          patch('hybrid_engine.market_views.replay_nba',side_effect=RuntimeError(SECRET)):
         report=nba_provider_panel({},None,bridge,structured=True)
     assert report['market_source_status']=='SYNTHETIC_OBSERVED'
@@ -793,7 +793,7 @@ def test_provider_panel_refuses_bad_native_admission_without_model_replay():
                                        discovery_source_pin='a',source_pin='b')}),
         read_receipt=lambda pin:{})
     with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
-         patch('hybrid_engine.current_market_review.admit_odds',side_effect=ValueError(SECRET)), \
+         patch('hybrid_engine.current_market_review.admit_odds_batch',side_effect=ValueError(SECRET)), \
          patch('hybrid_engine.market_views.replay_nba') as replay:
         report=nba_provider_panel({},None,bridge,structured=True)
     replay.assert_not_called()
@@ -813,7 +813,7 @@ def test_selected_forecast_cannot_fall_back_to_a_different_market_distribution()
         collect=lambda snapshot:dict(status='OBSERVED',providers={'THE_ODDS_API':dict(
             observations=[{}],discovery_source_pin='a',source_pin='b')}))
     with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
-         patch('hybrid_engine.current_market_review.admit_odds',return_value={}), \
+         patch('hybrid_engine.current_market_review.admit_odds_batch',return_value=[[]]), \
          patch('hybrid_engine.market_views.replay_nba') as replay:
         view=nba_provider_panel({},None,bridge,structured=True,assessment_reference=reference)
     reader.bound_market_context.assert_called_once_with({},reference)
