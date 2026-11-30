@@ -624,3 +624,36 @@ koç kimliğini gösterir. Normal süre dakika ortalaması yalnız normal
 sürede biten maçlardan hesaplanır. Belgeler gerçek sonuçlardan sonra
 edinildi. Bu nedenle ilk tahminin girdisi veya ileriye dönük dakika
 isabeti olarak kullanılmaz. [Resmî kaynak makbuzları](evidence/europe-native-rotation-20261130.json.gz)
+
+### NBA tam maç ML ve Alt/Üst için BetOnline ödeme kanıtı
+
+The Odds API'nin `betonlineag` kaydı BetOnline.ag'ye ait. Platformun
+resmî basketbol kuralları NBA tam maç galibi ve tam maç toplamında
+uzatmayı kapsıyor. Tam maç toplamı bareme eşitse iade kuralı geçerli.
+Bu kanıt yalnız bu platformun normal tam maç NBA `h2h` ve `totals`
+satırlarına uygulanır. Sonuç denetimi resmî tamamlanmış maçı ve
+arşivlenmiş uzatma yollarını ayrıca gerektirir.
+
+İzole staging işçisi, The Odds API anahtarı mevcutsa ve açık bir yerel
+kural manifesti yapılandırılmadıysa resmî kural sayfalarını düzenli
+denetler. Kaynak paragrafları, gövde özetleri ve gözlem saati
+doğrulanır. Güncel kural makbuzu iki gün içinde yeniden doğrulanır.
+Değişen tanınmış paragraf yeni kararları durdurur. Karar saatinden
+sonra alınmış bir kural eski kaydı kabul etmez. Geçmişte kabul edilmiş
+karar, o tarihte geçerli makbuzla denetlenebilir. Nesine ve İddaa kendi
+kaynak ve ödeme koşullarına tabidir.
+
+Maç önü kayıt işi ML ve Alt/Üst kapsamını platform bazında ayrı
+tamamlar. Yalnız Alt/Üst kaydedildiyse aynı maçın ML kaydı sırada kalır.
+Yeni istek mevcut ortak kota ve beş dakika kuralına tabidir. Kapsamın
+tamamlanması kalıcı maç önü kayıt makbuzunu gerektirir.
+
+30 Kasım 2026 11:16:31 UTC okumasında iki kapsamın makbuzu üretildi.
+Test ortamında yetkili fiyat anahtarı olmadığı için yeni bir fiyat,
+maç önü karar veya isabet oranı doğrulanmadı. `/accuracy market NBA`
+ilk doğrulanmış kararlar resmî sonuçla eşleşince sonuç sayısı, doğru,
+yanlış, iade ve aynı maçta piyasa karşılaştırmasını gösterir.
+[Kural makbuzu](evidence/betonline-nba-public-settlement-20261130.json)
+· [Sağlayıcı kimliği](https://the-odds-api.com/sports-odds-data/bookmaker-apis.html)
+· [Basketbol kuralları](https://help.betonline.ag/en/articles/185180-basketball-rules)
+· [İade tanımı](https://help.betonline.ag/en/articles/185205-wager-terms)

@@ -747,6 +747,7 @@ def native_market_panel(snapshot, service, bridge, *, structured=False, source_r
     observations=row.get('observations',[])
     source_state=row.get('status') or report.get('status','UNKNOWN')
     review_state='NO_NATIVE_OBSERVATIONS'
+    contract_scopes=[]
     if observations:
         stage='NATIVE_PRICE_ADMISSION'
         try:
@@ -785,13 +786,20 @@ def native_market_panel(snapshot, service, bridge, *, structured=False, source_r
             if (cancel is not None and cancel.is_set() or
                     prematch_deadline is not None and time.time()>=prematch_deadline):
                 raise TimeoutError('MARKET_MODEL_REVIEW_CANCELLED')
-            if require_contract and not any(v.get('conditional_probability_is_contract_settlement') is True and
-                    v['period']=='FULL' and v['market'] in ('WINNER','TOTAL') for review in reviews for v in review['rows']):
+            scopes={(review['bookmaker']['id'],v['market']) for review in reviews for v in review['rows']
+                    if v.get('conditional_probability_is_contract_settlement') is True
+                    and v['period']=='FULL' and v['market'] in ('WINNER','TOTAL')}
+            if require_contract and not scopes:
                 return dict(market_review_status='NO_NATIVE_SETTLEMENT_MATCH') if structured else '\n\n'.join(parts)
-            batch=CurrentReviewJournal(archive_directory or bridge.root.parent/'current-market-reviews').record(
+            journal=CurrentReviewJournal(archive_directory or bridge.root.parent/'current-market-reviews')
+            batch=journal.record(
                 evaluation_snapshot,distribution,reviews,decision_utc=decision_utc,native_context=snapshot)
             if require_contract and 'contract_sample_evidence' not in batch['payload']:
                 return dict(market_review_status='CONTRACT_SAMPLE_EVIDENCE_MISSING') if structured else '\n\n'.join(parts)
+            if require_contract and not journal.has_prematch_commit(snapshot,batch):
+                return dict(market_review_status='NO_PREMATCH_DURABLE_COMMIT') if structured else '\n\n'.join(parts)
+            if require_contract:
+                contract_scopes=sorted(scopes)
             stage='REVIEW_RENDER'
             from hybrid_engine.market_direction_ui import cards
             rendered=render_batch(batch)
@@ -814,7 +822,7 @@ def native_market_panel(snapshot, service, bridge, *, structured=False, source_r
     full='\n\n'.join(parts)
     return (dict(html=full,cards=direction_cards,market_candidate_snapshot=market_candidate_snapshot,
                  market_source_status=source_state,market_native_observations=len(observations),
-                 market_review_status=review_state)
+                 market_review_status=review_state,market_contract_scopes=contract_scopes)
             if structured else full)
 
 

@@ -1571,7 +1571,9 @@ def build_candidate_application(args, build_app, *, staging=False):
     provider_bridge=None
     if not args.replay_only:
         from hybrid_engine.provider_bridge import ProviderBridge
+        from hybrid_engine.settlement_rules import RuleBook
         provider_bridge=ProviderBridge(data_access,root/'provider-evidence',
+            rule_book=RuleBook.configured(public_directory=root/'public-nba-settlement' if staging else None),
             extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','1' if staging else '0')=='1',
             regions=os.getenv('ZEYNAL_TEST_ODDS_REGIONS','us'),
             player_props=os.getenv('ZEYNAL_TEST_ODDS_PLAYER_PROPS','0')=='1',

@@ -36,6 +36,7 @@ def status_text(status):
         'PROVIDER_QUOTA_EXHAUSTED':'Sağlayıcı kotası doldu.',
         'LOCAL_EVIDENCE_STORAGE_FULL':'Yerel fiyat kanıtı deposu doldu.',
         'ARCHIVED_PREMATCH_CONTRACT':'Maç önü karar ve ödeme kanıtı arşivlendi.',
+        'PARTIAL_PREMATCH_CONTRACT':'Bazı piyasa kararları arşivlendi. Kalan ML veya Alt/Üst kapsamı sırada.',
         'NO_VERIFIED_CONTRACT_ARCHIVED':'Fiyat, model ve ödeme kapsamı birlikte doğrulanamadı.',
         'NO_ELIGIBLE_PENDING_FIXTURE':'Sırada uygun maç yok.',
         'CAPTURE_READ_OR_VALIDATION_FAILED':'Maç önü kayıt denetimi tamamlanamadı.',
@@ -51,7 +52,7 @@ class PrematchMarketCapture:
         self.europe_review = europe_review
         self.leagues = ('NBA',*europe_review.services) if europe_review else ('NBA',)
         self.attempts = {}
-        self.completed = set()
+        self.coverage = defaultdict(set)
         self.status = 'WAITING'
         self.league_status = dict.fromkeys(self.leagues,'WAITING')
 
@@ -143,18 +144,23 @@ class PrematchMarketCapture:
             blocker=native.get('status') or source.get('status')
             return blocker if blocker in ('LEAGUE_NOT_AVAILABLE_FROM_PROVIDER','EXACT_FIXTURE_MATCH_REQUIRED',
                 'ODDS_ESTIMATED_CREDIT_BUDGET','PROVIDER_QUOTA_EXHAUSTED','LOCAL_EVIDENCE_STORAGE_FULL') else 'NO_NATIVE_PRICES'
+        scopes=set()
         if rotation:
             from hybrid_engine.rotation_direction_evidence import capture
             native_pins=(native['discovery_source_pin'],native['source_pin'])
             status=capture(self.root/'player-shadow',rotation,snapshot,self.bridge,
-                           native_pins=native_pins,require_verified=True,distribution=model)
+                           native_pins=native_pins,require_verified=True,distribution=model,
+                           accepted_scopes=scopes)
             archived=status in ('CAPTURED_DIRECTION_OBSERVATION','ALREADY_RECORDED')
         else:
             review=native_market_panel(snapshot,self.service,self.bridge,structured=True,source_report=source,
                 cancel=cancel,assessment_reference=reference,require_contract=True,prepared_assessment=model,
                 prematch_deadline=deadline,archive_directory=self.europe_review.root/'market' if europe else None)
             archived=review['market_review_status']=='REVIEW_ARCHIVED'
-        if archived and time.time()<deadline:return 'ARCHIVED_PREMATCH_CONTRACT'
+            scopes.update(review.get('market_contract_scopes',()))
+        if archived and scopes and time.time()<deadline:
+            self.coverage[(league,row['fixture_id'])].update(scopes)
+            return 'ARCHIVED_PREMATCH_CONTRACT'
         return 'NO_VERIFIED_CONTRACT_ARCHIVED'
 
     def tick(self, cancel):
@@ -163,10 +169,15 @@ class PrematchMarketCapture:
             self.league_status=dict.fromkeys(self.leagues,'NO_ODDS_KEY')
             return 'NO_ODDS_KEY'
         rules=defaultdict(list)
+        expected=defaultdict(set)
         try:
-            for (_,league,period,market),rule in self.bridge.rule_book.rules(now).items():
+            refresh=getattr(self.bridge.rule_book,'refresh',None)
+            if callable(refresh):refresh()
+            now=int(time.time())
+            for (book,league,period,market),rule in self.bridge.rule_book.rules(now).items():
                 if league in self.leagues and period=='FULL' and market in ('WINNER','TOTAL') and isinstance(rule,RuleEvidence):
                     rules[league].append(rule.payload)
+                    expected[league].add((book,market))
         except REPORT_ERRORS:
             self.league_status=dict.fromkeys(self.leagues,'INVALID_SETTLEMENT_RULES')
             return 'INVALID_SETTLEMENT_RULES'
@@ -176,21 +187,21 @@ class PrematchMarketCapture:
         rows=self._targets(now,rules)
         def key(row):return row['league'],row['fixture_id']
         active={key(r) for r in rows}
-        self.completed.intersection_update(active)
         self.attempts = {k:v for k,v in self.attempts.items() if k in active}
+        self.coverage = defaultdict(set,{k:v for k,v in self.coverage.items() if k in active})
         preflight_attempts = 0
         status = 'NO_ELIGIBLE_PENDING_FIXTURE'
         for row in sorted(rows, key=lambda r:(self.attempts.get(key(r),-1),r['fixture_start_utc'],key(r))):
             if cancel.is_set():return 'WINDOW_CLOSED'
             fixture=key(row);league=fixture[0]
-            if fixture in self.completed or now-self.attempts.get(fixture, -INTERVAL) < INTERVAL:
+            if expected[league] <= self.coverage.get(fixture,set()) or now-self.attempts.get(fixture,-INTERVAL)<INTERVAL:
                 continue
             self.attempts[fixture]=now
             try:status=self._capture(row,rules[league],now,cancel)
             except REPORT_ERRORS:status='CAPTURE_READ_OR_VALIDATION_FAILED'
+            if status=='ARCHIVED_PREMATCH_CONTRACT' and not expected[league] <= self.coverage[fixture]:
+                status='PARTIAL_PREMATCH_CONTRACT'
             self.league_status[league]=status
-            if status=='ARCHIVED_PREMATCH_CONTRACT':
-                self.completed.add(fixture)
             if status in ('NO_CURRENT_MARKET_MODEL','NO_VERIFIED_OVERTIME_PATHS'):
                 # These statuses are returned before any provider request.
                 # Skip blocked matches within a bounded local scan and retain

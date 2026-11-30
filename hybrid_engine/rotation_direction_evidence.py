@@ -159,7 +159,7 @@ def display_rows(folder,raw,snapshot,bridge,*,native_pins=None,distribution=None
     return list(out.values())
 
 
-def capture(folder,raw,snapshot,bridge,*,native_pins=None,require_verified=False,distribution=None):
+def capture(folder,raw,snapshot,bridge,*,native_pins=None,require_verified=False,distribution=None,accepted_scopes=None):
     folder=local_path(folder);now=int(time.time())
     if raw[4]['actual'] is not None or now>=raw[4]['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return 'HOLD_CLOSED'
     # One immutable observation per raw forecast + source pair + rule state.
@@ -172,11 +172,24 @@ def capture(folder,raw,snapshot,bridge,*,native_pins=None,require_verified=False
     for d,s in dict.fromkeys(pairs):
         try:p=build(raw,snapshot,bridge,d,s,now,folder=folder,distribution=distribution)
         except (ValueError,KeyError,TypeError,OSError):continue
-        if require_verified and not any(r['period']=='FULL' and r['market'] in ('WINNER','TOTAL') and
-                                        r['status'] in VERIFIED_DIRECTIONS for r in p['rows']):continue
+        scopes={(r['bookmaker_id'],r['market']) for r in p['rows'] if r['period']=='FULL'
+                and r['market'] in ('WINNER','TOTAL') and r['status'] in VERIFIED_DIRECTIONS}
+        if require_verified and not scopes:continue
         key=digest(dict(raw=raw[2],discovery=d,detail=s,rules=[(v['quote_sha256'],v['rule_sha256'],v['status']) for v in p['rows']]))
         path=folder/(PREFIX+key+'.json')
-        if path.exists():return 'ALREADY_RECORDED'
+        if path.exists():
+            if accepted_scopes is not None:
+                from hybrid_engine.market_direction_results import read_wrapper
+                try:
+                    old=read_wrapper(path)
+                    proof=read_wrapper(folder/('direction-commit-'+key+'.json'),65536)['payload']
+                    if (proof['eligible'] is True and proof['payload_sha256']==old['sha256']
+                        and [(v['quote_sha256'],v['rule_sha256'],v['status']) for v in old['payload']['rows']]==
+                            [(v['quote_sha256'],v['rule_sha256'],v['status']) for v in p['rows']]):
+                        accepted_scopes.update(scopes)
+                except (ValueError,KeyError,TypeError,OSError):
+                    pass
+            return 'ALREADY_RECORDED'
         if len(list(folder.glob(PREFIX+'*.json')))>=MAX_FILES:return 'HOLD_STORAGE_BUDGET'
         expiry=min(p['deadline_utc']-PREMATCH_MINIMUM_LEAD_SECONDS,
                    raw[3].get('rotation_valid_until_utc',p['deadline_utc']))
@@ -185,6 +198,8 @@ def capture(folder,raw,snapshot,bridge,*,native_pins=None,require_verified=False
         completed=int(time.time())
         proof=dict(payload_sha256=digest(p),completed_at_utc=completed,eligible=completed<expiry)
         publish_json(folder/('direction-commit-'+key+'.json'),dict(payload=proof,sha256=digest(proof)))
+        if proof['eligible'] and accepted_scopes is not None:
+            accepted_scopes.update(scopes)
         return 'CAPTURED_DIRECTION_OBSERVATION' if proof['eligible'] else 'HOLD_CLOSED'
     return 'HOLD_NO_FRESH_NATIVE_QUOTES'
 

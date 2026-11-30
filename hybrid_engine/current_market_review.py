@@ -157,6 +157,17 @@ class CurrentReviewJournal:
         with _JOURNAL_LOCK:
             return self._record(snapshot,distribution,reviews,decision_utc=decision_utc,native_context=native_context)
 
+    def has_prematch_commit(self, snapshot, batch):
+        from hybrid_engine.market_direction_results import read_wrapper
+        key=batch['manifest_sha256']
+        name='market-commit-'+key+'.json'
+        segment=fixture_journal_directory(self.root,snapshot['league'],snapshot['fixture_id'])
+        paths=[path for path in (self.root/name,segment/name) if path.is_file()]
+        if len(paths)!=1:return False
+        proof=read_wrapper(paths[0],65536)['payload']
+        return (proof['format']=='CURRENT_MARKET_DURABLE_COMMIT_V1' and proof['manifest_sha256']==key
+                and proof['batch_sha256']==batch['sha256'] and proof['eligible'] is True)
+
     def _record(self,snapshot,distribution,reviews,*,decision_utc,native_context=None):
         from hybrid_engine.intervals import prediction_intervals
         from hybrid_engine.decision_audit import trace_for

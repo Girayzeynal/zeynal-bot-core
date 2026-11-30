@@ -70,7 +70,8 @@ class PrematchMarketCaptureTests(TestCase):
         with self.report(), patch('hybrid_engine.prematch_market_capture.load_snapshot',return_value=snapshot), \
                 patch.object(self.capture,'_selection',return_value=(None,ref,model,NOW+899)), \
                 patch('hybrid_engine.prematch_market_capture.native_market_panel',
-                      return_value={'market_review_status':'REVIEW_ARCHIVED'}) as review:
+                      return_value={'market_review_status':'REVIEW_ARCHIVED',
+                                    'market_contract_scopes':[('book','TOTAL')]}) as review:
             self.assertEqual(self.capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
             self.now += 300
             self.assertEqual(self.capture.tick(self.cancel),'NO_ELIGIBLE_PENDING_FIXTURE')
@@ -78,6 +79,26 @@ class PrematchMarketCaptureTests(TestCase):
         self.assertIs(review.call_args.kwargs['assessment_reference'],ref)
         self.assertIs(review.call_args.kwargs['prepared_assessment'],model)
         self.assertIs(review.call_args.kwargs['source_report'],quote)
+
+    def test_missing_moneyline_stays_pending_after_a_total_is_archived(self):
+        self.allow_rule()
+        self.bridge.rule_book.rules.return_value[('book','NBA','FULL','WINNER')]=RuleEvidence(
+            dict(include_overtime=False),'test')
+        self.rows=self.rows[:1]
+        snapshot=self.rows[0]
+        model=({},SimpleNamespace(overtime=None))
+        self.bridge.collect.return_value=dict(providers={'THE_ODDS_API':dict(observations=[{}])})
+        responses=[dict(market_review_status='REVIEW_ARCHIVED',market_contract_scopes=[('book',market)])
+                   for market in ('TOTAL','WINNER')]
+        with self.report(), patch('hybrid_engine.prematch_market_capture.load_snapshot',return_value=snapshot), \
+                patch.object(self.capture,'_selection',return_value=(None,object(),model,NOW+1199)), \
+                patch('hybrid_engine.prematch_market_capture.native_market_panel',side_effect=responses):
+            self.assertEqual(self.capture.tick(self.cancel),'PARTIAL_PREMATCH_CONTRACT')
+            self.now+=300
+            self.assertEqual(self.capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
+            self.now+=300
+            self.assertEqual(self.capture.tick(self.cancel),'NO_ELIGIBLE_PENDING_FIXTURE')
+        self.assertEqual(self.bridge.collect.call_count,2)
 
     def test_expiry_during_provider_read_refuses_late_decision(self):
         self.allow_rule()
@@ -100,7 +121,10 @@ class PrematchMarketCaptureTests(TestCase):
         self.bridge.rule_book.rules.return_value = {('book',league,'FULL','TOTAL'):
             RuleEvidence(dict(include_overtime=False),'test') for league in capture.leagues}
         euro.pending_market_targets.side_effect=[ValueError('bad archive'),[row]]
-        with self.report() as report, patch.object(capture,'_capture',return_value='ARCHIVED_PREMATCH_CONTRACT') as collect:
+        def archive(*_):
+            capture.coverage[('EUROCUP',row['fixture_id'])].add(('book','TOTAL'))
+            return 'ARCHIVED_PREMATCH_CONTRACT'
+        with self.report() as report, patch.object(capture,'_capture',side_effect=archive) as collect:
             report.side_effect=ValueError('bad NBA archive')
             self.assertEqual(capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
         self.assertEqual(capture.league_status,{'NBA':'NBA_ARCHIVE_UNAVAILABLE',
@@ -115,7 +139,10 @@ class PrematchMarketCaptureTests(TestCase):
         self.bridge.rule_book.rules.return_value = {('book',league,'FULL','TOTAL'):
             RuleEvidence(dict(include_overtime=False),'test') for league in ('NBA','EUROLEAGUE')}
         euro.pending_market_targets.return_value=[row]
-        with self.report(), patch.object(capture,'_capture',return_value='ARCHIVED_PREMATCH_CONTRACT') as collect:
+        def archive(*_):
+            capture.coverage[('EUROLEAGUE',row['fixture_id'])].add(('book','TOTAL'))
+            return 'ARCHIVED_PREMATCH_CONTRACT'
+        with self.report(), patch.object(capture,'_capture',side_effect=archive) as collect:
             self.assertEqual(capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
         collect.assert_called_once_with(row,[dict(include_overtime=False)],NOW,self.cancel)
         euro.pending_market_targets.assert_called_once_with('EUROLEAGUE',NOW+360,NOW+1800)

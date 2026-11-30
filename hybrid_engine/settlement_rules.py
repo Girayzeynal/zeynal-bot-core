@@ -10,18 +10,30 @@ from hybrid_engine.decision_layer import RuleEvidence
 
 
 class RuleBook:
-    def __init__(self,path=None,sha256=None):
+    def __init__(self,path=None,sha256=None,*,public=None):
         self.path=local_path(path) if path else None;self.pin=sha256
         if bool(self.path)!=bool(self.pin):raise ValueError('RULE_MANIFEST_AND_TRUSTED_PIN_REQUIRED')
+        self.public=public
 
     @classmethod
-    def configured(cls):
-        return cls(os.getenv('ZEYNAL_TEST_RULE_MANIFEST'),os.getenv('ZEYNAL_TEST_RULE_MANIFEST_SHA256'))
+    def configured(cls,*,public_directory=None):
+        path=os.getenv('ZEYNAL_TEST_RULE_MANIFEST');pin=os.getenv('ZEYNAL_TEST_RULE_MANIFEST_SHA256')
+        public=None
+        if public_directory is not None:
+            from hybrid_engine.public_nba_settlement import PublicNbaSettlement
+            public=PublicNbaSettlement(public_directory)
+        return cls(path,pin,public=public)
+
+    def refresh(self):
+        if self.path is None and self.public is not None:
+            try:self.public.refresh()
+            except (ValueError,OSError):pass  # An unexpired, previously verified receipt can still be replayed.
 
     def rules(self,asof_utc=None):
-        if self.path is None:return {}
+        if self.path is None and self.public is None:return {}
         now=int(time.time()) if asof_utc is None else asof_utc
         if type(now) is not int or not 0<now<=int(time.time()):raise ValueError('RULE_ACTUAL_CLOCK_REQUIRED')
+        if self.path is None:return self.public.rules(now)
         if self.path.stat().st_size>1024*1024:raise ValueError('RULE_MANIFEST_SIZE')
         w=json.loads(self.path.read_text());p=w['payload']
         if w['sha256']!=self.pin or digest(p)!=self.pin or p['format']!='CONFIGURED_RULE_RECEIPTS_V1':
@@ -41,7 +53,10 @@ class RuleBook:
         return result
 
     def status(self):
-        try:return 'CONFIGURED_RECEIPTS_'+str(len(self.rules())) if self.path else 'NOT_CONFIGURED_NO_RULE_ASSUMED'
+        try:
+            if self.path:return 'CONFIGURED_RECEIPTS_'+str(len(self.rules()))
+            if self.public is not None:return 'PUBLIC_BETONLINE_NBA_RECEIPTS_'+str(len(self.rules()))
+            return 'NOT_CONFIGURED_NO_RULE_ASSUMED'
         except (ValueError,KeyError,TypeError,OSError):return 'INVALID_CONFIGURED_RULE_RECEIPTS'
 
 
