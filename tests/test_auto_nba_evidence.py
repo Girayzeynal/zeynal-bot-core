@@ -30,7 +30,7 @@ class FakeReviewer:
         return dict(fixture_id=ctx['fixture_id'],
             fixture_start_utc=ctx['fixture_start_utc'],
             original_snapshot_sha256=ctx['original_snapshot_sha256'],
-            observed_at_utc=int(time.time()),status='CURRENT_SOURCE_OBSERVATIONS',
+            observed_at_utc=int(time.time()),valid_until_utc=int(time.time())+60,status='CURRENT_SOURCE_OBSERVATIONS',
             records=[],sources=[],warnings=[],official_code='ROSTER_SOURCE_UNAVAILABLE')
 
 
@@ -38,14 +38,15 @@ class AutonomousEvidenceTests(IsolatedAsyncioTestCase):
     async def test_one_command_drives_reviewer_and_actual_input_collector(self):
         snap=fixture(int(time.time())+3600)
         reviewer=FakeReviewer();calls=[]
-        def collector(snapshot,assets,directory,*,reviewer):
-            calls.append((snapshot['fixture_id'],str(directory),reviewer.calls))
+        def collector(snapshot,assets,directory,*,reviewer,refresh_expired):
+            calls.append((snapshot['fixture_id'],str(directory),reviewer.calls,refresh_expired))
             return dict(status='BLOCKED',reason='ABSENCE_REQUIRES_BOTH_SOURCE_OBSERVATIONS',
                         forecast_changed=False,production_changed=False,projection=None)
         with TemporaryDirectory() as tmp:
             result=await collect_auto(snap,reviewer,tmp,tmp,input_call=collector)
             self.assertEqual(reviewer.calls,1)
             self.assertEqual(len(calls),1)
+            self.assertIs(calls[0][3],True)
             self.assertEqual(result['player_input_status'],'BLOCKED')
             self.assertEqual(result['player_input_reason'],
                              'ABSENCE_REQUIRES_BOTH_SOURCE_OBSERVATIONS')
@@ -70,7 +71,7 @@ class AutonomousEvidenceTests(IsolatedAsyncioTestCase):
     async def test_missing_review_keeps_player_evidence_separately_unverified(self):
         snap=fixture(int(time.time())+3600)
         def bad(ctx): raise ValueError('secret never echoed')
-        def blocked(snapshot,assets,directory,*,reviewer):
+        def blocked(snapshot,assets,directory,*,reviewer,refresh_expired):
             return dict(status='BLOCKED',reason='CURRENT_ROSTER_SOURCE_REVIEW_REQUIRED',
                         forecast_changed=False,production_changed=False,projection=None)
         with TemporaryDirectory() as tmp:
@@ -116,11 +117,40 @@ class AutonomousEvidenceTests(IsolatedAsyncioTestCase):
         app.bot.send_message.assert_not_awaited()
         self.assertIn('OTOMATİK NBA OYUNCU',app.bot_data['premium_reports'][token]['sections']['roster'])
         self.assertTrue(app.bot_data['premium_reports'][token]['roster_auto_ready'])
+        self.assertLessEqual(app.bot_data['premium_reports'][token]['roster_valid_until_utc'],int(time.time())+60)
         self.assertFalse(schedule_auto(app,'EUROLEAGUE',report,123))
         self.assertFalse(schedule_auto(app,'NBA',report,999))
         self.assertFalse(schedule_auto(app,'NBA',dict(status='ABSTAIN'),123))
         self.assertFalse(schedule_auto(app,'NBA',
             dict(status='ANALYSIS_OK',snapshot=fixture(int(time.time())-10)),123))
+
+    async def test_new_minutes_wake_worker_and_selected_model_is_not_mislabeled(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock,patch
+        snap=fixture(int(time.time())+3600);now=int(time.time())
+        token='abc123abc123';tasks=[]
+        wake=Mock(return_value=True)
+        state=dict(auto_nba_player_pipeline=dict(reviewer=FakeReviewer(),assets='unused',directory='unused',
+            chat_id=123,cooldown_seconds=300),rotation_cycle=SimpleNamespace(request_fixture=wake),
+            premium_reports={token:dict(chat_id=123,summary='ORIGINAL',sections=dict(roster='OLD'),
+                section_pages=dict(roster=['OLD']))})
+        app=SimpleNamespace(bot_data=state,create_task=lambda coro:tasks.append(asyncio.create_task(coro)))
+        report=dict(status='ANALYSIS_OK',snapshot=snap,
+            presented_model=dict(role='ROTATION_ASSESSMENT',projection_sha256='a'*64,
+                valid_until_utc=now+40,score_inputs=dict(player_minutes='CORROBORATED_PREMATCH_MINUTES')),
+            reply_markup=SimpleNamespace(inline_keyboard=[[SimpleNamespace(callback_data='zui:'+token+':period')]]))
+        result=dict(status='ROSTER_OBSERVED',roster_status='CURRENT_SOURCE_OBSERVATIONS',
+            roster_observed_at_utc=now-10,roster_valid_until_utc=now+20,
+            player_input_status='PROSPECTIVE_MINUTES_ARCHIVED',minutes_new_record=True)
+        with patch('hybrid_engine.auto_nba_evidence.collect_auto',new=AsyncMock(return_value=result)):
+            self.assertTrue(schedule_auto(app,'NBA',report,123))
+            await asyncio.gather(*tasks)
+        wake.assert_called_once_with(snap,source_changed=True)
+        entry=state['premium_reports'][token]
+        self.assertEqual(entry['roster_valid_until_utc'],now+20)
+        self.assertEqual(entry['summary'],'ORIGINAL')
+        self.assertIn('CORROBORATED_PREMATCH_MINUTES',entry['sections']['roster'])
+        self.assertNotIn('BU ANALİZDE AKTİF DEĞİL',entry['sections']['roster'])
 
     async def test_snapshot_binding_conflict_cannot_be_presented_as_verified_roster(self):
         snap=fixture(int(time.time())+3600)
