@@ -30,12 +30,31 @@ def code_coverage(registry,teams,*,asof_utc):
                 checks[code]=str(exc)
         status=('MATCHED' if codes and all(v=='MATCHED' for v in checks.values()) else
                 'CODE_UNAVAILABLE' if not codes else 'CODE_CONFLICT_OR_UNRESOLVED')
+        typed={}
+        fields=[('provider_id',pid)]
+        for a,k,_,start,end in team.aliases:
+            if k in ('SOURCE_abbreviation','SOURCE_tvCode') and start<=asof_utc and (end is None or asof_utc<end):
+                fields.append((k.removeprefix('SOURCE_'),a))
+                if team.league_id=='NBA' and k=='SOURCE_abbreviation':
+                    fields.append(('nba_pdf_code',nba_official_code(team.official_name,a)))
+        for field,code in sorted(set(fields)):
+            try:
+                resolved=registry.resolve_source_code(team.league_id,team.season_id,code,
+                    source_field=field,asof_utc=asof_utc)
+                typed[field+':'+code]='MATCHED' if resolved.internal_id==team.internal_id else 'WRONG_TEAM'
+            except IdentityRefusal as exc:
+                typed[field+':'+code]=str(exc)
+        typed_status=('MATCHED' if source_codes and typed and all(v=='MATCHED' for v in typed.values()) else
+                      'CODE_UNAVAILABLE' if not source_codes else 'CODE_CONFLICT_OR_UNRESOLVED')
         rows.append(dict(name=team.official_name,provider=provider,provider_id=pid,
             espn_team_id=pid if provider=='ESPN' else None,
             espn_code=source_codes if provider=='ESPN' else None,
-            official_codes=official_codes,source_codes=source_codes,code_checks=checks,status=status))
+            official_codes=official_codes,source_codes=source_codes,code_checks=checks,status=status,
+            source_field_checks=typed,source_field_status=typed_status))
     return dict(teams=sorted(rows,key=lambda r:r['name']),matched=sum(r['status']=='MATCHED' for r in rows),
-                total=len(rows),all_matched=bool(rows) and all(r['status']=='MATCHED' for r in rows))
+                total=len(rows),all_matched=bool(rows) and all(r['status']=='MATCHED' for r in rows),
+                source_field_matched=sum(r['source_field_status']=='MATCHED' for r in rows),
+                all_source_fields_matched=bool(rows) and all(r['source_field_status']=='MATCHED' for r in rows))
 
 
 def audit_teams(*,year=2026,live=False,provider=None,include_codes=False):
@@ -58,6 +77,8 @@ def audit_teams(*,year=2026,live=False,provider=None,include_codes=False):
                 row.update(status='SEASON_PARTICIPANTS_DISCOVERED',participants=count,official_names_matched=matched,
                     ambiguous_alias_keys=sum(len(ids)>1 for ids in keys.values()),snapshot_sha256=b['sha256'],source_pins=b['payload']['source_pins'])
                 if include_codes:
+                    row['ambiguous_alias_candidates']={key:sorted(t.official_name for t in teams if t.internal_id in ids)
+                        for key,ids in sorted(keys.items()) if len(ids)>1}
                     row['code_coverage']=code_coverage(registry,teams,asof_utc=at)
                     expected={'NBA':30,'EUROLEAGUE':20,'EUROCUP':32}.get(code) if year==2026 else None
                     row['expected_season_members']=expected
