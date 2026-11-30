@@ -43,11 +43,22 @@ class PrematchMarketCaptureTests(TestCase):
         model=({},SimpleNamespace(overtime=None))
         with self.report(), patch('hybrid_engine.prematch_market_capture.load_snapshot',return_value=self.rows[0]) as load, \
                 patch.object(self.capture,'_selection',side_effect=[None,(None,object(),model,NOW+900)]):
-            self.assertEqual(self.capture.tick(self.cancel),'NO_CURRENT_MARKET_MODEL')
-            self.now += 300
             self.assertEqual(self.capture.tick(self.cancel),'NO_VERIFIED_OVERTIME_PATHS')
+            self.assertEqual(self.capture.tick(self.cancel),'NO_ELIGIBLE_PENDING_FIXTURE')
         self.assertEqual([call.args[1] for call in load.call_args_list],['f1','f2'])
         self.bridge.collect.assert_not_called()
+
+    def test_preflight_blocker_does_not_delay_the_next_eligible_price_request(self):
+        self.allow_rule()
+        model=({},SimpleNamespace(overtime=None))
+        self.rows.append(dict(self.rows[1], fixture_id='f3', fixture_start_utc=NOW+1400))
+        self.bridge.collect.return_value={'providers': {'THE_ODDS_API': {'status':'NO_NATIVE_PRICES'}}}
+        with self.report(), patch('hybrid_engine.prematch_market_capture.load_snapshot',
+                side_effect=self.rows) as load, patch.object(self.capture,'_selection',
+                side_effect=[None,(None,object(),model,NOW+900)]):
+            self.assertEqual(self.capture.tick(self.cancel),'NO_NATIVE_PRICES')
+        self.assertEqual([call.args[1] for call in load.call_args_list],['f1','f2'])
+        self.bridge.collect.assert_called_once_with(self.rows[1],directions_only=True,prematch_deadline=NOW+900)
 
     def test_exact_prepared_model_and_quote_are_reused_once(self):
         self.allow_rule()

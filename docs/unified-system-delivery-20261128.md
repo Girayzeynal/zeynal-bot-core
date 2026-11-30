@@ -596,3 +596,19 @@ resmî koç kimliği doğrulandı. EuroCup gerçek önbellek ve Telegram cihaz
 kabulü için kanıt bulunmadı. Her iki ligde doğrulanmış maç önü dakika
 projeksiyonu ve maç bazlı koç etkisi açık. Gözlemler skorlara veya ilk
 tahmin arşivine yazılmaz. [Resmî kaynak kayıtları](evidence/phase845-euroleague-native-20261113.json.gz)
+
+### Üç lig Telegram teslim denetimi ve maç önü piyasa sırası
+
+- Özel test botunun tek seferlik kabul işi NBA, EuroLeague ve EuroCup
+  için içerik özeti ve resmî Telegram Bot API teslim makbuzu denetler.
+  İki Avrupa özeti pinlenmiş resmî arşivden `/analyze` hizmetiyle okunur.
+  Arşiv paketleri geçici dizinde açılır. Gelen kullanıcı mesajı, düğme
+  callback'i, güncel fiyat ve telefonda çalışan süreç ayrı kabul konularıdır.
+- Güncel modeli veya gerekli uzatma yolları olmayan maç fiyat sorgusu
+  yapmadan geçilir. Beş dakikalık turda en fazla sekiz yerel aday
+  kontrol edilir ve bir maç için sağlayıcıya gidilir. Maçtan önceki
+  son 300 saniye sınırı geçerlidir.
+- Üretim terfisi için hâlâ doğrulanmış maç önü Avrupa oyuncu dakikası,
+  koç etkisi, ödeme kapsamına bağlı gerçekleşmiş piyasa kayıtları ve
+  bu sürümün telefonda komut ve düğme kabulü gerekir. Arşiv teslimi
+  piyasa isabeti veya skor kalibrasyonu kanıtı sayılamaz.

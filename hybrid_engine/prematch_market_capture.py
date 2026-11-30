@@ -15,6 +15,7 @@ from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 
 INTERVAL = 300
 MAX_LEAD = 1800
+MAX_PREFLIGHT_ATTEMPTS = 8
 
 
 def status_text(status):
@@ -177,7 +178,10 @@ class PrematchMarketCapture:
         active={key(r) for r in rows}
         self.completed.intersection_update(active)
         self.attempts = {k:v for k,v in self.attempts.items() if k in active}
+        preflight_attempts = 0
+        status = 'NO_ELIGIBLE_PENDING_FIXTURE'
         for row in sorted(rows, key=lambda r:(self.attempts.get(key(r),-1),r['fixture_start_utc'],key(r))):
+            if cancel.is_set():return 'WINDOW_CLOSED'
             fixture=key(row);league=fixture[0]
             if fixture in self.completed or now-self.attempts.get(fixture, -INTERVAL) < INTERVAL:
                 continue
@@ -187,8 +191,15 @@ class PrematchMarketCapture:
             self.league_status[league]=status
             if status=='ARCHIVED_PREMATCH_CONTRACT':
                 self.completed.add(fixture)
+            if status in ('NO_CURRENT_MARKET_MODEL','NO_VERIFIED_OVERTIME_PATHS'):
+                # These statuses are returned before any provider request.
+                # Skip blocked matches within a bounded local scan and retain
+                # the one price request budget for an actionable match.
+                preflight_attempts += 1
+                if preflight_attempts < MAX_PREFLIGHT_ATTEMPTS:
+                    continue
             return status
-        return 'NO_ELIGIBLE_PENDING_FIXTURE'
+        return status
 
     async def run(self):
         while True:
