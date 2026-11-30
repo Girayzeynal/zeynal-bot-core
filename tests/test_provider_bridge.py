@@ -132,6 +132,22 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(odds),1)
         self.assertEqual(parse_qs(urlsplit(odds[0]).query)['markets'],['h2h,totals'])
 
+    def test_standard_profile_limits_request_to_ten_primary_keys(self):
+        from hybrid_engine.provider_bridge import STANDARD_MARKETS
+        with TemporaryDirectory() as tmp:
+            bridge=ProviderBridge(self.access,tmp,clock=lambda:NOW,extended=True,
+                                  extended_profile='standard')
+            report=bridge.collect(SNAPSHOT)
+            odds=[url for _,url in self.fake.calls if urlsplit(url).path.endswith('/odds')]
+            self.assertEqual(len(odds),1)
+            requested=parse_qs(urlsplit(odds[0]).query)['markets'][0].split(',')
+            self.assertEqual(tuple(requested),STANDARD_MARKETS)
+            self.assertEqual(len(requested),10)
+            self.assertTrue({'totals_q1','totals_q2','totals_q3','totals_q4',
+                             'totals_h1','totals_h2','team_totals'}<=set(requested))
+            self.assertFalse(any(key.startswith('alternate_') for key in requested))
+            self.assertTrue(report['providers']['THE_ODDS_API']['observations'])
+
     def test_key_absence_never_calls_network(self):
         getter = Mock()
         access = ProviderAccess({}, getter=getter)
