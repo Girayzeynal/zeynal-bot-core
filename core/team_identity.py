@@ -140,6 +140,50 @@ class TeamIdentityRegistry:
                                 spec.code,season,key,tuple(t.internal_id for t in found),asof_utc)
         return found[0]
 
+    def resolve_source_code(self,league,season,value,*,source_field,asof_utc):
+        """Resolve a code in its declared native namespace, never infer the field.
+
+        In particular EuroCup club ID BUR and TV code BUR belong to different
+        clubs. A bare BUR must still be refused by resolve().
+        """
+        spec=resolve_league(league)
+        allowed={'ESPN':{'provider_id','abbreviation','nba_pdf_code'},
+                 'EUROLEAGUE_LIVE':{'provider_id','tvCode','abbreviation'}}
+        if source_field not in allowed.get(spec.provider,set()):
+            raise IdentityRefusal('UNSUPPORTED_TEAM_CODE_NAMESPACE')
+        key=normalize_name(value)
+        teams=self.participants(spec.code,season,asof_utc=asof_utc)
+        if not teams:
+            return self._refuse('SEASON_PARTICIPANTS_UNAVAILABLE_AT_CUTOFF',spec.code,season,key,(),asof_utc)
+        found=[]
+        for team in teams:
+            if source_field=='provider_id':
+                match=team.provider_ids==((spec.provider,value),)
+            else:
+                kind='SOURCE_abbreviation' if source_field=='nba_pdf_code' else 'SOURCE_'+source_field
+                labels=[a for a,k,_,start,end in team.aliases
+                        if k==kind and start<=asof_utc and (end is None or asof_utc<end)]
+                if source_field=='nba_pdf_code':
+                    labels=[nba_official_code(team.official_name,a) for a in labels]
+                match=any(normalize_name(a)==key for a in labels)
+            if match:
+                found.append(team)
+        if len(found)!=1:
+            return self._refuse('AMBIGUOUS_TEAM_ALIAS' if found else 'TEAM_ALIAS_NOT_REGISTERED',
+                                spec.code,season,key,tuple(t.internal_id for t in found),asof_utc)
+        return found[0]
+
+    def resolve_command_name(self,league,season,value,*,asof_utc):
+        """Explicit club: and tv: labels for European commands only."""
+        spec=resolve_league(league)
+        prefix,sep,code=value.partition(':')
+        if sep and prefix.casefold() in ('club','tv'):
+            if spec.provider!='EUROLEAGUE_LIVE':
+                raise IdentityRefusal('UNSUPPORTED_TEAM_CODE_NAMESPACE')
+            return self.resolve_source_code(spec.code,season,code.strip().upper(),
+                source_field='provider_id' if prefix.casefold()=='club' else 'tvCode',asof_utc=asof_utc)
+        return self.resolve(spec.code,season,value,asof_utc=asof_utc)
+
     def _refuse(self,reason,league,season,key,candidates,asof):
         self._refusals.append(dict(reason=reason,league=league,season=season,normalized_alias=key,candidates=candidates,
                                   created_at_utc=int(time.time()),query_cutoff_utc=asof))
