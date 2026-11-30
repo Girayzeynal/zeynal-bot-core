@@ -657,3 +657,17 @@ yanlış, iade ve aynı maçta piyasa karşılaştırmasını gösterir.
 · [Sağlayıcı kimliği](https://the-odds-api.com/sports-odds-data/bookmaker-apis.html)
 · [Basketbol kuralları](https://help.betonline.ag/en/articles/185180-basketball-rules)
 · [İade tanımı](https://help.betonline.ag/en/articles/185205-wager-terms)
+
+### Gerçek Telegram teslimi ve geçmiş örnek denetimi
+
+Bu kabul için yetkili, tek seferlik Telegram arşiv teslimi üç ligde
+yeniden çalıştırılır. Gönderim makbuzu, yetkili kullanıcıdan gelen
+komut, düğme ve telefon üzerinde çalışan staging kabulünden ayrıdır.
+
+Önceki Telegram paylaşımındaki Philadelphia 76ers – Miami Heat maçının
+ESPN `401909317` sonucu yeniden doğrulandı. Normal süre 111–104,
+toplam 215 ve uzatma yok. Paylaşılan 238,5 bareminde gerçekleşen yön
+ALT. O ekrandaki V3 ÜST yönü tutmadı. Bu tek örnekte tam fiyat, ödeme
+kapsamı ve maç önü karar makbuzları çalışma ortamında bulunmadığından
+resmî isabet tablosuna eklenmez.
+[ESPN maç sonucu](https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=401909317)
