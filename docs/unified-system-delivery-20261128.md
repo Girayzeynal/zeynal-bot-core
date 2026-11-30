@@ -577,3 +577,22 @@ hesaplanmaz. Avrupa otomatik kararları mevcut Avrupa piyasa arşivine
 yazılır ve `/accuracy market EUROLEAGUE` ile `/accuracy market EUROCUP`
 aynı doğrulanmış sonuç zincirinden okunur. Manuel Piyasa düğmesi de
 başlangıçtan beş dakika önce yeni fiyat arşivlemeyi durdurur.
+
+### Avrupa kadro ekranına resmî geçmiş dakika ve koç kanıtı
+
+EuroLeague ve EuroCup Kadro/Sakatlık düğmesi, açık maçın ilk tahminine
+bağlı geçmişi mevcut adaptif işçinin resmî kutu skor önbelleğiyle
+eşleştirir. Lig, sezon, kaynak maç kimliği, ev/deplasman kimliği ve
+kesinleşmiş skor yeniden denetlenir. Takım başına en fazla sekiz maç
+incelenir. Normal sürede beş oyuncunun toplam 12.000 saniyelik bütçesini
+doğrulayan ve kontrol saatine kadar alınmış kayıtlar kullanılır. Ek
+sağlayıcı isteği yapılmaz. Güncel kadro kaynağı zaman aşımına uğrasa da
+mevcut geçmiş dakika kanıtı gösterilir. Avrupa rotasyon ekranı oyuncunun
+süre aldığı maç sayısını ve o maçlardaki dakika ortalamasını gösterir.
+
+Arşivdeki gerçek `E2026_103` ve `E2026_106` kaynaklarıyla yürütülen
+yerel kontrolde dört takım-maç bütçesi, 46 pozitif süre gözlemi ve dört
+resmî koç kimliği doğrulandı. EuroCup gerçek önbellek ve Telegram cihaz
+kabulü için kanıt bulunmadı. Her iki ligde doğrulanmış maç önü dakika
+projeksiyonu ve maç bazlı koç etkisi açık. Gözlemler skorlara veya ilk
+tahmin arşivine yazılmaz. [Resmî kaynak kayıtları](evidence/phase845-euroleague-native-20261113.json.gz)

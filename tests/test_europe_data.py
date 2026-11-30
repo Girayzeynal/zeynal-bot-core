@@ -84,6 +84,52 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
             self.assertEqual(before,self.originals())
             self.assertTrue(all('/injuries' not in u for _,u in self.calls))
 
+    async def test_roster_reads_native_history_with_separate_source_clocks_for_both_leagues(self):
+        from hybrid_engine.boxes import publish_json, url_for
+
+        boxes = self.root / 'boxes'
+        raw = boxes / 'box-receipts'
+        raw.mkdir(parents=True)
+        self.reviewer.rotation_box_directory = boxes
+        self.reviewer.native_roster_getter = Mock(side_effect=TimeoutError)
+        self.reviewer.getter = Mock(side_effect=TimeoutError)
+        for code, ctx in self.contexts.items():
+            owner, forecast = self.reviewer.resolve(ctx)
+            cut = owner.registry.read_asset(next(r for r in forecast['assets'] if r['file'].startswith('cut-')))
+            team = ctx['home']['provider_id']
+            rows = [r for r in cut['history'] if team in (r['home_team_id'], r['away_team_id'])][-3:]
+            self.assertEqual(len(rows), 3)
+            for row, observed, seconds in zip(rows, (self.now-1, self.now-1, self.now+1),
+                                                (1200, 1199, 1200)):
+                game = next(g for g in owner.fetcher.raw['data'] if g['identifier'] in row['provider_fixture_ids'])
+                document = {}
+                for side in ('local', 'road'):
+                    score = game[side]['score']; ft = 10 + score % 2; made = (score - 30 - ft) // 2
+                    club = row['home_team_id' if side == 'local' else 'away_team_id']
+                    document[side] = dict(total=dict(fieldGoalsMade2=made, fieldGoalsAttempted2=made+20,
+                        fieldGoalsMade3=10, fieldGoalsAttempted3=25, freeThrowsMade=ft, freeThrowsAttempted=ft+4,
+                        offensiveRebounds=10, defensiveRebounds=30, turnovers=12, foulsCommited=18, points=score),
+                        coach=dict(code='C-'+club), players=[dict(
+                            player=dict(club=dict(code=club), season=dict(code=game['identifier'].split('_')[0]),
+                                        person=dict(code=f'{club}-{i}')),
+                            stats=dict(timePlayed=seconds, points=0)) for i in range(10)])
+                url = url_for(row)
+                receipt = owner.fetcher.receipt(url, document)
+                receipt.update(observed_at_utc=observed, ingested_at_utc=observed)
+                publish_json(raw / (digest(dict(provider='EUROLEAGUE_LIVE', url=url)) + '.json'), receipt)
+            before = self.originals()
+            result = self.reviewer.review(ctx, 'roster')
+            rotation = result['details']['official_rotation_history']
+            self.assertEqual(rotation['original_forecast_sha256'],ctx['original_forecast_sha256'])
+            self.assertFalse(rotation['forecast_input'])
+            self.assertFalse(rotation['availability_verified'])
+            self.assertIsNone(rotation['coach_effect'])
+            home = rotation['teams']['home']
+            self.assertEqual([game['fixture_id'] for game in home['verified_games']], [rows[0]['fixture_id']])
+            self.assertEqual(home['players'][0]['mean_seconds_when_played'], 1200)
+            self.assertIn('Geçmiş resmî koç kimliği', result['html'])
+            self.assertEqual(before,self.originals())
+
     async def test_unavailable_eurocup_catalog_does_not_call_an_invented_event_endpoint(self):
         self.active='EUROCUP';self.available=False
         r=self.reviewer.review(self.contexts['EUROCUP'],'market')

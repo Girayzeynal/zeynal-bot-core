@@ -90,6 +90,7 @@ class EuropeanDataReview:
         self.native_roster_getter=native_roster_getter
         self.injury_advisory_getter=injury_advisory_getter
         self.public_news_hub=public_news_hub
+        self.rotation_box_directory=None
 
     def pending_market_targets(self,league,earliest,latest):
         """Index only publication headers. Full assets are checked for the chosen fixture."""
@@ -283,7 +284,23 @@ class EuropeanDataReview:
         return '\n\n'.join(parts),dict(provider_report=report,admitted_observations=accepted,
             quote_valid_until_utc=quote_expiry,current_assessment_sha256=assessment_sha256)
 
-    def roster(self,ctx):
+    def rotation_history(self,ctx,owner,p,asof_utc):
+        if self.rotation_box_directory is None or owner is None:
+            return None
+        from hybrid_engine.europe_rotation_history import cached_reader,rotation_history
+        try:
+            refs=[r for r in p['assets'] if r['file'].startswith('cut-')]
+            if len(refs)!=1:return None
+            cut=owner.registry.read_asset(refs[0])
+            if (cut['target']['fixture_id']!=ctx['fixture_id'] or cut['target']['league'].upper()!=ctx['league'] or
+                cut['target']['season']!=ctx['season'] or not cut['cutoff_utc']<=ctx['prediction_generated_at_utc']<=asof_utc):
+                return None
+            return rotation_history(ctx,cut['history'],asof_utc=asof_utc,
+                                    read_receipt=cached_reader(self.rotation_box_directory))
+        except (ValueError,KeyError,TypeError,OSError):
+            return None
+
+    def roster(self,ctx,*,rotation=None):
         # Telegram's European roster callback has a 20s ceiling. Reserve
         # >=8s for the two 4-second native player-identity requests plus
         # rendering/caching. Otherwise a slow news page can hide all results.
@@ -294,7 +311,12 @@ class EuropeanDataReview:
         while queue and len(seen)<3 and time.monotonic()<deadline:
             url=queue.pop(0)
             if url in seen:continue
-            seen.add(url);r=self.getter(url,league,deadline=deadline)
+            seen.add(url)
+            try:
+                r=self.getter(url,league,deadline=deadline)
+            except OSError:
+                sources.append(dict(status='SOURCE_NETWORK_OR_TIMEOUT',url=url))
+                continue
             if r.get('status')=='RECEIVED':
                 self.save_source(r);meta=inspect(r,league);rows.extend(article_rows(r,ctx,int(self.clock())))
                 queue.extend(meta['injury_links'][:2])
@@ -375,6 +397,9 @@ class EuropeanDataReview:
         from hybrid_engine.europe_player_identity_audit import match_candidates,render_matches
         player_identity_audit=match_candidates(ctx,native_report,public_news)
         lines.extend(['',html.escape(render_matches(player_identity_audit))])
+        if rotation is not None:
+            from hybrid_engine.europe_rotation_history import render as render_rotation
+            lines[2:2]=['',html.escape(render_rotation(rotation,ctx,native_report)),'']
         if verified_records:
             lines.extend(['',evidence_view,
                           'Bu paket ilk tahmin kesitinden önce yayımlanmış kanıtı gösterir; dakika/rotasyon/model etkisi değildir.'])
@@ -387,6 +412,7 @@ class EuropeanDataReview:
             verified_player_records=verified_records,verified_player_packet_status=packet_status,
             player_evidence_rejections=evidence['rejected_count'],
             native_season_player_directory=native_report,
+            official_rotation_history=rotation,
             secondary_current_injury_advisory=advisory,
             public_news_candidate_review=public_news,
             public_news_player_identity_audit=player_identity_audit,
@@ -438,7 +464,8 @@ class EuropeanDataReview:
                     binding={} if assessment_reference is UNBOUND else dict(assessment_reference=assessment_reference)
                     body,details=self.market(ctx,owner,p,**binding)
                 else:
-                    body,details=self.roster(ctx)
+                    rotation=self.rotation_history(ctx,owner,p,now)
+                    body,details=self.roster(ctx,rotation=rotation)
             except EuropeanEvidenceCapacityError:
                 body='Yerel Avrupa kaynak kanıtı deposu dolu; yeni kaynak belgesi arşivlenemedi. Eski kayıtlar korundu.'
                 details=dict(local_status='LOCAL_EUROPE_SOURCE_STORAGE_FULL')

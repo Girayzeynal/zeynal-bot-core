@@ -597,6 +597,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         app.bot_data['adaptive_v2_worker']=AdaptiveWorker(root/'adaptive-v2',
             nba=nba_service if app.bot_data.get('nba_overnight_scheduler') else None,europe=europe_services,
             fetcher=transport or fetch_document,research_directory=adaptive_protocol)
+        if europe_services:
+            app.bot_data['europe_data_review'].rotation_box_directory=app.bot_data['adaptive_v2_worker'].store.boxes
         if app.bot_data['adaptive_v2_worker'].nba is not None:
             from hybrid_engine.native_fixture_recheck import NativeFixtureRecheck
             recheck=NativeFixtureRecheck(app.bot_data['adaptive_v2_worker'].transport)
