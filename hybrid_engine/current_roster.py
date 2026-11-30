@@ -257,13 +257,8 @@ def _official_pdf_abbreviation(team):
     bind_summary. A name or an abbreviation alone must never authorize an
     alias, and unfamiliar franchises retain their original source code.
     """
-    known={('newyorkknicks','NY'):'NYK',
-           ('neworleanspelicans','NO'):'NOP',
-           ('sanantoniospurs','SA'):'SAS',
-           ('goldenstatewarriors','GS'):'GSW',
-           ('washingtonwizards','WSH'):'WAS'}
-    return known.get((team_key(team['name']),team['abbreviation']),
-                     team['abbreviation'])
+    from core.team_identity import nba_official_code
+    return nba_official_code(team['name'],team['abbreviation'])
 
 
 def nba_rows(extraction, teams, directories, context, report_at):
