@@ -26,11 +26,21 @@ POLICY_SHA=digest(dict(version=VERSION,implementation_sha256=hashlib.sha256(Path
                       recommendations_enabled=False,forecast_retiming_allowed=False))
 
 
-def admit_odds(observation,snapshot,discovery,detail):
-    """Replay native parser membership; no caller-provided verification boolean."""
+def admit_odds_batch(observations,snapshot,discovery,detail):
+    """Authenticate the same immutable receipt pair once per batch, not per row."""
     from hybrid_engine.provider_bridge import odds_observations
     candidates,_=odds_observations(detail,snapshot,discovery=discovery)
-    if observation['sha256'] not in {r['sha256'] for r in candidates}:
+    pins={r['sha256'] for r in candidates}
+    return [_admit_member(observation,pins) for observation in observations]
+
+
+def admit_odds(observation,snapshot,discovery,detail):
+    """Replay native parser membership; no caller-provided verification boolean."""
+    return admit_odds_batch([observation],snapshot,discovery,detail)[0]
+
+
+def _admit_member(observation,pins):
+    if observation['sha256'] not in pins:
         raise ValueError('NATIVE_PRICE_OBSERVATION_NOT_IN_RECEIPTS')
     p=validate(observation['payload'])
     if digest(p)!=observation['sha256']:
