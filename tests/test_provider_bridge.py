@@ -69,7 +69,7 @@ class FakeProvider:
             document = ([dict(key='basketball_nba', active=True)] if path.endswith('/sports/') else
                         [event()] if path.endswith('/events') else self.document)
         else:
-            document = (dict(errors=[], response=[dict(id=12, name='NBA')]) if path == '/leagues' else
+            document = (dict(errors=[], response=[dict(id=12, name='NBA', seasons=[dict(season='2026-2027')])]) if path == '/leagues' else
                         dict(errors=[], response=self.games) if path == '/games' else
                         dict(errors=[], response=dict(games=dict(played=dict(all=10)),
                             team=dict(id=int(parse_qs(urlsplit(url).query)['team'][0])),
@@ -202,6 +202,29 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(access.get('API_BASKETBALL','/two')['status'],'DOCUMENT_RECEIVED')
         self.assertEqual(access.get('THE_ODDS_API','/two')['status'],'PROVIDER_QUOTA_EXHAUSTED')
         self.assertEqual(len(seen),3)
+
+    def test_exhausted_odds_quota_recovers_only_from_free_catalogue_header(self):
+        now=[NOW]; seen=[]; remaining=[0]
+        def getter(p,u,k,**kw):
+            seen.append(u)
+            r=receipt([],p,u)
+            r.update(observed_at_utc=now[0],ingested_at_utc=now[0],
+                     quota={'x-requests-remaining':remaining[0]} if remaining[0] is not None else {})
+            return r
+        access=ProviderAccess({'THE_ODDS_API':SECRET},getter=getter,clock=lambda:now[0])
+        access.get('THE_ODDS_API','/one')
+        self.assertEqual(access.get('THE_ODDS_API','/paid')['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        self.assertEqual(access.get('THE_ODDS_API','/v4/sports/')['status'],'DOCUMENT_RECEIVED')
+        now[0]+=121
+        self.assertEqual(access.get('THE_ODDS_API','/v4/sports/')['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        self.assertEqual(len(seen),2)
+        now[0]+=3600;remaining[0]=None
+        access.get('THE_ODDS_API','/v4/sports/')
+        self.assertEqual(access.get('THE_ODDS_API','/paid')['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        now[0]+=3600;remaining[0]=50
+        access.get('THE_ODDS_API','/v4/sports/')
+        self.assertEqual(access.get('THE_ODDS_API','/paid')['status'],'DOCUMENT_RECEIVED')
+        self.assertEqual(len(seen),5)
 
     def test_bad_receipt_or_secret_query_refused(self):
         self.assertEqual(self.access.get('THE_ODDS_API', '/one', dict(apiKey=SECRET))['status'], 'CREDENTIAL_QUERY_FORBIDDEN')
