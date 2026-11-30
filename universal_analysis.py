@@ -55,8 +55,8 @@ class UniversalAnalyzeService:
             self.registry.ingest(snapshot,trusted_sha256=snapshot['sha256'])
             report.update(participant_count=snapshot['payload']['participant_count'],participant_snapshot_sha256=snapshot['sha256'])
             stage='TEAM_IDENTITY';cutoff=int(time.time())
-            h=self.registry.resolve(spec.code,report['season_id'],home,asof_utc=cutoff)
-            a=self.registry.resolve(spec.code,report['season_id'],away,asof_utc=cutoff)
+            h=self.registry.resolve_command_name(spec.code,report['season_id'],home,asof_utc=cutoff)
+            a=self.registry.resolve_command_name(spec.code,report['season_id'],away,asof_utc=cutoff)
             if h.internal_id==a.internal_id: raise IdentityRefusal('SAME_TEAM_BOTH_SIDES')
             report.update(home=dict(internal_id=h.internal_id,official_name=h.official_name,provider_id=h.provider_ids[0][1]),
                           away=dict(internal_id=a.internal_id,official_name=a.official_name,provider_id=a.provider_ids[0][1]))
