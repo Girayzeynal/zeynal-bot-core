@@ -662,7 +662,7 @@ def render(report):
         if ('PLAN_OR_SUBSCRIPTION_RESTRICTION_REPORTED' in row.get('error_codes',[]) and
                 'SEASON_ERROR_REPORTED' in row.get('error_codes',[])):
             if row.get('season_selection',{}).get('status')=='VERIFIED_PROVIDER_SEASON':
-                lines.append('İstek sezonu sağlayıcı kataloğundan doğrulandı; buna rağmen plan/sezon hatası bildirildi.')
+                lines.append('İstek sezonu sağlayıcı kataloğundan doğrulandı; buna rağmen plan/sezon hatası bildirildi. kesin neden ayrıca doğrulanmalı.')
             else:
                 lines.append('Plan veya sezon hatası bildirildi; kesin neden ayrıca doğrulanmalı. Tahmin verisi uydurulmadı.')
         if row.get('expected_sport_key'):
