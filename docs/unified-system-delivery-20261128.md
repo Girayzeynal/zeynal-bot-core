@@ -695,3 +695,22 @@ uzun bir bölüm, açık kısaltma notuyla önizleme olarak saklanır ve
 diğer düğmeler kaybedilmez. SQLite günlükleri kesin tanınabilen şema,
 kesinti ve SQL hata sınıflarını ayrı gösterir. Telefonda görülen
 `SQLITE_OTHER` kodundan önceki hatanın kesin nedeni çıkarılamadı.
+
+### NBA uzatma arşivinin skor öncesi hazırlanması
+
+Telefondaki `OVERTIME_ARCHIVE_READ_DEADLINE`, güncel skor işinin
+yerel uzatma geçmişini iki saniyede okuyamadığını gösterdi. Staging
+artık ayrı bir arka plan işinde aynı resmî geçmişi okuyup mevcut NBA
+uzatma modelini hazırlar. Okuma ve eğitim için 25 saniyelik bütçe var.
+Hazırlanan model, mevcut altı saatlik önbellek döneminde skor işçisine
+hazır halde gelir. Eldeki skorlar ve geçmiş kararlar yeniden yazılmaz.
+Maç önü zaman kuralı, veri kimliği, model yaşı ve uzatma örneklerinin
+doğrulaması geçerlidir. `/test research` hazırlık durumunu, `/accuracy
+market NBA` raporu da çalışan commit'i gösterir. Başarı hesabı için
+fiyat, maç önü karar makbuzu ve resmî FINAL eşleşmesi gereklidir.
+
+Yerel gerçek kaynak denetiminde 29 ESPN maç günü makbuzuyla NBA
+hazırlığı `READY` döndü. Model 210 doğrulanmış geçmiş maçtan 12 uzatma
+sonucunu kullandı. Skor işçisinin hazır modeli yeniden arşiv okumadan
+kullandığı ve zaman aşımında önceki önbelleği koruduğu test edildi.
+Telefon kabulü ve ödeme kapsamındaki yeni piyasa isabeti açık.

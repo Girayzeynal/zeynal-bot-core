@@ -1,9 +1,12 @@
 """Synthetic receipts exercise earliest-clock selection and fail-closed conflicts."""
 from copy import deepcopy
+from datetime import datetime, timezone
 import time
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 from types import SimpleNamespace
+
+import numpy as np
 
 from core.team_identity import digest
 from hybrid_engine.overtime_archive_audit import earliest_rows,audit,render
@@ -38,3 +41,37 @@ class OvertimeArchiveAuditTests(TestCase):
         report=audit(store,'EUROCUP',2026)
         self.assertEqual(report['fit_status'],'OVERTIME_NATIVE_HISTORY_EMPTY')
         self.assertIsNone(report['walk_forward'])
+
+
+class OvertimeWarmupTests(IsolatedAsyncioTestCase):
+    async def test_prepared_fit_reused_by_score_path_without_reading_archive_again(self):
+        from hybrid_engine.overtime_market_input import prepare, replay
+        from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
+
+        now=int(datetime(2026,11,30,12,tzinfo=timezone.utc).timestamp())
+        assessment=SimpleNamespace(worker=SimpleNamespace(store=object()),overtime_fits={})
+        warmup=NBAOvertimeWarmup(assessment,clock=lambda:now)
+        with patch('time.time',return_value=now),patch(
+                'hybrid_engine.overtime_warmup.earliest_rows',return_value=(cohort(now),1,0)) as load:
+            await warmup.tick()
+            await warmup.tick()
+            self.assertEqual(load.call_count,1)
+            self.assertEqual(warmup.status,'READY')
+            self.assertEqual(load.call_args.args,(assessment.worker.store,'NBA',2026,now))
+            target=dict(league='NBA',season='2026/2027',fixture_id='next',fixture_start_utc=now+3600)
+            regulation=np.full((64,4,2),25,dtype=np.int32)
+            with patch('hybrid_engine.overtime_market_input.earliest_rows',side_effect=AssertionError('COLD_READ')):
+                evidence=prepare(assessment.worker.store,target,regulation,asof_utc=now,cache=assessment.overtime_fits)
+                overtime=replay(evidence,target,regulation,regulation_issued_utc=now)
+            self.assertTrue(np.all((overtime+regulation.sum(axis=1))[:,0]!=(overtime+regulation.sum(axis=1))[:,1]))
+
+    async def test_timeout_leaves_existing_fit_untouched(self):
+        from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
+
+        initial=('2025/2026',0,object())
+        assessment=SimpleNamespace(worker=SimpleNamespace(store=object()),overtime_fits={'NBA':initial})
+        warmup=NBAOvertimeWarmup(assessment,clock=lambda:1796039900)
+        with patch('hybrid_engine.overtime_warmup.earliest_rows',side_effect=TimeoutError):
+            await warmup.tick()
+        self.assertEqual(warmup.status,'ARCHIVE_TIMEOUT')
+        self.assertIs(assessment.overtime_fits['NBA'],initial)

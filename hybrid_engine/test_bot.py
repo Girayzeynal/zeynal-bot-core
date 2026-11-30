@@ -914,6 +914,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 from hybrid_engine.prematch_market_capture import status_text
                 lines.extend(league+' otomatik ML / Alt-Üst · '+status_text(status)
                              for league,status in market_capture.league_status.items())
+            overtime_warmup=app.bot_data.get('nba_overtime_warmup')
+            if overtime_warmup:lines.append(overtime_warmup.render())
         overnight=app.bot_data.get('nba_overnight_scheduler')
         if mode in ('all','nba') and overnight:
             lines.append('NBA otomatik PREMATCH: AÇIK · gelecek 36 saat · son 5 dk yeni kayıt yok')
@@ -1169,6 +1171,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             if 'NBA' in leagues and has_rotation:
                 sections.append(report_section(review_rotation_directions,'NBA rotasyon piyasa yönü denetimi'))
             value='\n\n'.join(await asyncio.gather(*sections))
+            from hybrid_engine.accuracy_delivery import release_sha
+            release=release_sha()
+            if release:
+                first,_,body=value.partition('\n')
+                value=first+'\nStaging sürümü · '+release+'\n'+body
             for part in split_plain(value,limit=3200):
                 await update.effective_message.reply_text(part,parse_mode=None,disable_web_page_preview=True)
             raise ApplicationHandlerStop
@@ -1516,6 +1523,12 @@ def build_candidate_application(args, build_app, *, staging=False):
             cycle=app.bot_data.get('research_cycle')
             if cycle:tasks.append(background_task(cycle.run(app)))
             else:tasks.append(background_task(adaptive.run(app)))
+        assessments=app.bot_data.get('current_assessments')
+        if staging and nba_service is not None and assessments and assessments.overtime_research:
+            from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
+            warmup=NBAOvertimeWarmup(assessments)
+            app.bot_data['nba_overtime_warmup']=warmup
+            tasks.append(asyncio.create_task(warmup.run()))
         if staging and not args.replay_only and nba_service is not None and os.getenv('ZEYNAL_TEST_ROTATION_AUTO_ENABLED','0')=='1':
             from hybrid_engine.rotation_cycle import RotationCycle
             rotation_cycle=RotationCycle(root,nba_service.ledger.path,transport,
