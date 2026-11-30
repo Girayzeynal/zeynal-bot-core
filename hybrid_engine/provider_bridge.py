@@ -486,16 +486,14 @@ class ProviderBridge:
             return dict(status='EXACT_LEAGUE_MAPPING_REQUIRED')
         lid = leagues[0]['id']
         day = datetime.fromtimestamp(snapshot['fixture_start_utc'], timezone.utc).strftime('%Y-%m-%d')
-        season = snapshot['season'].replace('/', '-')
-        selection=None;season_info={}
-        if snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
-            from hybrid_engine.provider_seasons import select_season
-            selection=select_season(leagues[0],snapshot)
-            selection['catalog_source_pin']=self._save(r)
-            if selection['status']!='VERIFIED_PROVIDER_SEASON':
-                return dict(status=selection['status'],operation='SEASON_DISCOVERY',season_selection=selection)
-            season=selection['season_value']
-            season_info=dict(season_selection=selection,requested_season=season)
+        # All three leagues must use the actual provider-declared season.
+        from hybrid_engine.provider_seasons import select_season
+        selection=select_season(leagues[0],snapshot)
+        selection['catalog_source_pin']=self._save(r)
+        if selection['status']!='VERIFIED_PROVIDER_SEASON':
+            return dict(status=selection['status'],operation='SEASON_DISCOVERY',season_selection=selection)
+        season=selection['season_value']
+        season_info=dict(season_selection=selection,requested_season=season)
         r = access.get('API_BASKETBALL', '/games',
                        dict(league=lid, season=season, date=day, timezone='UTC'), deadline=deadline)
         if r['status'] != 'DOCUMENT_RECEIVED':
