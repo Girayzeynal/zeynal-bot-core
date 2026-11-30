@@ -138,6 +138,49 @@ class PlayerMinutesTests(TestCase):
         with TemporaryDirectory() as tmp,self.assertRaises(ValueError):
             MinutesArchive(tmp).record(probe)
 
+    def test_official_two_way_assignment_can_enter_prospective_minutes_without_medical_claim(self):
+        data=inputs()
+        url='https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-11-16_10_45AM.pdf'
+        data['review'].update(official_pdf_clock_verified=True,official_stage='FIXTURE_ROWS',
+            official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED',official_fixture_rows=5,
+            official_report=dict(source_url=url,report_timestamp_utc=NOW-900))
+        data['review']['sources'].append(dict(url=url,observed_at_utc=NOW-10,body_sha256='d'*64))
+        for side,team,ids in [('home','1',['901','902','903']),('away','2',['904','905'])]:
+            data['rosters'][side]['players'].extend(ids)
+            for pid in ids:
+                data['review']['records'].append(dict(team_id=team,player_id=pid,status='Out',
+                    source='NBA_OFFICIAL_PDF',identity_status='EXACT_ESPN_ROSTER_MATCH',
+                    status_updated_at_utc=NOW-900,note='GLeague-Two-Way'))
+        before=deepcopy(data); packet=projection(**data); p=packet['payload']
+        self.assertEqual(data,before)
+        self.assertEqual(p['official_two_way_assignment_player_ids'],['901','902','903','904','905'])
+        self.assertFalse(p['lineup_verified'])
+        for side in ('home','away'):
+            self.assertAlmostEqual(sum(r['expected_minutes'] for r in p[side]),240)
+            self.assertTrue(all(r['expected_minutes']==0 for r in p[side]
+                if r['status']=='OUT_OFFICIAL_TWO_WAY_ASSIGNMENT'))
+            self.assertTrue(all(r['expected_minutes']==30 for r in p[side]
+                if r['status']=='PAST_ROTATION_PRIOR_NOT_CONFIRMED_AVAILABLE'))
+        with TemporaryDirectory() as root:
+            self.assertEqual(validate_witness(archive_inputs(root,data),root),p)
+        for alteration in ('injury','missing_digest','bad_digest','wrong_identity','missing_fixture','wrong_clock','conflict'):
+            bad=deepcopy(data)
+            row=bad['review']['records'][0]
+            if alteration=='injury': row['note']='Injury/Illness - Knee'
+            elif alteration=='missing_digest': bad['review']['sources'][-1].pop('body_sha256')
+            elif alteration=='bad_digest': bad['review']['sources'][-1]['body_sha256']='invalid'
+            elif alteration=='wrong_identity': row['identity_status']='PLAYER_ID_NOT_VERIFIED'
+            elif alteration=='missing_fixture': bad['review']['official_fixture_rows']=0
+            elif alteration=='wrong_clock': row['status_updated_at_utc']-=60
+            else: bad['review']['records'].append(dict(row,source='ESPN',status='Available'))
+            with self.subTest(alteration=alteration),self.assertRaises(Abstain):
+                projection(**bad)
+        tampered=deepcopy(packet)
+        tampered['payload']['official_two_way_assignment_player_ids'].pop()
+        tampered['sha256']=digest(tampered['payload'])
+        with self.assertRaisesRegex(ValueError,'ADMINISTRATIVE_ABSENCE_IDENTITY'):
+            validate_minutes(tampered,asof_utc=NOW)
+
     def test_official_only_diagnostic_never_trusts_unpinned_or_stale_source(self):
         data=inputs()
         url='https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-11-16_10_45AM.pdf'
