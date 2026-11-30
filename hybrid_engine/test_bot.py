@@ -1588,6 +1588,7 @@ def build_candidate_application(args, build_app, *, staging=False):
         provider_bridge=ProviderBridge(data_access,root/'provider-evidence',
             rule_book=RuleBook.configured(public_directory=root/'public-nba-settlement' if staging else None),
             extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','1' if staging else '0')=='1',
+            extended_profile=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED_PROFILE','standard' if staging else 'full'),
             regions=os.getenv('ZEYNAL_TEST_ODDS_REGIONS','us'),
             player_props=os.getenv('ZEYNAL_TEST_ODDS_PLAYER_PROPS','0')=='1',
             compare_secondary=staging)
