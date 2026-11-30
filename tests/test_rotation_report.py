@@ -59,4 +59,12 @@ class RotationReportTests(TestCase):
         self.assertIn('Toplam 57,0/59,5 Δ -2,5 ALT',summary)
         self.assertIn('Hcp 4,0/-2,5 Δ 1,5 EV KARŞILAR',summary)
         self.assertIn('2Ç · Toplam barem yok',summary)
-        self.assertIn('kalibre edilmiş güven yok',summary)
+        self.assertIn('Kalibre edilmiş güven yok',summary)
+
+    def test_period_summary_does_not_select_arbitrary_alternate_line(self):
+        from hybrid_engine.current_assessment_ui import current_period_market_summary
+        cards=[dict(period='FULL',market='TOTAL',line=line,mean=218.2,side='over',
+                    current=True,provider='The Odds API',bookmaker={'id':'one'}) for line in (192.5,214.5)]
+        summary=current_period_market_summary(cards)
+        self.assertIn('MS · Toplam 2 farklı barem',summary)
+        self.assertNotIn('192,5',summary)

@@ -105,6 +105,15 @@ class DiskBackedPremiumReportsTests(unittest.TestCase):
         self.assertNotIn("roster_context",restored)
         self.assertNotIn("research_market_cards",restored)
 
+    def test_many_audit_pages_leave_an_archive_and_keep_memory_pages(self):
+        report=self.report()
+        report["section_pages"]["audit"]=[f"Kaynak {i}" for i in range(140)]
+        cache_report(self.cache,self.TOKEN,report)
+        self.assertEqual(len(self.cache[self.TOKEN]["section_pages"]["audit"]),140)
+        restored=DiskBackedReports(self.root,42).get(self.TOKEN)
+        self.assertEqual(len(restored["section_pages"]["audit"]),128)
+        self.assertIn("Arşivde ilk 127 sayfa",restored["section_pages"]["audit"][-1])
+
 
 if __name__=="__main__":
     unittest.main()

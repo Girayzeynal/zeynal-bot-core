@@ -250,17 +250,22 @@ def current_period_market_summary(cards):
     from hybrid_engine.market_direction_ui import direction,order
     chosen={}
     for card in order(cards):
-        chosen.setdefault((card['period'],card['market']),card)
+        lines=chosen.setdefault((card['period'],card['market']),{})
+        lines.setdefault(card['line'],card)
     lines=['📊 <b>Periyot / piyasa · normal süre</b>',
-           'Kaynak sırasındaki ilk eşleşme; kalibre edilmiş güven yok.']
+           'Tekil baremler gösterilir. Farklı baremler Piyasa bölümünde. Kalibre edilmiş güven yok.']
     for part,label in (('1Q','1Ç'),('2Q','2Ç'),('3Q','3Ç'),('4Q','4Ç'),
                        ('1H','İY'),('2H','2Y'),('FULL','MS')):
         bits=[]
         for kind,name in (('TOTAL','Toplam'),('HOME_HANDICAP','Hcp')):
-            card=chosen.get((part,kind))
-            if card is None:
+            prices=chosen.get((part,kind),{})
+            if not prices:
                 bits.append(name+' barem yok')
                 continue
+            if len(prices)>1:
+                bits.append(name+' '+str(len(prices))+' farklı barem')
+                continue
+            card=next(iter(prices.values()))
             line=card['line'];mean=card['mean']
             delta=mean+line if kind=='HOME_HANDICAP' else mean-line
             bits.append(f'{name} {number(mean)}/{line_number(line)} Δ {number(delta)} {html.escape(direction(card))}')
@@ -627,7 +632,10 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                     entry['market_page_valid_until_utc']=expiries
                     # Restore the concise direction on the score headline only
                     # for a FULL TOTAL card bound to this exact V3 model.
-                    total=next((c for c in ranked if c['period']=='FULL' and c['market']=='TOTAL'),None)
+                    totals=[c for c in ranked if c['period']=='FULL' and c['market']=='TOTAL']
+                    total=totals[0] if totals and len({c['line'] for c in totals})==1 else None
+                    if totals and total is None:
+                        headline+='\n\nPiyasa · Birden fazla maç toplamı baremi. Ayrıntılar Piyasa bölümünde.'
                     if total is not None:
                         try:
                             from hybrid_engine.market_direction_ui import direction as model_direction
@@ -663,7 +671,7 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                     entry['section_pages']['market'].extend(secondary_pages)
                     entry['sections']['market']='\n\n'.join(entry['section_pages']['market'])
                     entry['market_page_valid_until_utc'].extend([panels['valid_until']]*len(secondary_pages))
-                if panels['fresh'] and '📈 <b>Piyasa gözlemi</b>' not in headline:
+                if panels['fresh'] and not matching:
                     headline += ('\n\nPiyasa · Bu aday skor değerlendirmesinde kullanılıyor.'
                                  if selected['candidate'].get('model')==SCORE_FALLBACK else
                                  '\n\nPiyasa · Doğrulanmış maç toplamı baremi yok.')

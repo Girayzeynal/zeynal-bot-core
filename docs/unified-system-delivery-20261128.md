@@ -671,3 +671,27 @@ ALT. O ekrandaki V3 ÜST yönü tutmadı. Bu tek örnekte tam fiyat, ödeme
 kapsamı ve maç önü karar makbuzları çalışma ortamında bulunmadığından
 resmî isabet tablosuna eklenmez.
 [ESPN maç sonucu](https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=401909317)
+
+### Telefonda 293a42b NBA kabulü ve piyasa düzeltmeleri
+
+Kullanıcının UserLAnd günlüğü `MAIN_STAGING` üzerinde `293a42b` ile
+polling, gerçek `/analyze`, Periyotlar ve `/accuracy market NBA`
+yanıtlarını doğruladı. Charlotte–Washington için V3 toplamı 218,2
+görüntülendi. Brooklyn–Oklahoma City için yanıt, güncel skor hazır
+olmadığında ilk V1'i arşiv olarak ayrı gösterdi. Bir cihaz kabulüyle
+üç ligin tüm telefon akışları doğrulanmış sayılmaz.
+
+Telefondaki piyasa raporu 14 kaynak bağlamlı kayıt ve 77 eski bağlamsız
+kayıt okudu. Sıfır doğrulanmış veya FINAL bekleyen karar ve sıfır aktif
+BetOnline makbuzu gösterdi. Makbuzun ilk edinilmesini fiyat sorgusu
+döngüsüne bırakmak yerine staging, doğrulanmış paket makbuzunu ilk
+yerel kurulum saatiyle ve asıl belgenin geçerlilik süresi içinde kabul
+edebilir. Geriye dönük isabet üretmez. Erişim ve uzatma simülasyonu
+ayrıca geçerli olmalıdır.
+
+Birden fazla barem varsa Telegram periyot özeti bunların sayısını
+verir. Tekil piyasa satırları ayrıntıda kalır. Disk arşivinde aşırı
+uzun bir bölüm, açık kısaltma notuyla önizleme olarak saklanır ve
+diğer düğmeler kaybedilmez. SQLite günlükleri kesin tanınabilen şema,
+kesinti ve SQL hata sınıflarını ayrı gösterir. Telefonda görülen
+`SQLITE_OTHER` kodundan önceki hatanın kesin nedeni çıkarılamadı.

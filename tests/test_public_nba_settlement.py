@@ -50,6 +50,26 @@ class PublicNbaSettlementTests(TestCase):
         self.assertEqual(self.book.rules(captured+1),actual)
         self.assertEqual(self.getter.call_count,3)
 
+    def test_verified_bundle_uses_local_adoption_clock_and_original_expiry(self):
+        observed=1796037391
+        self.now=observed+100
+        directory=Path(__file__).resolve().parents[1]/'docs/evidence'
+        self.public.adopt_bundled(directory)
+        self.assertEqual(self.book.rules(),{})
+        self.now+=1
+        rules=self.book.rules()
+        self.assertEqual(len(rules),2)
+        for rule in rules.values():
+            self.assertEqual(rule.payload['observed_at_utc'],observed)
+            self.assertEqual(rule.payload['ingested_at_utc'],self.now-1)
+            self.assertEqual(rule.payload['effective_until_utc'],observed+VALID_SECONDS)
+        self.public.adopt_bundled(directory)
+        self.assertEqual(len(list(self.root.glob('proof-*.json'))),1)
+        self.now=observed+VALID_SECONDS
+        self.assertEqual(self.book.rules(),{})
+        self.assertEqual(self.book.rules(observed+101),rules)
+        self.getter.assert_not_called()
+
     def test_changed_rule_closes_new_decisions_and_keeps_earlier_replay(self):
         captured = self.now
         self.book.refresh()

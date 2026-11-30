@@ -31,12 +31,16 @@ def error_code(exc):
     # Only native SQLite primary/extended numbers and fixed categories may leave this worker.
     if isinstance(exc,(asyncio.TimeoutError,TimeoutError)):return 'REPORT_TIMEOUT'
     if isinstance(exc,sqlite3.Error):
+        from hybrid_engine.sqlite_read_guard import error_reason
+        diagnostic=error_reason(exc)
+        if diagnostic=='SQLITE_SCHEMA_MISSING':return diagnostic
+        if diagnostic=='SQLITE_QUERY_INTERRUPTED':return 'SQLITE_INTERRUPT'
         extended=getattr(exc,'sqlite_errorcode',None)
         primary=extended & 0xff if type(extended) is int else None
         return {5:'SQLITE_BUSY',6:'SQLITE_LOCKED',9:'SQLITE_INTERRUPT',
                 11:'SQLITE_INTEGRITY',26:'SQLITE_INTEGRITY',14:'SQLITE_ACCESS',
                 3:'SQLITE_ACCESS',8:'SQLITE_ACCESS',23:'SQLITE_ACCESS',
-                10:'SQLITE_IO',13:'SQLITE_FULL'}.get(primary,'SQLITE_OTHER')
+                10:'SQLITE_IO',13:'SQLITE_FULL',1:'SQLITE_STATEMENT_ERROR'}.get(primary,'SQLITE_OTHER')
     if isinstance(exc,OSError):return 'REPORT_FILE_ACCESS_OR_IO'
     if isinstance(exc,(ValueError,KeyError,TypeError)):return 'REPORT_VALIDATION_FAILED'
     return 'REPORT_RUNTIME_FAILURE'

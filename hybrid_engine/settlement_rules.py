@@ -19,15 +19,17 @@ class RuleBook:
     def configured(cls,*,public_directory=None):
         path=os.getenv('ZEYNAL_TEST_RULE_MANIFEST');pin=os.getenv('ZEYNAL_TEST_RULE_MANIFEST_SHA256')
         public=None
-        if public_directory is not None:
+        if public_directory is not None and path is None:
             from hybrid_engine.public_nba_settlement import PublicNbaSettlement
             public=PublicNbaSettlement(public_directory)
+            try:public.adopt_bundled(Path(__file__).resolve().parents[1]/'docs/evidence')
+            except (ValueError, OSError):public.last_refresh='BUNDLED_RECEIPT_UNAVAILABLE'
         return cls(path,pin,public=public)
 
     def refresh(self):
         if self.path is None and self.public is not None:
             try:self.public.refresh()
-            except (ValueError,OSError):pass  # An unexpired, previously verified receipt can still be replayed.
+            except (ValueError,OSError):self.public.last_refresh='OFFICIAL_SOURCE_UNAVAILABLE'
 
     def rules(self,asof_utc=None):
         if self.path is None and self.public is None:return {}
@@ -55,7 +57,9 @@ class RuleBook:
     def status(self):
         try:
             if self.path:return 'CONFIGURED_RECEIPTS_'+str(len(self.rules()))
-            if self.public is not None:return 'PUBLIC_BETONLINE_NBA_RECEIPTS_'+str(len(self.rules()))
+            if self.public is not None:
+                count=len(self.rules())
+                return 'PUBLIC_BETONLINE_NBA_RECEIPTS_'+str(count)+(' · '+self.public.last_refresh if count==0 else '')
             return 'NOT_CONFIGURED_NO_RULE_ASSUMED'
         except (ValueError,KeyError,TypeError,OSError):return 'INVALID_CONFIGURED_RULE_RECEIPTS'
 

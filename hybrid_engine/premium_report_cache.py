@@ -19,6 +19,7 @@ _FIELDS=("chat_id","summary","sections","section_pages","tipoff_utc",
          "current_assessment_valid_until_utc","roster_review_at_utc",
          "roster_valid_until_utc","original_roster_html")
 _MAX_BYTES=8*1024*1024
+_MAX_SECTION_PAGES=128
 
 
 class DiskBackedReports(dict):
@@ -51,7 +52,7 @@ class DiskBackedReports(dict):
                         all(isinstance(x,str) for x in v)
                         for k,v in data["section_pages"].items()) or
                 any(len(v)>_MAX_BYTES for v in data["sections"].values()) or
-                any(len(v)>128 for v in data["section_pages"].values())):
+                any(len(v)>_MAX_SECTION_PAGES for v in data["section_pages"].values())):
             return False
         return True
 
@@ -62,6 +63,16 @@ class DiskBackedReports(dict):
         super().__setitem__(token,entry)
         payload={key:entry[key] for key in _FIELDS if key in entry}
         payload["created_at_utc"]=entry.get("_persist_created_at_utc",int(time.time()))
+        pages=payload.get("section_pages")
+        if isinstance(pages,dict):
+            payload["section_pages"]=dict(pages)
+            for section,items in pages.items():
+                if isinstance(items,list) and len(items)>_MAX_SECTION_PAGES and all(isinstance(item,str) for item in items):
+                    payload["section_pages"][section]=items[:_MAX_SECTION_PAGES-1]+[
+                        'Arşivde ilk 127 sayfa saklandı. Tüm ayrıntılar için /analyze komutunu yeniden çalıştırın.']
+                    expires=payload.get("market_page_valid_until_utc")
+                    if section=="market" and isinstance(expires,list) and len(expires)==len(items):
+                        payload["market_page_valid_until_utc"]=expires[:_MAX_SECTION_PAGES-1]+[None]
         if not self._valid(payload,self.chat_id):
             logging.getLogger(__name__).warning("Premium rendered session not persisted: invalid shape")
             return
