@@ -115,6 +115,33 @@ class CurrentReviewTests(unittest.TestCase):
         row=self.review(rules=self.with_rule(self.rule(overtime=True)))['rows'][0]
         self.assertEqual(row['status'],'NO_VERIFIED_OVERTIME_SIMULATION_PATHS');self.assertIsNone(row['expected_value'])
 
+    def test_scheduled_team_archive_requires_native_contract_and_uses_prepared_distribution(self):
+        from types import SimpleNamespace
+        from hybrid_engine.provider_bridge import nba_provider_panel
+        from hybrid_engine.assessment_selection import AssessmentReference
+        pin='a'*64
+        snapshot=dict(self.snap,parameter_fit_cutoff_utc=NOW-3600)
+        evaluation=dict(snapshot,current_assessment_sha256=pin,linked_original_snapshot_sha256=digest(snapshot),
+                        record_type='CURRENT_RESEARCH_ASSESSMENT_V1')
+        distribution=DecisionDistribution(self.dist.forecast,trace_for(evaluation))
+        obs=odds_observations(self.detail,snapshot,discovery=self.catalog)[0]
+        source=dict(status='CURRENT_OBSERVATIONS_NOT_HISTORICAL_FORECAST_INPUTS',
+                    configuration={'THE_ODDS_API':'CONFIGURED_NOT_TESTED'},providers={'THE_ODDS_API':dict(
+            observations=obs,discovery_source_pin=digest(self.catalog),source_pin=digest(self.detail))})
+        books={}
+        bridge=ProviderBridge(ProviderAccess({}),self.root/'native',rule_book=SimpleNamespace(rules=lambda _:books))
+        bridge.assessments=object()
+        bridge._save(self.catalog);bridge._save(self.detail)
+        args=dict(structured=True,source_report=source,assessment_reference=AssessmentReference('p:1',pin),
+                  require_contract=True,prepared_assessment=(evaluation,distribution),prematch_deadline=NOW+30)
+        view=nba_provider_panel(snapshot,None,bridge,**args)
+        self.assertEqual(view['market_review_status'],'NO_NATIVE_SETTLEMENT_MATCH')
+        self.assertFalse(list((self.root/'current-market-reviews').rglob('review-*.json')))
+        books.update(self.with_rule(self.rule()))
+        view=nba_provider_panel(snapshot,None,bridge,**args)
+        self.assertEqual(view['market_review_status'],'REVIEW_ARCHIVED')
+        self.assertEqual(len(list((self.root/'current-market-reviews').rglob('market-commit-*.json'))),1)
+
     def test_rotation_uses_its_archived_overtime_with_a_matched_native_rule(self):
         import os
         from types import SimpleNamespace

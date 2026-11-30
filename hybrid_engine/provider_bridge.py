@@ -336,7 +336,7 @@ class ProviderBridge:
             raise ValueError('PROVIDER_RECEIPT_PIN_CONFLICT')
         return body['payload']
 
-    def _odds(self, snapshot, deadline):
+    def _odds(self, snapshot, deadline, *, directions_only=False):
         access = self.access
         sport = SPORTS.get(snapshot['league'])
         if sport is None:
@@ -392,6 +392,7 @@ class ProviderBridge:
                         observations=[],provider_fixture_id=event_id,event_clock_binding=binding,
                         odds_requests_made=0,source_pin=discovery_pin,**slate)
         markets = (*CORE_MARKETS, *EXTRA_MARKETS) if self.extended else CORE_MARKETS
+        if directions_only:markets=('h2h','totals')
         # Query only the explicitly opted-in regions. Budget is checked against
         # the worst-case cost, never inferred from an earlier match.
         regions=','.join(self.regions)
@@ -400,7 +401,7 @@ class ProviderBridge:
         # A conservative budget refusal may fall back to basic markets only.
         # It has spent no credits and is distinct from HTTP/provider failure.
         scope_reduced=False
-        if r['status']=='ODDS_ESTIMATED_CREDIT_BUDGET' and self.extended:
+        if r['status']=='ODDS_ESTIMATED_CREDIT_BUDGET' and self.extended and not directions_only:
             markets=CORE_MARKETS;scope_reduced=True
             r=access.get('THE_ODDS_API', f'/v4/sports/{sport}/events/{event_id}/odds',
                          dict(regions=regions,markets=','.join(markets),oddsFormat='decimal'),deadline=deadline)
@@ -422,7 +423,7 @@ class ProviderBridge:
         # Persist the independently useful team prices before optional props.
         detail_pin=self._save(r)
         props=dict(status='NOT_REQUESTED',rows=[],model_input=False)
-        if self.player_props:
+        if self.player_props and not directions_only:
             if snapshot['league']!='NBA':
                 props['status']='LEAGUE_PLAYER_PROP_COVERAGE_NOT_ATTESTED'
             elif not observations and access.configuration()['API_BASKETBALL']!='KEY_NOT_AVAILABLE_IN_TEST_PROCESS':
@@ -563,7 +564,7 @@ class ProviderBridge:
                     injuries_verified=False, lineups_verified=False, pace_verified=False,
                     forecast_inputs_changed=False, statistics=stats,**season_info)
 
-    def collect(self, snapshot, *, primary_priority=False):
+    def collect(self, snapshot, *, primary_priority=False, directions_only=False, prematch_deadline=None):
         now = int(self.clock())
         config = self.access.configuration()
         report = dict(format='ISOLATED_PROVIDER_REVIEW_V1', fixture_id=snapshot['fixture_id'],
@@ -574,6 +575,8 @@ class ProviderBridge:
         if now >= snapshot['fixture_start_utc']:
             report['status'] = 'POST_TIPOFF_NO_CURRENT_API_BACKFILL'
             return report
+        if prematch_deadline is not None and now>=prematch_deadline:
+            report['status']='MARKET_AUTO_WINDOW_CLOSED';return report
         if not self.lock.acquire(blocking=False):
             report['status'] = 'PROVIDER_REVIEW_ALREADY_RUNNING'
             return report
@@ -586,7 +589,7 @@ class ProviderBridge:
                     state!='KEY_NOT_AVAILABLE_IN_TEST_PROCESS' else state,observations=[]) for p,state in config.items()}
                 return report
             started=self.clock()
-            deadline=started+12
+            deadline=min(started+12,prematch_deadline) if prematch_deadline is not None else started+12
             # Reserve up to three seconds for the other configured provider.
             # No promise that a cold three-endpoint backup fits this budget.
             # Never shorten the primary solely because an unconfigured key exists.
@@ -596,8 +599,9 @@ class ProviderBridge:
             # Interactive NBA pricing must not spend its primary time budget
             # on optional secondary statistics. Keep the legacy collector
             # contract for all other consumers.
-            if primary_priority:primary_deadline=deadline
+            if primary_priority or directions_only:primary_deadline=deadline
             for provider, method in [('THE_ODDS_API', self._odds), ('API_BASKETBALL', self._basketball)]:
+                if directions_only and provider=='API_BASKETBALL':continue
                 if config[provider] == 'KEY_NOT_AVAILABLE_IN_TEST_PROCESS':
                     report['providers'][provider] = dict(status=config[provider])
                     continue
@@ -613,7 +617,8 @@ class ProviderBridge:
                         report['providers'][provider]=method(snapshot,secondary_deadline,
                             backup_prices=not self.diagnostic_only and (self.compare_secondary or not primary.get('observations')))
                     else:
-                        report['providers'][provider] = method(snapshot, primary_deadline)
+                        report['providers'][provider] = (method(snapshot,primary_deadline,directions_only=True)
+                                                          if directions_only else method(snapshot,primary_deadline))
                 except EvidenceCapacityError:
                     report['providers'][provider] = dict(status='LOCAL_EVIDENCE_STORAGE_FULL',observations=[])
                 except Exception:
@@ -698,7 +703,7 @@ def render(report):
             observed=sorted({q['period']+'/'+q['market'] for o in row.get('observations',[])
                              for q in o['payload']['quotes']})
             lines.append('Kabul edilen piyasa türleri: '+html.escape(', '.join(observed) if observed else 'yok'))
-            if set(requested)!=set(CORE_MARKETS):
+            if set(requested)&set(EXTRA_MARKETS):
                 lines.append('Geniş kapsam: sağlayıcı kapsamı ve yerel gözlem sınırı nedeniyle eksik türler olabilir; '
                              'sorgulanmış olması fiyat alındığını kanıtlamaz.')
         coverage=row.get('market_coverage')
@@ -729,7 +734,8 @@ def render(report):
 
 
 def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_report=None, cancel=None,
-                       assessment_reference=UNBOUND):
+                       assessment_reference=UNBOUND, require_contract=False, prepared_assessment=None,
+                       prematch_deadline=None):
     """Keep native retrieval evidence independent of downstream model failures."""
     from hybrid_engine.market_views import replay_nba
     from hybrid_engine.current_market_review import admit_odds,CurrentReviewJournal
@@ -753,9 +759,13 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
             if assessment_reference is not UNBOUND and assessment_reference is not None:
                 if reader is None:
                     raise ValueError('CURRENT_MARKET_PINNED_READER_UNAVAILABLE')
-                assessment=reader.bound_market_context(snapshot,assessment_reference)
+                assessment=prepared_assessment if prepared_assessment is not None else reader.bound_market_context(snapshot,assessment_reference)
                 if assessment is None:
                     raise ValueError('CURRENT_MARKET_SELECTED_DISTRIBUTION_UNAVAILABLE')
+                if prepared_assessment is not None and (
+                        assessment[0]['current_assessment_sha256']!=assessment_reference.sha256 or
+                        assessment[0]['linked_original_snapshot_sha256']!=digest(snapshot)):
+                    raise ValueError('CURRENT_MARKET_PREPARED_BINDING')
             elif assessment_reference is UNBOUND and reader is not None:
                 try:assessment=bridge.assessments.available_market_context(snapshot)
                 except Exception:
@@ -770,10 +780,16 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
             reviews=[evaluate_bound(bridge,o,distribution,evaluation_snapshot,asof_utc=decision_utc,native_quotes=q)
                      for o,q in zip(observations,quotes)]
             stage='REVIEW_ARCHIVE'
-            if cancel is not None and cancel.is_set():
+            if (cancel is not None and cancel.is_set() or
+                    prematch_deadline is not None and time.time()>=prematch_deadline):
                 raise TimeoutError('MARKET_MODEL_REVIEW_CANCELLED')
+            if require_contract and not any(v.get('conditional_probability_is_contract_settlement') is True and
+                    v['period']=='FULL' and v['market'] in ('WINNER','TOTAL') for review in reviews for v in review['rows']):
+                return dict(market_review_status='NO_NATIVE_SETTLEMENT_MATCH') if structured else '\n\n'.join(parts)
             batch=CurrentReviewJournal(bridge.root.parent/'current-market-reviews').record(
                 evaluation_snapshot,distribution,reviews,decision_utc=decision_utc,native_context=snapshot)
+            if require_contract and 'contract_sample_evidence' not in batch['payload']:
+                return dict(market_review_status='CONTRACT_SAMPLE_EVIDENCE_MISSING') if structured else '\n\n'.join(parts)
             stage='REVIEW_RENDER'
             from hybrid_engine.market_direction_ui import cards
             rendered=render_batch(batch)

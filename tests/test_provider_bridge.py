@@ -119,6 +119,19 @@ class AccessTests(unittest.TestCase):
         self.access = ProviderAccess({'THE_ODDS_API': SECRET, 'API_BASKETBALL': SECRET}, getter=self.fake,
                                      clock=lambda: NOW)
 
+    def test_scheduled_capture_requests_only_full_ml_and_total(self):
+        with TemporaryDirectory() as tmp:
+            bridge=ProviderBridge(self.access,tmp,clock=lambda:NOW,extended=True,player_props=True,compare_secondary=True)
+            self.assertEqual(bridge.collect(SNAPSHOT,directions_only=True,prematch_deadline=NOW)['status'],
+                             'MARKET_AUTO_WINDOW_CLOSED')
+            self.assertEqual(self.fake.calls,[])
+            report=bridge.collect(SNAPSHOT,directions_only=True,prematch_deadline=NOW+12)
+        self.assertTrue(report['providers']['THE_ODDS_API']['observations'])
+        self.assertNotIn('API_BASKETBALL',report['providers'])
+        odds=[url for _,url in self.fake.calls if urlsplit(url).path.endswith('/odds')]
+        self.assertEqual(len(odds),1)
+        self.assertEqual(parse_qs(urlsplit(odds[0]).query)['markets'],['h2h,totals'])
+
     def test_key_absence_never_calls_network(self):
         getter = Mock()
         access = ProviderAccess({}, getter=getter)

@@ -907,6 +907,10 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
             if bridge is not None and getattr(bridge,'rule_book',None):
                 lines.append('Piyasa ödeme kuralı makbuzları: '+bridge.rule_book.status())
+            market_capture=app.bot_data.get('prematch_market_capture')
+            if market_capture:
+                from hybrid_engine.prematch_market_capture import status_text
+                lines.append('NBA otomatik ML / Alt-Üst · '+status_text(market_capture.status))
         overnight=app.bot_data.get('nba_overnight_scheduler')
         if mode in ('all','nba') and overnight:
             lines.append('NBA otomatik PREMATCH: AÇIK · gelecek 36 saat · son 5 dk yeni kayıt yok')
@@ -1521,6 +1525,13 @@ def build_candidate_application(args, build_app, *, staging=False):
             if adaptive is not None:
                 adaptive.rotation_wakeup=lambda snapshot:rotation_cycle.request_fixture(snapshot,source_changed=True)
             tasks.append(background_task(rotation_cycle.run()))
+        if (staging and nba_service is not None and provider_bridge is not None
+                and os.getenv('ZEYNAL_TEST_MARKET_AUTO_ENABLED','1')=='1'):
+            from hybrid_engine.prematch_market_capture import PrematchMarketCapture
+            market_capture=PrematchMarketCapture(root,nba_service,provider_bridge,
+                                                 rotation_enabled='rotation_cycle' in app.bot_data)
+            app.bot_data['prematch_market_capture']=market_capture
+            tasks.append(asyncio.create_task(market_capture.run()))
         async def collect():
             while True:
                 from hybrid_engine.result_poll import poll_once

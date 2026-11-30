@@ -542,3 +542,21 @@ EuroLeague maç sonrası hata denetimi artık dakika kapsamını ve koç
 kimliğini doğrudan bu makbuzdan gösterir. EuroCup maç önü dakika kanıtı,
 EuroLeague maç önü dakika isabeti ve maç bazında sayısal koç etkisi
 henüz ölçülemedi. [Resmî arşiv](evidence/phase845-euroleague-native-20261113.json.gz)
+
+## 30 Kasım · Telegram komutundan bağımsız maç önü piyasa kaydı
+
+İzole staging, beş dakikada bir maç başlangıcına 6–30 dakika kalan NBA
+maçlarına bakar. Tur başına en fazla bir maçı işler. Yazılmış güncel
+rotasyon veya takım skoru kullanılır. Maç ve model süresi geçerliyse
+yalnız The Odds API `h2h` ve `totals` sorgulanır. Mevcut istek bütçesi,
+önbellek ve geri çekilme kuralları geçerlidir. Aynı süreçte doğrulanmış
+kararı kaydedilen maç otomatik olarak tekrar sorgulanmaz.
+
+The Odds API anahtarı, yürürlükteki ilgili platform kuralı ve bu kurala
+uygun simülasyon yolları olmadan fiyat isteği yapılmaz. Uzatma gereken
+kural normal süre yollarıyla değerlendirilmez. Sonuç kaydından önce maç
+ve model saatleri tekrar denetlenir. Kullanıcı mesajı/polling güncellemesi
+gerekmez. İsteğe bağlı kapatma `ZEYNAL_TEST_MARKET_AUTO_ENABLED=0`.
+Son durum `/test research`, sonuçlar `/accuracy market NBA` üzerinden
+okunur. Nesine ve İddaa sözleşmeleri The Odds API platformlarına
+aktarılmaz. Gerçek cihazda canlı fiyat ve FINAL eşleşmesi bekleniyor.
