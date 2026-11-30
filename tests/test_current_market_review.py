@@ -62,6 +62,21 @@ class CurrentReviewTests(unittest.TestCase):
         self.assertEqual(p['event_clock_binding']['payload']['prematch_deadline_utc'],self.snap['fixture_start_utc'])
         self.assertEqual(p['native_quote_sha256'],self.obs['payload']['source']['native_quote_sha256'])
 
+    def test_batch_admission_replays_receipt_once_and_rejects_tampered_member(self):
+        from hybrid_engine.current_market_review import admit_odds_batch
+        observations=odds_observations(self.detail,self.snap,discovery=self.catalog)[0]
+        expected=[admit_odds(o,self.snap,self.catalog,self.detail) for o in observations]
+        with patch('hybrid_engine.provider_bridge.odds_observations',wraps=odds_observations) as replay:
+            actual=admit_odds_batch(observations,self.snap,self.catalog,self.detail)
+            self.assertEqual(replay.call_count,1)
+        self.assertEqual([[q.sha256 for q in row] for row in actual],
+                         [[q.sha256 for q in row] for row in expected])
+        altered=deepcopy(observations[-1])
+        altered['payload']['quotes'][0]['line']+=1
+        altered['sha256']=digest(altered['payload'])
+        with self.assertRaisesRegex(ValueError,'NOT_IN_RECEIPTS'):
+            admit_odds_batch([observations[0],altered],self.snap,self.catalog,self.detail)
+
     def test_changed_line_rehashed_observation_not_accepted_as_native(self):
         o=deepcopy(self.obs);o['payload']['quotes'][0]['line']+=1;o['sha256']=digest(o['payload'])
         with self.assertRaisesRegex(ValueError,'NOT_IN_RECEIPTS'):admit_odds(o,self.snap,self.catalog,self.detail)
