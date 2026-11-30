@@ -24,6 +24,9 @@ from hybrid_engine.provider_access import ProviderAccess
 SPORTS = {'NBA': 'basketball_nba', 'EUROLEAGUE': 'basketball_euroleague', 'EUROCUP': 'basketball_eurocup'}
 # Requests beyond the three featured markets require explicit local opt-in.
 CORE_MARKETS = ('h2h', 'spreads', 'totals')
+# Standard slate coverage is bounded; the full alternate catalogue remains explicit opt-in.
+STANDARD_MARKETS = (*CORE_MARKETS, 'team_totals', 'totals_h1', 'totals_h2',
+                    'totals_q1', 'totals_q2', 'totals_q3', 'totals_q4')
 LEGACY_EXTRA_MARKETS = ('alternate_spreads', 'alternate_totals', 'team_totals',
                  'totals_h1', 'totals_h2', 'totals_q1', 'totals_q2', 'totals_q3', 'totals_q4')
 # Documented native keys, not an assertion of league/book coverage.
@@ -164,6 +167,7 @@ def odds_observations(receipt, snapshot, *, discovery=None):
     elif not matches(event, snapshot) or event.get('sport_key') != SPORTS.get(snapshot['league']):
         raise ValueError('ODDS_EVENT_IDENTITY_CONFLICT')
     fixture = fixture_for(snapshot)
+    receipt_pin = digest(receipt)
     result = []
     rejected = 0
     expanded=expanded_request(receipt)
@@ -243,7 +247,7 @@ def odds_observations(receipt, snapshot, *, discovery=None):
                         source=dict(provider_id='THE_ODDS_API', provider_name='The Odds API',
                             method='NATIVE_RETRIEVAL', url=receipt['source_url'],
                             captured_at_utc=receipt['observed_at_utc'], published_at_utc=updated,
-                            receipt_sha256=digest(receipt), document_sha256=receipt['document_sha256'],
+                            receipt_sha256=receipt_pin, document_sha256=receipt['document_sha256'],
                             native_quote_sha256=digest(dict(bookmaker_id=book['key'], market=market)),
                             attestation='LOCAL_NATIVE_RECEIPT_NOT_PROVIDER_SIGNATURE'),
                         available_at_utc=receipt['ingested_at_utc'],
@@ -261,7 +265,10 @@ def odds_observations(receipt, snapshot, *, discovery=None):
 
 
 class ProviderBridge:
-    def __init__(self, access, directory, *, extended=False, clock=time.time, diagnostic_only=False, rule_book=None,regions='us',player_props=False,compare_secondary=False):
+    def __init__(self, access, directory, *, extended=False, clock=time.time, diagnostic_only=False, rule_book=None,regions='us',player_props=False,compare_secondary=False, extended_profile='full'):
+        if extended_profile not in ('standard','full'):
+            raise ValueError('ODDS_EXTENDED_PROFILE_REQUIRED')
+        self.extended_profile = extended_profile
         self.access = access
         self.root = local_path(directory)
         self.extended = extended
@@ -391,7 +398,7 @@ class ProviderBridge:
             return dict(status='EXACT_FIXTURE_MATCH_CONFIRMED' if binding['payload']['delta_seconds']==0 else 'NBA_PROVIDER_OFFSET_BOUND',
                         observations=[],provider_fixture_id=event_id,event_clock_binding=binding,
                         odds_requests_made=0,source_pin=discovery_pin,**slate)
-        markets = (*CORE_MARKETS, *EXTRA_MARKETS) if self.extended else CORE_MARKETS
+        markets = (STANDARD_MARKETS if self.extended_profile == 'standard' else (*CORE_MARKETS, *EXTRA_MARKETS)) if self.extended else CORE_MARKETS
         if directions_only:markets=('h2h','totals')
         # Query only the explicitly opted-in regions. Budget is checked against
         # the worst-case cost, never inferred from an earlier match.
@@ -738,7 +745,7 @@ def native_market_panel(snapshot, service, bridge, *, structured=False, source_r
                        prematch_deadline=None, archive_directory=None):
     """Keep native retrieval evidence independent of downstream model failures."""
     from hybrid_engine.market_views import replay_nba
-    from hybrid_engine.current_market_review import admit_odds,CurrentReviewJournal
+    from hybrid_engine.current_market_review import admit_odds_batch,CurrentReviewJournal
     from hybrid_engine.current_market_render import render_batch
     report=bridge.collect(snapshot) if source_report is None else source_report
     parts=[render(report)]
@@ -753,7 +760,7 @@ def native_market_panel(snapshot, service, bridge, *, structured=False, source_r
         try:
             discovery=bridge.read_receipt(row['discovery_source_pin'])
             detail=bridge.read_receipt(row['source_pin'])
-            quotes=[admit_odds(o,snapshot,discovery,detail) for o in observations]
+            quotes=admit_odds_batch(observations,snapshot,discovery,detail)
             stage='MODEL_DISTRIBUTION'
             assessment=None
             reader=getattr(bridge,'assessments',None)
