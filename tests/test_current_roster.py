@@ -237,13 +237,38 @@ class RosterPureTests(TestCase):
             else:
                 self.assertEqual(result,[])
 
+    def test_washington_pdf_was_matches_exact_espn_wsh_and_local_game_date(self):
+        # Synthetic player IDs; public NBA report uses WAS@CHA on Nov 30 ET.
+        from zoneinfo import ZoneInfo
+        when=datetime(2026,11,30,19,0,tzinfo=ZoneInfo('America/New_York'))
+        ctx=dict(fixture_start_utc=int(when.timestamp()))
+        teams=dict(home=dict(id='30',name='Charlotte Hornets',abbreviation='CHA'),
+                   away=dict(id='27',name='Washington Wizards',abbreviation='WSH'))
+        extracted=dict(rows=[
+            dict(game_date='11/30/2026',game_time='07:00(ET)',matchup='WAS@CHA',
+                 team='WashingtonWizards',player_name='Beekman, Reece',status='Out',reason='Synthetic'),
+            dict(game_date='11/30/2026',game_time='07:00(ET)',matchup='WAS@CHA',
+                 team='CharlotteHornets',player_name='Knueppel, Kon',status='Out',reason='Synthetic')])
+        dirs={'27':{'reecebeekman':'100'},'30':{'konknueppel':'200'}}
+        rows,rejected=nba_rows(extracted,teams,dirs,ctx,int(when.timestamp())-3600)
+        self.assertEqual(rejected,0)
+        self.assertEqual({(r['team_id'],r['player_id']) for r in rows},{('27','100'),('30','200')})
+        self.assertTrue(all(not r['independent_status_verified'] for r in rows))
+        for field,value in [('game_date','12/01/2026'),('game_time','08:00(ET)'),('matchup','CHA@WAS')]:
+            bad=deepcopy(extracted)
+            for row in bad['rows']:row[field]=value
+            self.assertEqual(nba_rows(bad,teams,dirs,ctx,int(when.timestamp())-3600)[0],[])
+        wrong=deepcopy(teams);wrong['away']['name']='Unrelated Team'
+        self.assertEqual(nba_rows(extracted,wrong,dirs,ctx,int(when.timestamp())-3600)[0],[])
+
     def test_pdf_aliases_require_name_and_espn_abbreviation_together(self):
         from hybrid_engine.current_roster import _official_pdf_abbreviation
         pairs=[
             ('New York Knicks','NY','NYK'),
             ('New Orleans Pelicans','NO','NOP'),
             ('San Antonio Spurs','SA','SAS'),
-            ('Golden State Warriors','GS','GSW')]
+            ('Golden State Warriors','GS','GSW'),
+            ('Washington Wizards','WSH','WAS')]
         for name,espn,official in pairs:
             with self.subTest(team=name):
                 self.assertEqual(_official_pdf_abbreviation(dict(name=name,abbreviation=espn)),official)
