@@ -706,8 +706,8 @@ def render_review(review):
                 lines.append('Kaynakta ceza bildirimi var; bağımsız uygunluk denetimi yapılmadı.')
             if row['identity_status'] == 'PLAYER_ID_NOT_VERIFIED':
                 lines.append('Oyuncu kimliği bağımsız eşleşmedi; ham rapor satırı.')
-            if row.get('source_clock_precision') == 'MERIDIEM_NOT_STATED':
-                lines.append('NBA raporunda AM/PM yok; tarih/takım eşleştirmesi ESPN maç kaydına bağlı.')
+    if any(row.get('source_clock_precision')=='MERIDIEM_NOT_STATED' for row in rows):
+        lines.extend(['','Saat notu: PDF maç saati alanında AM/PM belirtilmemiş; tarih, sıralı takım çifti ve 12 saatlik saat değeri ESPN maç kaydıyla eşleştirildi. PDF yayın saati bu uyarıdan ayrıdır.'])
     if not rows:
         lines.append('Gösterilebilir oyuncu durum kaydı yok. Boş liste, tam kadro veya ceza yokluğu kanıtı değildir.')
     ref = review.get('official_report')
@@ -742,7 +742,7 @@ def render_review(review):
         lines.append(esc(source['url']))
         lines.append('Kaynak SHA: '+source['body_sha256'][:12]+' · Erişim: '+tsi(source['observed_at_utc']))
     lines.extend(['', 'Kayıtlar kaynak gözlemidir; bağımsız tıbbi/ceza uygunluğu doğrulaması değildir.',
-        'İlk beş, dakika/rotasyon ve oyuncu etkisi doğrulanmadı; modele uygulanmadı.',
+        'Bu bölüm yalnız kaynak gözlemleridir; kesin ilk beş veya dakika bilgisi içermez. Burada yeni skor hesaplanmadı, kaynak gözlemleri doğrudan modele uygulanmadı.',
         'NOT_CALIBRATED · Güven endeksi yok'])
     return '\n'.join(lines)
 
