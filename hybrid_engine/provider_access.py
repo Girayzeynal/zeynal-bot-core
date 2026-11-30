@@ -145,6 +145,7 @@ class ProviderAccess:
         self.cooldown = {}
         self.remaining = {}
         self.remaining_day = {}
+        self.odds_quota_probe_at = None
         self.calls = {}
         self.lock = threading.Lock()
 
@@ -208,7 +209,12 @@ class ProviderAccess:
                 return deepcopy(old)
             if now < self.cooldown.get(provider, 0):
                 return dict(status='PROVIDER_COOLDOWN', retry_after_seconds=self.cooldown[provider]-now)
-            if self.remaining.get(provider, 1) <= 0:
+            # The sports catalogue is a documented zero-credit endpoint.
+            # Recheck an exhausted account at most hourly, never invent a reset.
+            exhausted=self.remaining.get(provider,1)<=0
+            quota_probe=(exhausted and provider=='THE_ODDS_API' and path=='/v4/sports/' and not params
+                and (self.odds_quota_probe_at is None or now-self.odds_quota_probe_at>=3600))
+            if exhausted and not quota_probe:
                 return dict(status='PROVIDER_QUOTA_EXHAUSTED')
             if (provider=='THE_ODDS_API' and path.endswith('/odds') and
                     provider in self.remaining and params and 'markets' in params and 'regions' in params):
@@ -224,6 +230,7 @@ class ProviderAccess:
                 return dict(status='PROVIDER_TIME_BUDGET')
             self.calls = {k: v for k, v in self.calls.items() if k[1] == now//86400}
             self.calls[budget_key] = self.calls.get(budget_key, 0)+1
+            if quota_probe:self.odds_quota_probe_at=now
             try:
                 result = self.getter(provider, url, self._keys[provider], timeout=timeout)
             except Exception:
