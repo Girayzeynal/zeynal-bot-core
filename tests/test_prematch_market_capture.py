@@ -33,7 +33,7 @@ class PrematchMarketCaptureTests(TestCase):
                      return_value=dict(status='VERIFIED_LIVE_REPORT',forecasts=self.rows))
 
     def test_missing_or_invalid_rules_do_not_request_prices(self):
-        self.assertEqual(self.capture.tick(self.cancel),'NO_NBA_FULL_GAME_SETTLEMENT_RULES')
+        self.assertEqual(self.capture.tick(self.cancel),'NO_FULL_GAME_SETTLEMENT_RULES')
         self.bridge.rule_book.rules.side_effect = ValueError('invalid pin')
         self.assertEqual(self.capture.tick(self.cancel),'INVALID_SETTLEMENT_RULES')
         self.bridge.collect.assert_not_called()
@@ -58,7 +58,7 @@ class PrematchMarketCaptureTests(TestCase):
         snapshot=self.rows[0]
         with self.report(), patch('hybrid_engine.prematch_market_capture.load_snapshot',return_value=snapshot), \
                 patch.object(self.capture,'_selection',return_value=(None,ref,model,NOW+899)), \
-                patch('hybrid_engine.prematch_market_capture.nba_provider_panel',
+                patch('hybrid_engine.prematch_market_capture.native_market_panel',
                       return_value={'market_review_status':'REVIEW_ARCHIVED'}) as review:
             self.assertEqual(self.capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
             self.now += 300
@@ -77,7 +77,36 @@ class PrematchMarketCaptureTests(TestCase):
         self.bridge.collect.side_effect=capture_source
         with self.report(), patch('hybrid_engine.prematch_market_capture.load_snapshot',return_value=self.rows[0]), \
                 patch.object(self.capture,'_selection',return_value=(None,object(),model,NOW+10)), \
-                patch('hybrid_engine.prematch_market_capture.nba_provider_panel') as review:
+                patch('hybrid_engine.prematch_market_capture.native_market_panel') as review:
             self.assertEqual(self.capture.tick(self.cancel),'WINDOW_CLOSED')
         review.assert_not_called()
+
+    def test_league_archive_failure_does_not_hide_another_leagues_target(self):
+        euro=Mock()
+        euro.services={'EUROLEAGUE':object(),'EUROCUP':object()}
+        capture=PrematchMarketCapture(Path('/tmp'),self.service,self.bridge,rotation_enabled=True,europe_review=euro)
+        row=dict(self.rows[0],league='EUROCUP')
+        self.bridge.rule_book.rules.return_value = {('book',league,'FULL','TOTAL'):
+            RuleEvidence(dict(include_overtime=False),'test') for league in capture.leagues}
+        euro.pending_market_targets.side_effect=[ValueError('bad archive'),[row]]
+        with self.report() as report, patch.object(capture,'_capture',return_value='ARCHIVED_PREMATCH_CONTRACT') as collect:
+            report.side_effect=ValueError('bad NBA archive')
+            self.assertEqual(capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
+        self.assertEqual(capture.league_status,{'NBA':'NBA_ARCHIVE_UNAVAILABLE',
+            'EUROLEAGUE':'EUROPE_ARCHIVE_UNAVAILABLE','EUROCUP':'ARCHIVED_PREMATCH_CONTRACT'})
+        self.assertIs(collect.call_args.args[0],row)
+
+    def test_one_attempt_budget_across_leagues_and_no_rule_borrowing(self):
+        euro=Mock()
+        euro.services={'EUROLEAGUE':object(),'EUROCUP':object()}
+        capture=PrematchMarketCapture(Path('/tmp'),self.service,self.bridge,rotation_enabled=False,europe_review=euro)
+        row=dict(self.rows[0],league='EUROLEAGUE')
+        self.bridge.rule_book.rules.return_value = {('book',league,'FULL','TOTAL'):
+            RuleEvidence(dict(include_overtime=False),'test') for league in ('NBA','EUROLEAGUE')}
+        euro.pending_market_targets.return_value=[row]
+        with self.report(), patch.object(capture,'_capture',return_value='ARCHIVED_PREMATCH_CONTRACT') as collect:
+            self.assertEqual(capture.tick(self.cancel),'ARCHIVED_PREMATCH_CONTRACT')
+        collect.assert_called_once_with(row,[dict(include_overtime=False)],NOW,self.cancel)
+        euro.pending_market_targets.assert_called_once_with('EUROLEAGUE',NOW+360,NOW+1800)
+        self.assertEqual(capture.league_status['EUROCUP'],'NO_FULL_GAME_SETTLEMENT_RULES')
 

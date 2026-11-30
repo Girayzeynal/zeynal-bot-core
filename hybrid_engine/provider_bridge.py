@@ -593,7 +593,7 @@ class ProviderBridge:
             # Reserve up to three seconds for the other configured provider.
             # No promise that a cold three-endpoint backup fits this budget.
             # Never shorten the primary solely because an unconfigured key exists.
-            primary_deadline=(started+9 if
+            primary_deadline=(min(started+9,deadline) if
                 config['API_BASKETBALL']!='KEY_NOT_AVAILABLE_IN_TEST_PROCESS' and not self.diagnostic_only
                 else deadline)
             # Interactive NBA pricing must not spend its primary time budget
@@ -733,9 +733,9 @@ def render(report):
     return '\n'.join(lines)
 
 
-def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_report=None, cancel=None,
+def native_market_panel(snapshot, service, bridge, *, structured=False, source_report=None, cancel=None,
                        assessment_reference=UNBOUND, require_contract=False, prepared_assessment=None,
-                       prematch_deadline=None):
+                       prematch_deadline=None, archive_directory=None):
     """Keep native retrieval evidence independent of downstream model failures."""
     from hybrid_engine.market_views import replay_nba
     from hybrid_engine.current_market_review import admit_odds,CurrentReviewJournal
@@ -764,7 +764,7 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
                     raise ValueError('CURRENT_MARKET_SELECTED_DISTRIBUTION_UNAVAILABLE')
                 if prepared_assessment is not None and (
                         assessment[0]['current_assessment_sha256']!=assessment_reference.sha256 or
-                        assessment[0]['linked_original_snapshot_sha256']!=digest(snapshot)):
+                        assessment[0]['linked_original_snapshot_sha256']!=(snapshot.get('original_forecast_sha256') or digest(snapshot))):
                     raise ValueError('CURRENT_MARKET_PREPARED_BINDING')
             elif assessment_reference is UNBOUND and reader is not None:
                 try:assessment=bridge.assessments.available_market_context(snapshot)
@@ -773,6 +773,8 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
                     parts.append('V3 fiyat bağlamı doğrulanamadı: V3_MARKET_CONTEXT_UNAVAILABLE.')
                 if assessment is None:
                     parts.append('Güncel değerlendirme yolları hazır/güncel değil; ilk model ayrı referanstır.')
+            if assessment is None and snapshot.get('league','NBA')!='NBA':
+                raise ValueError('EUROPE_SELECTED_MARKET_CONTEXT_UNAVAILABLE')
             evaluation_snapshot,distribution=assessment if assessment else (snapshot,replay_nba(snapshot,service))
             stage='CONTRACT_EVALUATION'
             decision_utc=int(time.time())
@@ -786,7 +788,7 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
             if require_contract and not any(v.get('conditional_probability_is_contract_settlement') is True and
                     v['period']=='FULL' and v['market'] in ('WINNER','TOTAL') for review in reviews for v in review['rows']):
                 return dict(market_review_status='NO_NATIVE_SETTLEMENT_MATCH') if structured else '\n\n'.join(parts)
-            batch=CurrentReviewJournal(bridge.root.parent/'current-market-reviews').record(
+            batch=CurrentReviewJournal(archive_directory or bridge.root.parent/'current-market-reviews').record(
                 evaluation_snapshot,distribution,reviews,decision_utc=decision_utc,native_context=snapshot)
             if require_contract and 'contract_sample_evidence' not in batch['payload']:
                 return dict(market_review_status='CONTRACT_SAMPLE_EVIDENCE_MISSING') if structured else '\n\n'.join(parts)
@@ -814,6 +816,10 @@ def nba_provider_panel(snapshot, service, bridge, *, structured=False, source_re
                  market_source_status=source_state,market_native_observations=len(observations),
                  market_review_status=review_state)
             if structured else full)
+
+
+# Existing interactive NBA callers keep their entry point and fallback rules.
+nba_provider_panel=native_market_panel
 
 
 async def nba_provider_review(snapshot,service,bridge,*,assessment_reference=UNBOUND,source_only=False):

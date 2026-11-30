@@ -101,6 +101,66 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         self.assertIn('FULL/TOTAL',r['html'])
         self.assertEqual(self.reviewer.review(ctx,'market'),r);self.assertEqual(len(self.calls),n)
 
+    async def test_last_five_minutes_do_not_start_a_manual_market_source_read(self):
+        ctx=self.contexts['EUROLEAGUE']
+        self.now=ctx['fixture_start_utc']-300
+        with patch.object(self.reviewer,'current_identity_context') as identity:
+            result=self.reviewer.review(ctx,'market')
+        self.assertEqual(result['status'],'PREMATCH_MARKET_WINDOW_CLOSED')
+        self.assertFalse(self.calls)
+        identity.assert_not_called()
+
+    async def test_scheduled_european_targets_use_first_archives_and_share_native_contract_writer(self):
+        from threading import Event
+        from types import SimpleNamespace
+        from hybrid_engine.assessment_selection import AssessmentReference
+        from hybrid_engine.decision_audit import trace_for
+        from hybrid_engine.decision_layer import DecisionDistribution,RuleEvidence
+        from hybrid_engine.prematch_market_capture import PrematchMarketCapture
+        from hybrid_engine.market_direction_results import audit_batch,read_wrapper
+
+        bridge=self.reviewer.bridge
+        bridge.assessments=object()
+        session=PrematchMarketCapture(self.root,None,bridge,rotation_enabled=False,europe_review=self.reviewer)
+        before=self.originals()
+        for code in self.services:
+            self.active=code
+            ctx=self.contexts[code]
+            tip=ctx['fixture_start_utc'];self.now=tip-600
+            team=next(iter(self.reviewer.pending_market_targets(code,tip-1,tip+1)))
+            self.assertEqual(team['snapshot_sha256'],ctx['original_forecast_sha256'])
+            self.assertEqual(self.reviewer.scheduled_market_context(team),ctx)
+            owner,p=self.reviewer.resolve(ctx)
+            replay=self.reviewer.distribution(owner,p,ctx)
+            pin='a'*64 if code=='EUROLEAGUE' else 'b'*64
+            evaluation=dict(ctx,record_type='CURRENT_RESEARCH_ASSESSMENT_V1',current_assessment_sha256=pin,
+                linked_original_snapshot_sha256=ctx['original_forecast_sha256'],parameter_fit_cutoff_utc=self.now)
+            distribution=DecisionDistribution(replay.forecast,trace_for(evaluation))
+            rule=RuleEvidence(dict(format='EXPLICIT_BOOK_SETTLEMENT_V1',bookmaker_id='native_book',league=code,
+                period='FULL',market='TOTAL',include_overtime=False,stake_rule='WHOLE_STAKE_WIN_LOSS_PUSH',
+                tie_policy='PUSH',observed_at_utc=self.now-30,ingested_at_utc=self.now-30,
+                effective_from_utc=self.now-30,effective_until_utc=None), 'shadow')
+            rule=RuleEvidence(rule.payload,digest(rule.payload))
+            bridge.rule_book=SimpleNamespace(rules=lambda _: {('native_book',code,'FULL','TOTAL'):rule})
+            selection=(None,AssessmentReference('protocol:1',pin),(evaluation,distribution),tip-300)
+            with patch.object(session,'_selection',return_value=selection):
+                self.assertEqual(session.tick(Event()),'ARCHIVED_PREMATCH_CONTRACT')
+            journal=self.root/'current'/'market'
+            batches=[(path,read_wrapper(path)['payload']) for path in journal.rglob('review-*.json')]
+            path,item=next((path,p) for path,p in batches if p['native_price_context']['league']==code)
+            self.assertEqual(item['current_assessment_sha256'],pin)
+            self.assertEqual(item['linked_original_snapshot_sha256'],ctx['original_forecast_sha256'])
+            self.assertIn('contract_sample_evidence',item)
+            self.assertEqual(session.league_status[code],'ARCHIVED_PREMATCH_CONTRACT')
+            from hybrid_engine.europe_reports import EuropeanReports
+            report=EuropeanReports(self.services[code]).read(code)
+            rows,excluded=audit_batch(path,bridge,report['forecasts'],allow_pending=True,
+                candidate_lookup=lambda p,e,c:self.assertEqual(p['current_assessment_sha256'],pin))
+            self.assertFalse(excluded)
+            self.assertEqual([r['outcome'] for r in rows],['PENDING_FINAL'])
+        self.assertEqual(before,self.originals())
+        self.assertFalse(any(provider=='API_BASKETBALL' for provider,_ in self.calls))
+
     async def test_market_cache_is_partitioned_by_open_assessment_and_expires_with_quote(self):
         from hybrid_engine.assessment_selection import AssessmentReference
         ctx=self.contexts['EUROLEAGUE']

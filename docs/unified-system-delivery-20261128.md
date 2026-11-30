@@ -560,3 +560,20 @@ gerekmez. İsteğe bağlı kapatma `ZEYNAL_TEST_MARKET_AUTO_ENABLED=0`.
 Son durum `/test research`, sonuçlar `/accuracy market NBA` üzerinden
 okunur. Nesine ve İddaa sözleşmeleri The Odds API platformlarına
 aktarılmaz. Gerçek cihazda canlı fiyat ve FINAL eşleşmesi bekleniyor.
+
+### Üç ligde ortak kayıt akışı
+
+Otomatik işçiye EuroLeague ve EuroCup eklendi. NBA, EuroLeague ve EuroCup
+aynı beş dakikalık turda toplam bir maçlık bütçeyi paylaşır. Sıra daha
+önce denenmemiş maçı ve başlangıç saatini önceler. Bir ligin ilk tahmin
+arşivi okunamazsa diğer iki lig taranır. `/test research` her ligin son
+durumunu ayrı gösterir.
+
+Avrupa'da önce ilk tahminin yayın kaydı, maç ve takım kimlikleri ve güncel
+modelin simülasyonu doğrulanır. Piyasa sorgusu için aynı lig ve platformun
+ödeme kuralı gerekir. Yerel takım kataloğu, sağlayıcı eşleşmesine yardımcı
+olan ayrı kaynak kanıtıdır. Güncel model seçildikten sonra skor yeniden
+hesaplanmaz. Avrupa otomatik kararları mevcut Avrupa piyasa arşivine
+yazılır ve `/accuracy market EUROLEAGUE` ile `/accuracy market EUROCUP`
+aynı doğrulanmış sonuç zincirinden okunur. Manuel Piyasa düğmesi de
+başlangıçtan beş dakika önce yeni fiyat arşivlemeyi durdurur.

@@ -910,7 +910,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             market_capture=app.bot_data.get('prematch_market_capture')
             if market_capture:
                 from hybrid_engine.prematch_market_capture import status_text
-                lines.append('NBA otomatik ML / Alt-Üst · '+status_text(market_capture.status))
+                lines.extend(league+' otomatik ML / Alt-Üst · '+status_text(status)
+                             for league,status in market_capture.league_status.items())
         overnight=app.bot_data.get('nba_overnight_scheduler')
         if mode in ('all','nba') and overnight:
             lines.append('NBA otomatik PREMATCH: AÇIK · gelecek 36 saat · son 5 dk yeni kayıt yok')
@@ -1529,7 +1530,7 @@ def build_candidate_application(args, build_app, *, staging=False):
                 and os.getenv('ZEYNAL_TEST_MARKET_AUTO_ENABLED','1')=='1'):
             from hybrid_engine.prematch_market_capture import PrematchMarketCapture
             market_capture=PrematchMarketCapture(root,nba_service,provider_bridge,
-                                                 rotation_enabled='rotation_cycle' in app.bot_data)
+                rotation_enabled='rotation_cycle' in app.bot_data,europe_review=app.bot_data.get('europe_data_review'))
             app.bot_data['prematch_market_capture']=market_capture
             tasks.append(asyncio.create_task(market_capture.run()))
         async def collect():

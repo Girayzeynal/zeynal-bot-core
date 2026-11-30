@@ -18,6 +18,7 @@ from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import Cut,local_path
 from hybrid_engine.europe_source_probe import fetch,inspect,PATHS,BASE
 from hybrid_engine.provider_bridge import render as render_provider
+from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from telegram_delivery import tsi
 
 
@@ -89,6 +90,47 @@ class EuropeanDataReview:
         self.native_roster_getter=native_roster_getter
         self.injury_advisory_getter=injury_advisory_getter
         self.public_news_hub=public_news_hub
+
+    def pending_market_targets(self,league,earliest,latest):
+        """Index only publication headers. Full assets are checked for the chosen fixture."""
+        registry=self.services[league].registry
+        slots=list(registry.root.glob('first-*.json'))
+        if len(slots)>2048:raise ValueError('EUROPE_MARKET_ORIGINAL_SCAN_BUDGET')
+        first={}
+        for slot in slots:
+            try:
+                slot=local_path(slot)
+                if slot.stat().st_size>65536:continue
+                pub=registry.publication(slot);ref=pub['forecast'];pin=ref['sha256']
+                if (not isinstance(pin,str) or not re.fullmatch('[0-9a-f]{64}',pin)
+                        or ref['file']!='forecast-'+pin+'.json' or pub['eligible_for_prospective_audit'] is not True
+                        or pub['classification']!='PREMATCH'
+                        or local_path(registry.root/ref['file']).stat().st_size>256*1024):continue
+                payload=registry.read_asset(ref);game=payload['fixture'];tip=game['start_ts_utc'];fid=game['canonical_id']
+                if (type(tip) is not int or not earliest<=tip<=latest or payload['actual'] is not None
+                        or slot.stem!='first-'+digest(dict(fixture=fid,version=payload['version']))
+                        or payload['components']['BAYES_QMC']['status']!='FORECAST_CREATED'):continue
+                order=(pub['first_archived_at_utc'],payload['prediction_generated_at_utc'],pin)
+                old=first.get(fid)
+                if old is None or order<old[0]:first[fid]=(order,dict(league=league,fixture_id=fid,
+                    snapshot_sha256=pin,fixture_start_utc=tip,actual=None))
+            except (ValueError,KeyError,TypeError,OSError):
+                continue  # A broken unrelated publication cannot suppress a valid match.
+        return [row for _,row in first.values()]
+
+    def scheduled_market_context(self,row):
+        from hybrid_engine.europe_premium_ui import projection
+        league=row['league'];owner=self.services[league]
+        report=dict(status='EUROPE_HYBRID_OK',forecast_sha256=row['snapshot_sha256'])
+        ctx=context(projection(report,league,service=owner),league)
+        if (ctx['fixture_id'],ctx['fixture_start_utc'])!=(row['fixture_id'],row['fixture_start_utc']):
+            raise ValueError('EUROPE_SCHEDULED_MARKET_FIXTURE_BINDING')
+        return ctx
+
+    def scheduled_market_identity(self,ctx):
+        if not self.lock.acquire(blocking=False):raise ValueError('EUROPE_PROVIDER_REVIEW_BUSY')
+        try:return self.current_identity_context(ctx,self.services[ctx['league']])
+        finally:self.lock.release()
 
     def current_identity_context(self,ctx,owner):
         """Separate current association evidence; never alter forecast feature clocks."""
@@ -178,7 +220,11 @@ class EuropeanDataReview:
         return DecisionDistribution(forecast,trace_for(ctx))
 
     def market(self,ctx,owner,p,*,assessment_reference=UNBOUND):
-        report=self.bridge.collect(ctx);parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
+        deadline=ctx['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
+        if int(self.clock())>=deadline:
+            return 'Maç önü piyasa kayıt süresi doldu.',dict(admitted_observations=0,quote_valid_until_utc=deadline)
+        report=self.bridge.collect(ctx,prematch_deadline=deadline)
+        parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
         accepted=0;quote_expiry=None;assessment_sha256=None
         if observations:
             from hybrid_engine.current_market_review import admit_odds,CurrentReviewJournal
@@ -207,7 +253,7 @@ class EuropeanDataReview:
                 from hybrid_engine.settlement_rules import evaluate_bound
                 reviews=[evaluate_bound(self.bridge,o,distribution,evaluation_context,asof_utc=now,
                     native_quotes=admit_odds(o,ctx,discovery,detail)) for o in observations]
-                if int(self.clock())>=ctx['fixture_start_utc']:raise ValueError('TIPOFF_DURING_PROVIDER_REVIEW')
+                if int(self.clock())>=deadline:raise ValueError('SAFE_WINDOW_CLOSED_DURING_PROVIDER_REVIEW')
                 batch=CurrentReviewJournal(self.root/'market').record(evaluation_context,distribution,reviews,decision_utc=now,native_context=ctx)
                 from hybrid_engine.market_direction_ui import cards
                 displayed=[card for review in reviews for card in cards(review,distribution.forecast,
@@ -222,7 +268,7 @@ class EuropeanDataReview:
                              'Ham normal süre model yönü; kalibre güven endeksi değildir.')
                 expiries=[card['valid_until_utc'] for card in displayed
                           if card['current'] and type(card['valid_until_utc']) is int]
-                quote_expiry=min(expiries) if expiries else now
+                quote_expiry=min(deadline,*expiries) if expiries else now
                 if assessment:
                     from hybrid_engine.time_policy import V3_FRESHNESS_SECONDS,MAXIMUM_V3_MODEL_AGE_SECONDS
                     quote_expiry=min(quote_expiry,
@@ -379,6 +425,10 @@ class EuropeanDataReview:
                 valid_until_utc=now,status='POST_TIPOFF_NO_CURRENT_BACKFILL',
                 html='Maç başladı veya ilk tahmin zamanı bilinmiyor; yeni kaynak sorgusu yapılmadı.\n'+
                      (old['html'] if old else 'Gösterilebilir güncel kaynak gözlemi yok; ilk tahmin korunuyor.'))
+        if section=='market' and now>=ctx['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+            return dict(original_forecast_sha256=ctx['original_forecast_sha256'],section=section,observed_at_utc=now,
+                valid_until_utc=now,status='PREMATCH_MARKET_WINDOW_CLOSED',
+                html='Maç önü piyasa kayıt süresi doldu.\n'+(old['html'] if old else 'Arşiv gözlemi yok.'))
         if old and now<old['valid_until_utc']:return deepcopy(old)
         if not self.lock.acquire(blocking=False):raise ValueError('EUROPE_PROVIDER_REVIEW_BUSY')
         try:
@@ -401,7 +451,8 @@ class EuropeanDataReview:
                    html=body,details=details,forecast_changed=False,eligible_for_original_forecast_metrics=False)
             quote_expiry=details.get('quote_valid_until_utc')
             if type(quote_expiry) is int:
-                r['valid_until_utc']=min(r['valid_until_utc'],quote_expiry)
+                r['valid_until_utc']=min(r['valid_until_utc'],quote_expiry,
+                                         ctx['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
             if details.get('local_status'):r['status']=details['local_status']
             root=self.root/'reviews';root.mkdir(parents=True,exist_ok=True)
             files=list(root.glob('review-*.json'));size=len(json.dumps(r).encode())
