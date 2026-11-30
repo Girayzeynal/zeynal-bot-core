@@ -612,3 +612,15 @@ tahmin arşivine yazılmaz. [Resmî kaynak kayıtları](evidence/phase845-eurole
   koç etkisi, ödeme kapsamına bağlı gerçekleşmiş piyasa kayıtları ve
   bu sürümün telefonda komut ve düğme kabulü gerekir. Arşiv teslimi
   piyasa isabeti veya skor kalibrasyonu kanıtı sayılamaz.
+
+### Resmî Avrupa istatistikleri ve uzatmalı rotasyon
+
+30 Kasım'daki yeni okumada iki ligin resmî fikstür ve `/stats` yanıtları
+HTTP 200 döndü. Belgelerde `U2026_128` EuroCup maçı 70–92 ve takım
+başına 12.000 saniye, `E2026_129` EuroLeague maçı 91–87 ve uzatma
+dahil takım başına 13.500 saniye olarak doğrulandı. Dört maç sonrası
+koç kimliği doğrulandı. Kadro ekranı uzatmalı maçları ayrı sayar ve
+koç kimliğini gösterir. Normal süre dakika ortalaması yalnız normal
+sürede biten maçlardan hesaplanır. Belgeler gerçek sonuçlardan sonra
+edinildi. Bu nedenle ilk tahminin girdisi veya ileriye dönük dakika
+isabeti olarak kullanılmaz. [Resmî kaynak makbuzları](evidence/europe-native-rotation-20261130.json.gz)

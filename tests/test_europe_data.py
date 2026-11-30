@@ -1,5 +1,6 @@
 """Synthetic European provider/source integration; never external Telegram E2E."""
 import asyncio
+import gzip
 import hashlib
 import json
 from copy import deepcopy
@@ -19,6 +20,47 @@ from hybrid_engine.provider_bridge import ProviderBridge,SPORTS
 from hybrid_engine.europe_source_probe import fetch,_COOLDOWN
 from tests.test_europe_integration import Source
 from tests.test_season_archive_audit import NOW
+
+
+class EuropeanOfficialRotationEvidenceTests(TestCase):
+    def test_native_cup_minutes_and_league_overtime_keep_distinct_denominators(self):
+        from historical_research import historical_rows
+        from hybrid_engine.europe_models import catalog
+        from hybrid_engine.europe_rotation_history import rotation_history
+
+        packet = Path(__file__).resolve().parents[1] / 'docs/evidence/europe-native-rotation-20261130.json.gz'
+        with gzip.open(packet, 'rt', encoding='utf-8') as source:
+            cases = json.load(source)
+        for league, native_id, seconds, coach_ids in (
+                ('EUROCUP', 'U2026_128', 2400, ('008866', 'AIP')),
+                ('EUROLEAGUE', 'E2026_129', 2700, ('007973', '008017'))):
+            with self.subTest(league=league):
+                envelope = cases[league]
+                self.assertEqual(digest(envelope['payload']), envelope['sha256'])
+                native = envelope['payload']['catalog']
+                box = envelope['payload']['box']
+                bundle = catalog(native, league, 2026, max_age=None)
+                row, = [versions[0] for versions in historical_rows([(bundle, bundle['sha256'])])
+                        if versions and native_id in versions[0]['provider_fixture_ids']]
+                at = max(native['ingested_at_utc'], box['ingested_at_utc'])
+                context = dict(league=league, season=row['season'], fixture_id='archive-evidence-check',
+                    original_forecast_sha256=None, fixture_start_utc=at+1,
+                    **{side:dict(provider_id=row[side+'_team_id']) for side in ('home', 'away')})
+                report = rotation_history(context, [row], asof_utc=at,
+                    read_receipt=lambda url:box if url==box['source_url'] else None)
+                for side, coach in zip(('home', 'away'), coach_ids):
+                    team = report['teams'][side]
+                    if seconds == 2400:
+                        game, = team['verified_games']
+                        self.assertFalse(team['verified_overtime_games'])
+                        self.assertTrue(team['players'])
+                    else:
+                        game, = team['verified_overtime_games']
+                        self.assertFalse(team['verified_games'])
+                        self.assertFalse(team['players'])
+                    self.assertEqual(game['game_seconds'], seconds)
+                    self.assertEqual(game['coach_id'], coach)
+                self.assertIsNone(report['coach_effect'])
 
 
 class EuropeanSourceTests(IsolatedAsyncioTestCase):
