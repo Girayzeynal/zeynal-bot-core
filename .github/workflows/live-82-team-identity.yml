@@ -20,8 +20,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Install public HTTP client only
-        run: python -m pip install 'requests>=2.32,<3'
+      - name: Install repository runtime dependencies for catalogue imports
+        run: python -m pip install -r requirements.txt
       - name: Observe actual season catalogues and print evidence
         shell: bash
         run: |
@@ -37,14 +37,16 @@ jobs:
               row=report['leagues'][league]
               coverage=row.get('code_coverage',{})
               print(league, 'provider=',row.get('provider'), 'status=',row.get('status'),
-                    'members=',row.get('participants'), 'matched=',coverage.get('matched'),
+                    'members=',row.get('participants'), 'bare_code_matched=',coverage.get('matched'),
+                    'source_field_matched=',coverage.get('source_field_matched'),
                     'ambiguous_aliases=',row.get('ambiguous_alias_keys'))
+              print('ambiguous_alias_candidates=',json.dumps(row.get('ambiguous_alias_candidates'),ensure_ascii=False,sort_keys=True))
               for team in coverage.get('teams',[]):
                   print(json.dumps(team,ensure_ascii=False,sort_keys=True))
               print('source_pins=',json.dumps(row.get('source_pins'),sort_keys=True))
               if not (row.get('participants')==expected and row.get('official_names_matched')==expected
-                      and coverage.get('total')==expected and coverage.get('matched')==expected
-                      and coverage.get('all_matched') is True):
+                      and coverage.get('total')==expected and coverage.get('source_field_matched')==expected
+                      and coverage.get('all_source_fields_matched') is True):
                   failed.append(league)
           print('European ESPN IDs are not established by official E/U catalogue matches.')
           print('No forecasts, production DB, Telegram messages or betting API calls.')
