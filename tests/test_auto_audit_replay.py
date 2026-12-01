@@ -61,4 +61,46 @@ class NativeReplayAuditTests(unittest.TestCase):
         self.assertNotIn("SECRET",json.dumps(out))
 
 
+class RuntimeIntegrationTests(unittest.TestCase):
+    def test_large_native_roster_archive(self):
+        from hybrid_engine.current_roster import inspect_review
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for i in range(1002):
+                p=dict(provider_fixture_ids=["401910068" if i==1001 else "1"],
+                       observed_at_utc=i+1,records=[],sources=[])
+                sha=digest(p)
+                (root/("review-"+sha+".json")).write_text(json.dumps(dict(payload=p,sha256=sha)))
+            result=inspect_review(root,"401910068")
+            self.assertEqual(result["status"],"READ_ONLY_ARCHIVED_ROSTER_DIAGNOSTIC")
+            self.assertEqual(result["scan"]["scanned"],1002)
+            self.assertEqual(result["observed_at_utc"],1002)
+
+
+class RosterRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_wakes_worker_only_for_new_minutes(self):
+        from hybrid_engine.auto_nba_evidence import refresh_for_context
+        from hybrid_engine.current_roster import context_for
+        snapshot=dict(league="NBA",season="2026/2027",fixture_id="a"*64,
+            provider_fixture_ids=["401910068"],fixture_start_utc=2000,
+            prediction_generated_at_utc=1000,model_digest="b"*64,
+            home=dict(provider_id="1",official_name="Home"),
+            away=dict(provider_id="2",official_name="Away"))
+        ctx=context_for(snapshot)
+        config=dict(reviewer=None,assets=None,directory=None)
+        calls=[]
+        class Worker:
+            def request_fixture(self,snapshot,source_changed=False):
+                calls.append((snapshot["fixture_id"],source_changed))
+        async def collector(*args):
+            return dict(forecast_changed=False,production_changed=False,
+                        minutes_new_record=True,player_input_status="PROSPECTIVE_MINUTES_ARCHIVED")
+        await refresh_for_context(ctx,None,config,Worker(),loader=lambda *a:snapshot,collector=collector)
+        self.assertEqual(calls,[("a"*64,True)])
+        wrong=dict(ctx,original_snapshot_sha256="c"*64)
+        with self.assertRaisesRegex(ValueError,"ROSTER_REVIEW_CONTEXT_CONFLICT"):
+            await refresh_for_context(wrong,None,config,Worker(),loader=lambda *a:snapshot,collector=collector)
+        self.assertEqual(len(calls),1)
+
+
 if __name__=="__main__":unittest.main()
