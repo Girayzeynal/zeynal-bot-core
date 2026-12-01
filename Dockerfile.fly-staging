@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+FROM python:3.11-slim
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MALLOC_ARENA_MAX=1
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt requirements-injury-research.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-injury-research.txt
+COPY . .
+ARG RELEASE_SHA=UNKNOWN
+ENV ZEYNAL_RELEASE_SHA=$RELEASE_SHA
+STOPSIGNAL SIGTERM
+CMD ["python","-B","-m","hybrid_engine.fly_staging_supervisor"]
