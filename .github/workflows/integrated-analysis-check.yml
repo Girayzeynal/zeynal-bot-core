@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt pytest tomli
       - run: python -m py_compile main.py verified_analysis.py tests/test_integrated_live_score.py
       - run: python -m unittest tests.test_integrated_live_score tests.test_hybrid_models tests.test_hybrid_foundation -v
-      - run: python -m unittest discover -s tests -v
+      - run: python -m pytest tests -q
