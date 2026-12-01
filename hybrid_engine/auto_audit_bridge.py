@@ -58,6 +58,57 @@ def metrics(group):
     return out
 
 
+def chronological_bias_trial(rows):
+    """Fixed shrinkage candidate; never modifies predictions or promotes a model."""
+    cohorts = {}
+    excluded = 0
+    for r in rows:
+        p, a = series(r.get("prediction"), 2), series(r.get("actual"), 2)
+        if a is None:
+            continue
+        clocks = [r.get(k) for k in ("prediction_generated_at_utc", "first_archived_at_utc",
+                                      "fixture_start_utc", "label_available_utc")]
+        fid, model = pin(r.get("fixture_id")), pin(r.get("model_digest"))
+        if (p is None or not fid or not model or
+                r.get("eligible_for_live_performance", True) is not True or
+                any(type(t) is not int for t in clocks) or
+                not 0 < clocks[0] <= clocks[1] < clocks[2] < clocks[3]):
+            excluded += 1
+            continue
+        cohorts.setdefault(model, {}).setdefault(fid, []).append((clocks, p, a))
+    def stat(values):
+        if not values:
+            return None
+        n = len(values)
+        return dict(n=n, mae=sum(abs(v) for v in values)/n,
+                    rmse=math.sqrt(sum(v*v for v in values)/n), bias=sum(values)/n)
+    results = []
+    for model, fixtures in sorted(cohorts.items()):
+        # Ambiguous duplicate first forecasts are not silently selected.
+        clean = [v[0] for v in fixtures.values() if len(v)==1]
+        duplicates = sum(len(v) for v in fixtures.values() if len(v)!=1)
+        base, adjusted, base_team, adjusted_team = [], [], [], []
+        trained = 0
+        max_prior = 0
+        for clocks, p, a in clean:
+            history = [(pp, aa) for cc, pp, aa in clean if cc[3] < clocks[0]]
+            shifts = [sum(pp[i]-aa[i] for pp, aa in history)/(len(history)+20)
+                      for i in (0,1)]
+            e = [p[i]-a[i] for i in (0,1)]
+            e2 = [e[i]-shifts[i] for i in (0,1)]
+            base.append(sum(e)); adjusted.append(sum(e2))
+            base_team.extend(e); adjusted_team.extend(e2)
+            trained += bool(history)
+            max_prior = max(max_prior, len(history))
+        results.append(dict(model_digest=model, n=len(clean), with_prior=trained,
+            max_prior=max_prior, duplicate_rows_excluded=duplicates,
+            baseline_total=stat(base), candidate_total=stat(adjusted),
+            baseline_team=stat(base_team), candidate_team=stat(adjusted_team)))
+    return dict(status="RETROSPECTIVE_POINT_SCORE_TRIAL_NOT_CALIBRATED",
+                prior_weight=20, excluded_rows=excluded, cohorts=results,
+                probability_calibrated=False, automatic_promotion=False)
+
+
 def summarize(report, now):
     if report.get("status") != "VERIFIED_LIVE_REPORT":
         return {"status": "ARCHIVE_NOT_VERIFIED"}
@@ -95,7 +146,8 @@ def summarize(report, now):
                 started_unmatched=sum(g[0]["fixture_start_utc"] <= now and
                     not any(r.get("actual") is not None for r in g) for g in fixtures.values()),
                 groups=[metrics(g) for g in report["groups"]], recent_cases=cases,
-                cases_limited=len(rows)>80, scope="REGULATION_ONLY")
+                cases_limited=len(rows)>80, scope="REGULATION_ONLY",
+                chronological_bias_trial=chronological_bias_trial(rows))
 
 
 def collect(root):
