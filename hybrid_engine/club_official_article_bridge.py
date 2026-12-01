@@ -5,6 +5,7 @@ fixture, kickoff or publication clocks. It is safe to run on historical
 research records without changing the production roster or score.
 """
 from hybrid_engine.official_club_registry_bridge import official_club_hosts
+from hybrid_engine.official_club_sources import _bounded_https
 
 def article_evidence_candidates(article):
     if not isinstance(article,dict):
