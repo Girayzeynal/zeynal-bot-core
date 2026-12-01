@@ -31,7 +31,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_HIERARCHICAL_POSSESSION_MC_RQMC_V2'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -98,7 +98,7 @@ def compare_observed_quotes(quotes, target, forecast, cutoff):
     return sorted(result,key=lambda x:(x['bookmaker'],x['market'],x['observed_at_utc'],x['quote_sha256']))
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=()):
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -153,6 +153,14 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             components['tempo_effect']='COMPUTED_IN_POSSESSION_CANDIDATE'
         except (Abstain,ValueError,KeyError,TypeError) as exc:
             components['possession_reason']=str(exc) if isinstance(exc,Abstain) else 'INVALID_POSSESSION_INPUT'
+        if player_directory:
+            try:
+                from hybrid_engine.integrated_player import paired_player
+                components['player_candidate']=paired_player(cut,cohort,Path(player_directory))
+                components['player_effect']='COMPUTED_IN_PAIRED_CANDIDATE'
+            except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
+                components['player_reason']=str(exc) if isinstance(exc,Abstain) else 'PLAYER_WITNESS_OR_FIT_UNAVAILABLE'
+        else:components['player_reason']='PLAYER_INPUT_DIRECTORY_NOT_CONFIGURED'
         sm=qmc.summary(); mp=mc.probabilities(); qp=qmc.probabilities()
         bands=prediction_intervals(qmc)
         mc_bands=prediction_intervals(mc)
@@ -288,7 +296,7 @@ class VerifiedAnalyzeService:
                     try: quotes.extend(observe_espn(receipt,now_utc=cutoff)['quotes'])
                     except (ValueError,KeyError,TypeError): continue
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()))
+                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'))
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -342,6 +350,11 @@ def render_analysis(p):
         pscore=pace['prediction'];meta=pscore['metadata']
         lines.append(f"Tempo/verimlilik modeli (aday): {pscore['home']:.2f} – {pscore['away']:.2f} | toplam {pscore['total']:.2f} | tahmini pozisyon {meta['pace_mean']:.2f} | {meta['box_games']} box")
         lines.append('Ana skora uygulanmadı; geçmiş sonuçlarla model seçimi doğrulanmadı.')
+    player=c.get('player_candidate')
+    if player:
+        pscore=player['prediction'];delta=player['player_delta']
+        lines.append(f"Oyuncu/rotasyon modeli (aday): {pscore['home']:.2f} – {pscore['away']:.2f} | aynı eğitim kümesine göre fark {delta['home']:+.2f} / {delta['away']:+.2f}")
+        lines.append('Ana skora uygulanmadı; dakika paketi tahmindir, kadro teyidi değildir.')
     quotes=x.get('market') or []
     for quote in quotes[:6]:
         probs=quote['probabilities'];scope='normal süre koşullu' if quote['conditional_only'] else 'normal süre'
