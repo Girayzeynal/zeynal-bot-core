@@ -5,6 +5,7 @@ import html
 import logging
 import sys
 import asyncio
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Tuple
 
@@ -117,32 +118,9 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Historical requests require point-in-time snapshots. Current baselines
-    # would leak post-game information into a retrospective prediction.
-    # Explicit research-only opt-in. Never silently promote a research forecast.
-    # No prepared artifact => startup rejects the opt-in instead of falling back.
+    # The verified production path always runs first. Optional research must
+    # never replace it, use its ledger, or turn abstention into a forecast.
     hybrid_service=context.application.bot_data.get('hybrid_nba_service')
-    if hybrid_service is not None and league.upper()=='NBA':
-        try:
-            report=await hybrid_service.analyze(league,date_str,home,away)
-        except Exception as exc:
-            logger.error('Hybrid research analysis failed: %s',type(exc).__name__)
-            await update.message.reply_text('Hibrit araştırma analizi kullanılamıyor; FAZ13 sonucu üretilmedi.')
-            return
-        # Research snapshots use a separate ledger schema. Do not pass them
-        # through production delivery timeline/receipt SQL.
-        research_banner='ARAŞTIRMA MODU — ÜRETİM TAHMİNİ DEĞİL — KALİBRE EDİLMEDİ'
-        parts=list(report.get('html_parts') or [report['html']])
-        parts[0]=research_banner+'\n'+parts[0]
-        # Validate the entire response before sending any part; avoid
-        # partially delivered research reports if a later part is oversized.
-        if any(len(part.encode('utf-16-le'))//2>4096 for part in parts):
-            logger.error('Hybrid research Telegram response exceeds message budget')
-            await update.message.reply_text('Hibrit araştırma çıktısı Telegram mesaj sınırını aştı; rapor gönderilmedi.')
-            return
-        for part in parts:
-            await update.message.reply_text(part,parse_mode='HTML',disable_web_page_preview=True,reply_markup=report.get('reply_markup') if part==parts[0] else None)
-        return
     release_service=context.application.bot_data.get('verified_analysis_service')
     if release_service is not None:
         try:
@@ -166,6 +144,28 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except (ValueError,KeyError,TypeError,AttributeError,RuntimeError) as exc:
                 logger.warning('NBA auto-evidence scheduling unavailable: %s',
                                type(exc).__name__)
+        if hybrid_service is not None and league.upper()=='NBA':
+            from hybrid_engine.production_shadow_bridge import run_shadow
+            shadow=await run_shadow(hybrid_service,report,league,date_str,home,away)
+            state=context.application.bot_data
+            state['last_shadow_status']=shadow['status']
+            if shadow['status']=='RESEARCH_REPORT_READY':
+                try:
+                    from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+                    for part in shadow['parts']:
+                        if report['snapshot']['fixture_start_utc']-time.time()<=PREMATCH_MINIMUM_LEAD_SECONDS:
+                            state['last_shadow_status']='RESEARCH_DELIVERY_WINDOW_CLOSED'
+                            return
+                        await update.message.reply_text(part,parse_mode='HTML',disable_web_page_preview=True)
+                    state['last_shadow_status']='RESEARCH_REPLY_RETURNED'
+                except Exception as exc:
+                    state['last_shadow_status']='RESEARCH_DELIVERY_UNCONFIRMED'
+                    logger.warning('Shadow delivery failed: %s',type(exc).__name__)
+            elif shadow['status'] not in ('PRODUCTION_FIXTURE_UNAVAILABLE','PREMATCH_WINDOW_TOO_SHORT'):
+                logger.warning('Shadow skipped: %s',shadow['status'])
+        return
+    if hybrid_service is not None:
+        await update.message.reply_text("Doğrulanmış üretim servisi yok; tahmin üretilmedi.")
         return
     try:
         league=resolve_league(league).code
@@ -546,14 +546,20 @@ def build_app(*, candidate_builder=None) -> Application:
     app.bot_data['verified_analysis_service']=production_service()
     # Disabled by default. Research-only output; production=False remains intact.
     if candidate_builder is None and os.getenv('ZEYNAL_HYBRID_NBA_RESEARCH','0')=='1':
-        from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService
-        prepared_path=os.environ['ZEYNAL_HYBRID_PREPARED_PATH']
-        prepared_sha=os.environ['ZEYNAL_HYBRID_PREPARED_SHA256']
-        research_dir=os.environ['ZEYNAL_HYBRID_RESEARCH_DIR']
-        if (not research_dir or os.path.realpath(research_dir)=='/data' or os.path.realpath(research_dir).startswith('/data/')):
-            raise RuntimeError('HYBRID_RESEARCH_DIRECTORY_MUST_BE_ISOLATED_FROM_PRODUCTION_VOLUME')
-        prepared=PreparedBayes(prepared_path,trusted_sha256=prepared_sha)
-        app.bot_data['hybrid_nba_service']=LiveNBAHybridService(research_dir,prepared)
+        try:
+            from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService
+            prepared_path=os.environ['ZEYNAL_HYBRID_PREPARED_PATH']
+            prepared_sha=os.environ['ZEYNAL_HYBRID_PREPARED_SHA256']
+            research_dir=os.environ['ZEYNAL_HYBRID_RESEARCH_DIR']
+            if (not research_dir or os.path.realpath(research_dir)=='/data' or os.path.realpath(research_dir).startswith('/data/')):
+                raise RuntimeError('HYBRID_RESEARCH_DIRECTORY_MUST_BE_ISOLATED_FROM_PRODUCTION_VOLUME')
+            prepared=PreparedBayes(prepared_path,trusted_sha256=prepared_sha)
+            app.bot_data['hybrid_nba_service']=LiveNBAHybridService(research_dir,prepared)
+        except Exception as exc:
+            # Invalid or missing optional research configuration must not stop
+            # the independently configured verified production service.
+            app.bot_data['last_shadow_status']='RESEARCH_STARTUP_UNAVAILABLE'
+            logger.warning('Optional research startup failed: %s',type(exc).__name__)
     app.bot_data['nba_fixture_loader']=app.bot_data['verified_analysis_service'].list_nba_games
     app.bot_data["baseline_bootstrapper"] = bootstrapper
     app.bot_data["faz13"] = faz13

@@ -23,7 +23,7 @@ def _label(value):
 
 
 class ObservedAnalysis:
-    def __init__(self,base,state):self.base=base;self.state=state
+    def __init__(self,base,state,*,research=False):self.base=base;self.state=state;self.research=research
     def __getattr__(self,name):return getattr(self.base,name)
 
     async def analyze(self,league,*args,**kwargs):
@@ -67,7 +67,7 @@ class ObservedAnalysis:
                 generated_at_utc=stamp,valid_until_utc=expiry if stamp and type(expiry) is int and expiry>stamp else None,
                 score_inputs={k:value for k in SCORE_INPUTS if isinstance(inputs,dict)
                               and (value:=_label(inputs.get(k))) is not None})
-        self.state.setdefault('last_analysis_identity',{})[code]=identity
+        self.state.setdefault('last_research_identity' if self.research else 'last_analysis_identity',{})[code]=identity
 
 
 def observed_scores(state, now):
@@ -90,7 +90,7 @@ def observed_scores(state, now):
 
 
 def describe(state):
-    service=state.get('hybrid_nba_service') or state.get('verified_analysis_service')
+    service=state.get('verified_analysis_service')
     chain=[];current=service
     for _ in range(16):
         if current is None:break
@@ -106,6 +106,8 @@ def describe(state):
               for league,entry in state.get('last_analysis_identity',{}).items()}
     return dict(format='READ_ONLY_ANALYSIS_RUNTIME_IDENTITY_V1',reported_release_sha=_pin(os.getenv('ZEYNAL_RELEASE_SHA'),40),
         entry_profile=state.get('entry_profile'),
+        research_service_class=_class(state.get('hybrid_nba_service')),
+        last_research=state.get('last_research_identity',{}),last_shadow_status=state.get('last_shadow_status'),
         service_chain=chain,last_analysis=analyses,
         last_analysis_failure=state.get('last_analysis_failure',{}),
         identity_status='REPORT_OBSERVED' if state.get('last_analysis_identity') else 'SERVICE_LOADED_ANALYSIS_NOT_OBSERVED',
@@ -119,4 +121,4 @@ def describe(state):
 def install(state):
     for key in ('verified_analysis_service','hybrid_nba_service'):
         service=state.get(key)
-        if service is not None and not isinstance(service,ObservedAnalysis):state[key]=ObservedAnalysis(service,state)
+        if service is not None and not isinstance(service,ObservedAnalysis):state[key]=ObservedAnalysis(service,state,research=(key=='hybrid_nba_service'))
