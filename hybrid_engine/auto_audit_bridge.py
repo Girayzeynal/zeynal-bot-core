@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
@@ -214,10 +215,30 @@ def read_token(path):
     return token
 
 
+def save_local(report, directory):
+    # Dedicated state directory, never the forecast archive.
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info=directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+        raise ValueError("STATE_DIRECTORY_PERMISSIONS")
+    raw=encode(report)
+    if len(raw)>MAX_BODY//2:
+        raise ValueError("REPORT_SIZE_LIMIT")
+    fd,name=tempfile.mkstemp(prefix=".audit-",dir=directory)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(raw); f.flush(); os.fsync(f.fileno())
+        os.replace(name,directory/"latest.json")
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-directory", type=Path, required=True)
     p.add_argument("--token-file", type=Path)
+    p.add_argument("--state-directory", type=Path, default=Path.home()/".zeynal-audit-state")
     p.add_argument("--instance", choices=("userland","fly"), default="userland")
     p.add_argument("--interval", type=int, default=1800)
     p.add_argument("--once", action="store_true")
@@ -230,7 +251,7 @@ def main():
         print(encode(collect(root)).decode())
         return
     if not a.token_file:
-        p.error("explicit private-vault token file required")
+        a.token_file=Path.home()/".config/zeynal-audit/token"
     while True:
         try:
             # Bound resource use; child receives no token or inherited API credentials.
@@ -243,7 +264,11 @@ def main():
             if len(child.stdout)>MAX_BODY//2:
                 raise ValueError("REPORT_SIZE_LIMIT")
             report=json.loads(child.stdout)
-            status=Vault(read_token(a.token_file)).publish(report,a.instance)
+            save_local(report,a.state_directory)
+            if not a.token_file.exists():
+                status="LOCAL_REPORT_SAVED_VAULT_NOT_AUTHORIZED"
+            else:
+                status=Vault(read_token(a.token_file)).publish(report,a.instance)
             print(time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),status,flush=True)
             if a.once:
                 return
