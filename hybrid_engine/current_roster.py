@@ -359,20 +359,31 @@ def review_diagnostics(review):
 def inspect_review(directory,fixture_id):
     """Read old source observations without API requests, rewrites or backfill."""
     root=local_path(directory); selected=None; scanned=0
+    rejected=0; complete=True; began=time.monotonic()
     for path in root.glob('review-*.json'):
+        if scanned>=20000 or time.monotonic()-began>=30:
+            complete=False;break
         scanned+=1
-        if scanned>1000 or path.is_symlink() or path.stat().st_size>1024*1024:
-            raise ValueError('ROSTER_INSPECTION_ARCHIVE_BUDGET')
-        w=json.loads(path.read_text()); p=w['payload']
-        if digest(p)!=w['sha256'] or path.stem!='review-'+w['sha256']:
-            raise ValueError('ROSTER_INSPECTION_PIN')
-        if fixture_id not in p['provider_fixture_ids']: continue
-        if selected is None or (p['observed_at_utc'],w['sha256'])>(selected['payload']['observed_at_utc'],selected['sha256']):
-            selected=w
+        try:
+            if path.is_symlink() or path.stat().st_size>1024*1024:
+                raise ValueError('ROSTER_INSPECTION_FILE_BUDGET')
+            w=json.loads(path.read_text()); p=w['payload']
+            if fixture_id not in p['provider_fixture_ids']:continue
+            if digest(p)!=w['sha256'] or path.stem!='review-'+w['sha256']:
+                raise ValueError('ROSTER_INSPECTION_PIN')
+            if type(p['observed_at_utc']) is not int or p['observed_at_utc']<=0:
+                raise ValueError('ROSTER_INSPECTION_CLOCK')
+            if selected is None or (p['observed_at_utc'],w['sha256'])>(selected['payload']['observed_at_utc'],selected['sha256']):
+                selected=w
+        except (ValueError,KeyError,TypeError,OSError):
+            rejected+=1
+    scan=dict(scanned=scanned,rejected=rejected,complete=complete and rejected==0)
     if selected is None:
-        return dict(status='ARCHIVE_UNAVAILABLE',diagnostic_only=True,api_requests_made=0,forecast_changed=False)
+        return dict(status='ARCHIVE_UNAVAILABLE' if scan['complete'] else 'ROSTER_INSPECTION_PARTIAL',
+                    scan=scan,diagnostic_only=True,api_requests_made=0,forecast_changed=False)
     p=selected['payload']
-    return dict(status='READ_ONLY_ARCHIVED_ROSTER_DIAGNOSTIC',provider_fixture_ids=p['provider_fixture_ids'],
+    return dict(status='READ_ONLY_ARCHIVED_ROSTER_DIAGNOSTIC' if scan['complete'] else 'ROSTER_INSPECTION_PARTIAL',
+        scan=scan,provider_fixture_ids=p['provider_fixture_ids'],
         observed_at_utc=p['observed_at_utc'],source_review_sha256=selected['sha256'],
         details=review_diagnostics(p),legacy_failure_stage_unknown=bool(p.get('warnings') and not p.get('official_stage')),
         api_requests_made=0,forecast_changed=False,online_training=False,production_changed=False)

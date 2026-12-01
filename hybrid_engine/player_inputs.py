@@ -178,6 +178,15 @@ def collect(snapshot,assets,directory,*,reviewer=None,box_collector=collect_boxe
                         teams={s:dict(unseen_players=len(v['unseen_current_roster_players']),
                                       scenario_count=len(v['counterfactuals']))
                                for s,v in scenario['teams'].items()})
+                    try:
+                        from hybrid_engine.conditional_score import capture as score_conditional
+                        result['conditional_score']=score_conditional(snapshot,scenario,review,root,now=int(time.time()))
+                        result['conditional_rotation']['score_computed']=True
+                    except (ValueError,KeyError,TypeError,OSError,RuntimeError) as score_error:
+                        reason=str(score_error)
+                        result['conditional_score']=dict(status='UNAVAILABLE',
+                            reason=reason if reason.isupper() and reason.replace('_','').isalnum() and len(reason)<=100
+                            else 'CONDITIONAL_SCORE_INPUT_UNAVAILABLE',score_computed=False)
                 except (ValueError,KeyError,TypeError,OSError) as scenario_error:
                     reason=str(scenario_error)
                     result['conditional_rotation']=dict(status='UNAVAILABLE',
@@ -328,7 +337,7 @@ def collect_batch(ledger,assets,directory,*,maximum=4,minimum_lead_seconds=900,
                 if digest(snapshot)!=row['snapshot_sha256']:
                     raise ValueError('PLAYER_BATCH_SNAPSHOT_CHANGED_DURING_READ')
                 one=collect_one(snapshot,assets,root)
-                item={k:one.get(k) for k in ('fixture_id','status','reason','projection','new_record','roster_diagnostics','rotation_diagnostics','official_only_diagnostic','conditional_rotation')}
+                item={k:one.get(k) for k in ('fixture_id','status','reason','projection','new_record','roster_diagnostics','rotation_diagnostics','official_only_diagnostic','conditional_rotation','conditional_score')}
             except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):
                 item=dict(fixture_id=row['fixture_id'],status='BLOCKED',reason='PLAYER_BATCH_ARCHIVE_OR_SOURCE_UNAVAILABLE')
             result['results'].append(item)
