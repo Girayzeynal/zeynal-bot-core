@@ -1,0 +1,215 @@
+"""Read-only export and native replay for exactly two observed NBA fixtures.
+
+No provider calls, Telegram calls, SQLite writes, model fit, or backfill.
+The ZIP is a new user-controlled export; original files remain untouched.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import time
+from zipfile import ZipFile, ZIP_DEFLATED
+
+from core.team_identity import digest
+from hybrid_engine.runtime_reports import RuntimeLedgerReports
+from hybrid_engine.player_inputs import load_snapshot, validate_witness
+from hybrid_engine.player_minutes import MinutesArchive
+from hybrid_engine.current_roster import pdf_extract
+from hybrid_engine.current_market_review import fixture_journal_directory
+from hybrid_engine.provider_bridge import ProviderBridge, odds_observations, native_market_coverage, requested_market_keys
+from hybrid_engine.provider_identity import archived_price_clock
+from hybrid_engine.rotation_report import records
+from hybrid_engine.rotation_premium import replay_paths
+
+TARGETS = ('401910061', '401910068')
+MAX_BYTES = 48 * 1024 * 1024
+
+
+def run(root, output):
+    root = root.resolve(strict=True)
+    ledger = root/'live-nba/nba-hybrid.sqlite'
+    shadow = root/'player-shadow'
+    report = dict(format='TARGETED_NATIVE_ARCHIVE_REPLAY_V1', targets={}, errors=[],
+                  scope='LOCAL_ARCHIVE_REPLAY_NOT_INDEPENDENT_PROVIDER_ATTESTATION')
+    stored = set()
+    total = 0
+    bridge = ProviderBridge(None, root/'provider-evidence')
+
+    def read(p, maximum=16*1024*1024):
+        if p.is_symlink() or not p.is_file() or not p.resolve().is_relative_to(root) or p.stat().st_size > maximum:
+            raise ValueError('ARCHIVE_PATH_OR_SIZE_REFUSED')
+        return json.loads(p.read_text())
+
+    def add(name, raw):
+        nonlocal total
+        if name in stored:
+            return
+        if total + len(raw) > MAX_BYTES:
+            raise ValueError('EXPORT_SIZE_BUDGET')
+        z.writestr(name, raw)
+        stored.add(name)
+        total += len(raw)
+
+    def obj(name, value):
+        add(name, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode())
+
+    def wrapped(p):
+        w = read(p)
+        if digest(w['payload']) != w['sha256']:
+            raise ValueError('WRAPPER_HASH_MISMATCH')
+        return w
+
+    def issue(dst, stage, exc):
+        dst.setdefault('errors', []).append(dict(stage=stage, error=type(exc).__name__,
+            reason=str(exc) if str(exc).isupper() and len(str(exc))<110 else 'DETAIL_NOT_EXPORTED'))
+
+    with ZipFile(output, 'x', compression=ZIP_DEFLATED) as z:
+        native = RuntimeLedgerReports(ledger).read('NBA', summarize=False)
+        if native.get('status') != 'VERIFIED_LIVE_REPORT':
+            raise ValueError('LEDGER_UNVERIFIED')
+        for espn in TARGETS:
+            dst = report['targets'][espn] = dict(roster=[], minutes=[], collections=[], rotations=[], markets=[])
+            rows = [r for r in native['forecasts'] if espn in r.get('provider_fixture_ids', [])]
+            if len(rows) != 1:
+                dst['status'] = 'EXACTLY_ONE_ORIGINAL_REQUIRED'
+                continue
+            row = rows[0]
+            fid = row['fixture_id']
+            dst['canonical_fixture_id'] = fid
+            snapshot = load_snapshot(ledger, fid, verified_row=row)
+            obj(espn+'/original-snapshot.json', snapshot)
+            obj(espn+'/original-ledger-row.json', row)
+
+            # Export immutable raw source bytes using the exact review's pins.
+            for folder in (root/'current-roster', shadow/'current-roster'):
+                paths = sorted(folder.glob('review-*.json'))
+                if len(paths)>1000:
+                    issue(dst, 'roster', ValueError('ROSTER_SCAN_BUDGET'))
+                    continue
+                for path in paths:
+                    try:
+                        w = wrapped(path); p=w['payload']
+                        if espn not in p.get('provider_fixture_ids', []):
+                            continue
+                        obj(espn+'/roster/'+path.name, w)
+                        entry=dict(review_sha256=w['sha256'], observed_at_utc=p['observed_at_utc'],
+                            official_code=p.get('official_code'), valid_until_utc=p.get('valid_until_utc'),
+                            raw_sources=[])
+                        dst['roster'].append(entry)
+                        for s in p.get('sources', []):
+                            sp=folder/('source-'+digest(s)+'.json')
+                            try:
+                                raw=read(sp); body=bytes.fromhex(raw['body_hex'])
+                                if hashlib.sha256(body).hexdigest()!=s['body_sha256'] or \
+                                    {k:v for k,v in raw.items() if k!='body_hex'}!=s:
+                                    raise ValueError('SOURCE_BODY_HASH_MISMATCH')
+                                tag=s['body_sha256']
+                                kind='pdf' if body.startswith(b'%PDF-') else 'json' if body.lstrip().startswith((b'{',b'[')) else 'bin'
+                                add(espn+'/raw-roster/'+tag+'.'+kind,body)
+                                entry['raw_sources'].append(dict(url=s['url'],sha256=tag,status='EXACT_BODY_HASH_MATCHED'))
+                                if kind=='pdf':
+                                    with tempfile.TemporaryDirectory() as tmp:
+                                        pdf=Path(tmp)/'source.pdf'; pdf.write_bytes(body)
+                                        parsed=pdf_extract(pdf,deadline=time.monotonic()+12)
+                                    obj(espn+'/pdf-replay/'+tag+'.json',parsed)
+                                    entry['pdf_replay_status']=parsed.get('status')
+                                    entry['pdf_rows']=len(parsed.get('rows',[]))
+                            except Exception as exc:
+                                issue(entry,'raw_source',exc)
+                    except Exception as exc:
+                        issue(dst,'roster_review',exc)
+
+            for path in sorted(shadow.glob('collection-*.json')):
+                try:
+                    w=wrapped(path); p=w['payload']
+                    if p.get('fixture_id')!=fid:
+                        continue
+                    obj(espn+'/player/'+path.name,w)
+                    dst['collections'].append({k:p.get(k) for k in ('status','reason','evaluated_at_utc','projection','conditional_rotation','rotation_diagnostics')})
+                    cond=(p.get('conditional_rotation') or {}).get('sha256')
+                    if cond:
+                        cp=shadow/('conditional-rotation-'+cond+'.json')
+                        cw=wrapped(cp)
+                        if cw['sha256']!=cond:
+                            raise ValueError('CONDITIONAL_PIN_MISMATCH')
+                        obj(espn+'/player/'+cp.name,cw)
+                except Exception as exc:
+                    issue(dst,'collection',exc)
+            md=shadow/'minutes'
+            if md.is_dir():
+                for path in sorted(md.glob('minutes-*.json')):
+                    try:
+                        w=wrapped(path); p=w['payload']
+                        if p['projection']['payload']['fixture_id']!=fid:
+                            continue
+                        pub=MinutesArchive(md).read(path)
+                        replay=validate_witness(pub,shadow)
+                        obj(espn+'/player/'+path.name,w)
+                        wp=shadow/('inputs-'+pub['projection']['sha256']+'.json')
+                        obj(espn+'/player/'+wp.name,wrapped(wp))
+                        dst['minutes'].append(dict(pin=pub['projection']['sha256'],status='EXACT_WITNESS_REPLAY_MATCHED',
+                            home_minutes=sum(r['expected_minutes'] for r in replay['home']),
+                            away_minutes=sum(r['expected_minutes'] for r in replay['away'])))
+                    except Exception as exc:
+                        issue(dst,'minutes',exc)
+            try:
+                diag=[]
+                entries,excluded,duplicates=records(shadow,ledger,selector=espn,
+                    diagnostics=diag,include_minute_updates=True,all_minute_revisions=True)
+                dst['rotation_exclusions']=excluded
+                for e in entries:
+                    paths=replay_paths(shadow,e); p=e[3]
+                    obj(espn+'/rotation/joint-score-'+e[2]+'.json',p)
+                    for prefix,pin in [('period-score-',p['period_sha256']),('joint-pool-',p['residual_pool_sha256'])]:
+                        f=shadow/(prefix+pin+'.json')
+                        obj(espn+'/rotation/'+f.name,wrapped(f))
+                    dst['rotations'].append(dict(pin=e[2],status='EXACT_SIMULATION_REPLAY_MATCHED',
+                        source=p.get('rotation_source'),scenarios=len(paths),
+                        mean_quarters=paths.mean(axis=0).tolist(),scenario_sha256=p['simulation']['scenario_sha256']))
+            except Exception as exc:
+                issue(dst,'rotation',exc)
+            market=root/'current-market-reviews'
+            files=sorted(set(market.glob('review-*.json')) |
+                         set(fixture_journal_directory(market,'NBA',fid).glob('review-*.json')))
+            if len(files)>1024:
+                issue(dst,'market',ValueError('MARKET_SCAN_BUDGET'))
+                continue
+            for path in files:
+                try:
+                    w=wrapped(path); p=w['payload']
+                    if not p.get('reviews') or p['reviews'][0]['fixture']['fixture_id']!=fid:
+                        continue
+                    obj(espn+'/market/'+path.name,w)
+                    ctx=p['native_price_context']
+                    checks={}
+                    for v in p['reviews']:
+                        s=v['source']
+                        pins=(s['event_clock_binding']['payload']['discovery_receipt_sha256'],s['receipt_sha256'])
+                        if pins not in checks:
+                            discovery,detail=(bridge.read_receipt(pin) for pin in pins)
+                            with archived_price_clock(p['decision_utc']):
+                                obs,rejected=odds_observations(detail,ctx,discovery=discovery)
+                            checks[pins]={o['sha256'] for o in obs}
+                            for pin,receipt in zip(pins,(discovery,detail)):
+                                obj(espn+'/raw-market/provider-'+pin+'.json',dict(payload=receipt,sha256=pin))
+                            dst['markets'].append(dict(decision_utc=p['decision_utc'],batch=w['manifest_sha256'],
+                                coverage=native_market_coverage(detail['document'],sorted(requested_market_keys(detail)),obs),
+                                rejected=rejected,quota=detail.get('quota')))
+                        if v['observation_sha256'] not in checks[pins]:
+                            raise ValueError('MARKET_OBSERVATION_REPLAY_MISMATCH')
+                    dst['markets'][-1]['status']='NATIVE_OBSERVATION_REPLAY_MATCHED'
+                except Exception as exc:
+                    issue(dst,'market',exc)
+            dst['status']='AUDIT_COLLECTED_WITH_EXPLICIT_GAPS'
+        obj('audit-summary.json',report)
+    print(json.dumps(report,ensure_ascii=False,indent=2))
+    print('EXPORT:',output)
+
+
+if __name__=='__main__':
+    a=argparse.ArgumentParser()
+    a.add_argument('--data-directory',type=Path,required=True)
+    a.add_argument('--output',type=Path,required=True)
+    args=a.parse_args()
+    run(args.data_directory,args.output)
