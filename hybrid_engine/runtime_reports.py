@@ -142,10 +142,18 @@ class RuntimeLedgerReports(LedgerReports):
             scores = [p['prediction'][s] for s in ('home','away')]
             if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in scores):
                 raise ValueError('REPORT_SCORE_REQUIRED')
+            # Use the same report schema as LedgerReports without changing
+            # the stored forecast or holding the SQLite read transaction.
+            quarters=p['prediction'].get('quarters');halves=p['prediction'].get('halves')
+            if isinstance(quarters,dict):
+                quarters=[[quarters['home'][i],quarters['away'][i]] for i in range(4)]
+            if isinstance(halves,dict):
+                halves=[[halves['home'][i],halves['away'][i]] for i in range(2)]
             item = dict(fixture_id=fixture, league=league, season=p['season'], model_version=p['model_version'],
                 model_digest=model, provider_fixture_ids=list(ids), prediction=scores, created_utc=p['created_at_utc'],
-                snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=p['prediction'].get('quarters'),
-                winner=p['prediction'].get('winner'), intervals=p.get('intervals'), predicted_halves=p['prediction'].get('halves'),
+                snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=quarters,
+                winner=p['prediction'].get('winner'), intervals=p.get('intervals'), predicted_halves=halves,
+                uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
                 prediction_generated_at_utc=generated, parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),
                 first_archived_at_utc=completed, home=p['home'].get('official_name',p['home']['provider_id']),
                 away=p['away'].get('official_name',p['away']['provider_id']))

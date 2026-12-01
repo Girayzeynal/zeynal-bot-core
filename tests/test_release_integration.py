@@ -182,6 +182,15 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         again=await s.analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertEqual(r['snapshot'],again['snapshot']);self.assertFalse(again['new_record'])
 
+    async def test_eurocup_native_route_uses_u_competition_only(self):
+        fetch=fetcher('EUROCUP')
+        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('EUROCUP','2026-11-11','Partizan Belgrade','Baskonia')
+        self.assertEqual(r['status'],'ANALYSIS_OK',r.get('html'))
+        self.assertIn('40 dk',r['html'])
+        self.assertEqual(r['snapshot']['league'],'EUROCUP')
+        self.assertTrue(all(c.args[0]=='EUROLEAGUE_LIVE' and '/competitions/U/' in c.args[1] for c in fetch.call_args_list))
+        self.assertAlmostEqual(sum(r['snapshot']['prediction']['quarters']['home']),r['snapshot']['prediction']['home'])
+
     async def test_nba_native_schedule_summary_and_10000_simulations(self):
         s=VerifiedAnalyzeService(self.ledger,nba_fetcher())
         r=await s.analyze('NBA','2026-11-11','SH','Synthetic Bears')
@@ -210,7 +219,7 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         r=await VerifiedAnalyzeService(None,fetcher()).analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertIn('ARCHIVE_UNAVAILABLE',r['html'])
         fetch=Mock(side_effect=AssertionError('NO_WRONG_PROVIDER'))
-        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('EUROCUP','2026-11-11','Any','Other')
+        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('FIBA_EUROCUP','2026-11-11','Any','Other')
         self.assertIn('LEAGUE_MODEL_NOT_CONFIGURED',r['html']);fetch.assert_not_called()
 
     async def test_actual_analyze_handler_format_and_free_nba_handler_route(self):

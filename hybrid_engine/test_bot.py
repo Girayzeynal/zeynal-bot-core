@@ -1412,12 +1412,25 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             if reviewer is not None:
                 try:
                     from hybrid_engine.auto_nba_evidence import refresh_for_context,render_auto
-                    config=app.bot_data['auto_nba_player_pipeline']
-                    result=await refresh_for_context(entry['roster_context'],nba_service.ledger.path,
-                        config,app.bot_data.get('rotation_cycle'))
-                    current=render_auto(result)
-                    if result.get('roster_report'):
-                        current+='\n\n'+result['roster_report']
+                    config=app.bot_data.get('auto_nba_player_pipeline')
+                    context=entry['roster_context']
+                    if config is not None and nba_service is not None:
+                        result=await refresh_for_context(context,nba_service.ledger.path,
+                            config,app.bot_data.get('rotation_cycle'))
+                        current=render_auto(result)
+                        if result.get('roster_report'):
+                            current+='\n\n'+result['roster_report']
+                    else:
+                        # A read-only roster card does not require the optional
+                        # minutes pipeline or a live NBA ledger.
+                        from hybrid_engine.current_roster import render_review
+                        review=await asyncio.wait_for(optional_source_thread(reviewer.review,context),timeout=25)
+                        if (review.get('fixture_id')!=context['fixture_id'] or
+                            review.get('original_snapshot_sha256')!=context['original_snapshot_sha256']):
+                            raise ValueError('ROSTER_REVIEW_CONTEXT_CONFLICT')
+                        result=dict(roster_observed_at_utc=review['observed_at_utc'],
+                            roster_valid_until_utc=review.get('valid_until_utc'))
+                        current=render_review(review)+'\n\n<b>KADRO ETKİLİ MODEL | AYRI ARAŞTIRMA</b>\nOyuncu etkisi aktif skor modeline uygulanmadı (bu salt okunur kadro kontrolünde).'
                     from hybrid_engine.elite_render import split_blocks
                     from hybrid_engine.telegram_premium_ui import cache_report
                     # Preserve any concurrent market-page update made during collection.

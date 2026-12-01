@@ -1,0 +1,20 @@
+name: Integrated analysis candidate checks
+on:
+  pull_request:
+    branches:
+      - feat/auto-audit-bridge-20261201
+permissions:
+  contents: read
+jobs:
+  integrated-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install -r requirements.txt pytest tomli
+      - run: python -m py_compile main.py verified_analysis.py tests/test_integrated_live_score.py
+      - run: python -m unittest tests.test_integrated_live_score tests.test_hybrid_models tests.test_hybrid_foundation -v
+      - run: python -m pytest tests -q
