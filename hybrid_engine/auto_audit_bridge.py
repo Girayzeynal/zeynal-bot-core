@@ -264,6 +264,21 @@ def main():
             if len(child.stdout)>MAX_BODY//2:
                 raise ValueError("REPORT_SIZE_LIMIT")
             report=json.loads(child.stdout)
+            # Separate timeout and failure domain: a slow native replay must
+            # never prevent the baseline report from reaching the vault.
+            try:
+                deep = subprocess.run([sys.executable,"-B","-m","hybrid_engine.auto_audit_replay",
+                    "--data-directory",str(root)], env=env, capture_output=True,
+                    timeout=180, check=True)
+                if len(deep.stdout)>MAX_BODY//4:
+                    raise ValueError("DEEP_REPORT_SIZE_LIMIT")
+                report["native_replay"]=json.loads(deep.stdout)
+            except subprocess.TimeoutExpired:
+                report["native_replay"]=dict(status="DEEP_REPLAY_TIMEOUT")
+            except Exception:
+                report["native_replay"]=dict(status="DEEP_REPLAY_FAILED")
+            # Do not claim entire archives or other leagues verified from two
+            # rotating NBA cases. Baseline missing_checks remains global.
             save_local(report,a.state_directory)
             if not a.token_file.exists():
                 status="LOCAL_REPORT_SAVED_VAULT_NOT_AUTHORIZED"
