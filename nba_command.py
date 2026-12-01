@@ -180,7 +180,7 @@ async def nba_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             games=await loader(day)
             source='ESPN'
         else:games = await load_nba_games(day)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RuntimeError) as primary_exc:
+    except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ValueError, RuntimeError) as primary_exc:
         logger.warning("NBA primary fixture provider failed; date=%s reason=%s", day, type(primary_exc).__name__)
         if callable(loader):
             # The verified route uses one free provider. Do not retry an access
@@ -192,7 +192,7 @@ async def nba_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         try:
             games = await load_espn_nba_games(day)
             source = "ESPN"
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RuntimeError) as secondary_exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ValueError, RuntimeError) as secondary_exc:
             logger.warning("NBA secondary fixture provider failed; date=%s reason=%s", day, type(secondary_exc).__name__)
             await update.effective_message.reply_text(
                 "NBA fikstürü iki bağımsız sağlayıcıdan da doğrulanamadı. Tahmin üretilmedi."
