@@ -18,6 +18,24 @@ class ClubShadowScreenTests(unittest.TestCase):
         self.assertFalse(result["production_changed"])
         self.assertFalse(result["verified_live_player_feed"])
 
+    def test_invalid_source_never_claims_preforecast_capture(self):
+        result = screen_registered_club_article(self.article, frozen={
+            "league": "EUROCUP", "season": "2026/2027",
+            "fixture_id": "example-fixture", "fixture_start_utc": 3000,
+            "prediction_generated_at_utc": 1000, "created_at_utc": 1000,
+            "snapshot_sha256": "a"*64,
+            "home": {"provider_id": "example-home"},
+            "away": {"provider_id": "example-away"},
+        }, captured={
+            "format": "OFFICIAL_CLUB_CAPTURE_RECEIPT_V1",
+            "observed_at_utc": 900, "captured_at_utc": 950,
+            "club_key": self.article["club_key"],
+            "source_url": self.article["source_url"],
+            "body_sha256": "b"*64, "receipt_sha256": "c"*64,
+        })
+        self.assertEqual(result["status"], "ABSTAIN")
+        self.assertFalse(result["preforecast_captured"])
+
     def test_wrong_host_rejected(self):
         with self.assertRaisesRegex(ValueError, "CLUB_ARTICLE_HOST_NOT_REGISTERED"):
             screen_registered_club_article({**self.article, "source_url": "https://example.org/"})
