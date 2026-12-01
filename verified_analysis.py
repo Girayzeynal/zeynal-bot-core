@@ -28,10 +28,10 @@ from verified_history import checked_fetch,nba_history
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='INTEGRATED_HIERARCHICAL_MC_RQMC_V1'
+MODEL_VERSION='INTEGRATED_HIERARCHICAL_POSSESSION_MC_RQMC_V2'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -98,7 +98,7 @@ def compare_observed_quotes(quotes, target, forecast, cutoff):
     return sorted(result,key=lambda x:(x['bookmaker'],x['market'],x['observed_at_utc'],x['quote_sha256']))
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()):
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=()):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -106,9 +106,13 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
     from hybrid_engine.data import STRICT,Abstain,available_at,feature_cut
     from hybrid_engine.models import HierarchicalStrength
     from hybrid_engine.intervals import prediction_intervals
+    from hybrid_engine.integrated_possession import paired_possession
+    from hybrid_engine.boxes import normalize_box,url_for
     from projection_integrity import assert_projection
     import numpy as np
 
+    # Reject later and target rows even on the point-only fallback path.
+    history=[g for g in history if g['start_ts_utc']<cutoff and g['canonical_id']!=target['fixture_id']]
     baseline,series=project_scores(history,home_id,away_id,simulate=False)
     missing=['pace','injuries','lineups','rotation','player_impact','overtime','independent_period_dynamics']
     components=dict(baseline={k:baseline[k] for k in ('home','away','total')},
@@ -121,11 +125,34 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             row['fixture_start_utc']<cutoff and row['fixture_id']!=target['fixture_id']]
             for versions in cohort]
         cohort=[versions for versions in cohort if versions]
+        box_sources={r['source_url']:r for r in box_receipts if r.get('status')=='DOCUMENT_RECEIVED' and r.get('ingested_at_utc',cutoff+1)<=cutoff}
+        accepted_boxes=0;rejected_boxes=0
+        for versions in cohort:
+            for row in versions:
+                if not row.get('periods') or any(len(row['periods'][s])!=4 for s in ('home','away')):continue
+                try:
+                    receipt=box_sources.get(url_for(row))
+                    if receipt is None:continue
+                    row['box']=normalize_box(row,receipt);accepted_boxes+=1
+                except (ValueError,KeyError,TypeError,AttributeError):rejected_boxes+=1
+        components.update(box_rows_accepted=accepted_boxes,box_rows_rejected=rejected_boxes)
         cut=replace(feature_cut(cohort,target,mode=STRICT),cutoff_utc=cutoff)
         # Mathematical minimum, not an arbitrary live activation threshold.
         model=HierarchicalStrength(minimum_games=2).fit(list(cut.history),cutoff_utc=cutoff,mode=STRICT)
         mc=model.predict(cut,method='MC',bounded_workspace=True)
         qmc=model.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
+        components['hierarchical_reference']=qmc.summary()
+        # Possession law is a distinct structural candidate; do not silently
+        # replace the score model without chronological evidence of improvement.
+        try:
+            pace_mc,pace_qmc=paired_possession(cut)
+            components['possession_candidate']=dict(prediction=pace_qmc.summary(),
+                mc=pace_mc.summary(),intervals=prediction_intervals(pace_qmc),
+                active_for_primary_score=False,
+                status='COMPUTED_FROM_VERIFIED_BOXES_NOT_EMPIRICALLY_SELECTED')
+            components['tempo_effect']='COMPUTED_IN_POSSESSION_CANDIDATE'
+        except (Abstain,ValueError,KeyError,TypeError) as exc:
+            components['possession_reason']=str(exc) if isinstance(exc,Abstain) else 'INVALID_POSSESSION_INPUT'
         sm=qmc.summary(); mp=mc.probabilities(); qp=qmc.probabilities()
         bands=prediction_intervals(qmc)
         mc_bands=prediction_intervals(mc)
@@ -220,7 +247,12 @@ class VerifiedAnalyzeService:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
                 return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,html=render_analysis(old))
             market_receipts=[deepcopy(v) for (provider,url),v in list(self.cache.items()) if provider=='ESPN' and '/scoreboard?' in url]
-            catalogs=[]
+            catalogs=[];box_receipts={}
+            def history_fetch(provider,url):
+                receipt=self.fetch(provider,url)
+                if receipt.get('status')=='DOCUMENT_RECEIVED' and '/summary?event=' in url:
+                    box_receipts[url]=receipt
+                return receipt
             def collect_catalog(b):
                 self.ledger.reconcile(b,trusted_sha256=b['sha256']);catalogs.append(b)
             snapshot=await asyncio.to_thread(self.identity.participants.load,code,year)
@@ -228,7 +260,7 @@ class VerifiedAnalyzeService:
             if code=='NBA':
                 games=[]
                 for team in (report['home'],report['away']):
-                    rows,pins=await asyncio.to_thread(nba_history,self.fetch,team['provider_id'],year,int(time.time()),
+                    rows,pins=await asyncio.to_thread(nba_history,history_fetch,team['provider_id'],year,int(time.time()),
                         result_sink=collect_catalog)
                     games.extend(rows);inputs.extend(pins)
                 unique={}
@@ -256,7 +288,7 @@ class VerifiedAnalyzeService:
                     try: quotes.extend(observe_espn(receipt,now_utc=cutoff)['quotes'])
                     except (ValueError,KeyError,TypeError): continue
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],catalogs,target,cutoff,quotes)
+                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()))
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -305,6 +337,11 @@ def render_analysis(p):
         lines.append(f"RQMC: {qmc['simulations']:,} senaryo | Ev %{100*qmc['home_regulation_win_probability']:.1f} | Dep %{100*qmc['away_regulation_win_probability']:.1f} | Eşitlik %{100*qmc['regulation_tie_probability']:.1f}")
     c=x.get('components') or {}
     if c:lines.append(f"Aktif skor modeli: {esc(c['team_model'])} | Eğitim maçı: {c.get('training_games',0)} | Fark SS: {c.get('margin_sd',0):.2f}")
+    pace=c.get('possession_candidate')
+    if pace:
+        pscore=pace['prediction'];meta=pscore['metadata']
+        lines.append(f"Tempo/verimlilik modeli (aday): {pscore['home']:.2f} – {pscore['away']:.2f} | toplam {pscore['total']:.2f} | tahmini pozisyon {meta['pace_mean']:.2f} | {meta['box_games']} box")
+        lines.append('Ana skora uygulanmadı; geçmiş sonuçlarla model seçimi doğrulanmadı.')
     quotes=x.get('market') or []
     for quote in quotes[:6]:
         probs=quote['probabilities'];scope='normal süre koşullu' if quote['conditional_only'] else 'normal süre'
@@ -312,7 +349,7 @@ def render_analysis(p):
     if len(quotes)>6:lines.append(f'{len(quotes)-6} ek barem arşivde kayıtlı.')
     if not quotes:lines.append('Hedef maça ait gözlemlenmiş barem yok.')
     lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
-        f"Kaynak: {esc(p['provider'])} | Eksik: {esc(', '.join(p.get('missing_data') or []))}",
+        f"Kaynak: {esc(p['provider'])} | Tempo, kadro ve diğer ana model eksikleri: {esc(', '.join(p.get('missing_data') or []))}",
         'Olasılıklar kalibre edilmedi; normal süre. Piyasa kapsamı bilinmiyorsa koşullu karşılaştırmadır.',
         f"Kayıt: {created:%d.%m.%Y %H:%M:%S} TSİ | LIVE_PREMATCH_PREDICTION",
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
