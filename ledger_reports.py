@@ -91,11 +91,19 @@ class LedgerReports:
                     raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
                 scores=[p['prediction'][s] for s in ('home','away')]
                 if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in scores):raise ValueError('REPORT_SCORE_REQUIRED')
+                # Verified score service stores side-keyed periods; the older
+                # prepared model stores period-major pairs. Normalize only the
+                # report view, never mutate the pinned snapshot.
+                quarters=p['prediction'].get('quarters');halves=p['prediction'].get('halves')
+                if isinstance(quarters,dict):
+                    quarters=[[quarters['home'][i],quarters['away'][i]] for i in range(4)]
+                if isinstance(halves,dict):
+                    halves=[[halves['home'][i],halves['away'][i]] for i in range(2)]
                 item=dict(fixture_id=fixture,league=league,season=p['season'],model_version=p['model_version'],model_digest=model,
                     provider_fixture_ids=list(p['provider_fixture_ids']),prediction=scores,created_utc=p['created_at_utc'],snapshot_sha256=pin,actual=None,
-                    fixture_start_utc=p['fixture_start_utc'],predicted_quarters=p['prediction'].get('quarters'),
+                    fixture_start_utc=p['fixture_start_utc'],predicted_quarters=quarters,
                     winner=p['prediction'].get('winner'),intervals=p.get('intervals'),
-                    predicted_halves=p['prediction'].get('halves'),
+                    predicted_halves=halves,
                     uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
                     prediction_generated_at_utc=p.get('prediction_generated_at_utc'),
                     parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),first_archived_at_utc=completed,
