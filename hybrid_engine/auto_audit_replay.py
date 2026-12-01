@@ -325,7 +325,12 @@ def collect(root):
                 if fid not in assessments or k>assessments[fid][0]:
                     assessments[fid]=(k,registry,p)
     except Exception:assessment_failed=True
-    bridge=ProviderBridge(None,root/"provider-evidence")
+    # Use the same archived public rule evidence as MAIN_STAGING, without
+    # calling configured(public_directory=...), which may adopt/write a proof.
+    from hybrid_engine.settlement_rules import RuleBook
+    from hybrid_engine.public_nba_settlement import PublicNbaSettlement
+    bridge=ProviderBridge(None,root/"provider-evidence",
+        rule_book=RuleBook(public=PublicNbaSettlement(root/"public-nba-settlement")))
     for fid,row in targets.items():
         case=dict(fixture_id=fid,provider_numeric_ids=[x for x in row["provider_fixture_ids"] if x.isascii() and x.isdigit()],
                   original_snapshot_sha256=row["snapshot_sha256"],actual=row["actual"],prediction=row["prediction"])
