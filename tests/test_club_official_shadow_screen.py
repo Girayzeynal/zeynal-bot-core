@@ -34,5 +34,23 @@ class ClubShadowScreenTests(unittest.TestCase):
             screen_registered_club_article({**self.article, "source_url": "https://tofasspor.com/haberler?q=x"})
 
 
+    def test_fabricated_binding_cannot_promote_to_model(self):
+        binding=dict(fixture_id="fabricated-fixture",league="EUROCUP",
+                     provider_team_id="fabricated-team",
+                     provider_player_id="fabricated-player",
+                     player_name_text="Fabricated Player",
+                     identity_evidence_sha256="a"*64)
+        result=screen_registered_club_article(self.article,binding=binding)
+        self.assertEqual(result["status"],"ABSTAIN")
+        self.assertFalse(result["human_shadow_review_eligible"])
+        self.assertFalse(result["model_input"])
+        self.assertFalse(result["production_changed"])
+
+    def test_userinfo_url_rejected(self):
+        with self.assertRaisesRegex(ValueError,"CLUB_ARTICLE_URL_REFUSED"):
+            screen_registered_club_article({**self.article,
+                "source_url":"https://attacker@tofasspor.com/haberler"})
+
+
 if __name__ == "__main__":
     unittest.main()
