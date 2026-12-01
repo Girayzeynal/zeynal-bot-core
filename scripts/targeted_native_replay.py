@@ -169,6 +169,66 @@ def run(root, output):
                         mean_quarters=paths.mean(axis=0).tolist(),scenario_sha256=p['simulation']['scenario_sha256']))
             except Exception as exc:
                 issue(dst,'rotation',exc)
+            # Exact stored V3 samples: reconstruct intervals from the frozen
+            # paths, not from fresh training or current results.
+            from hybrid_engine.paired_archive_audit import protocols, ReadOnlyAssessments
+            from hybrid_engine.assessment_storage import decode_paths
+            from hybrid_engine.distributions import Forecast
+            from hybrid_engine.intervals import prediction_intervals
+            import numpy as np
+            dst['v3']=[]
+            for family, folder in protocols(root):
+                if family!='current-assessment':
+                    continue
+                registry=ReadOnlyAssessments(folder/'records')
+                try:
+                    for item in registry.records():
+                        p=item['payload']
+                        if p['fixture']['canonical_id']!=fid:
+                            continue
+                        pin=digest(p)
+                        ref=next(a for a in p['assets'] if a['file'].startswith('joint-paths-'))
+                        asset=registry.read_asset(ref)
+                        samples=decode_paths(asset); q=p['candidate']
+                        forecast=Forecast(q['model'],np.asarray(q['quarters']),samples=samples,metadata=q['metadata'])
+                        if prediction_intervals(forecast)!=p['intervals'] or asset['summary']!=q:
+                            raise ValueError('V3_ARCHIVED_SAMPLE_REPLAY_MISMATCH')
+                        obj(espn+'/v3/forecast-'+pin+'.json',p)
+                        obj(espn+'/v3/'+ref['file'],asset)
+                        dst['v3'].append(dict(pin=pin,model=q['model'],generated_at_utc=p['prediction_generated_at_utc'],
+                            status='ARCHIVED_PATH_INTERVAL_REPLAY_MATCHED',scenarios=len(samples),
+                            mean_quarters=samples.mean(axis=0).tolist(),sample_sha256=p['intervals']['sample_sha256'],
+                            overtime_present='overtime_research' in asset))
+                except Exception as exc:
+                    issue(dst,'v3',exc)
+            # Only export archived provider reports explicitly bound to this
+            # fixture, plus their exact receipt references. No credentials.
+            provider_root=root/'provider-evidence'
+            candidates=sorted(provider_root.glob('provider-*.json'))+sorted(provider_root.glob('segments/??/provider-*.json'))
+            dst['secondary_provider']=[]
+            if len(candidates)>4096:
+                issue(dst,'secondary_provider',ValueError('PROVIDER_SCAN_BUDGET'))
+            else:
+                for path in candidates:
+                    try:
+                        w=wrapped(path); p=w['payload']
+                        if p.get('format')!='ISOLATED_PROVIDER_REVIEW_V1' or p.get('fixture_id')!=fid:
+                            continue
+                        secondary=p.get('providers',{}).get('API_BASKETBALL')
+                        if not secondary:
+                            continue
+                        entry=dict(status=secondary.get('status'),operation=secondary.get('operation'),
+                            report_sha256=w['sha256'],evaluated_at_utc=p.get('evaluated_at_utc'),source_pins=[])
+                        for pin in (secondary.get('source_pin'),(secondary.get('season_selection') or {}).get('catalog_source_pin')):
+                            if not pin:
+                                continue
+                            receipt=bridge.read_receipt(pin)
+                            obj(espn+'/raw-secondary/provider-'+pin+'.json',dict(payload=receipt,sha256=pin))
+                            entry['source_pins'].append(pin)
+                        dst['secondary_provider'].append(entry)
+                        obj(espn+'/secondary/report-'+w['sha256']+'.json',secondary)
+                    except Exception as exc:
+                        issue(dst,'secondary_provider',exc)
             market=root/'current-market-reviews'
             files=sorted(set(market.glob('review-*.json')) |
                          set(fixture_journal_directory(market,'NBA',fid).glob('review-*.json')))
@@ -198,7 +258,9 @@ def run(root, output):
                                 rejected=rejected,quota=detail.get('quota')))
                         if v['observation_sha256'] not in checks[pins]:
                             raise ValueError('MARKET_OBSERVATION_REPLAY_MISMATCH')
-                    dst['markets'][-1]['status']='NATIVE_OBSERVATION_REPLAY_MATCHED'
+                    for item in dst['markets']:
+                        if item['batch']==w['manifest_sha256']:
+                            item['status']='NATIVE_OBSERVATION_REPLAY_MATCHED'
                 except Exception as exc:
                     issue(dst,'market',exc)
             dst['status']='AUDIT_COLLECTED_WITH_EXPLICIT_GAPS'
