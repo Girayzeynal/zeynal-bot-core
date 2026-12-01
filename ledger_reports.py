@@ -96,6 +96,7 @@ class LedgerReports:
                     fixture_start_utc=p['fixture_start_utc'],predicted_quarters=p['prediction'].get('quarters'),
                     winner=p['prediction'].get('winner'),intervals=p.get('intervals'),
                     predicted_halves=p['prediction'].get('halves'),
+                    uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
                     prediction_generated_at_utc=p.get('prediction_generated_at_utc'),
                     parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),first_archived_at_utc=completed,
                     home=p['home'].get('official_name',p['home']['provider_id']),away=p['away'].get('official_name',p['away']['provider_id']))
