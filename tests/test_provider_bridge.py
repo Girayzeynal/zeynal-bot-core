@@ -132,6 +132,38 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(odds),1)
         self.assertEqual(parse_qs(urlsplit(odds[0]).query)['markets'],['h2h,totals'])
 
+    def test_directions_reuse_fresh_standard_scope_without_second_paid_request(self):
+        from hybrid_engine.provider_bridge import STANDARD_MARKETS
+        with TemporaryDirectory() as tmp:
+            bridge=ProviderBridge(self.access,tmp,clock=lambda:NOW,extended=True,
+                                  extended_profile='standard')
+            original=bridge.collect(SNAPSHOT,primary_priority=True)['providers']['THE_ODDS_API']
+            count=len(self.fake.calls)
+            reused=bridge.collect(SNAPSHOT,directions_only=True)['providers']['THE_ODDS_API']
+            self.assertEqual(len(self.fake.calls),count)
+            self.assertTrue(reused['market_superset_reused'])
+            self.assertEqual(reused['source_pin'],original['source_pin'])
+            self.assertEqual(reused['discovery_source_pin'],original['discovery_source_pin'])
+            self.assertEqual(tuple(reused['requested_markets']),STANDARD_MARKETS)
+            self.assertEqual(reused['observations'],original['observations'])
+
+    def test_market_superset_does_not_cross_event_region_or_discovery_clock(self):
+        path='/v4/sports/basketball_nba/events/native-1/odds'
+        params=dict(regions='us',markets='h2h,totals,spreads',oddsFormat='decimal')
+        self.access.get('THE_ODDS_API',path,params)
+        narrow=dict(params,markets='h2h,totals')
+        other=self.access.get('THE_ODDS_API',path,dict(narrow,regions='eu'),reuse_market_superset=True)
+        self.assertIn('regions=eu',other['source_url'])
+        other=self.access.get('THE_ODDS_API',path.replace('native-1','native-2'),narrow,reuse_market_superset=True)
+        self.assertIn('/native-2/',other['source_url'])
+        self.assertEqual(len(self.fake.calls),3)
+        self.access.remaining['THE_ODDS_API']=0
+        good=self.access.get('THE_ODDS_API',path,narrow,reuse_market_superset=True,minimum_observed_at=NOW)
+        self.assertEqual(good['status'],'DOCUMENT_RECEIVED')
+        bad=self.access.get('THE_ODDS_API',path,narrow,reuse_market_superset=True,minimum_observed_at=NOW+1)
+        self.assertEqual(bad['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        self.assertEqual(len(self.fake.calls),3)
+
     def test_standard_profile_limits_request_to_ten_primary_keys(self):
         from hybrid_engine.provider_bridge import STANDARD_MARKETS
         with TemporaryDirectory() as tmp:
