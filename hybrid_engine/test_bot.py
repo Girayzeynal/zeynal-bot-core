@@ -1411,20 +1411,25 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             reviewer=app.bot_data.get('current_roster_review')
             if reviewer is not None:
                 try:
-                    from hybrid_engine.current_roster import render_review
-                    review=await asyncio.wait_for(asyncio.to_thread(reviewer.review,entry['roster_context']),timeout=20)
-                    if review['original_snapshot_sha256']!=entry['roster_context']['original_snapshot_sha256']:
-                        raise ValueError('ROSTER_REVIEW_CONTEXT_CONFLICT')
-                    current=render_review(review)
-                    from hybrid_engine.player_shadow import render_status as render_player_status
-                    current+='\n\n'+await asyncio.to_thread(render_player_status,root/'player-shadow')
+                    from hybrid_engine.auto_nba_evidence import refresh_for_context,render_auto
+                    config=app.bot_data['auto_nba_player_pipeline']
+                    result=await refresh_for_context(entry['roster_context'],nba_service.ledger.path,
+                        config,app.bot_data.get('rotation_cycle'))
+                    current=render_auto(result)
+                    if result.get('roster_report'):
+                        current+='\n\n'+result['roster_report']
                     from hybrid_engine.elite_render import split_blocks
                     from hybrid_engine.telegram_premium_ui import cache_report
+                    # Preserve any concurrent market-page update made during collection.
+                    entry=cache.get(token,entry)
                     entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
                     entry['sections']['roster']=current+'\n\n'+entry['original_roster_html']
                     entry['section_pages']['roster']=split_blocks(entry['sections']['roster'].splitlines(),limit=3200)
-                    entry['roster_review_at_utc']=review['observed_at_utc']
-                    entry['roster_valid_until_utc']=review.get('valid_until_utc',review['observed_at_utc']+300)
+                    now=int(time.time())
+                    entry['roster_review_at_utc']=result.get('roster_observed_at_utc',now)
+                    valid=result.get('roster_valid_until_utc')
+                    entry['roster_valid_until_utc']=min(valid,entry['tipoff_utc']) if type(valid) is int else now
+                    entry['roster_auto_ready']=True
                     cache_report(cache,token,entry)
                 except Exception as exc:
                     logging.getLogger(__name__).warning('Current roster review unavailable: %s',type(exc).__name__)
