@@ -14,7 +14,7 @@ import stat
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, parse_qs
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 from core.team_identity import digest
@@ -183,7 +183,8 @@ class ProviderAccess:
                 for p,state in self.configuration().items()}
         finally:self.lock.release()
 
-    def get(self, provider, path, params=None, *, ttl=120, deadline=None):
+    def get(self, provider, path, params=None, *, ttl=120, deadline=None,
+            reuse_market_superset=False, minimum_observed_at=None):
         if provider not in ORIGINS or not path.startswith('/') or '..' in path or '?' in path or '#' in path:
             return dict(status='PROVIDER_PATH_REFUSED')
         if not self._keys.get(provider):
@@ -203,10 +204,31 @@ class ProviderAccess:
                 return dict(status='PROVIDER_TIME_BUDGET')
             now=int(self.clock())
             self._refresh_daily_quota(now)
-            old = self.cache.get(url)
-            if old and 0 <= now-old['observed_at_utc'] <= ttl:
+            def fresh(receipt):
+                return (receipt and 0<=now-receipt['observed_at_utc']<=ttl
+                        and (minimum_observed_at is None or
+                             receipt['observed_at_utc']>=minimum_observed_at))
+            old=self.cache.get(url)
+            if fresh(old):
                 # A cache hit must not alter the source receipt or its hash.
                 return deepcopy(old)
+            if (reuse_market_superset and provider=='THE_ODDS_API' and
+                    path.endswith('/odds') and params and 'markets' in params):
+                # Match origin, exact native event path and every non-market
+                # query parameter; only a market superset may be substituted.
+                target=urlsplit(url); wanted=parse_qs(target.query)
+                keys=set(wanted.pop('markets')[0].split(','))
+                candidates=[]
+                for cached_url,receipt in self.cache.items():
+                    if not fresh(receipt):continue
+                    other=urlsplit(cached_url)
+                    if (other.scheme,other.netloc,other.path)!=(target.scheme,target.netloc,target.path):
+                        continue
+                    query=parse_qs(other.query); scope=query.pop('markets',[])
+                    if query==wanted and len(scope)==1 and keys<=set(scope[0].split(',')):
+                        candidates.append(receipt)
+                if candidates:
+                    return deepcopy(max(candidates,key=lambda r:r['observed_at_utc']))
             if now < self.cooldown.get(provider, 0):
                 return dict(status='PROVIDER_COOLDOWN', retry_after_seconds=self.cooldown[provider]-now)
             # The sports catalogue is a documented zero-credit endpoint.
