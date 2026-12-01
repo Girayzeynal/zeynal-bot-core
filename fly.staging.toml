@@ -1,0 +1,17 @@
+# Template: replace app name with an explicitly authorized separate Fly app.
+# Never deploy this to the existing production app or attach its /data volume.
+app = "zeynal-bot-core-isolated-staging"
+primary_region = "ams"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+[build]
+  dockerfile = "Dockerfile.fly-staging"
+[env]
+  ZEYNAL_FLY_STAGING_ENABLED = "0"
+[[mounts]]
+  source = "zeynal_research"
+  destination = "/research"
+[[restart]]
+  policy = "always"
+# No public HTTP service; Telegram polling is a single worker.
+# Start with one Machine; sizing and costs must be accepted by the owner.
