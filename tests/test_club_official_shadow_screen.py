@@ -13,6 +13,7 @@ class ClubShadowScreenTests(unittest.TestCase):
     def test_no_evidence_abstains_without_model_input(self):
         result = screen_registered_club_article(self.article)
         self.assertEqual(result["status"], "ABSTAIN")
+        self.assertFalse(result["preforecast_captured"])
         self.assertFalse(result["model_input"])
         self.assertFalse(result["production_changed"])
         self.assertFalse(result["verified_live_player_feed"])
