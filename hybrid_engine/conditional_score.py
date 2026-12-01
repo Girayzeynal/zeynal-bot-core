@@ -47,9 +47,12 @@ def exposure_cases(scenario, review, now, maximum_uncertain=6):
             assumptions.append(dict(side=side,player_id=pid,plays=plays))
             if not plays:excluded[side].add(pid)
         rotations=[]
-        for side in ('home','away'):
-            w=weights[side];ids=sorted(w)
-            rotations.append(dict(zip(ids,capped_rotation([0 if p in excluded[side] else w[p] for p in ids]))))
+        try:
+            for side in ('home','away'):
+                w=weights[side];ids=sorted(w)
+                rotations.append(dict(zip(ids,capped_rotation([0 if p in excluded[side] else w[p] for p in ids]))))
+        except Abstain:
+            rotations=None
         yield assumptions,rotations
 
 
@@ -79,11 +82,16 @@ def score_cases(snapshot,scenario,review,folder,receipt,*,now):
     for assumptions,rotations in exposure_cases(scenario,review,now):
         if int(time.time())>=min(review['valid_until_utc'],tip-PREMATCH_MINIMUM_LEAD_SECONDS):
             raise Abstain('CONDITIONAL_SCORE_WINDOW_CLOSED')
+        if rotations is None:
+            cases.append(dict(assumptions=assumptions,status='INSUFFICIENT_REPLACEMENT_HISTORY'))
+            continue
         scores=factor_predict(dict(payload=fm,sha256=fpin),*teams,rotations)
         q=period_predict(dict(payload=pm,sha256=ppin),*teams,rotations,[scores['home'],scores['away']])
         sim=simulate(q['quarters'],pool)
-        cases.append(dict(assumptions=assumptions,minutes=rotations,
+        cases.append(dict(assumptions=assumptions,status='SCORED',minutes=rotations,
             scores=scores,quarters=q['quarters'],simulation=sim))
+    if not any(c['status']=='SCORED' for c in cases):
+        raise Abstain('NO_FEASIBLE_CONDITIONAL_SCORE_SCENARIO')
     return dict(format='NBA_CONDITIONAL_SCORE_V1',status='UNWEIGHTED_CONDITIONAL_SCORE_SCENARIOS',
         fixture_id=snapshot['fixture_id'],original_snapshot_sha256=original,
         source_review_sha256=digest(review),conditional_rotation_sha256=digest(scenario),
@@ -105,6 +113,7 @@ def capture(snapshot,scenario,review,folder,*,now):
     publish_json(folder/('conditional-score-'+pin+'.json'),dict(payload=report,sha256=pin))
     return dict(status=report['status'],sha256=pin,scenario_count=len(report['cases']),
         valid_until_utc=report['valid_until_utc'],
+        blocked_count=sum(c['status']!='SCORED' for c in report['cases']),
         cases=[dict(assumptions=c['assumptions'],home=c['scores']['home'],away=c['scores']['away'],
-            total=c['scores']['total'],quarters=c['quarters']) for c in report['cases']],
+            total=c['scores']['total'],quarters=c['quarters']) for c in report['cases'] if c['status']=='SCORED'],
         score_computed=True,calibrated=False,production_enabled=False)
