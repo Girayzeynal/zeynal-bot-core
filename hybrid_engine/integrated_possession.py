@@ -94,3 +94,64 @@ def paired_possession(cut,*,budget=Budget(seconds=5)):
                 analytic_winner=law.winner(),player_effect='NOT_APPLIED',
                 parameter_uncertainty='NOT_INTEGRATED',calibration_status='NOT_CALIBRATED')))
     return tuple(result)
+
+def hierarchical_pace_scores(cut):
+    """One pace × hierarchical efficiency equation on verified box pairs.
+    Existing ridge posterior uses team priors; historical point-level posterior
+    is NOT multiplied into these rates. No fixed 220/160 score anchors.
+    """
+    from hybrid_engine.boxes import checked_stats
+    from hybrid_engine.rotation_efficiency import ridge, POLICY
+    from hybrid_engine.availability import effective_box_time
+    from core.team_identity import digest
+    boxes={}
+    coverage={s:set() for s in ('home','away')}
+    for side in coverage:
+        for row,box,own,other in cut.features[side]['boxes']:
+            if not box['regulation_eligible'] or effective_box_time(box)>cut.cutoff_utc:
+                continue
+            if any(box[k]!=row[k] for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id')):
+                raise ValueError('PACE_BOX_FIXTURE_BINDING')
+            if digest(box['source'])!=box['source_digest']:
+                raise ValueError('PACE_BOX_SOURCE_PIN')
+            for team_side in ('home','away'):
+                stats=checked_stats(box['teams'][team_side])
+                if stats!=box['teams'][team_side] or stats['points']!=sum(row['periods'][team_side][:4]):
+                    raise ValueError('PACE_BOX_SCORE_CONFLICT')
+            boxes[row['fixture_id']]=box
+            coverage[side].add(row['fixture_id'])
+    if min(map(len,coverage.values()))<2:
+        raise Abstain('INSUFFICIENT_PAIRED_PACE_EFFICIENCY_HISTORY')
+    teams=sorted({b[s+'_team_id'] for b in boxes.values() for s in ('home','away')})
+    ix={t:i for i,t in enumerate(teams)};n=len(teams)
+    def vector(own,other,home):
+        x=np.zeros(1+2*n);x[0]=int(home)
+        x[1+ix[own]]=1;x[1+n+ix[other]]=1
+        return x
+    px=[];py=[];rx=[];ry=[]
+    for b in boxes.values():
+        pace=float(np.mean([b['teams'][s]['possessions_estimate'] for s in ('home','away')]))
+        if pace<=0:raise ValueError('NONPOSITIVE_PACE')
+        h,a=(b[s+'_team_id'] for s in ('home','away'))
+        v,w=vector(h,a,True),vector(a,h,False)
+        px.append((v+w)/2);py.append(pace)
+        rx.extend((v,w));ry.extend([100*b['teams'][s]['points']/pace for s in ('home','away')])
+    if cut.target['home_team_id'] not in ix or cut.target['away_team_id'] not in ix:
+        raise Abstain('PACE_TARGET_TEAM_NOT_IN_HISTORY')
+    pfit=ridge(np.asarray(px),np.asarray(py),np.r_[1.,np.full(2*n,POLICY['pace_prior_team'])])
+    rfit=ridge(np.asarray(rx),np.asarray(ry),np.r_[3.,np.full(2*n,POLICY['rating_prior_team'])])
+    h,a=(cut.target[s+'_team_id'] for s in ('home','away'))
+    v,w=vector(h,a,True),vector(a,h,False)
+    pace=float(pfit['center']+np.dot((v+w)/2,pfit['coefficients']))
+    ratings=np.array([rfit['center']+np.dot(x,rfit['coefficients']) for x in (v,w)])
+    scores=pace*ratings/100
+    if not np.isfinite(scores).all() or np.any(scores<=0) or pace<=0:
+        raise Abstain('PACE_EFFICIENCY_PREDICTION_INVALID')
+    weights=quarter_weights(cut)
+    means=weights/weights.sum(axis=0)*scores
+    return means,dict(pace_mean=pace,ratings=ratings.tolist(),box_games=len(boxes),
+        box_fixture_ids=sorted(boxes),box_source_pins=sorted(b['source_digest'] for b in boxes.values()),
+        pace_definition='BOX_ESTIMATE_NOT_MEASURED_PBP',model='HIERARCHICAL_RIDGE_PACE_AND_RATING',
+        prior_scales={'pace_team':POLICY['pace_prior_team'],'rating_team':POLICY['rating_prior_team']},
+        parameter_uncertainty='SCORE_LAW_SHRUNK_TO_SCORE_HIERARCHY_POSTERIOR',
+        calibration_status='NOT_CALIBRATED')
