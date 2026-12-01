@@ -100,6 +100,27 @@ async def collect_auto(snapshot,reviewer,assets,directory,*,now=None,
     return result
 
 
+async def refresh_for_context(context,ledger,config,rotation_cycle=None,*,loader=None,collector=None):
+    """Refresh an expired roster card through the same minutes pipeline as /analyze.
+
+    Bind to the original immutable forecast, never to a later assessment.
+    A successful collection wakes the existing serial rotation worker only.
+    """
+    from hybrid_engine.player_inputs import load_snapshot
+    snapshot=await asyncio.wait_for(asyncio.to_thread(loader or load_snapshot,ledger,context['fixture_id']),timeout=8)
+    if context_for(snapshot)!=context:
+        raise ValueError('ROSTER_REVIEW_CONTEXT_CONFLICT')
+    result=await (collector or collect_auto)(snapshot,config['reviewer'],config['assets'],config['directory'])
+    if result.get('forecast_changed') is not False or result.get('production_changed') is not False:
+        raise ValueError('PLAYER_AUTOMATION_FORECAST_CHANGED')
+    if result.get('minutes_new_record') is True and result.get('player_input_status')=='PROSPECTIVE_MINUTES_ARCHIVED':
+        wake=getattr(rotation_cycle,'request_fixture',None)
+        if callable(wake):
+            try:wake(snapshot,source_changed=True)
+            except (ValueError,KeyError,TypeError,RuntimeError):pass
+    return result
+
+
 def render_auto(result):
     """Keep source/score boundary explicit in the automatically sent follow-up."""
     esc=html.escape
