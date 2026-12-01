@@ -1,6 +1,6 @@
 """Offline registry bridge tests: no live network or production changes."""
 import unittest
-from hybrid_engine.official_club_registry_bridge import (
+from hybrid_engine.club_official_registry_bridge import (
     official_club_hosts,validate_registered_club_evidence)
 
 class ClubRegistryBridgeTests(unittest.TestCase):
