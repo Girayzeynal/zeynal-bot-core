@@ -83,6 +83,7 @@ async def collect_auto(snapshot,reviewer,assets,directory,*,now=None,
         result['real_minutes_sha256']=attempt.get('projection')
         result['minutes_first_archived_at_utc']=attempt.get('first_archived_at_utc')
         result['minutes_new_record']=attempt.get('new_record') is True
+        result['conditional_score']=attempt.get('conditional_score')
         result['model_coefficients_applied']=False
         result['original_forecast_digest_verified']=bool(
             attempt.get('forecast_changed') is False)
@@ -143,6 +144,20 @@ def render_auto(result):
         lines.append('Yeni maç önü dakika projeksiyonu arşivlendi; kesin ilk beş veya gerçekleşen dakika değildir.')
     elif observed=='EXISTING_MINUTES_REPLAY':
         lines.append('Geçerlilik kontrolünden geçen arşiv dakika paketi kullanıldı; yeni paket üretilmedi.')
+    conditional=result.get('conditional_score')
+    if isinstance(conditional,dict):
+        if conditional.get('score_computed') is True and conditional.get('valid_until_utc',0)>int(time.time()):
+            lines.append('<b>Koşullu oyuncu etkili skorlar · normal süre</b>')
+            lines.append('Senaryolar eşit olasılıklı kabul edilmedi; katılım olasılığı bilinmiyor.')
+            for case in conditional['cases'][:8]:
+                label=', '.join(str(a['player_id'])+(' oynarsa' if a['plays'] else ' oynamazsa') for a in case['assumptions'])
+                lines.append(esc(label or 'Bilinen kadro kısıtları')+': '+
+                    f"{case['home']:.2f} – {case['away']:.2f} | Toplam {case['total']:.2f}")
+            if len(conditional['cases'])>8:
+                lines.append('Arşivde toplam '+str(len(conditional['cases']))+' koşullu senaryo mevcut.')
+            lines.append('Ayrı fitted model senaryolarıdır; ilk tahmin değiştirilmedi.')
+        else:
+            lines.append('Koşullu skor: '+esc(str(conditional.get('reason') or 'KAYNAK SÜRESİ DOLDU')))
     selected=result.get('selected_rotation')
     if selected:
         lines.append('Gösterilen ayrı rotasyon modeli: '+esc(selected['pin'][:16])+
