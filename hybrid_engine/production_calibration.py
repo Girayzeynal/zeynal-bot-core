@@ -1,0 +1,135 @@
+"""P3: immutable-ledger error review and guarded raw-period bias correction."""
+import asyncio
+from collections import defaultdict
+import time
+
+import numpy as np
+from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS as LEAD
+
+LEAGUES=('NBA','EUROLEAGUE','EUROCUP')
+MIN_PAIRED=3  # operational regression safeguard, not statistical calibration
+
+
+def first_rows(rows, cutoff):
+    groups=defaultdict(list)
+    for r in rows:
+        key=tuple(r.get(k) for k in ('league','season','model_version','model_digest','fixture_id'))
+        b=r.get('first_archived_at_utc');s=r.get('fixture_start_utc')
+        if all(isinstance(k,str) and k for k in key) and type(b) is int and type(s) is int and 0<b<=cutoff and b<s:
+            groups[key].append(r)
+    selected=[]
+    for group in groups.values():
+        b=min(r['first_archived_at_utc'] for r in group)
+        earliest=[r for r in group if r['first_archived_at_utc']==b]
+        if len(earliest)!=1:continue
+        r=earliest[0];g=r.get('prediction_generated_at_utc');s=r['fixture_start_utc'];l=r.get('label_available_utc')
+        if r.get('eligible_for_live_performance',True) is not True or any(type(x) is not int for x in (g,l)) or not 0<g<=b<s-LEAD<s<l<cutoff:continue
+        if r.get('actual') is not None:selected.append(r)
+    return selected
+
+
+def error_stats(errors):
+    a=np.asarray(errors,dtype=float)
+    if not a.size:return None
+    return dict(mae=float(np.abs(a).mean()),rmse=float(np.sqrt(np.square(a).mean())),bias=float(a.mean()))
+
+
+def score_stats(errors):
+    a=np.asarray(errors,dtype=float)
+    return dict(team=error_stats(a.sum(axis=1)),total=error_stats(a.sum(axis=(1,2))),quarters=error_stats(a)) if len(a) else None
+
+
+def bias_review(rows,target,cutoff,model_digest):
+    rows=[r for r in rows if r.get('league')==target['league'] and r.get('season')==target['season'] and r.get('model_digest')==model_digest and r.get('fixture_id')!=target['fixture_id']]
+    clean=[]
+    for r in first_rows(rows,cutoff):
+        try:
+            p=np.asarray(r['uncorrected_quarters'],dtype=float)
+            raw=r['actual_periods'];a=np.asarray([raw[s][:4] for s in ('home','away')],dtype=float).T
+            if p.shape!=(4,2) or a.shape!=(4,2) or not np.isfinite(p).all() or not np.isfinite(a).all() or min(p.min(),a.min())<0 or not np.array_equal(a.sum(axis=0),r['actual']):continue
+            clean.append((r,p,a))
+        except (KeyError,TypeError,ValueError):continue
+    # Never pool two strategy versions even if an erroneous digest is reused.
+    if len({r['model_version'] for r,_,_ in clean})>1:clean=[]
+    raw_errors=[];adjusted_errors=[]
+    for r,p,a in clean:
+        prior=[pp-aa for h,pp,aa in clean if h['label_available_utc']<r['prediction_generated_at_utc']]
+        if not prior:continue
+        corrected=p-np.sum(prior,axis=0)/(len(prior)+4.)
+        if np.any(corrected<0):corrected=p
+        raw_errors.append(p-a);adjusted_errors.append(corrected-a)
+    raw,adj=score_stats(raw_errors),score_stats(adjusted_errors)
+    n=len(clean);paired=len(raw_errors)
+    candidate=-np.sum([p-a for _,p,a in clean],axis=0)/(n+4.) if n else np.zeros((4,2))
+    passed=bool(paired>=MIN_PAIRED and all(adj[k][m]<=raw[k][m]+1e-9 for k in ('team','total','quarters') for m in ('mae','rmse')) and adj['total']['mae']<raw['total']['mae']-1e-9 and adj['team']['mae']<raw['team']['mae']-1e-9)
+    info=dict(status='BIAS_GUARD_PASSED_UNCALIBRATED' if passed else 'BIAS_HELD_SHADOW_ONLY',n=n,weight=n/(n+4.),paired=paired,minimum_paired=MIN_PAIRED,baseline=raw,candidate=adj,candidate_shift=candidate.tolist(),applied=False,guard_passed=passed,automatic_model_promotion=False,probability_calibrated=False)
+    return candidate if passed else np.zeros((4,2)),info
+
+
+def review(report,now):
+    from hybrid_engine.first_forecast_walkforward import review as census
+    from hybrid_engine.causal_probability_trial import trial
+    from hybrid_engine.live_metrics import metrics
+    first=census(report,asof_utc=now)
+    groups=defaultdict(list)
+    for r in first_rows(report['forecasts'],now):
+        groups[tuple(r[k] for k in ('league','season','model_version','model_digest'))].append(r)
+    output=[]
+    for (league,season,version,model),rows in sorted(groups.items()):
+        _,bias=bias_review(rows,dict(league=league,season=season,fixture_id=None),now,model)
+        d=metrics(rows);p=trial(rows)
+        output.append(dict(league=league,season=season,model_version=version,model_digest=model,n=len(rows),team=d['team_scores'],total=d['total'],periods=d['period_totals'],halves=d['half_totals'],winner=d.get('winner'),bias=bias,probability_trial=p))
+    return dict(status='P3_REVIEW_OK',asof_utc=now,first_forecasts=first['first_forecasts'],verified_finals=first['matched_verified_finals'],pending=first['pending'],historical=first['league_season_descriptives'],cohorts=output,confidence_index=None,automatic_model_promotion=False)
+
+
+def collect(reader):
+    now=int(time.time());result={}
+    for league in LEAGUES:
+        try:
+            report=reader.read(league,None)
+            result[league]=review(report,now) if report.get('status')=='VERIFIED_LIVE_REPORT' else dict(status='ARCHIVE_UNAVAILABLE')
+        except Exception as exc:result[league]=dict(status='REVIEW_UNAVAILABLE',error_type=type(exc).__name__)
+    return dict(observed_at_utc=now,leagues=result)
+
+
+def render(result):
+    from telegram_delivery import tsi
+    lines=['ZEYNAL | P3 HATA VE KALİBRASYON DENETİMİ',tsi(result['observed_at_utc']),'Normal süre · İlk arşiv korunur · Güven endeksi kalibre edilmedi.']
+    for league,r in result['leagues'].items():
+        lines.append(f"{league} | {r['status']}")
+        if r['status']!='P3_REVIEW_OK':continue
+        lines.append(f"İlk tahmin {r['first_forecasts']} | Sonuç {r['verified_finals']} | Bekleyen {r['pending']}")
+        for h in r['historical']:
+            m=h['metrics'];lines.append(f"{h['season']} ilk tahmin: n={m['n']} | Takım MAE {m['team_mae']:.2f} | Toplam MAE/RMSE {m['total_mae']:.2f}/{m['total_rmse']:.2f}")
+        for g in r['cohorts']:
+            b=g['bias'];w=g['winner'];lines.append(f"{g['model_version']} {g['model_digest'][:12]} | n={g['n']} | {b['status']} | eşleşmiş deney {b['paired']}")
+            lines.append(f"Takım MAE/RMSE {g['team']['mae']:.2f}/{g['team']['rmse']:.2f} | Toplam MAE/RMSE {g['total']['mae']:.2f}/{g['total']['rmse']:.2f}")
+            if b['baseline']:lines.append(f"Ham → aday toplam MAE {b['baseline']['total']['mae']:.2f} → {b['candidate']['total']['mae']:.2f} (geriye dönük)")
+            if w:lines.append(f"3 sınıf Brier {w['brier']:.4f} | Log loss {w['log_loss']:.4f} | n={w['n']}")
+            for p in g['probability_trial']['cohorts']:lines.append(f"Sıcaklık deneyi Brier {p['baseline_brier']:.4f} → {p['candidate_brier']:.4f} | önceki etiketli n={p['with_prior']}")
+            lines.append('Periyot toplam MAE: '+' | '.join(f"{k} {v['mae']:.2f}" for k,v in {**g['periods'],**g['halves']}.items()))
+    lines.append('100 maç şartı yok. Olasılık adayı üretime alınmaz; piyasa kalibrasyonu değildir.')
+    return '\n'.join(lines)
+
+
+async def refresh(state):
+    lock=state.setdefault('_p3_calibration_lock',asyncio.Lock())
+    async with lock:
+        cached=state.get('last_p3_calibration')
+        if cached and 0<=int(time.time())-cached['observed_at_utc']<15:return cached
+        result=await asyncio.to_thread(collect,state.get('ledger_reports'))
+        state['last_p3_calibration']=result
+        return result
+
+
+async def run(app):
+    while True:
+        await refresh(app.bot_data)
+        await asyncio.sleep(300)
+
+
+async def command(update,context):
+    from hybrid_engine.elite_render import split_blocks
+    value=render(await refresh(context.application.bot_data))
+    for part in split_blocks(value.splitlines(),limit=3200):
+        await update.effective_message.reply_text(part,disable_web_page_preview=True)

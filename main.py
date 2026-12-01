@@ -574,6 +574,8 @@ def build_app(*, candidate_builder=None) -> Application:
     from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
     app.add_handler(CommandHandler("accuracy", production_accuracy_command))
     app.add_handler(CommandHandler("compare", compare_command))
+    from hybrid_engine.production_calibration import command as calibration_command
+    app.add_handler(CommandHandler("calibration", calibration_command))
     from hybrid_engine.runtime_identity import install as observe_analysis
     observe_analysis(app.bot_data)
     return app
@@ -605,6 +607,7 @@ async def main_async(staging_args=None):
     polling = False
     scheduler_task = None
     verified_result_task = None
+    calibration_task = None
     try:
         runner = await start_health(app)
         await app.initialize()
@@ -630,6 +633,8 @@ async def main_async(staging_args=None):
         if os.getenv('ZEYNAL_VERIFIED_RESULT_POLL','0')=='1':
             from hybrid_engine.production_results import run as verified_result_poll
             verified_result_task=asyncio.create_task(verified_result_poll(app),name='verified-result-poll')
+        from hybrid_engine.production_calibration import run as calibration_worker
+        calibration_task=asyncio.create_task(calibration_worker(app),name='production-calibration')
         engines = {
             "faz13": app.bot_data["faz13"],
             "faz17": app.bot_data["faz17"],
@@ -639,6 +644,9 @@ async def main_async(staging_args=None):
         scheduler_task = asyncio.create_task(scheduler_loop(engines), name="scheduler-loop")
         await scheduler_task
     finally:
+        if calibration_task is not None:
+            calibration_task.cancel()
+            await asyncio.gather(calibration_task,return_exceptions=True)
         if verified_result_task is not None:
             verified_result_task.cancel()
             await asyncio.gather(verified_result_task,return_exceptions=True)

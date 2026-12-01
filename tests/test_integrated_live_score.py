@@ -132,13 +132,15 @@ class IntegratedLiveScoreTests(TestCase):
     def test_adaptive_uses_raw_earlier_predictions_only(self):
         from verified_analysis import adaptive_period_bias
         target=dict(league='NBA',season='SYNTHETIC',fixture_id='current')
-        row=dict(target,fixture_id='past',model_digest='same',actual=[100,100],
+        row=dict(target,fixture_id='past',model_digest='same',model_version='V5',actual=[100,100],
             actual_periods=dict(home=[25]*4,away=[25]*4),uncorrected_quarters=[[29,23]]*4,
-            fixture_start_utc=100,first_archived_at_utc=90,label_available_utc=120)
+            fixture_start_utc=1000,prediction_generated_at_utc=500,first_archived_at_utc=501,label_available_utc=1200)
         correction,info=adaptive_period_bias([row,dict(row,model_digest='other'),
-            dict(row,fixture_id='future',label_available_utc=300)],target,200,'same')
+            dict(row,fixture_id='future',label_available_utc=3000)],target,2000,'same')
         self.assertEqual(info['n'],1)
-        np.testing.assert_allclose(correction,[[-.8,.4]]*4)
+        np.testing.assert_allclose(correction,0.)
+        np.testing.assert_allclose(info['candidate_shift'],[[-.8,.4]]*4)
+        self.assertFalse(info['guard_passed'])
 
     def test_hierarchical_pace_uses_observed_box_rates_not_fixed_anchor(self):
         from hybrid_engine.integrated_possession import hierarchical_pace_scores

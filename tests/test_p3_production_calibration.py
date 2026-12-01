@@ -1,0 +1,84 @@
+"""P3 synthetic evidence and real read-only archive integration, no live providers."""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import hashlib
+import time
+from unittest import TestCase,IsolatedAsyncioTestCase
+from types import SimpleNamespace
+from unittest.mock import AsyncMock,patch
+
+import numpy as np
+from hybrid_engine.production_calibration import bias_review,collect,review,render,command
+from hybrid_engine.runtime_reports import RuntimeLedgerReports
+from tests.test_ledger_reports import fixture
+
+NOW=int(time.time())
+TARGET=dict(league='NBA',season='2026/2027',fixture_id='future')
+MODEL='a'*64
+
+
+def row(i,offset=4,**extra):
+    g=NOW-50000+i*3000
+    r=dict(TARGET,fixture_id=f'{i+1:064x}',model_digest=MODEL,model_version='V5',
+        prediction_generated_at_utc=g,created_utc=g+1,first_archived_at_utc=g+2,
+        fixture_start_utc=g+1000,label_available_utc=g+2000,snapshot_sha256=f'{100+i:064x}',
+        prediction=[100.+4*offset,100.+4*offset],predicted_quarters=[[25.+offset]*2 for _ in range(4)],
+        uncorrected_quarters=[[25.+offset]*2 for _ in range(4)],actual=[100,100],
+        actual_periods=dict(home=[25]*4,away=[25]*4),winner=[.6,.1,.3])
+    r.update(extra);return r
+
+
+def report(rows):
+    return dict(status='VERIFIED_LIVE_REPORT',scope='REGULATION_ONLY',query_read_only=True,
+                research_backtests_included=False,forecasts=rows)
+
+
+class P3Tests(TestCase):
+    def test_first_match_measured_but_not_applied(self):
+        shift,info=bias_review([row(0)],TARGET,NOW,MODEL)
+        self.assertEqual(info['n'],1);self.assertFalse(info['guard_passed']);np.testing.assert_allclose(shift,0)
+        r=review(report([row(0)]),NOW)
+        self.assertEqual(r['verified_finals'],1);self.assertAlmostEqual(r['cohorts'][0]['winner']['brier'],1.26)
+        self.assertIsNone(r['confidence_index'])
+
+    def test_consistent_past_bias_passes_and_no_cross_fit(self):
+        rows=[row(i) for i in range(4)]
+        shift,info=bias_review(rows+[row(4,offset=-20,model_digest='b'*64)],TARGET,NOW,MODEL)
+        self.assertEqual(info['paired'],3);self.assertTrue(info['guard_passed'])
+        np.testing.assert_allclose(shift,-2.)
+        self.assertLess(info['candidate']['total']['mae'],info['baseline']['total']['mae'])
+
+    def test_alternating_residuals_hold(self):
+        shift,info=bias_review([row(i,offset=4*(-1)**i) for i in range(6)],TARGET,NOW,MODEL)
+        self.assertFalse(info['guard_passed']);np.testing.assert_allclose(shift,0.)
+
+    def test_delayed_labels_and_ambiguous_duplicates_excluded(self):
+        rows=[row(i,label_available_utc=NOW-1) for i in range(4)]
+        shift,info=bias_review(rows,TARGET,NOW,MODEL)
+        self.assertEqual(info['n'],4);self.assertEqual(info['paired'],0)
+        r=row(4);late=row(5);late['first_archived_at_utc']=late['fixture_start_utc']-100
+        _,info=bias_review(rows+[r,deepcopy(r),late,row(6,label_available_utc=NOW+1)],TARGET,NOW,MODEL)
+        self.assertEqual(info['n'],4);self.assertFalse(info['guard_passed'])
+
+    def test_native_archive_stays_byte_identical(self):
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/'test.sqlite';fixture(path,models=2)
+            before=hashlib.sha256(path.read_bytes()).hexdigest()
+            result=collect(RuntimeLedgerReports(path));self.assertEqual(result['leagues']['NBA']['status'],'P3_REVIEW_OK')
+            self.assertEqual(result['leagues']['NBA']['verified_finals'],1)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
+            self.assertIn('100 maç şartı yok',render(result))
+
+
+class P3CommandTests(IsolatedAsyncioTestCase):
+    async def test_refresh_failure_isolated_and_command_reports(self):
+        class Reader:
+            def read(self,league,fixture_id):
+                if league=='EUROLEAGUE':raise OSError('private path')
+                return report([row(0)]) if league=='NBA' else report([])
+        state={'ledger_reports':Reader()};reply=AsyncMock()
+        await command(SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply)),SimpleNamespace(application=SimpleNamespace(bot_data=state)))
+        result=state['last_p3_calibration'];self.assertEqual(result['leagues']['EUROLEAGUE']['status'],'REVIEW_UNAVAILABLE')
+        self.assertEqual(result['leagues']['EUROCUP']['verified_finals'],0)
+        text=''.join(v.args[0] for v in reply.await_args_list);self.assertIn('Brier',text);self.assertNotIn('private path',text)

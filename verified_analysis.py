@@ -28,10 +28,10 @@ from verified_history import checked_fetch,nba_history
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V4'
+MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -169,33 +169,8 @@ def overtime_paths(forecast,history,league):
 
 
 def adaptive_period_bias(records,target,cutoff,model_digest):
-    """Use only same-version, settled, immutable *raw* forecasts before cutoff.
-    Four zero-centred pseudo-observations regularise small-sample corrections.
-    No threshold of 100 matches; an empty archive is explicitly unavailable.
-    """
-    import numpy as np
-    chosen={}
-    for row in records:
-        if (row.get('league')!=target['league'] or row.get('season')!=target['season'] or
-            row.get('model_digest')!=model_digest or row.get('fixture_id')==target['fixture_id'] or
-            row.get('actual') is None):continue
-        start=row.get('fixture_start_utc');archived=row.get('first_archived_at_utc');label=row.get('label_available_utc')
-        if not all(type(x) is int for x in (start,archived,label)) or not 0<archived<start<label<=cutoff:continue
-        raw=row.get('uncorrected_quarters')
-        if raw is None:continue
-        try:
-            pred=np.asarray(raw,dtype=float)
-            actual=np.asarray([row['actual_periods'][s][:4] for s in ('home','away')],dtype=float).T
-            if pred.shape!=(4,2) or actual.shape!=(4,2) or not np.isfinite(pred).all() or not np.isfinite(actual).all():continue
-            key=row['fixture_id']
-            if key not in chosen or archived<chosen[key][0]:chosen[key]=(archived,pred-actual)
-        except (ValueError,KeyError,TypeError):continue
-    n=len(chosen)
-    if not n:return np.zeros((4,2)),dict(status='NO_SAME_MODEL_SETTLED_RAW_FORECASTS',n=0)
-    residual=np.array([x[1] for x in chosen.values()])
-    weight=n/(n+4.)
-    return -weight*residual.mean(axis=0),dict(status='ADAPTIVE_RAW_BIAS_CORRECTION_UNCALIBRATED',
-        n=n,weight=weight,raw_bias=residual.mean(axis=0).tolist(),fixture_ids=sorted(chosen))
+    from hybrid_engine.production_calibration import bias_review
+    return bias_review(records,target,cutoff,model_digest)
 
 
 def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None):
@@ -289,8 +264,10 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         components['uncorrected_quarters']=means.tolist()
         correction,cal=adaptive_period_bias(historical_records,target,cutoff,MODEL_DIGEST)
         components['adaptive_bias']=cal
-        if cal['n'] and np.all(means+correction>=0):
-            means+=correction;missing.remove('adaptive_bias')
+        if cal['guard_passed'] and np.all(means+correction>=0):
+            means+=correction;missing.remove('adaptive_bias');cal['applied']=True
+        elif cal['guard_passed']:
+            cal['status']='BIAS_HELD_INVALID_TARGET_SCORE'
         mc,qmc=joint_period_paths(means,history,posterior=qref)
         components['period_dynamics']='JOINT_STOCHASTIC_QUARTER_PATHS'
         full_scores,ot=overtime_paths(qmc,history,target['league'])
@@ -465,8 +442,8 @@ class VerifiedAnalyzeService:
                 market_status['ESPN']='OBSERVED' if len(quotes)>n_before else 'NO_SUPPORTED_QUOTES'
             historical_records=[]
             try:
-                from ledger_reports import LedgerReports
-                historical_records=(await asyncio.to_thread(LedgerReports(self.ledger.path).read,code)).get('forecasts',[])
+                from hybrid_engine.runtime_reports import RuntimeLedgerReports
+                historical_records=(await asyncio.to_thread(RuntimeLedgerReports(self.ledger.path).read,code,fit=MODEL_DIGEST,archived_by=cutoff,settled_only=True,summarize=False)).get('forecasts',[])
             except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):pass
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                 report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs)
@@ -553,7 +530,7 @@ def render_analysis(p):
     if ot.get('status')=='EMPIRICAL_OT_NOT_CALIBRATED':
         lines.append(f"Uzatma dahil: {ot['home']:.2f} – {ot['away']:.2f} | Ev %{100*ot['home_win_probability']:.1f} | Dep %{100*ot['away_win_probability']:.1f}")
     cal=c.get('adaptive_bias') or {}
-    if cal.get('n'):lines.append(f"Adaptif hata düzeltmesi: {cal['n']} sonuç, ağırlık {cal['weight']:.3f}")
+    if cal.get('status'):lines.append(f"Adaptif hata düzeltmesi: {esc(cal['status'])} | n={cal.get('n',0)} | eşleşmiş={cal.get('paired',0)}")
     quotes=x.get('market') or []
     lines.append(f'Piyasa: {len(quotes)} gözlemlenmiş barem; ayrıntılar ayrı sayfalarda.' if quotes else 'Piyasa: Hedef maça ait karşılaştırılabilir barem yok.')
     lines.append('Güven endeksi: hesaplanmadı (kalibrasyon doğrulanmadı).')
