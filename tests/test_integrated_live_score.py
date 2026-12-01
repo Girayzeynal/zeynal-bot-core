@@ -68,3 +68,31 @@ class IntegratedLiveScoreTests(TestCase):
                 p=f.probabilities()
                 self.assertGreater(p[idx],.95)
                 self.assertAlmostEqual(sum(p),1.)
+
+    def test_verified_possession_paths_are_not_fixed_quarter_allocations(self):
+        from hybrid_engine.integrated_possession import paired_possession
+        from hybrid_engine.data import feature_cut
+        from hybrid_engine.boxes import checked_stats
+        from tests.test_hybrid_models import synthetic_cohort
+        rows=synthetic_cohort(30)
+        for versions in rows:
+            row=versions[0];b=row['box']
+            for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id'):
+                b[k]=row[k]
+            # Use the synthetic arithmetic-consistent box totals as labels.
+            for side,stats in b['teams'].items():
+                stats.pop('possessions_estimate')
+                b['teams'][side]=checked_stats(stats)
+                points=stats['points']
+                row['periods'][side]=[points//4]*3+[points-3*(points//4)]
+        cut=feature_cut(rows,rows[-1][0])
+        mc,qmc=paired_possession(cut)
+        for f in (mc,qmc):
+            self.assertTrue(assert_projection(f.summary()))
+            self.assertAlmostEqual(sum(f.probabilities()),1.)
+            self.assertEqual(f.samples.shape,(10000,4,2))
+            self.assertGreater(float(np.std(f.samples[:,0,0]-f.samples[:,1,0])),1.)
+            self.assertEqual(f.metadata['pace_definition'],'BOX_ESTIMATE_NOT_MEASURED_PBP')
+            np.testing.assert_allclose(f.samples.sum(axis=1).mean(axis=0),f.scores,atol=1.)
+        np.testing.assert_allclose(mc.probabilities(),qmc.probabilities(),atol=.04)
+        self.assertEqual(mc.metadata['analytic_winner'],qmc.metadata['analytic_winner'])
