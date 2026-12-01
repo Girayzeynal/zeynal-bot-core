@@ -26,7 +26,7 @@ TARGETS = ('401910061', '401910068')
 MAX_BYTES = 48 * 1024 * 1024
 
 
-def run(root, output):
+def run(root, output, *, roster_only=False, compact=False):
     root = root.resolve(strict=True)
     ledger = root/'live-nba/nba-hybrid.sqlite'
     shadow = root/'player-shadow'
@@ -34,7 +34,9 @@ def run(root, output):
                   scope='LOCAL_ARCHIVE_REPLAY_NOT_INDEPENDENT_PROVIDER_ATTESTATION')
     stored = set()
     total = 0
-    bridge = ProviderBridge(None, root/'provider-evidence')
+    bridge = None if roster_only else ProviderBridge(None, root/'provider-evidence')
+    pdf_cache = {}
+    report['roster_only'] = roster_only
 
     def read(p, maximum=16*1024*1024):
         if p.is_symlink() or not p.is_file() or not p.resolve().is_relative_to(root) or p.stat().st_size > maximum:
@@ -83,15 +85,26 @@ def run(root, output):
 
             # Export immutable raw source bytes using the exact review's pins.
             for folder in (root/'current-roster', shadow/'current-roster'):
-                paths = sorted(folder.glob('review-*.json'))
-                if len(paths)>1000:
-                    issue(dst, 'roster', ValueError('ROSTER_SCAN_BUDGET'))
-                    continue
-                for path in paths:
+                # Do not discard the whole folder when unrelated reviews
+                # exceed a global count. Stream the bounded search, then
+                # authenticate only the exact fixture's candidate records.
+                scan=dict(folder=str(folder.relative_to(root)), scanned=0, matched=0,
+                          complete=True)
+                dst.setdefault('roster_scans', []).append(scan)
+                began=time.monotonic()
+                for path in folder.glob('review-*.json'):
+                    if scan['scanned']>=20000 or time.monotonic()-began>90:
+                        scan['complete']=False
+                        issue(dst,'roster',ValueError('ROSTER_SCAN_PARTIAL_BUDGET'))
+                        break
+                    scan['scanned']+=1
                     try:
-                        w = wrapped(path); p=w['payload']
+                        w=read(path,maximum=1024*1024);p=w['payload']
                         if espn not in p.get('provider_fixture_ids', []):
                             continue
+                        if p.get('fixture_id')!=fid or digest(p)!=w['sha256'] or path.stem!='review-'+w['sha256']:
+                            raise ValueError('ROSTER_FIXTURE_OR_HASH_MISMATCH')
+                        scan['matched']+=1
                         obj(espn+'/roster/'+path.name, w)
                         entry=dict(review_sha256=w['sha256'], observed_at_utc=p['observed_at_utc'],
                             official_code=p.get('official_code'), valid_until_utc=p.get('valid_until_utc'),
@@ -109,9 +122,11 @@ def run(root, output):
                                 add(espn+'/raw-roster/'+tag+'.'+kind,body)
                                 entry['raw_sources'].append(dict(url=s['url'],sha256=tag,status='EXACT_BODY_HASH_MATCHED'))
                                 if kind=='pdf':
-                                    with tempfile.TemporaryDirectory() as tmp:
-                                        pdf=Path(tmp)/'source.pdf'; pdf.write_bytes(body)
-                                        parsed=pdf_extract(pdf,deadline=time.monotonic()+12)
+                                    if tag not in pdf_cache:
+                                        with tempfile.TemporaryDirectory() as tmp:
+                                            pdf=Path(tmp)/'source.pdf'; pdf.write_bytes(body)
+                                            pdf_cache[tag]=pdf_extract(pdf,deadline=time.monotonic()+12)
+                                    parsed=pdf_cache[tag]
                                     obj(espn+'/pdf-replay/'+tag+'.json',parsed)
                                     entry['pdf_replay_status']=parsed.get('status')
                                     entry['pdf_rows']=len(parsed.get('rows',[]))
@@ -120,6 +135,9 @@ def run(root, output):
                     except Exception as exc:
                         issue(dst,'roster_review',exc)
 
+            if roster_only:
+                dst['status']='ROSTER_AUDIT_COLLECTED_WITH_EXPLICIT_GAPS'
+                continue
             for path in sorted(shadow.glob('collection-*.json')):
                 try:
                     w=wrapped(path); p=w['payload']
@@ -265,7 +283,23 @@ def run(root, output):
                     issue(dst,'market',exc)
             dst['status']='AUDIT_COLLECTED_WITH_EXPLICIT_GAPS'
         obj('audit-summary.json',report)
-    print(json.dumps(report,ensure_ascii=False,indent=2))
+    if compact:
+        for fid,data in report['targets'].items():
+            print('MAC:',fid,'DURUM:',data.get('status'))
+            for scan in data.get('roster_scans',[]):
+                print('TARAMA:',json.dumps(scan,ensure_ascii=False))
+            reviews=data.get('roster',[])
+            print('KADRO_KAYDI:',len(reviews),
+                  'HAM_BELGE_ESLESME:',sum(len(r['raw_sources']) for r in reviews),
+                  'PDF_REPLAY:',sum(bool(r.get('pdf_replay_status')) for r in reviews))
+            for review in sorted(reviews,key=lambda r:r['observed_at_utc'])[-3:]:
+                print('SON_KADRO:',review['observed_at_utc'],review['official_code'],
+                      'PDF:',review.get('pdf_replay_status'), 'SATIR:',review.get('pdf_rows'))
+            errors=data.get('errors',[])+[e for r in reviews for e in r.get('errors',[])]
+            from collections import Counter
+            print('HATALAR:',dict(Counter(e['stage']+':'+e['reason'] for e in errors)))
+    else:
+        print(json.dumps(report,ensure_ascii=False,indent=2))
     print('EXPORT:',output)
 
 
@@ -273,5 +307,7 @@ if __name__=='__main__':
     a=argparse.ArgumentParser()
     a.add_argument('--data-directory',type=Path,required=True)
     a.add_argument('--output',type=Path,required=True)
+    a.add_argument('--roster-only',action='store_true')
+    a.add_argument('--compact',action='store_true')
     args=a.parse_args()
-    run(args.data_directory,args.output)
+    run(args.data_directory,args.output,roster_only=args.roster_only,compact=args.compact)
