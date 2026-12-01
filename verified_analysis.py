@@ -2,11 +2,12 @@
 import asyncio
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict,replace
 from datetime import datetime,timedelta,timezone
 import hashlib
 import html
 import json
+import math
 import os
 import platform
 import re
@@ -27,13 +28,15 @@ from verified_history import checked_fetch,nba_history
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1'
+MODEL_VERSION='INTEGRATED_HIERARCHICAL_MC_RQMC_V1'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
-    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py')})
+    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
-def project_scores(history,home_id,away_id):
+def project_scores(history,home_id,away_id,*,simulate=True):
+    """Original FAZ13 formula retained for historical replay compatibility."""
     series={}
     for side,tid in [('home',home_id),('away',away_id)]:
         games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
@@ -53,12 +56,104 @@ def project_scores(history,home_id,away_id):
         for q in range(4)] for s in ('home','away')}
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
     simulation=None
-    if min(series[s]['points_for_std'] for s in series)>0:
+    if simulate and min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
             home_mean=h,away_mean=a,home_std=series['home']['points_for_std'],away_std=series['away']['points_for_std'],
             score_correlation=0.0,shared_pace_std=0.0,simulations=10000,seed=20261108)))
     return dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=-h+a,quarters=quarters,halves=halves,
         simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability']),series
+
+
+def compare_observed_quotes(quotes, target, forecast, cutoff):
+    """Use only this fixture's observed quotes. Unknown settlement is conditional."""
+    result=[]
+    for wrapped in quotes:
+        p=wrapped['payload']
+        if digest(p)!=wrapped['sha256']:
+            continue
+        if (p.get('fixture_id')!=target['fixture_id'] or p.get('league')!=target['league']
+            or p.get('season')!=target['season'] or p.get('fixture_start_utc')!=target['fixture_start_utc']
+            or p.get('home_team_id')!=target['home_team_id'] or p.get('away_team_id')!=target['away_team_id']
+            or not 0<p['observed_at_utc']<=p['ingested_at_utc']<=cutoff<target['fixture_start_utc']):
+            continue
+        kind=p['market']; line=float(p['line'])
+        if kind not in ('TOTAL','HOME_HANDICAP') or not math.isfinite(line):
+            continue
+        # Home + L covers iff home minus away > -L.
+        model_kind='MARGIN' if kind=='HOME_HANDICAP' else kind
+        threshold=-line if kind=='HOME_HANDICAP' else line
+        raw=forecast.market(model_kind,threshold)
+        h,a=map(float,forecast.scores)
+        value=a-h if kind=='HOME_HANDICAP' else h+a
+        # Positive edge in score units favors home cover or over respectively.
+        delta=h-a+line if kind=='HOME_HANDICAP' else value-line
+        result.append(dict(market=kind,line=line,model=value,delta=delta,
+            probabilities=raw,bookmaker=p['bookmaker'],quote_sha256=wrapped['sha256'],
+            observed_at_utc=p['observed_at_utc'],settlement_scope=p.get('settlement_scope','UNKNOWN'),
+            probability_scope='REGULATION_ONLY',
+            direction=('HOME_COVER' if raw['over']>raw['under'] else 'AWAY_COVER') if kind=='HOME_HANDICAP' and raw['over']!=raw['under'] else
+                ('OVER' if raw['over']>raw['under'] else 'UNDER') if kind=='TOTAL' and raw['over']!=raw['under'] else 'EQUAL',
+            conditional_only=p.get('settlement_scope')!='REGULATION_ONLY'))
+    return sorted(result,key=lambda x:(x['bookmaker'],x['market'],x['observed_at_utc'],x['quote_sha256']))
+
+
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()):
+    """One live score path: verified team posterior, then shared MC/RQMC.
+    No external LLM, arbitrary tempo multiplier or unsigned player boost.
+    """
+    from historical_research import historical_rows
+    from hybrid_engine.data import STRICT,Abstain,available_at,feature_cut
+    from hybrid_engine.models import HierarchicalStrength
+    from hybrid_engine.intervals import prediction_intervals
+    from projection_integrity import assert_projection
+    import numpy as np
+
+    baseline,series=project_scores(history,home_id,away_id,simulate=False)
+    missing=['pace','injuries','lineups','rotation','player_impact','overtime','independent_period_dynamics']
+    components=dict(baseline={k:baseline[k] for k in ('home','away','total')},
+        team_model='FAZ13_POINT_FALLBACK',player_effect='NOT_APPLIED',tempo_effect='NOT_APPLIED')
+    prediction=baseline
+    try:
+        cohort=historical_rows([(c,c['sha256']) for c in catalogs])
+        # Collect only records actually received before this prediction, not future labels.
+        cohort=[[row for row in versions if available_at(row,STRICT)<=cutoff and
+            row['fixture_start_utc']<cutoff and row['fixture_id']!=target['fixture_id']]
+            for versions in cohort]
+        cohort=[versions for versions in cohort if versions]
+        cut=replace(feature_cut(cohort,target,mode=STRICT),cutoff_utc=cutoff)
+        # Mathematical minimum, not an arbitrary live activation threshold.
+        model=HierarchicalStrength(minimum_games=2).fit(list(cut.history),cutoff_utc=cutoff,mode=STRICT)
+        mc=model.predict(cut,method='MC',bounded_workspace=True)
+        qmc=model.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
+        sm=qmc.summary(); mp=mc.probabilities(); qp=qmc.probabilities()
+        bands=prediction_intervals(qmc)
+        h,a=sm['home'],sm['away']
+        prediction=dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=a-h,
+            quarters={side:[q[i] for q in sm['quarters']] for i,side in enumerate(('home','away'))},
+            halves={side:[q[i] for q in sm['halves']] for i,side in enumerate(('home','away'))},
+            simulation=dict(simulations=len(mc.samples),seed=mc.metadata['seed'],
+                home_regulation_win_probability=mp[0],regulation_tie_probability=mp[1],
+                away_regulation_win_probability=mp[2],total_quantiles=bands['markets']['TOTAL']),
+            qmc=dict(simulations=len(qmc.samples),seed=qmc.metadata['seed'],
+                home_regulation_win_probability=qp[0],regulation_tie_probability=qp[1],
+                away_regulation_win_probability=qp[2]),
+            home_win_probability=qp[0],intervals=bands)
+        components.update(team_model=sm['model'],training_games=len(cut.history),
+            training_scope='AVAILABLE_MATCH_HISTORY_NOT_NECESSARILY_FULL_LEAGUE',
+            training_digest=model.training_digest,posterior_digest=model.artifact_digest,
+            margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
+            score_correlation=qmc.metadata['correlation_assumption'],
+            mc_qmc_home_gap=abs(mp[0]-qp[0]))
+        prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff)
+    except (Abstain,np.linalg.LinAlgError) as exc:
+        components['fallback_reason']=str(exc)
+        missing.append('posterior_distribution')
+    if not prediction.get('market'):
+        missing.append('market')
+    prediction['components']=components
+    prediction['missing_data']=sorted(set(missing))
+    assert_projection(prediction)
+    return prediction,series
 
 
 class VerifiedAnalyzeService:
@@ -119,13 +214,17 @@ class VerifiedAnalyzeService:
             if old:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
                 return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,html=render_analysis(old))
+            market_receipts=[deepcopy(v) for (provider,url),v in list(self.cache.items()) if provider=='ESPN' and '/scoreboard?' in url]
+            catalogs=[]
+            def collect_catalog(b):
+                self.ledger.reconcile(b,trusted_sha256=b['sha256']);catalogs.append(b)
             snapshot=await asyncio.to_thread(self.identity.participants.load,code,year)
             inputs=list(snapshot['payload']['source_pins'].values())
             if code=='NBA':
                 games=[]
                 for team in (report['home'],report['away']):
                     rows,pins=await asyncio.to_thread(nba_history,self.fetch,team['provider_id'],year,int(time.time()),
-                        result_sink=lambda b:self.ledger.reconcile(b,trusted_sha256=b['sha256']))
+                        result_sink=collect_catalog)
                     games.extend(rows);inputs.extend(pins)
                 unique={}
                 for row in games:
@@ -139,8 +238,19 @@ class VerifiedAnalyzeService:
                 cat=archive_catalog(r['document'],provider='EUROLEAGUE_LIVE',season_start_year=year,
                     observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
+                catalogs.append(cat)
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
-            prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],report['away']['provider_id'])
+            cutoff=int(time.time())
+            target=dict(league=code,season=report['season_id'],fixture_id=g['canonical_id'],
+                fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
+            quotes=[]
+            if code=='NBA':
+                from hybrid_engine.observed_markets import observe_espn
+                for receipt in market_receipts:
+                    try: quotes.extend(observe_espn(receipt,now_utc=cutoff)['quotes'])
+                    except (ValueError,KeyError,TypeError): continue
+            prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
+                report['away']['provider_id'],catalogs,target,cutoff,quotes)
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -158,7 +268,7 @@ class VerifiedAnalyzeService:
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
-                missing_data=['pace','injuries','lineups','rotation','market'],calibration_status='NOT_CALIBRATED')
+                missing_data=prediction['missing_data'],calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
         except (ValueError,KeyError,TypeError,OSError) as exc:
@@ -183,11 +293,21 @@ def render_analysis(p):
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
             f"Normal süre: Ev %{100*sim['home_regulation_win_probability']:.1f} | Dep %{100*sim['away_regulation_win_probability']:.1f} | Eşitlik %{100*sim['regulation_tie_probability']:.1f}",
             f"Toplam P05–P95: {sim['total_quantiles']['p05']:.1f}–{sim['total_quantiles']['p95']:.1f}"])
-    else:lines.append('Monte Carlo: doğrulanmış skor varyansı yetersiz; hesaplanmadı.')
+    else:lines.append('Olasılık dağılımı hesaplanamadı; nokta tahmini gösteriliyor.')
+    qmc=x.get('qmc')
+    if qmc:
+        lines.append(f"RQMC: {qmc['simulations']:,} senaryo | Ev %{100*qmc['home_regulation_win_probability']:.1f} | Dep %{100*qmc['away_regulation_win_probability']:.1f} | Eşitlik %{100*qmc['regulation_tie_probability']:.1f}")
+    c=x.get('components') or {}
+    if c:lines.append(f"Aktif skor modeli: {esc(c['team_model'])} | Eğitim maçı: {c.get('training_games',0)} | Fark SS: {c.get('margin_sd',0):.2f}")
+    quotes=x.get('market') or []
+    for quote in quotes[:6]:
+        probs=quote['probabilities'];scope='normal süre koşullu' if quote['conditional_only'] else 'normal süre'
+        lines.append(f"{esc(quote['bookmaker'])} {quote['market']}: barem {quote['line']:+.1f} | model {quote['model']:+.1f} | {quote['direction']} %{100*max(probs['over'],probs['under']):.1f} ({scope})")
+    if len(quotes)>6:lines.append(f'{len(quotes)-6} ek barem arşivde kayıtlı.')
+    if not quotes:lines.append('Hedef maça ait gözlemlenmiş barem yok.')
     lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
-        f"Kaynak: {esc(p['provider'])} | Tempo, kadro, sakatlık, rotasyon ve piyasa doğrulanmadı.",
-        'Skor modeli geçmiş atılan/yenilen sayıları kullanır; çeyrekler geçmiş periyot ortalamalarıdır.',
-        'Olasılıklar kalibre edilmedi; skor korelasyonu 0 varsayımıdır. Uzatma dahil değil.',
+        f"Kaynak: {esc(p['provider'])} | Eksik: {esc(', '.join(p.get('missing_data') or []))}",
+        'Olasılıklar kalibre edilmedi; normal süre. Piyasa kapsamı bilinmiyorsa koşullu karşılaştırmadır.',
         f"Kayıt: {created:%d.%m.%Y %H:%M:%S} TSİ | LIVE_PREMATCH_PREDICTION",
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
