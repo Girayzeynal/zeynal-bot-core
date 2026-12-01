@@ -16,6 +16,17 @@ PROVIDERS = {
 }
 
 
+def configuration_status(env=None):
+    """Report missing settings without exposing keys or calling providers."""
+    env = os.environ if env is None else env
+    providers = {}
+    for name, (key_var, model_var) in PROVIDERS.items():
+        missing = [v for v in (key_var, model_var) if not env.get(v, "").strip()]
+        providers[name] = {"status": "NOT_CONFIGURED" if missing else "CONFIGURED_NOT_TESTED",
+                           "missing": missing}
+    return {"providers": providers, "network_called": False}
+
+
 def request_json(url, headers, payload):
     req = Request(url, data=json.dumps(payload).encode("utf-8"),
                   headers={"Content-Type": "application/json", **headers}, method="POST")
@@ -101,17 +112,37 @@ def self_test():
         assert headers["Authorization"] == "Bearer dummy"
         return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
     assert provider_call("chatgpt", "test", env, fake_http)["text"] == "ok"
+    assert configuration_status({})["network_called"] is False
+    assert configuration_status(env)["providers"]["chatgpt"]["status"] == "CONFIGURED_NOT_TESTED"
+    def gemini_http(url, headers, payload):
+        assert url.endswith("/test:generateContent") and headers["x-goog-api-key"] == "dummy"
+        return {"candidates": [{"content": {"parts": [{"text": "hidden", "thought": True}, {"text": "ok"}]}}]}
+    assert provider_call("gemini", "test", {"GEMINI_API_KEY": "dummy", "ZEYNAL_GEMINI_MODEL": "test"}, gemini_http)["text"] == "ok"
+    def grok_http(url, headers, payload):
+        assert url == "https://api.x.ai/v1/responses"
+        return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
+    assert provider_call("grok", "test", {"XAI_API_KEY": "dummy", "ZEYNAL_XAI_MODEL": "test"}, grok_http)["text"] == "ok"
+    def rate_limited(url, headers, payload):
+        raise HTTPError(url, 429, "quota", {}, None)
+    assert provider_call("chatgpt", "test", env, rate_limited) == {"status": "HTTP_ERROR", "http_status": 429}
+    partial = collaborate("synthetic task", lambda n, p: {"status": "HTTP_ERROR", "http_status": 429} if n == "grok" else {"status": "RECEIVED", "text": "ok"})
+    assert partial["status"] == "PARTIAL" and partial["received"] == 2
     print("Offline orchestration self-test: PASS")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--status", action="store_true", help="Show configuration without API calls or charges")
+    parser.add_argument("--output", type=Path, help="Save the joint review as a JSON report")
     parser.add_argument("--task-file", type=Path, help="Explicitly selected, non-secret task text")
     parser.add_argument("--send", action="store_true", help="Authorize sending task and reviews to the three configured APIs")
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return 0
+    if args.status:
+        print(json.dumps(configuration_status(), ensure_ascii=False, indent=2))
         return 0
     if not args.task_file or not args.send:
         parser.error("--task-file and --send are required for external API calls")
@@ -121,7 +152,11 @@ def main():
     if len(task) > 32000:
         parser.error("Task exceeds 32000 characters; select only relevant non-secret content")
     result = collaborate(task)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    report = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.output:
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(report + "\n")
+    print(report)
     return 0 if result["status"] == "COMPLETE" else 1
 
 
