@@ -31,7 +31,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V4'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -65,49 +65,9 @@ def project_scores(history,home_id,away_id,*,simulate=True):
 
 
 def compare_observed_quotes(quotes, target, forecast, cutoff, full_scores=None):
-    """Use only this fixture's observed quotes. Unknown settlement is conditional."""
-    result=[];seen=set()
-    for wrapped in quotes:
-        p=wrapped['payload']
-        if digest(p)!=wrapped['sha256'] or wrapped['sha256'] in seen:
-            continue
-        seen.add(wrapped['sha256'])
-        if (p.get('fixture_id')!=target['fixture_id'] or p.get('league')!=target['league']
-            or p.get('season')!=target['season'] or p.get('fixture_start_utc')!=target['fixture_start_utc']
-            or p.get('home_team_id')!=target['home_team_id'] or p.get('away_team_id')!=target['away_team_id']
-            or not 0<p['observed_at_utc']<=p['ingested_at_utc']<=cutoff<target['fixture_start_utc']):
-            continue
-        if cutoff-p['observed_at_utc']>300:
-            continue
-        from hybrid_engine.distributions import three_way
-        kind=p['market']; line=float(p['line'])
-        period=p.get('period','FULL')
-        if kind in ('1Q','2Q','3Q','4Q','1H','2H'):
-            period,kind=kind,'TOTAL'
-        periods={'FULL':range(4),'1H':range(2),'2H':range(2,4),
-                 **{str(i+1)+'Q':[i] for i in range(4)}}
-        if kind not in ('TOTAL','HOME_HANDICAP','MARGIN','HOME','AWAY') or period not in periods or not math.isfinite(line):
-            continue
-        scope=p.get('settlement_scope','UNKNOWN')
-        scores=forecast.samples[:,list(periods[period]),:].sum(axis=1)
-        means=forecast.quarter_means[list(periods[period]),:].sum(axis=0)
-        probability_scope='REGULATION_ONLY'
-        if scope=='INCLUDING_OVERTIME' and period=='FULL' and full_scores is not None:
-            scores=full_scores;means=scores.mean(axis=0);probability_scope='INCLUDING_OVERTIME'
-        h,a=map(float,means)
-        vals={'HOME':scores[:,0],'AWAY':scores[:,1],'TOTAL':scores.sum(axis=1),
-              'MARGIN':scores[:,0]-scores[:,1],'HOME_HANDICAP':scores[:,0]-scores[:,1]}
-        value={'HOME':h,'AWAY':a,'TOTAL':h+a,'MARGIN':h-a,'HOME_HANDICAP':a-h}[kind]
-        raw=three_way(vals[kind],-line if kind=='HOME_HANDICAP' else line)
-        delta=h-a+line if kind=='HOME_HANDICAP' else value-line
-        result.append(dict(market=kind,period=period,line=line,model=value,delta=delta,
-            probabilities=raw,bookmaker=p['bookmaker'],quote_sha256=wrapped['sha256'],
-            observed_at_utc=p['observed_at_utc'],settlement_scope=p.get('settlement_scope','UNKNOWN'),
-            probability_scope=probability_scope,
-            direction=('HOME_COVER' if raw['over']>raw['under'] else 'AWAY_COVER') if kind=='HOME_HANDICAP' and raw['over']!=raw['under'] else
-                ('OVER' if raw['over']>raw['under'] else 'UNDER') if kind!='HOME_HANDICAP' and raw['over']!=raw['under'] else 'EQUAL',
-            conditional_only=scope!=probability_scope))
-    return sorted(result,key=lambda x:(x['bookmaker'],x['market'],x['observed_at_utc'],x['quote_sha256']))
+    """One verified fixture, one set of joint paths; no quote changes score means."""
+    from hybrid_engine.production_markets import compare_quotes
+    return compare_quotes(quotes,target,forecast,cutoff,full_scores)
 
 
 # Old reference stays callable with the original signature and sampler.
@@ -375,12 +335,14 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
 
 
 class VerifiedAnalyzeService:
-    def __init__(self,ledger,fetcher=fetch_document,*,release_sha='UNKNOWN',ledger_factory=None,configuration_error=None,roster_reviewer=None):
+    def __init__(self,ledger,fetcher=fetch_document,*,release_sha='UNKNOWN',ledger_factory=None,configuration_error=None,roster_reviewer=None,market_collector=None):
         self.ledger=ledger;self.transport=fetcher;self.release_sha=release_sha;self.cache={}
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
         self.roster_reviewer=roster_reviewer
+        self.market_collector=market_collector
+        self.native_market_enabled=fetcher is fetch_document or market_collector is not None
         self.native_roster_enabled=fetcher is fetch_document or roster_reviewer is not None
         self.identity=UniversalAnalyzeService(fetcher=self.fetch)
 
@@ -433,7 +395,7 @@ class VerifiedAnalyzeService:
             old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
             if old:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
-                return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,html=render_analysis(old))
+                return analysis_response(old,False)
             market_receipts=[deepcopy(v) for (provider,url),v in list(self.cache.items()) if provider=='ESPN' and '/scoreboard?' in url]
             catalogs=[];box_receipts={}
             def history_fetch(provider,url):
@@ -478,15 +440,29 @@ class VerifiedAnalyzeService:
                     rotation_inputs=await asyncio.to_thread(observed_rotation_inputs,report,catalogs,list(box_receipts.values()),self.roster_reviewer)
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
                     rotation_reason=str(exc) if isinstance(exc,ValueError) and str(exc).isupper() else type(exc).__name__
-            cutoff=int(time.time())
             target=dict(league=g['league'],season=report['season_id'],fixture_id=g['canonical_id'],
                 fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
-            quotes=[]
+            quotes=[];market_status={};market_evidence={}
+            if self.native_market_enabled:
+                try:
+                    from hybrid_engine.production_markets import ProductionMarkets
+                    if self.market_collector is None:
+                        self.market_collector=ProductionMarkets(os.getenv('ZEYNAL_PRODUCTION_MARKET_DIR'))
+                    # Request context, not an already generated forecast; sources are read before cutoff.
+                    ctx=dict(target,home=report['home'],away=report['away'],model_version=MODEL_VERSION,
+                        model_digest=MODEL_DIGEST,prediction_generated_at_utc=int(time.time()),input_clocks=list(inputs),
+                        context_kind='PREFORECAST_MARKET_REQUEST')
+                    quotes,market_status,market_evidence=await asyncio.to_thread(self.market_collector.collect,ctx,target)
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError):
+                    market_status={'PROVIDER_BRIDGE':'INITIALIZATION_OR_COLLECTION_UNAVAILABLE'}
+            cutoff=int(time.time())
             if code=='NBA':
                 from hybrid_engine.observed_markets import observe_espn
+                n_before=len(quotes)
                 for receipt in market_receipts:
-                    try: quotes.extend(observe_espn(receipt,now_utc=cutoff)['quotes'])
+                    try: quotes.extend(q for q in observe_espn(receipt,now_utc=cutoff)['quotes'] if q['payload']['fixture_id']==target['fixture_id'])
                     except (ValueError,KeyError,TypeError): continue
+                market_status['ESPN']='OBSERVED' if len(quotes)>n_before else 'NO_SUPPORTED_QUOTES'
             historical_records=[]
             try:
                 from ledger_reports import LedgerReports
@@ -507,6 +483,11 @@ class VerifiedAnalyzeService:
                 prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                     report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),None,historical_records,None)
                 prediction['components']['native_rotation_reason']='ROSTER_INPUT_EXPIRED_BEFORE_PUBLICATION'
+            prediction['market_sources']=market_status
+            prediction['market_evidence']=market_evidence
+            # Preserve admitted quote payloads inside the immutable snapshot; no mutable lookup on replay.
+            admitted={r['quote_sha256'] for r in prediction.get('market',[])}
+            prediction['market_quote_evidence']=[q for q in {q['sha256']:q for q in quotes if q.get('sha256') in admitted}.values()]
             pins=sorted({digest(p):p for p in inputs}.values(),key=digest)
             for pin in pins:require_fresh_source(pin)
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
@@ -518,7 +499,7 @@ class VerifiedAnalyzeService:
                 prediction=prediction,history=series,prediction_generated_at_utc=cutoff,intervals=prediction.get('intervals'),input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
                 missing_data=prediction['missing_data'],calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
-            return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
+            return analysis_response(saved,created)
         except (ValueError,KeyError,TypeError,OSError) as exc:
             return dict(status='ABSTAIN',html='Analiz kaydedilmedi: '+html.escape(str(exc) if isinstance(exc,ValueError) else 'SOURCE_OR_ARCHIVE_ERROR'))
         except sqlite3.Error:
@@ -574,11 +555,8 @@ def render_analysis(p):
     cal=c.get('adaptive_bias') or {}
     if cal.get('n'):lines.append(f"Adaptif hata düzeltmesi: {cal['n']} sonuç, ağırlık {cal['weight']:.3f}")
     quotes=x.get('market') or []
-    for quote in quotes[:6]:
-        probs=quote['probabilities'];scope='kapsamı koşullu' if quote['conditional_only'] else ('uzatma dahil' if quote.get('probability_scope')=='INCLUDING_OVERTIME' else 'normal süre')
-        lines.append(f"{esc(quote['bookmaker'])} {quote.get('period','FULL')} {quote['market']}: barem {quote['line']:+.1f} | model {quote['model']:+.1f} | {quote['direction']} %{100*max(probs['over'],probs['under']):.1f} ({scope})")
-    if len(quotes)>6:lines.append(f'{len(quotes)-6} ek barem arşivde kayıtlı.')
-    if not quotes:lines.append('Hedef maça ait gözlemlenmiş barem yok.')
+    lines.append(f'Piyasa: {len(quotes)} gözlemlenmiş barem; ayrıntılar ayrı sayfalarda.' if quotes else 'Piyasa: Hedef maça ait karşılaştırılabilir barem yok.')
+    lines.append('Güven endeksi: hesaplanmadı (kalibrasyon doğrulanmadı).')
     lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
         f"Kaynak: {esc(p['provider'])} | Tempo, kadro ve diğer ana model eksikleri: {esc(', '.join(p.get('missing_data') or []))}",
         'Olasılıklar kalibre edilmedi; normal süre. Piyasa kapsamı bilinmiyorsa koşullu karşılaştırmadır.',
@@ -586,6 +564,16 @@ def render_analysis(p):
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
     return '\n'.join(lines)
+
+
+def analysis_response(snapshot,created):
+    from hybrid_engine.production_markets import render_pages
+    from hybrid_engine.elite_render import split_blocks
+    score=render_analysis(snapshot)
+    parts=[score] if len(score.encode('utf-16-le'))//2<=3200 else split_blocks(score.splitlines(),limit=3200)
+    if snapshot['prediction'].get('market') or snapshot['prediction'].get('market_sources'):
+        parts.extend(render_pages(snapshot['prediction'],generated_at=snapshot.get('prediction_generated_at_utc')))
+    return dict(status='ANALYSIS_OK',snapshot=snapshot,new_record=created,html=parts[0],html_parts=parts)
 
 
 def production_service():
