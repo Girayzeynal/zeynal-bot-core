@@ -109,6 +109,53 @@ def chronological_bias_trial(rows):
                 probability_calibrated=False, automatic_promotion=False)
 
 
+def future_score_candidates(rows,now):
+    """Separate point-only candidates; no new probabilities or original writes."""
+    from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+    history={}
+    future={}
+    for r in rows:
+        fid,model=pin(r.get("fixture_id")),pin(r.get("model_digest"))
+        p=series(r.get("prediction"),2)
+        g,b,s,l=(r.get(k) for k in ("prediction_generated_at_utc","first_archived_at_utc",
+                                   "fixture_start_utc","label_available_utc"))
+        if (not fid or not model or p is None or min(p)<=0 or
+            r.get("eligible_for_live_performance",True) is not True or
+            any(type(t) is not int for t in (g,b,s)) or
+            not 0<g<=b<s-PREMATCH_MINIMUM_LEAD_SECONDS or b>now):
+            continue
+        key=(model,fid)
+        a=series(r.get("actual"),2)
+        if a is not None and type(l) is int and s<l<now:
+            history.setdefault(key,[]).append((p,a))
+        elif r.get("actual") is None and now<s-PREMATCH_MINIMUM_LEAD_SECONDS:
+            future.setdefault(key,[]).append(r)
+    result=[]
+    for (model,fid),versions in sorted(future.items(),key=lambda item:item[1][0]["fixture_start_utc"]):
+        if len(versions)!=1:continue
+        r=versions[0]
+        prior=[v[0] for (m,f),v in history.items() if m==model and f!=fid and len(v)==1]
+        if not prior:continue
+        p=r["prediction"];q=r.get("predicted_quarters")
+        if not isinstance(q,list) or len(q)!=4:continue
+        q=[series(v,2) for v in q]
+        if any(v is None or min(v)<0 for v in q) or any(abs(sum(v[i] for v in q)-p[i])>1e-6 for i in (0,1)):
+            continue
+        shift=[sum(pp[i]-aa[i] for pp,aa in prior)/(len(prior)+20) for i in (0,1)]
+        adjusted=[p[i]-shift[i] for i in (0,1)]
+        if min(adjusted)<=0:continue
+        quarters=[[v[i]*adjusted[i]/p[i] for i in (0,1)] for v in q]
+        result.append(dict(fixture_id=fid,model_digest=model,
+            original_snapshot_sha256=pin(r.get("snapshot_sha256")),generated_at_utc=now,
+            original_generated_at_utc=r["prediction_generated_at_utc"],
+            valid_until_utc=r["fixture_start_utc"]-PREMATCH_MINIMUM_LEAD_SECONDS,
+            prior_games=len(prior),original=p,candidate=adjusted,
+            quarters=quarters,total=sum(adjusted),status="POINT_SCORE_SHADOW_NOT_PROMOTED",
+            calibrated=False,probabilities=None))
+        if len(result)>=16:break
+    return result
+
+
 def summarize(report, now):
     if report.get("status") != "VERIFIED_LIVE_REPORT":
         return {"status": "ARCHIVE_NOT_VERIFIED"}
@@ -149,7 +196,8 @@ def summarize(report, now):
                 groups=[metrics(g) for g in report["groups"]], recent_cases=cases,
                 cases_limited=len(rows)>80, scope="REGULATION_ONLY",
                 chronological_bias_trial=chronological_bias_trial(rows),
-                causal_probability_trial=probability_trial(rows))
+                causal_probability_trial=probability_trial(rows),
+                future_score_candidates=future_score_candidates(rows,now))
 
 
 def collect(root):
