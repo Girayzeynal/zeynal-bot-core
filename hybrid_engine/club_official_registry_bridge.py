@@ -28,12 +28,15 @@ def validate_registered_club_evidence(row, *, fixture_start_utc, observed_at_utc
         raise ValueError("CLUB_LEAGUE_MISMATCH")
     if row.get("team_name")!=club["official_team_name"]:
         raise ValueError("CLUB_TEAM_NAME_MISMATCH")
-    if club["league"]=="NBA" and row.get("team_id")!=club.get("native_team_id"):
-        # Some registries carry NBA team IDs only in coverage, not the URL manifest.
-        from hybrid_engine.official_club_coverage import load_coverage
-        team=next(x for x in load_coverage()["teams"] if x["club_key"]==row["club_key"])
-        if row.get("team_id")!=team["native_team_id"]:
-            raise ValueError("CLUB_NATIVE_TEAM_ID_MISMATCH")
+    # The 82 URL entries are not 82 verified team identity mappings.
+    # Only the six observed pilot entries have native IDs in coverage.
+    from hybrid_engine.official_club_coverage import load_coverage
+    team=next((x for x in load_coverage()["teams"]
+               if x["club_key"]==row["club_key"]),None)
+    if team is None or not isinstance(team.get("native_team_id"),str) or not team["native_team_id"]:
+        raise ValueError("CLUB_NATIVE_TEAM_ID_UNVERIFIED")
+    if row.get("team_id")!=team["native_team_id"]:
+        raise ValueError("CLUB_NATIVE_TEAM_ID_MISMATCH")
     result=validate_club_observation(row,fixture_start_utc=fixture_start_utc,
                                      observed_at_utc=observed_at_utc,official_hosts=hosts)
     result["club_key"]=row["club_key"]
