@@ -30,7 +30,11 @@ def screen_registered_club_article(article, *, frozen=None, captured=None,
                      if x["club_key"] == article["club_key"]), None)
     if coverage is None:
         raise ValueError("CLUB_COVERAGE_ENTRY_MISSING")
-    # A registry URL is not an observed news source. Do not allow the 76\n    # unverified clubs to reach the identity/fixture shadow-review gate.\n    if coverage["status"] != "PILOT_INDEX_OBSERVED_PLAYER_UNVERIFIED":\n        raise ValueError("CLUB_NEWS_SOURCE_NOT_VERIFIED")\n    identity = dict(club_key=club["club_key"], league=club["league"],
+    # A registry URL is not an observed news source. Do not allow the 76
+    # unverified clubs to reach the identity/fixture shadow-review gate.
+    if coverage["status"] != "PILOT_INDEX_OBSERVED_PLAYER_UNVERIFIED":
+        raise ValueError("CLUB_NEWS_SOURCE_NOT_VERIFIED")
+    identity = dict(club_key=club["club_key"], league=club["league"],
                     name=coverage["team_name"],
                     native_team_id=coverage["native_team_id"])
     result = assess_against_frozen_forecast(
