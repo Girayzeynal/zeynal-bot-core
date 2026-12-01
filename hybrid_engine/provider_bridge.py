@@ -404,19 +404,25 @@ class ProviderBridge:
         # the worst-case cost, never inferred from an earlier match.
         regions=','.join(self.regions)
         r = access.get('THE_ODDS_API', f'/v4/sports/{sport}/events/{event_id}/odds',
-                       dict(regions=regions, markets=','.join(markets), oddsFormat='decimal'), deadline=deadline)
+                       dict(regions=regions, markets=','.join(markets), oddsFormat='decimal'), deadline=deadline,
+                       reuse_market_superset=directions_only,minimum_observed_at=events['ingested_at_utc'])
         # A conservative budget refusal may fall back to basic markets only.
         # It has spent no credits and is distinct from HTTP/provider failure.
         scope_reduced=False
         if r['status']=='ODDS_ESTIMATED_CREDIT_BUDGET' and self.extended and not directions_only:
             markets=CORE_MARKETS;scope_reduced=True
             r=access.get('THE_ODDS_API', f'/v4/sports/{sport}/events/{event_id}/odds',
-                         dict(regions=regions,markets=','.join(markets),oddsFormat='decimal'),deadline=deadline)
+                         dict(regions=regions,markets=','.join(markets),oddsFormat='decimal'),deadline=deadline,
+                         minimum_observed_at=events['ingested_at_utc'])
         if r['status'] != 'DOCUMENT_RECEIVED':
             return dict(status=r['status'], observations=[],http_status=r.get('http_status'),
                         error_codes=['PROVIDER_HTTP_503'] if r.get('http_status')==503 else [],
                         requested_markets=list(markets),requested_regions=list(self.regions),
                         extended_reduced_for_credit_budget=scope_reduced)
+        # Report the actual provider request scope, not the narrower consumer's.
+        market_reuse=directions_only and requested_market_keys(r)>set(markets)
+        if market_reuse:
+            markets=tuple(parse_qs(urlsplit(r['source_url']).query)['markets'][0].split(','))
         try:
             observations, rejected = odds_observations(r, snapshot,discovery=events)
         except (ValueError,KeyError,TypeError) as exc:
@@ -453,6 +459,7 @@ class ProviderBridge:
                     error_codes=[] if observations else ['EMPTY_OR_UNSUPPORTED_ODDS_ROWS'],
                     player_props=props,observations=observations, rejected_markets=rejected, requested_markets=list(markets),
                     market_coverage=native_market_coverage(r['document'],markets,observations),
+                    market_superset_reused=market_reuse,
                     requested_regions=list(self.regions),extended_reduced_for_credit_budget=scope_reduced,
                     quota=props.get('quota',r.get('quota', {})), source_pin=detail_pin,
                     provider_fixture_id=event_id, event_clock_binding=binding,
