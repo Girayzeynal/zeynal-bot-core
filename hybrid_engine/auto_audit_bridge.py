@@ -141,13 +141,15 @@ def summarize(report, now):
                           winner=series(r.get("winner"), 3),
                           total_error=None if p is None or a is None else sum(p)-sum(a),
                           eligible=r.get("eligible_for_live_performance", True) is True))
+    from hybrid_engine.causal_probability_trial import trial as probability_trial
     return dict(status="LOCAL_VERIFIED_REPORT", fixtures=len(fixtures),
                 matched=sum(any(r.get("actual") is not None for r in g) for g in fixtures.values()),
                 started_unmatched=sum(g[0]["fixture_start_utc"] <= now and
                     not any(r.get("actual") is not None for r in g) for g in fixtures.values()),
                 groups=[metrics(g) for g in report["groups"]], recent_cases=cases,
                 cases_limited=len(rows)>80, scope="REGULATION_ONLY",
-                chronological_bias_trial=chronological_bias_trial(rows))
+                chronological_bias_trial=chronological_bias_trial(rows),
+                causal_probability_trial=probability_trial(rows))
 
 
 def collect(root):
