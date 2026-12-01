@@ -28,7 +28,7 @@ from verified_history import checked_fetch,nba_history
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='INTEGRATED_HIERARCHICAL_POSSESSION_MC_RQMC_V2'
+MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_MC_RQMC_V3'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
 MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
@@ -64,7 +64,7 @@ def project_scores(history,home_id,away_id,*,simulate=True):
         simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability']),series
 
 
-def compare_observed_quotes(quotes, target, forecast, cutoff):
+def compare_observed_quotes(quotes, target, forecast, cutoff, full_scores=None):
     """Use only this fixture's observed quotes. Unknown settlement is conditional."""
     result=[];seen=set()
     for wrapped in quotes:
@@ -77,28 +77,152 @@ def compare_observed_quotes(quotes, target, forecast, cutoff):
             or p.get('home_team_id')!=target['home_team_id'] or p.get('away_team_id')!=target['away_team_id']
             or not 0<p['observed_at_utc']<=p['ingested_at_utc']<=cutoff<target['fixture_start_utc']):
             continue
-        kind=p['market']; line=float(p['line'])
-        if kind not in ('TOTAL','HOME_HANDICAP') or not math.isfinite(line):
+        if cutoff-p['observed_at_utc']>300:
             continue
-        # Home + L covers iff home minus away > -L.
-        model_kind='MARGIN' if kind=='HOME_HANDICAP' else kind
-        threshold=-line if kind=='HOME_HANDICAP' else line
-        raw=forecast.market(model_kind,threshold)
-        h,a=map(float,forecast.scores)
-        value=a-h if kind=='HOME_HANDICAP' else h+a
-        # Positive edge in score units favors home cover or over respectively.
+        from hybrid_engine.distributions import three_way
+        kind=p['market']; line=float(p['line'])
+        period=p.get('period','FULL')
+        if kind in ('1Q','2Q','3Q','4Q','1H','2H'):
+            period,kind=kind,'TOTAL'
+        periods={'FULL':range(4),'1H':range(2),'2H':range(2,4),
+                 **{str(i+1)+'Q':[i] for i in range(4)}}
+        if kind not in ('TOTAL','HOME_HANDICAP','MARGIN','HOME','AWAY') or period not in periods or not math.isfinite(line):
+            continue
+        scope=p.get('settlement_scope','UNKNOWN')
+        scores=forecast.samples[:,list(periods[period]),:].sum(axis=1)
+        means=forecast.quarter_means[list(periods[period]),:].sum(axis=0)
+        probability_scope='REGULATION_ONLY'
+        if scope=='INCLUDING_OVERTIME' and period=='FULL' and full_scores is not None:
+            scores=full_scores;means=scores.mean(axis=0);probability_scope='INCLUDING_OVERTIME'
+        h,a=map(float,means)
+        vals={'HOME':scores[:,0],'AWAY':scores[:,1],'TOTAL':scores.sum(axis=1),
+              'MARGIN':scores[:,0]-scores[:,1],'HOME_HANDICAP':scores[:,0]-scores[:,1]}
+        value={'HOME':h,'AWAY':a,'TOTAL':h+a,'MARGIN':h-a,'HOME_HANDICAP':a-h}[kind]
+        raw=three_way(vals[kind],-line if kind=='HOME_HANDICAP' else line)
         delta=h-a+line if kind=='HOME_HANDICAP' else value-line
-        result.append(dict(market=kind,line=line,model=value,delta=delta,
+        result.append(dict(market=kind,period=period,line=line,model=value,delta=delta,
             probabilities=raw,bookmaker=p['bookmaker'],quote_sha256=wrapped['sha256'],
             observed_at_utc=p['observed_at_utc'],settlement_scope=p.get('settlement_scope','UNKNOWN'),
-            probability_scope='REGULATION_ONLY',
+            probability_scope=probability_scope,
             direction=('HOME_COVER' if raw['over']>raw['under'] else 'AWAY_COVER') if kind=='HOME_HANDICAP' and raw['over']!=raw['under'] else
-                ('OVER' if raw['over']>raw['under'] else 'UNDER') if kind=='TOTAL' and raw['over']!=raw['under'] else 'EQUAL',
-            conditional_only=p.get('settlement_scope')!='REGULATION_ONLY'))
+                ('OVER' if raw['over']>raw['under'] else 'UNDER') if kind!='HOME_HANDICAP' and raw['over']!=raw['under'] else 'EQUAL',
+            conditional_only=scope!=probability_scope))
     return sorted(result,key=lambda x:(x['bookmaker'],x['market'],x['observed_at_utc'],x['quote_sha256']))
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None):
+# Old reference stays callable with the original signature and sampler.
+faz13_replay=project_scores
+
+
+def joint_period_paths(means,history,*,budget=None):
+    """Retrospective chronological reference residuals, not claimed live calibration.
+    Draw the complete eight-dimensional score residual together to retain
+    home/away and cross-period dependence; both methods sample the same law.
+    """
+    import numpy as np
+    from hybrid_engine.distributions import Budget,Forecast
+    from hybrid_engine.integrated_possession import uniforms
+    budget=budget or Budget(seconds=5)
+    budget.validate()
+    rows=sorted(history,key=lambda g:(g['start_ts_utc'],g['canonical_id']))
+    past=[];errors=[];observations=[]
+    for g in rows:
+        actual=np.asarray([g['periods'][k][:4] for k in ('home','away')],dtype=float).T
+        if actual.shape!=(4,2) or not np.isfinite(actual).all() or (actual<0).any():continue
+        observations.append(actual)
+        try:
+            prev,_=faz13_replay(past,g['home_team_id'],g['away_team_id'],simulate=False)
+            errors.append(actual-np.asarray([prev['quarters'][k] for k in ('home','away')]).T)
+        except ValueError:
+            pass
+        past.append(g)
+    # A cold-start sample is an explicit transferred history law, not a
+    # fixed tiny SD estimated from the final fitted score alone.
+    use_errors=len(errors)>=2
+    pool=np.asarray(errors if use_errors else observations,dtype=float)
+    if len(pool)<2:raise ValueError('INSUFFICIENT_JOINT_PERIOD_HISTORY')
+    pool=pool-pool.mean(axis=0)
+    q=np.asarray(means,dtype=float)
+    if q.shape!=(4,2) or not np.isfinite(q).all() or (q<0).any():raise ValueError('INVALID_JOINT_PERIOD_MEANS')
+    result=[]
+    for method in ('MC','RQMC_HALTON'):
+        u=uniforms(budget.scenarios,budget.seed,method)[:,0]
+        paths=np.rint(np.maximum(q+pool[np.minimum((u*len(pool)).astype(int),len(pool)-1)],0)).astype(np.int32)
+        f=Forecast('INTEGRATED_JOINT_PERIOD_V3',paths.mean(axis=0),samples=paths,
+            metadata=dict(method=method,seed=budget.seed,scenarios=len(paths),
+                residual_games=len(pool),chronological_reference_errors=use_errors,
+                distribution='EMPIRICAL_JOINT_PERIOD_RESIDUAL_BOOTSTRAP',
+                correlation_assumption=float(np.corrcoef(paths.sum(axis=1).T)[0,1]) if np.all(paths.sum(axis=1).std(axis=0)>0) else None,
+                uncertainty_scope='TRANSFERRED_RETROSPECTIVE_REFERENCE_NOT_CALIBRATED',
+                calibration_status='NOT_CALIBRATED'))
+        result.append(f)
+    return tuple(result)
+
+
+def overtime_paths(forecast,history,league):
+    """Only tied regulation scenarios can enter OT. Empirical observed OT
+    increments are used when available, never actual target scores.
+    No OT probability is fabricated when no terminating historical law exists.
+    """
+    import numpy as np
+    from hybrid_engine.integrated_possession import uniforms
+    pool=[]
+    for row in history:
+        h,a=(row['periods'][s] for s in ('home','away'))
+        if len(h)==len(a)>4 and sum(h[:4])==sum(a[:4]):
+            pool.extend(zip(h[4:],a[4:]))
+    if not pool or not any(h!=a for h,a in pool):
+        return None,dict(status='NO_OBSERVED_TERMINATING_OT_LAW',observed_periods=len(pool))
+    pool=np.asarray(pool,dtype=np.int32)
+    scores=forecast.samples.sum(axis=1).copy()
+    tied=scores[:,0]==scores[:,1]
+    initial=int(tied.sum())
+    # Each repetition uses the same empirical transition law in MC and RQMC,
+    # with an independent seed per round. Never convert an unresolved tie
+    # into a forced winner.
+    for round_index in range(32):
+        if not tied.any():break
+        u=uniforms(len(scores),forecast.metadata['seed']+round_index+100,forecast.metadata['method'])[:,0]
+        scores[tied]+=pool[np.minimum((u[tied]*len(pool)).astype(int),len(pool)-1)]
+        tied=scores[:,0]==scores[:,1]
+    if tied.any():return None,dict(status='OT_UNRESOLVED_PATHS',unresolved=int(tied.sum()))
+    return scores,dict(status='EMPIRICAL_OT_NOT_CALIBRATED',observed_periods=len(pool),
+        entered_overtime=initial,home_win_probability=float(np.mean(scores[:,0]>scores[:,1])),
+        away_win_probability=float(np.mean(scores[:,0]<scores[:,1])),
+        home=float(scores[:,0].mean()),away=float(scores[:,1].mean()),total=float(scores.sum(axis=1).mean()))
+
+
+def adaptive_period_bias(records,target,cutoff,model_digest):
+    """Use only same-version, settled, immutable *raw* forecasts before cutoff.
+    Four zero-centred pseudo-observations regularise small-sample corrections.
+    No threshold of 100 matches; an empty archive is explicitly unavailable.
+    """
+    import numpy as np
+    chosen={}
+    for row in records:
+        if (row.get('league')!=target['league'] or row.get('season')!=target['season'] or
+            row.get('model_digest')!=model_digest or row.get('fixture_id')==target['fixture_id'] or
+            row.get('actual') is None):continue
+        start=row.get('fixture_start_utc');archived=row.get('first_archived_at_utc');label=row.get('label_available_utc')
+        if not all(type(x) is int for x in (start,archived,label)) or not 0<archived<start<label<=cutoff:continue
+        raw=row.get('uncorrected_quarters')
+        if raw is None:continue
+        try:
+            pred=np.asarray(raw,dtype=float)
+            actual=np.asarray([row['actual_periods'][s][:4] for s in ('home','away')],dtype=float).T
+            if pred.shape!=(4,2) or actual.shape!=(4,2) or not np.isfinite(pred).all() or not np.isfinite(actual).all():continue
+            key=row['fixture_id']
+            if key not in chosen or archived<chosen[key][0]:chosen[key]=(archived,pred-actual)
+        except (ValueError,KeyError,TypeError):continue
+    n=len(chosen)
+    if not n:return np.zeros((4,2)),dict(status='NO_SAME_MODEL_SETTLED_RAW_FORECASTS',n=0)
+    residual=np.array([x[1] for x in chosen.values()])
+    weight=n/(n+4.)
+    return -weight*residual.mean(axis=0),dict(status='ADAPTIVE_RAW_BIAS_CORRECTION_UNCALIBRATED',
+        n=n,weight=weight,raw_bias=residual.mean(axis=0).tolist(),fixture_ids=sorted(chosen))
+
+
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=()):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -114,7 +238,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
     # Reject later and target rows even on the point-only fallback path.
     history=[g for g in history if g['start_ts_utc']<cutoff and g['canonical_id']!=target['fixture_id']]
     baseline,series=project_scores(history,home_id,away_id,simulate=False)
-    missing=['pace','injuries','lineups','rotation','player_impact','overtime','independent_period_dynamics']
+    missing=['pace','injuries','lineups','rotation','player_impact','overtime','coach','live_state','adaptive_bias']
     components=dict(baseline={k:baseline[k] for k in ('home','away','total')},
         team_model='FAZ13_POINT_FALLBACK',player_effect='NOT_APPLIED',tempo_effect='NOT_APPLIED')
     prediction=baseline
@@ -139,28 +263,50 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         cut=replace(feature_cut(cohort,target,mode=STRICT),cutoff_utc=cutoff)
         # Mathematical minimum, not an arbitrary live activation threshold.
         model=HierarchicalStrength(minimum_games=2).fit(list(cut.history),cutoff_utc=cutoff,mode=STRICT)
-        mc=model.predict(cut,method='MC',bounded_workspace=True)
-        qmc=model.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
-        components['hierarchical_reference']=qmc.summary()
-        # Possession law is a distinct structural candidate; do not silently
-        # replace the score model without chronological evidence of improvement.
+        qref=model.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
+        components['hierarchical_reference']=qref.summary()
+        means=qref.quarter_means.copy()
+        # A verified possession law supplies pace and efficiency as a single
+        # alternative parameterization, not a multiplier on historical points.
         try:
             pace_mc,pace_qmc=paired_possession(cut)
-            components['possession_candidate']=dict(prediction=pace_qmc.summary(),
-                mc=pace_mc.summary(),intervals=prediction_intervals(pace_qmc),
-                active_for_primary_score=False,
-                status='COMPUTED_FROM_VERIFIED_BOXES_NOT_EMPIRICALLY_SELECTED')
-            components['tempo_effect']='COMPUTED_IN_POSSESSION_CANDIDATE'
+            means=pace_qmc.quarter_means.copy()
+            components['possession']=dict(prediction=pace_qmc.summary(),active_for_primary_score=True,
+                status='STRUCTURAL_PACE_EFFICIENCY_REPLACES_SCORE_LOCATION_NOT_CALIBRATED')
+            components['tempo_effect']='APPLIED_ONCE_AS_PACE_EFFICIENCY'
+            missing.remove('pace')
         except (Abstain,ValueError,KeyError,TypeError) as exc:
             components['possession_reason']=str(exc) if isinstance(exc,Abstain) else 'INVALID_POSSESSION_INPUT'
         if player_directory:
             try:
                 from hybrid_engine.integrated_player import paired_player
-                components['player_candidate']=paired_player(cut,cohort,Path(player_directory))
-                components['player_effect']='COMPUTED_IN_PAIRED_CANDIDATE'
+                player=paired_player(cut,cohort,Path(player_directory))
+                delta=np.asarray([player['player_delta'][k] for k in ('home','away')])
+                # The two models were fitted on identical historical exposures;
+                # apply their signed difference only once, not both forecasts.
+                before=means.copy()
+                means=means+means/means.sum(axis=0)*delta
+                if (means<0).any() or not np.isfinite(means).all():
+                    means=before;raise ValueError('PLAYER_ADJUSTED_SCORE_INVALID')
+                components['player']=dict(player,active_for_primary_score=True,
+                    status='PAIRED_SIGNED_DELTA_APPLIED_ONCE_UNCALIBRATED')
+                components['player_effect']='APPLIED_PAIRED_SIGNED_DELTA'
+                missing.remove('player_impact');missing.remove('rotation')
             except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
                 components['player_reason']=str(exc) if isinstance(exc,Abstain) else 'PLAYER_WITNESS_OR_FIT_UNAVAILABLE'
         else:components['player_reason']='PLAYER_INPUT_DIRECTORY_NOT_CONFIGURED'
+        components['uncorrected_quarters']=means.tolist()
+        correction,cal=adaptive_period_bias(historical_records,target,cutoff,MODEL_DIGEST)
+        components['adaptive_bias']=cal
+        if cal['n'] and np.all(means+correction>=0):
+            means+=correction;missing.remove('adaptive_bias')
+        mc,qmc=joint_period_paths(means,history)
+        components['period_dynamics']='JOINT_STOCHASTIC_QUARTER_PATHS'
+        full_scores,ot=overtime_paths(qmc,history,target['league'])
+        _,ot_mc=overtime_paths(mc,history,target['league'])
+        if full_scores is not None:missing.remove('overtime')
+        components['overtime']=ot
+        components['overtime_mc']=ot_mc
         sm=qmc.summary(); mp=mc.probabilities(); qp=qmc.probabilities()
         bands=prediction_intervals(qmc)
         mc_bands=prediction_intervals(mc)
@@ -175,14 +321,15 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 home_regulation_win_probability=qp[0],regulation_tie_probability=qp[1],
                 away_regulation_win_probability=qp[2]),
             home_win_probability=qp[0],intervals=bands)
-        components.update(team_model=sm['model'],training_games=len(cut.history),
+        components.update(team_model='BAYES_TEAM_ATTACK_DEFENSE_V1',score_distribution=sm['model'],training_games=len(cut.history),
             training_scope='AVAILABLE_MATCH_HISTORY_NOT_NECESSARILY_FULL_LEAGUE',
             training_digest=model.training_digest,posterior_digest=model.artifact_digest,
             margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
             score_correlation=qmc.metadata['correlation_assumption'],
             mc_qmc_home_gap=abs(mp[0]-qp[0]))
         try:
-            prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff)
+            prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff,full_scores)
+            prediction['overtime']=ot
         except (ValueError,KeyError,TypeError):
             missing.append('market_quote_invalid')
     except (Abstain,np.linalg.LinAlgError) as exc:
@@ -190,6 +337,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         missing.append('posterior_distribution')
     if not prediction.get('market'):
         missing.append('market')
+    if not prediction.get('simulation'):missing.append('independent_period_dynamics')
     prediction['components']=components
     prediction['missing_data']=sorted(set(missing))
     assert_projection(prediction)
@@ -295,8 +443,13 @@ class VerifiedAnalyzeService:
                 for receipt in market_receipts:
                     try: quotes.extend(observe_espn(receipt,now_utc=cutoff)['quotes'])
                     except (ValueError,KeyError,TypeError): continue
+            historical_records=[]
+            try:
+                from ledger_reports import LedgerReports
+                historical_records=(await asyncio.to_thread(LedgerReports(self.ledger.path).read,code)).get('forecasts',[])
+            except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):pass
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'))
+                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records)
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -313,7 +466,7 @@ class VerifiedAnalyzeService:
                 record_deadline_utc=g['start_ts_utc'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
-                prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
+                prediction=prediction,history=series,prediction_generated_at_utc=cutoff,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
                 missing_data=prediction['missing_data'],calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
@@ -345,20 +498,25 @@ def render_analysis(p):
         lines.append(f"RQMC: {qmc['simulations']:,} senaryo | Ev %{100*qmc['home_regulation_win_probability']:.1f} | Dep %{100*qmc['away_regulation_win_probability']:.1f} | Eşitlik %{100*qmc['regulation_tie_probability']:.1f}")
     c=x.get('components') or {}
     if c:lines.append(f"Aktif skor modeli: {esc(c['team_model'])} | Eğitim maçı: {c.get('training_games',0)} | Fark SS: {c.get('margin_sd',0):.2f}")
-    pace=c.get('possession_candidate')
+    pace=c.get('possession')
     if pace:
         pscore=pace['prediction'];meta=pscore['metadata']
-        lines.append(f"Tempo/verimlilik modeli (aday): {pscore['home']:.2f} – {pscore['away']:.2f} | toplam {pscore['total']:.2f} | tahmini pozisyon {meta['pace_mean']:.2f} | {meta['box_games']} box")
-        lines.append('Ana skora uygulanmadı; geçmiş sonuçlarla model seçimi doğrulanmadı.')
-    player=c.get('player_candidate')
+        lines.append(f"Tempo/verimlilik (ana skorda): {pscore['home']:.2f} – {pscore['away']:.2f} | toplam {pscore['total']:.2f} | tahmini pozisyon {meta['pace_mean']:.2f} | {meta['box_games']} box")
+        lines.append('Tempo ve verimlilik tek skor konumu olarak kullanıldı; performans kalibre edilmedi.')
+    player=c.get('player')
     if player:
         pscore=player['prediction'];delta=player['player_delta']
-        lines.append(f"Oyuncu/rotasyon modeli (aday): {pscore['home']:.2f} – {pscore['away']:.2f} | aynı eğitim kümesine göre fark {delta['home']:+.2f} / {delta['away']:+.2f}")
-        lines.append('Ana skora uygulanmadı; dakika paketi tahmindir, kadro teyidi değildir.')
+        lines.append(f"Oyuncu/rotasyon (ana skorda): {pscore['home']:.2f} – {pscore['away']:.2f} | aynı eğitim kümesine göre fark {delta['home']:+.2f} / {delta['away']:+.2f}")
+        lines.append('İşaretli oyuncu farkı bir kez uygulandı; dakika paketi tahmindir, kadro teyidi değildir.')
+    ot=x.get('overtime') or {}
+    if ot.get('status')=='EMPIRICAL_OT_NOT_CALIBRATED':
+        lines.append(f"Uzatma dahil: {ot['home']:.2f} – {ot['away']:.2f} | Ev %{100*ot['home_win_probability']:.1f} | Dep %{100*ot['away_win_probability']:.1f}")
+    cal=c.get('adaptive_bias') or {}
+    if cal.get('n'):lines.append(f"Adaptif hata düzeltmesi: {cal['n']} sonuç, ağırlık {cal['weight']:.3f}")
     quotes=x.get('market') or []
     for quote in quotes[:6]:
-        probs=quote['probabilities'];scope='normal süre koşullu' if quote['conditional_only'] else 'normal süre'
-        lines.append(f"{esc(quote['bookmaker'])} {quote['market']}: barem {quote['line']:+.1f} | model {quote['model']:+.1f} | {quote['direction']} %{100*max(probs['over'],probs['under']):.1f} ({scope})")
+        probs=quote['probabilities'];scope='kapsamı koşullu' if quote['conditional_only'] else ('uzatma dahil' if quote.get('probability_scope')=='INCLUDING_OVERTIME' else 'normal süre')
+        lines.append(f"{esc(quote['bookmaker'])} {quote.get('period','FULL')} {quote['market']}: barem {quote['line']:+.1f} | model {quote['model']:+.1f} | {quote['direction']} %{100*max(probs['over'],probs['under']):.1f} ({scope})")
     if len(quotes)>6:lines.append(f'{len(quotes)-6} ek barem arşivde kayıtlı.')
     if not quotes:lines.append('Hedef maça ait gözlemlenmiş barem yok.')
     lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
