@@ -355,7 +355,13 @@ def collect(root):
         if fid in collections:
             p=collections[fid][3]
             case["collection"]=dict(status=code(p.get("status")),reason=code(p.get("reason")),
-                                    evaluated_at_utc=number(p.get("evaluated_at_utc")))
+                                    evaluated_at_utc=number(p.get("evaluated_at_utc")),
+                                    conditional_score_status=code((p.get("conditional_score") or {}).get("status")),
+                                    conditional_score_reason=code((p.get("conditional_score") or {}).get("reason")),
+                                    conditional_rotation_status=code((p.get("conditional_rotation") or {}).get("status")),
+                                    conditional_rotation_unseen_players={
+                                        side: number(((p.get("conditional_rotation") or {}).get("teams") or {}).get(side,{}).get("unseen_players"))
+                                        for side in ("home","away")})
         else:case["collection"]=dict(status="NOT_FOUND_OR_READER_INCOMPLETE")
         if fid in conditional:
             try:
