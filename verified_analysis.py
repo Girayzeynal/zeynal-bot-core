@@ -114,7 +114,7 @@ def compare_observed_quotes(quotes, target, forecast, cutoff, full_scores=None):
 faz13_replay=project_scores
 
 
-def joint_period_paths(means,history,*,budget=None):
+def joint_period_paths(means,history,*,posterior=None,budget=None):
     """Retrospective chronological reference residuals, not claimed live calibration.
     Draw the complete eight-dimensional score residual together to retain
     home/away and cross-period dependence; both methods sample the same law.
@@ -144,14 +144,30 @@ def joint_period_paths(means,history,*,budget=None):
     pool=pool-pool.mean(axis=0)
     q=np.asarray(means,dtype=float)
     if q.shape!=(4,2) or not np.isfinite(q).all() or (q<0).any():raise ValueError('INVALID_JOINT_PERIOD_MEANS')
+    # Regularise the empirical eight-dimensional covariance towards a
+    # structured prior derived from the existing score posterior. This is
+    # a convex covariance blend, not a second variance addition.
+    from statistics import NormalDist
+    empirical=np.cov(pool.reshape(len(pool),8),rowvar=False,ddof=1)
+    if posterior is not None:
+        team_cov=np.cov(posterior.samples.sum(axis=1),rowvar=False,ddof=1)
+    else:
+        team_cov=np.cov(pool.sum(axis=1),rowvar=False,ddof=1)
+    prior=np.kron(np.eye(4),team_cov/4)
+    weight=(len(pool)-1)/(len(pool)-1+8.)
+    cov=weight*empirical+(1-weight)*prior
+    eig,vec=np.linalg.eigh((cov+cov.T)/2)
+    factor=vec@np.diag(np.sqrt(np.maximum(eig,0.)))
     result=[]
+    normal=NormalDist()
     for method in ('MC','RQMC_HALTON'):
-        u=uniforms(budget.scenarios,budget.seed,method)[:,0]
-        paths=np.rint(np.maximum(q+pool[np.minimum((u*len(pool)).astype(int),len(pool)-1)],0)).astype(np.int32)
+        u=np.clip(uniforms(budget.scenarios,budget.seed,method)[:,:8],1e-15,1-1e-15)
+        z=np.fromiter((normal.inv_cdf(float(x)) for x in u.flat),dtype=float).reshape(u.shape)
+        paths=np.rint(np.maximum(q+(z@factor.T).reshape(-1,4,2),0)).astype(np.int32)
         f=Forecast('INTEGRATED_JOINT_PERIOD_V3',paths.mean(axis=0),samples=paths,
             metadata=dict(method=method,seed=budget.seed,scenarios=len(paths),
                 residual_games=len(pool),chronological_reference_errors=use_errors,
-                distribution='EMPIRICAL_JOINT_PERIOD_RESIDUAL_BOOTSTRAP',
+                distribution='REGULARIZED_JOINT_PERIOD_GAUSSIAN',covariance_weight=weight,
                 correlation_assumption=float(np.corrcoef(paths.sum(axis=1).T)[0,1]) if np.all(paths.sum(axis=1).std(axis=0)>0) else None,
                 uncertainty_scope='TRANSFERRED_RETROSPECTIVE_REFERENCE_NOT_CALIBRATED',
                 calibration_status='NOT_CALIBRATED'))
@@ -182,7 +198,7 @@ def overtime_paths(forecast,history,league):
     # into a forced winner.
     for round_index in range(32):
         if not tied.any():break
-        u=uniforms(len(scores),forecast.metadata['seed']+round_index+100,forecast.metadata['method'])[:,0]
+        u=uniforms(len(scores),forecast.metadata['seed']+round_index+100,forecast.metadata['method'])[:,8+round_index%4]
         scores[tied]+=pool[np.minimum((u[tied]*len(pool)).astype(int),len(pool)-1)]
         tied=scores[:,0]==scores[:,1]
     if tied.any():return None,dict(status='OT_UNRESOLVED_PATHS',unresolved=int(tied.sum()))
@@ -230,7 +246,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
     from hybrid_engine.data import STRICT,Abstain,available_at,feature_cut
     from hybrid_engine.models import HierarchicalStrength
     from hybrid_engine.intervals import prediction_intervals
-    from hybrid_engine.integrated_possession import paired_possession
+    from hybrid_engine.integrated_possession import hierarchical_pace_scores
     from hybrid_engine.boxes import normalize_box,url_for
     from projection_integrity import assert_projection
     import numpy as np
@@ -269,10 +285,10 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         # A verified possession law supplies pace and efficiency as a single
         # alternative parameterization, not a multiplier on historical points.
         try:
-            pace_mc,pace_qmc=paired_possession(cut)
-            means=pace_qmc.quarter_means.copy()
-            components['possession']=dict(prediction=pace_qmc.summary(),active_for_primary_score=True,
-                status='STRUCTURAL_PACE_EFFICIENCY_REPLACES_SCORE_LOCATION_NOT_CALIBRATED')
+            means,pace_info=hierarchical_pace_scores(cut)
+            components['possession']=dict(prediction=dict(home=float(means[:,0].sum()),away=float(means[:,1].sum()),
+                total=float(means.sum()),metadata=pace_info),active_for_primary_score=True,
+                status='HIERARCHICAL_PACE_EFFICIENCY_SCORE_LOCATION_NOT_CALIBRATED')
             components['tempo_effect']='APPLIED_ONCE_AS_PACE_EFFICIENCY'
             missing.remove('pace')
         except (Abstain,ValueError,KeyError,TypeError) as exc:
@@ -300,7 +316,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         components['adaptive_bias']=cal
         if cal['n'] and np.all(means+correction>=0):
             means+=correction;missing.remove('adaptive_bias')
-        mc,qmc=joint_period_paths(means,history)
+        mc,qmc=joint_period_paths(means,history,posterior=qref)
         components['period_dynamics']='JOINT_STOCHASTIC_QUARTER_PATHS'
         full_scores,ot=overtime_paths(qmc,history,target['league'])
         _,ot_mc=overtime_paths(mc,history,target['league'])
@@ -320,8 +336,8 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             qmc=dict(simulations=len(qmc.samples),seed=qmc.metadata['seed'],
                 home_regulation_win_probability=qp[0],regulation_tie_probability=qp[1],
                 away_regulation_win_probability=qp[2]),
-            home_win_probability=qp[0],intervals=bands)
-        components.update(team_model='BAYES_TEAM_ATTACK_DEFENSE_V1',score_distribution=sm['model'],training_games=len(cut.history),
+            home_win_probability=qp[0],winner=qp,intervals=bands,overtime=ot)
+        components.update(team_model='HIERARCHICAL_RIDGE_PACE_AND_RATING' if components.get('possession') else 'BAYES_TEAM_ATTACK_DEFENSE_V1',score_distribution=sm['model'],training_games=len(cut.history),
             training_scope='AVAILABLE_MATCH_HISTORY_NOT_NECESSARILY_FULL_LEAGUE',
             training_digest=model.training_digest,posterior_digest=model.artifact_digest,
             margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
@@ -329,7 +345,6 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             mc_qmc_home_gap=abs(mp[0]-qp[0]))
         try:
             prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff,full_scores)
-            prediction['overtime']=ot
         except (ValueError,KeyError,TypeError):
             missing.append('market_quote_invalid')
     except (Abstain,np.linalg.LinAlgError) as exc:
@@ -466,7 +481,7 @@ class VerifiedAnalyzeService:
                 record_deadline_utc=g['start_ts_utc'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
-                prediction=prediction,history=series,prediction_generated_at_utc=cutoff,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
+                prediction=prediction,history=series,prediction_generated_at_utc=cutoff,intervals=prediction.get('intervals'),input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
                 missing_data=prediction['missing_data'],calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
