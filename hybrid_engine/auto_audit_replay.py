@@ -56,6 +56,11 @@ def wrapper(root,path,maximum=2*1024*1024):
 
 def choose(rows,now):
     """One next game and one recent final; rotate across the nearest four of each."""
+    # Deduplicate model rows so rotating the slot does not repeatedly select the same fixture.
+    unique={}
+    for row in sorted(rows,key=lambda r:(r.get("first_archived_at_utc") or 0,r.get("model_digest") or "")):
+        unique.setdefault(row["fixture_id"],row)
+    rows=list(unique.values())
     upcoming=sorted((r for r in rows if r["fixture_start_utc"]>now and r["actual"] is None),
                     key=lambda r:(r["fixture_start_utc"],r["fixture_id"]))[:4]
     final=sorted((r for r in rows if r["actual"] is not None),
@@ -65,7 +70,7 @@ def choose(rows,now):
     return [pool[slot%len(pool)] for pool in (upcoming,final) if pool]
 
 
-def scan_latest(root,folders,pattern,targets,identity,clock,*,limit=20000,budget=45):
+def scan_latest(root,folders,pattern,targets,identity,clock,*,limit=20000,budget=45,maximum=1024*1024):
     began=time.monotonic();count=0;bad=0;latest={}
     for folder in folders:
         for path in folder.glob(pattern):
@@ -73,7 +78,7 @@ def scan_latest(root,folders,pattern,targets,identity,clock,*,limit=20000,budget
                 return latest,dict(scanned=count,rejected=bad,complete=False)
             count+=1
             try:
-                w=read(root,path,1024*1024);p=w["payload"];fid=identity(p)
+                w=read(root,path,maximum);p=w["payload"];fid=identity(p)
                 if fid not in targets:continue
                 if digest(p)!=w["sha256"]:raise ValueError("ARCHIVE_PIN_MISMATCH")
                 stamp=clock(p)
@@ -299,7 +304,7 @@ def collect(root):
     for pattern in ("provider-*.json","segments/??/provider-*.json"):
         found,scan=scan_latest(root,[provider_root],pattern,targets,
             lambda p:p.get("fixture_id") if p.get("format")=="ISOLATED_PROVIDER_REVIEW_V1" and p.get("providers",{}).get("API_BASKETBALL") else None,
-            lambda p:p["evaluated_at_utc"],limit=8192,budget=12)
+            lambda p:p["evaluated_at_utc"],limit=8192,budget=12,maximum=3*1024*1024)
         out["scans"]["provider_"+("segmented" if pattern.startswith("segments") else "legacy")]=scan
         for fid,entry in found.items():
             if fid not in providers or entry[:2]>providers[fid][:2]:providers[fid]=entry
