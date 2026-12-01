@@ -66,11 +66,12 @@ def project_scores(history,home_id,away_id,*,simulate=True):
 
 def compare_observed_quotes(quotes, target, forecast, cutoff):
     """Use only this fixture's observed quotes. Unknown settlement is conditional."""
-    result=[]
+    result=[];seen=set()
     for wrapped in quotes:
         p=wrapped['payload']
-        if digest(p)!=wrapped['sha256']:
+        if digest(p)!=wrapped['sha256'] or wrapped['sha256'] in seen:
             continue
+        seen.add(wrapped['sha256'])
         if (p.get('fixture_id')!=target['fixture_id'] or p.get('league')!=target['league']
             or p.get('season')!=target['season'] or p.get('fixture_start_utc')!=target['fixture_start_utc']
             or p.get('home_team_id')!=target['home_team_id'] or p.get('away_team_id')!=target['away_team_id']
@@ -127,13 +128,14 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         qmc=model.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
         sm=qmc.summary(); mp=mc.probabilities(); qp=qmc.probabilities()
         bands=prediction_intervals(qmc)
+        mc_bands=prediction_intervals(mc)
         h,a=sm['home'],sm['away']
         prediction=dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=a-h,
             quarters={side:[q[i] for q in sm['quarters']] for i,side in enumerate(('home','away'))},
             halves={side:[q[i] for q in sm['halves']] for i,side in enumerate(('home','away'))},
             simulation=dict(simulations=len(mc.samples),seed=mc.metadata['seed'],
                 home_regulation_win_probability=mp[0],regulation_tie_probability=mp[1],
-                away_regulation_win_probability=mp[2],total_quantiles=bands['markets']['TOTAL']),
+                away_regulation_win_probability=mp[2],total_quantiles=mc_bands['markets']['TOTAL']),
             qmc=dict(simulations=len(qmc.samples),seed=qmc.metadata['seed'],
                 home_regulation_win_probability=qp[0],regulation_tie_probability=qp[1],
                 away_regulation_win_probability=qp[2]),
@@ -144,7 +146,10 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
             score_correlation=qmc.metadata['correlation_assumption'],
             mc_qmc_home_gap=abs(mp[0]-qp[0]))
-        prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff)
+        try:
+            prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff)
+        except (ValueError,KeyError,TypeError):
+            missing.append('market_quote_invalid')
     except (Abstain,np.linalg.LinAlgError) as exc:
         components['fallback_reason']=str(exc)
         missing.append('posterior_distribution')
@@ -202,7 +207,7 @@ class VerifiedAnalyzeService:
         token=_receipts.set([])
         try:
             if self.configuration_error:return dict(status='ABSTAIN',html=html.escape(self.configuration_error))
-            if resolve_league(league).code not in ('NBA','EUROLEAGUE'):
+            if resolve_league(league).code not in ('NBA','EUROLEAGUE','EUROCUP'):
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
@@ -233,15 +238,16 @@ class VerifiedAnalyzeService:
                     unique[cid]=row
                 games=list(unique.values())
             else:
-                url=f'https://api-live.euroleague.net/v2/competitions/E/seasons/E{year}/games'
+                competition=resolve_league(code).competition_code
+                url=f'https://api-live.euroleague.net/v2/competitions/{competition}/seasons/{competition}{year}/games'
                 r=await asyncio.to_thread(checked_fetch,self.fetch,'EUROLEAGUE_LIVE',url)
                 cat=archive_catalog(r['document'],provider='EUROLEAGUE_LIVE',season_start_year=year,
-                    observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
+                    competition_code=competition,observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 catalogs.append(cat)
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
             cutoff=int(time.time())
-            target=dict(league=code,season=report['season_id'],fixture_id=g['canonical_id'],
+            target=dict(league=g['league'],season=report['season_id'],fixture_id=g['canonical_id'],
                 fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
             quotes=[]
             if code=='NBA':
