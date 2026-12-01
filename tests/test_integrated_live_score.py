@@ -96,3 +96,66 @@ class IntegratedLiveScoreTests(TestCase):
             np.testing.assert_allclose(f.samples.sum(axis=1).mean(axis=0),f.scores,atol=1.)
         np.testing.assert_allclose(mc.probabilities(),qmc.probabilities(),atol=.04)
         self.assertEqual(mc.metadata['analytic_winner'],qmc.metadata['analytic_winner'])
+
+    def test_joint_paths_avoid_fixed_period_allocation_and_share_law(self):
+        from verified_analysis import joint_period_paths
+        history=[]
+        for i in range(20):
+            h=[23+i%7,30-i%5,21+(i*3)%11,25+i%4]
+            a=[31-i%8,20+i%6,28-(i*2)%7,24+i%5]
+            history.append(dict(canonical_id=str(i),start_ts_utc=i+1,home_team_id='H',away_team_id='A',
+                                periods=dict(home=h,away=a),provider_fixture_ids=[str(i)]))
+        posterior=gaussian_forecast([113,110],[12,12],[[28,28]]*4,method='RQMC_HALTON',correlation=.3)
+        mc,qmc=joint_period_paths([[28.25,27.5]]*4,history,posterior=posterior)
+        for f in (mc,qmc):
+            self.assertTrue(assert_projection(f.summary()))
+            self.assertAlmostEqual(sum(f.probabilities()),1.)
+            self.assertGreater(float(np.std(f.samples[:,0,0]-f.samples[:,1,0])),1.)
+            self.assertGreater(float(np.std(f.samples.sum(axis=1)[:,0]-f.samples.sum(axis=1)[:,1])),3.)
+        np.testing.assert_allclose(mc.probabilities(),qmc.probabilities(),atol=.03)
+
+    def test_ot_changes_only_tied_regulation_and_resolves_repeated_ties(self):
+        from verified_analysis import overtime_paths
+        from hybrid_engine.distributions import Forecast
+        paths=np.tile(np.array([[25,25]]*4,dtype=np.int32),(10000,1,1))
+        paths[:100,0,0]+=1
+        f=Forecast('SYNTHETIC',paths.mean(axis=0),samples=paths,
+            metadata=dict(seed=20261112,method='RQMC_HALTON'))
+        history=[dict(periods=dict(home=[25,25,25,25,8,12],away=[25,25,25,25,8,10]))]
+        final,report=overtime_paths(f,history,'NBA')
+        self.assertEqual(report['entered_overtime'],9900)
+        np.testing.assert_array_equal(final[:100],paths[:100].sum(axis=1))
+        self.assertTrue((final[:,0]!=final[:,1]).all())
+        self.assertAlmostEqual(report['home_win_probability']+report['away_win_probability'],1.)
+        self.assertIsNone(overtime_paths(f,[],'NBA')[0])
+
+    def test_adaptive_uses_raw_earlier_predictions_only(self):
+        from verified_analysis import adaptive_period_bias
+        target=dict(league='NBA',season='SYNTHETIC',fixture_id='current')
+        row=dict(target,fixture_id='past',model_digest='same',actual=[100,100],
+            actual_periods=dict(home=[25]*4,away=[25]*4),uncorrected_quarters=[[29,23]]*4,
+            fixture_start_utc=100,first_archived_at_utc=90,label_available_utc=120)
+        correction,info=adaptive_period_bias([row,dict(row,model_digest='other'),
+            dict(row,fixture_id='future',label_available_utc=300)],target,200,'same')
+        self.assertEqual(info['n'],1)
+        np.testing.assert_allclose(correction,[[-.8,.4]]*4)
+
+    def test_hierarchical_pace_uses_observed_box_rates_not_fixed_anchor(self):
+        from hybrid_engine.integrated_possession import hierarchical_pace_scores
+        from hybrid_engine.data import feature_cut
+        from hybrid_engine.boxes import checked_stats
+        from tests.test_hybrid_models import synthetic_cohort
+        rows=synthetic_cohort(30)
+        for versions in rows:
+            row=versions[0];b=row['box']
+            for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id'):
+                b[k]=row[k]
+            b['source_digest']=digest(b['source'])
+            for side,stats in b['teams'].items():
+                stats.pop('possessions_estimate')
+                b['teams'][side]=checked_stats(stats)
+                points=stats['points'];row['periods'][side]=[points//4]*3+[points-3*(points//4)]
+        means,info=hierarchical_pace_scores(feature_cut(rows,rows[-1][0]))
+        self.assertGreater(info['box_games'],1)
+        np.testing.assert_allclose(means.sum(axis=0),info['pace_mean']*np.asarray(info['ratings'])/100)
+        self.assertTrue(np.isfinite(means).all())
