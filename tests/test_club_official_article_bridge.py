@@ -37,5 +37,15 @@ class ClubArticleBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"CLUB_CLAIM_UNSAFE_PROMOTION"):
             article_evidence_candidates({**self.article,"injury_absence_claim_candidates":claims})
 
+    def test_same_host_userinfo_rejected(self):
+        with self.assertRaisesRegex(ValueError,"CLUB_ARTICLE_HOST_NOT_REGISTERED"):
+            article_evidence_candidates({**self.article,"source_url":"https://evil@tofasspor.com/haberler"})
+    def test_same_host_query_rejected(self):
+        with self.assertRaisesRegex(ValueError,"CLUB_ARTICLE_HOST_NOT_REGISTERED"):
+            article_evidence_candidates({**self.article,"source_url":"https://tofasspor.com/haberler?redirect=evil"})
+    def test_same_host_path_traversal_rejected(self):
+        with self.assertRaisesRegex(ValueError,"CLUB_ARTICLE_HOST_NOT_REGISTERED"):
+            article_evidence_candidates({**self.article,"source_url":"https://tofasspor.com/../haberler"})
+
 if __name__=="__main__":
     unittest.main()
