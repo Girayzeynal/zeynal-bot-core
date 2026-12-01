@@ -18,8 +18,11 @@ def article_evidence_candidates(article):
     if article.get("status")!="OFFICIAL_ARTICLE_OBSERVED_NOT_ROSTER_VERIFIED":
         raise ValueError("CLUB_ARTICLE_NOT_OBSERVED")
     url=article.get("source_url")
-    from urllib.parse import urlsplit
-    if not isinstance(url,str) or urlsplit(url).scheme!="https" or urlsplit(url).hostname not in hosts:
+    try:
+        parsed=_bounded_https(url)
+    except (ValueError, TypeError):
+        raise ValueError("CLUB_ARTICLE_HOST_NOT_REGISTERED") from None
+    if parsed.hostname not in hosts:
         raise ValueError("CLUB_ARTICLE_HOST_NOT_REGISTERED")
     if article.get("player_status_verified") is not False or article.get("model_input") is not False:
         raise ValueError("CLUB_ARTICLE_UNSAFE_PROMOTION")
