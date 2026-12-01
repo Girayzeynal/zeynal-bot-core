@@ -12,9 +12,11 @@ from hybrid_engine.rotation_periods import read,capture
 from hybrid_engine.rotation_joint import VERSION,MARKETS,residual_pool,simulate
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 
-def records(root,ledger,*,now=None,selector=None,diagnostics=None):
+def records(root,ledger,*,now=None,selector=None,diagnostics=None,include_minute_updates=False,all_minute_revisions=False):
     from hybrid_engine.runtime_reports import RuntimeLedgerReports
     from hybrid_engine.player_inputs import load_snapshot
+    from hybrid_engine.fixture_rotation_input import SOURCE
+    from hybrid_engine.player_minutes import MinutesArchive
     root=local_path(root);ledger=local_path(ledger)
     now=int(time.time()) if now is None else now
     if type(now) is not int or now>int(time.time()):raise ValueError('ROTATION_REVIEW_CLOCK')
@@ -25,7 +27,7 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None):
     counts=Counter(r['fixture_id'] for r in native['forecasts'])
     paths=sorted(root.glob('joint-score-*.json'))
     if len(paths)>4096:raise ValueError('ROTATION_RECEIPT_SCAN_BUDGET')
-    chosen=defaultdict(list);excluded=Counter()
+    chosen=defaultdict(list);excluded=Counter();minute_clocks={}
     for path in paths:
         m=re.fullmatch(r'joint-score-([0-9a-f]{64})\.json',path.name)
         if not m:continue
@@ -49,10 +51,34 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None):
                 or not period['generated_at_utc']<=period_path.stat().st_mtime<g+1):
                 raise ValueError('ROTATION_PERIOD_CLOCK_OR_IDENTITY')
             factor=read(root,'factor-score-',period['factor_sha256'])
+            if (p.get('rotation_source')!=factor.get('rotation_source') or
+                    p.get('rotation_valid_until_utc')!=factor.get('rotation_valid_until_utc')):
+                raise ValueError('ROTATION_INPUT_SOURCE_BINDING')
+            if 'rotation_input_sha256' in p and (p.get('rotation_source')!=SOURCE or
+                    p['rotation_input_sha256']!=factor['rotation_sha256']):
+                raise ValueError('ROTATION_INPUT_REVISION_PIN')
+            if 'rotation_predecessor_sha256' in p or 'rotation_minutes_sha256' in p:
+                if (p.get('rotation_source')!=SOURCE or not isinstance(p.get('rotation_predecessor_sha256'),str)
+                        or p.get('rotation_minutes_sha256')!=factor['rotation_sha256']):
+                    raise ValueError('ROTATION_MINUTE_UPDATE_BINDING')
+                minutes_path=root/'minutes'/('minutes-'+p['rotation_minutes_sha256']+'.json')
+                if not minutes_path.is_file():raise ValueError('ROTATION_MINUTE_UPDATE_WITNESS_MISSING')
+                pub=MinutesArchive(minutes_path.parent).read(minutes_path)
+                clock=pub['first_archived_at_utc']
+                if not clock<=minutes_path.stat().st_mtime<factor['generated_at_utc']+1:
+                    raise ValueError('ROTATION_MINUTE_UPDATE_WITNESS_CLOCK')
+                minute_clocks[pin]=clock
+            if p.get('rotation_source') and not path.stat().st_mtime<p['rotation_valid_until_utc']:
+                raise ValueError('ROTATION_MINUTES_REVIEW_EXPIRED')
             a=read(root,'period-model-',period['control_sha256'])
             b=read(root,'period-model-',period['model_sha256'])
             if counts[row['fixture_id']]!=1:raise ValueError('EXACTLY_ONE_ARCHIVED_NBA_MODEL_REQUIRED')
             snapshot=load_snapshot(ledger,row['fixture_id'],verified_row=row)
+            if 'rotation_input_sha256' in p:
+                from hybrid_engine.fixture_rotation_input import current_rotation
+                _,expiry=current_rotation(root,snapshot,p['rotation_input_sha256'],asof_utc=factor['generated_at_utc'])
+                if expiry!=p['rotation_valid_until_utc']:
+                    raise ValueError('ROTATION_INPUT_REVISION_EXPIRY')
             replay=capture(root,factor,period['factor_sha256'],snapshot,
                 dict(payload=a,sha256=period['control_sha256']),
                 dict(payload=b,sha256=period['model_sha256']),period['generated_at_utc'])
@@ -74,8 +100,35 @@ def records(root,ledger,*,now=None,selector=None,diagnostics=None):
             reason=str(exc);reason=reason if reason.isupper() and len(reason)<100 and reason.replace('_','').isalnum() else type(exc).__name__
             excluded[reason]+=1
             if diagnostics is not None:diagnostics.append(dict(receipt=m[1],reason=reason))
-    selected=[min(v,key=lambda x:x[:3]) for v in chosen.values()]
-    return sorted(selected,key=lambda x:(x[4]['fixture_start_utc'],x[4]['fixture_id'])),dict(excluded),sum(len(v)-1 for v in chosen.values())
+    selected=[]
+    duplicates=0
+    for entries in chosen.values():
+        first_pool=[e for e in entries if 'rotation_predecessor_sha256' not in e[3]]
+        first=min(first_pool,key=lambda e:e[:3],default=None)
+        updates=[]
+        for entry in entries:
+            previous=entry[3].get('rotation_predecessor_sha256')
+            if previous is None:continue
+            if (not first or previous!=first[2]
+                    or not first[0]<=minute_clocks[entry[2]] or not first[1]<entry[1]
+                    or (first[3].get('rotation_source') is not None and
+                        ('rotation_input_sha256' not in entry[3] or
+                         entry[3]['rotation_input_sha256']==first[3].get('rotation_input_sha256')))):
+                excluded['ROTATION_MINUTE_UPDATE_PREDECESSOR_MISMATCH']+=1
+                if diagnostics is not None:
+                    diagnostics.append(dict(receipt=entry[2],reason='ROTATION_MINUTE_UPDATE_PREDECESSOR_MISMATCH'))
+                continue
+            updates.append(entry)
+        if first is not None:
+            selected.append(first)
+            duplicates+=len(first_pool)-1
+        if updates:
+            if all_minute_revisions:
+                selected.extend(sorted(updates,key=lambda e:e[:3]))
+            elif include_minute_updates:
+                selected.append(max(updates,key=lambda e:e[:3]))
+            duplicates+=len(updates)-1
+    return sorted(selected,key=lambda x:(x[4]['fixture_start_utc'],x[4]['fixture_id'],x[0])),dict(excluded),duplicates
 
 def actual_periods(row,now):
     label=row.get('label_available_utc')
@@ -89,12 +142,14 @@ def actual_periods(row,now):
 def result_metrics(entries,now):
     groups=defaultdict(list);pending=Counter()
     for _,_,_,p,row in entries:
+        strategy=row['season']+(' · Maç önü dakika projeksiyonu' if p.get('rotation_source') else '')
         actual=actual_periods(row,now)
-        if actual is None:pending[row['season']]+=1;continue
-        groups[row['season']].append((p,row,actual))
+        if actual is None:pending[strategy]+=1;continue
+        groups[strategy].append((p,row,actual))
     out={}
     for season in sorted(set(groups)|set(pending)):
         rows=groups[season];markets={}
+        from hybrid_engine.evaluation import point_metrics
         for label,idx in MARKETS.items():
             errors=[];hits80=[];hits90=[];width80=[]
             for p,row,q in rows:
@@ -107,8 +162,19 @@ def result_metrics(entries,now):
                 markets[label]=dict(mae=float(np.mean(np.abs(errors))),rmse=float(np.sqrt(np.mean(np.square(errors)))),
                     bias=float(np.mean(errors)),coverage80=sum(hits80)/len(errors),coverage90=sum(hits90)/len(errors),
                     mean_width80=float(np.mean(width80)))
-        out[season]=dict(matched=len(rows),pending=pending[season],markets=markets,
-            original_total_mae=float(np.mean([abs(sum(r['prediction'])-q.sum()) for p,r,q in rows])) if rows else None)
+        components={}
+        if rows:
+            baseline=np.array([r['prediction'] for _,r,_ in rows])
+            actual=np.array([q.sum(axis=0) for _,_,q in rows])
+            candidate=np.array([[p['simulation']['markets']['FULL'][side]['mean'] for side in ('home','away')]
+                                for p,_,_ in rows])
+            for label,weights in (('HOME',(1,0)),('AWAY',(0,1)),('TOTAL',(1,1)),('MARGIN',(1,-1))):
+                original=point_metrics((baseline-actual)@weights)
+                current=point_metrics((candidate-actual)@weights)
+                components[label]=dict(original=original,rotation=current,mae_delta=current['mae']-original['mae'])
+        out[season]=dict(matched=len(rows),pending=pending[season],markets=markets,paired=components,
+            day_clusters=len({(r['fixture_start_utc']+10800)//86400 for _,r,_ in rows}),
+            original_total_mae=components['TOTAL']['original']['mae'] if components else None)
     return out
 
 def render(root,ledger,args=(),*,now=None):
@@ -119,11 +185,13 @@ def render(root,ledger,args=(),*,now=None):
         return ['Kullanım: /rotation [NBA] [ESPN maç kimliği, results, calibration, forward, selective, refresh, direction, audit veya list]']
     review=bool(args and args[0] in ('results','calibration','list','forward','selective','audit','refresh','direction'))
     details=[]
-    entries,excluded,duplicates=records(root,ledger,now=now,selector=args[0] if args and not review else None,diagnostics=details)
+    entries,excluded,duplicates=records(root,ledger,now=now,selector=args[0] if args and not review else None,
+        diagnostics=details,include_minute_updates=not args or args[0] not in ('list','refresh','forward','selective','calibration'),
+        all_minute_revisions=args==['direction'])
     warning='ARAŞTIRMA • KALİBRE EDİLMEDİ • Normal süre • Eski tahmin değişmedi.'
     if args==['audit']:
         from hybrid_engine.elite_render import split_blocks
-        lines=[warning,'ROTASYON ARŞİV DENETİMİ',f'Benzersiz: {len(entries)} | Tekrarlı: {duplicates} | Dışlanan: {sum(excluded.values())}']
+        lines=[warning,'ROTASYON ARŞİV DENETİMİ',f'Benzersiz kayıt: {len(entries)} | Tekrarlı: {duplicates} | Dışlanan: {sum(excluded.values())}']
         for reason,n in sorted(excluded.items()):lines.append(f'{reason}: {n}')
         for d in details[:40]:lines.append(d['receipt'][:16]+' | '+d['reason'])
         if len(details)>40:lines.append(f'{len(details)-40} ek dışlanan kayıt gösterim sınırı dışında.')
@@ -144,8 +212,7 @@ def render(root,ledger,args=(),*,now=None):
         return render_forward(root,entries,now)
     if args==['calibration']:
         from hybrid_engine.rotation_calibration import render as render_calibration
-        from hybrid_engine.rotation_direction_policy import render as render_direction
-        return render_direction(entries,now,folder=root,ledger=ledger)
+        return render_calibration(entries,now,excluded,duplicates)
     if args==['list']:
         lines=[warning,'DOĞRULANMIŞ YAKLAŞAN MAÇLAR']
         for _,_,pin,p,row in entries:
@@ -164,12 +231,17 @@ def render(root,ledger,args=(),*,now=None):
             lines.append(f"{season}: {v['matched']} sonuçlandı / {v['pending']} bekliyor")
             for k,m in v['markets'].items():
                 lines.append(f"{k}: MAE {m['mae']:.2f} | RMSE {m['rmse']:.2f} | Bias {m['bias']:+.2f} | gözlenen %80 kapsama {m['coverage80']:.1%}")
-            if v['original_total_mae'] is not None:lines.append(f"İlk model aynı maçlarda toplam MAE {v['original_total_mae']:.2f}")
+            if v['paired']:
+                lines.append(f"Aynı {v['matched']} maç · {v['day_clusters']} TSİ günü · İlk tahmin → rotasyon MAE")
+                for key,label in (('HOME','Ev'),('AWAY','Deplasman'),('TOTAL','Toplam'),('MARGIN','Ev farkı')):
+                    m=v['paired'][key]
+                    lines.append(f"{label} {m['original']['mae']:.2f} → {m['rotation']['mae']:.2f} (Δ {m['mae_delta']:+.2f})")
         if not entries:lines.append('Doğrulanmış araştırma kaydı yok.')
         if not any(v['matched'] for v in metrics.values()):lines.append('Henüz gerçek hata veya kapsama ölçülemedi.')
         return ['\n'.join(lines)]
     if not args:entries=[e for e in entries if now<e[4]['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS]
     messages=[]
+    if args:entries.sort(key=lambda e:e[:3],reverse=True)
     for g,_,pin,p,row in entries[:4]:
         sim=p['simulation'];tip=row['fixture_start_utc'];clock=lambda t:datetime.fromtimestamp(t,ZoneInfo('Europe/Istanbul')).strftime('%d.%m.%Y %H:%M TSİ')
         lines=[warning,f"{row['home']} – {row['away']}",f'Maç: {clock(tip)} | Kayıt: {clock(g)}',
@@ -182,7 +254,9 @@ def render(root,ledger,args=(),*,now=None):
         full=sim['markets']['FULL']['total']
         lines.extend([f"Maç nominal %90: {full['p05']:.0f}–{full['p95']:.0f}",
             'Eski modelin hata dağılımı aktarıldı; yeni modelin olasılık doğruluğu kanıtlanmadı.',
-            'Kesin kadro veya güncel sakatlık teyidi değildir.',f'Kayıt: {pin[:16]}'])
+            ('Kadro kaynaklarıyla doğrulanmış maç önü dakika projeksiyonu kullanıldı.'
+             if p.get('rotation_source')=='CORROBORATED_PREMATCH_MINUTES'
+             else 'Girdi geçmiş rotasyon dakikalarıdır.'),f'Kayıt: {pin[:16]}'])
         if now>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:lines.append('Maç öncesi yayın penceresi kapalı; yalnız tarihsel kayıt.')
         messages.append('\n'.join(lines))
     if not messages:return [warning+'\nUygun doğrulanmış kayıt yok. Yeni tahmin üretilmedi. /rotation results ile denetimi aç.']

@@ -69,7 +69,7 @@ class FakeProvider:
             document = ([dict(key='basketball_nba', active=True)] if path.endswith('/sports/') else
                         [event()] if path.endswith('/events') else self.document)
         else:
-            document = (dict(errors=[], response=[dict(id=12, name='NBA')]) if path == '/leagues' else
+            document = (dict(errors=[], response=[dict(id=12, name='NBA', seasons=[dict(season='2026-2027')])]) if path == '/leagues' else
                         dict(errors=[], response=self.games) if path == '/games' else
                         dict(errors=[], response=dict(games=dict(played=dict(all=10)),
                             team=dict(id=int(parse_qs(urlsplit(url).query)['team'][0])),
@@ -118,6 +118,67 @@ class AccessTests(unittest.TestCase):
         self.fake = FakeProvider()
         self.access = ProviderAccess({'THE_ODDS_API': SECRET, 'API_BASKETBALL': SECRET}, getter=self.fake,
                                      clock=lambda: NOW)
+
+    def test_scheduled_capture_requests_only_full_ml_and_total(self):
+        with TemporaryDirectory() as tmp:
+            bridge=ProviderBridge(self.access,tmp,clock=lambda:NOW,extended=True,player_props=True,compare_secondary=True)
+            self.assertEqual(bridge.collect(SNAPSHOT,directions_only=True,prematch_deadline=NOW)['status'],
+                             'MARKET_AUTO_WINDOW_CLOSED')
+            self.assertEqual(self.fake.calls,[])
+            report=bridge.collect(SNAPSHOT,directions_only=True,prematch_deadline=NOW+12)
+        self.assertTrue(report['providers']['THE_ODDS_API']['observations'])
+        self.assertNotIn('API_BASKETBALL',report['providers'])
+        odds=[url for _,url in self.fake.calls if urlsplit(url).path.endswith('/odds')]
+        self.assertEqual(len(odds),1)
+        self.assertEqual(parse_qs(urlsplit(odds[0]).query)['markets'],['h2h,totals'])
+
+    def test_directions_reuse_fresh_standard_scope_without_second_paid_request(self):
+        from hybrid_engine.provider_bridge import STANDARD_MARKETS
+        with TemporaryDirectory() as tmp:
+            bridge=ProviderBridge(self.access,tmp,clock=lambda:NOW,extended=True,
+                                  extended_profile='standard')
+            original=bridge.collect(SNAPSHOT,primary_priority=True)['providers']['THE_ODDS_API']
+            count=len(self.fake.calls)
+            reused=bridge.collect(SNAPSHOT,directions_only=True)['providers']['THE_ODDS_API']
+            self.assertEqual(len(self.fake.calls),count)
+            self.assertTrue(reused['market_superset_reused'])
+            self.assertEqual(reused['source_pin'],original['source_pin'])
+            self.assertEqual(reused['discovery_source_pin'],original['discovery_source_pin'])
+            self.assertEqual(tuple(reused['requested_markets']),STANDARD_MARKETS)
+            self.assertEqual(reused['observations'],original['observations'])
+
+    def test_market_superset_does_not_cross_event_region_or_discovery_clock(self):
+        path='/v4/sports/basketball_nba/events/native-1/odds'
+        params=dict(regions='us',markets='h2h,totals,spreads',oddsFormat='decimal')
+        self.access.get('THE_ODDS_API',path,params)
+        narrow=dict(params,markets='h2h,totals')
+        other=self.access.get('THE_ODDS_API',path,dict(narrow,regions='eu'),reuse_market_superset=True)
+        self.assertIn('regions=eu',other['source_url'])
+        other=self.access.get('THE_ODDS_API',path.replace('native-1','native-2'),narrow,reuse_market_superset=True)
+        self.assertIn('/native-2/',other['source_url'])
+        self.assertEqual(len(self.fake.calls),3)
+        self.access.remaining['THE_ODDS_API']=0
+        good=self.access.get('THE_ODDS_API',path,narrow,reuse_market_superset=True,minimum_observed_at=NOW)
+        self.assertEqual(good['status'],'DOCUMENT_RECEIVED')
+        bad=self.access.get('THE_ODDS_API',path,narrow,reuse_market_superset=True,minimum_observed_at=NOW+1)
+        self.assertEqual(bad['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        self.assertEqual(len(self.fake.calls),3)
+
+    def test_standard_profile_limits_request_to_ten_primary_keys(self):
+        from hybrid_engine.provider_bridge import STANDARD_MARKETS
+        with TemporaryDirectory() as tmp:
+            bridge=ProviderBridge(self.access,tmp,clock=lambda:NOW,extended=True,
+                                  extended_profile='standard')
+            report=bridge.collect(SNAPSHOT)
+            odds=[url for _,url in self.fake.calls if urlsplit(url).path.endswith('/odds')]
+            self.assertEqual(len(odds),1)
+            requested=parse_qs(urlsplit(odds[0]).query)['markets'][0].split(',')
+            self.assertEqual(tuple(requested),STANDARD_MARKETS)
+            self.assertEqual(len(requested),10)
+            self.assertTrue({'totals_q1','totals_q2','totals_q3','totals_q4',
+                             'totals_h1','totals_h2','team_totals'}<=set(requested))
+            self.assertFalse(any(key.startswith('alternate_') for key in requested))
+            self.assertTrue(report['providers']['THE_ODDS_API']['observations'])
 
     def test_key_absence_never_calls_network(self):
         getter = Mock()
@@ -173,6 +234,29 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(access.get('API_BASKETBALL','/two')['status'],'DOCUMENT_RECEIVED')
         self.assertEqual(access.get('THE_ODDS_API','/two')['status'],'PROVIDER_QUOTA_EXHAUSTED')
         self.assertEqual(len(seen),3)
+
+    def test_exhausted_odds_quota_recovers_only_from_free_catalogue_header(self):
+        now=[NOW]; seen=[]; remaining=[0]
+        def getter(p,u,k,**kw):
+            seen.append(u)
+            r=receipt([],p,u)
+            r.update(observed_at_utc=now[0],ingested_at_utc=now[0],
+                     quota={'x-requests-remaining':remaining[0]} if remaining[0] is not None else {})
+            return r
+        access=ProviderAccess({'THE_ODDS_API':SECRET},getter=getter,clock=lambda:now[0])
+        access.get('THE_ODDS_API','/one')
+        self.assertEqual(access.get('THE_ODDS_API','/paid')['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        self.assertEqual(access.get('THE_ODDS_API','/v4/sports/')['status'],'DOCUMENT_RECEIVED')
+        now[0]+=121
+        self.assertEqual(access.get('THE_ODDS_API','/v4/sports/')['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        self.assertEqual(len(seen),2)
+        now[0]+=3600;remaining[0]=None
+        access.get('THE_ODDS_API','/v4/sports/')
+        self.assertEqual(access.get('THE_ODDS_API','/paid')['status'],'PROVIDER_QUOTA_EXHAUSTED')
+        now[0]+=3600;remaining[0]=50
+        access.get('THE_ODDS_API','/v4/sports/')
+        self.assertEqual(access.get('THE_ODDS_API','/paid')['status'],'DOCUMENT_RECEIVED')
+        self.assertEqual(len(seen),5)
 
     def test_bad_receipt_or_secret_query_refused(self):
         self.assertEqual(self.access.get('THE_ODDS_API', '/one', dict(apiKey=SECRET))['status'], 'CREDENTIAL_QUERY_FORBIDDEN')
@@ -448,6 +532,105 @@ class BridgeTests(unittest.TestCase):
 
 
 class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
+    async def test_open_nba_market_refreshes_only_its_pinned_assessment(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from telegram.ext import Application, CallbackQueryHandler
+        from hybrid_engine.assessment_selection import AssessmentSelection
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        from hybrid_engine.frozen_archive import FrozenArchive
+        from hybrid_engine.test_bot import install_isolated_services
+        from live_analysis_ledger import LiveAnalysisLedger
+        from tests.test_current_assessment_ui import CurrentPanelsTests
+
+        with TemporaryDirectory() as tmp, patch('time.time',return_value=NOW) as clock:
+            root=Path(tmp)
+            ledger=LiveAnalysisLedger(root/'nba.sqlite')
+            snapshot,_=ledger.commit(SNAPSHOT)
+            original_pin=digest(snapshot)
+            _,selected=CurrentPanelsTests().setup_case()
+            candidate_time=NOW-5
+            selected.update(version='protocol:1',prediction_generated_at_utc=candidate_time,
+                original_snapshot_sha256=original_pin,fixture=dict(
+                    league='NBA',season=snapshot['season'],fixture_start_utc=snapshot['fixture_start_utc'],
+                    home_team_id=snapshot['home']['provider_id'],away_team_id=snapshot['away']['provider_id']))
+            reference=AssessmentSelection(selected).reference
+            registry=SimpleNamespace(for_version=Mock(return_value={'payload':selected}),validate_assets=Mock())
+            bridge=SimpleNamespace(assessments=SimpleNamespace(root=root,registry=registry,worker=None,study=None))
+            service=SimpleNamespace(ledger=ledger,analyze=AsyncMock(side_effect=AssertionError('NO_REANALYSIS')))
+            app=Application.builder().token('123456:SYNTHETIC_LOCAL_ONLY').build()
+            install_isolated_services(app,FrozenArchive(ROOT/'docs/prospective/euroleague-20261112'),
+                                      root/'isolated',chat_id=17,nba_service=service,provider_bridge=bridge)
+            handler=next(h for h in app.handlers[-50] if isinstance(h,CallbackQueryHandler))
+            token='b'*12
+            row=dict(league='NBA',fixture_id=snapshot['fixture_id'],model_digest=snapshot['model_digest'],
+                     snapshot_sha256=original_pin)
+            entry=dict(chat_id=17,summary='PINNED SCORE',sections={'market':'OLD MARKET','archive':'FIRST FORECAST'},
+                section_pages={'market':['OLD MARKET'],'archive':['FIRST FORECAST']},tipoff_utc=snapshot['fixture_start_utc'],
+                market_page_valid_until_utc=[NOW],current_assessment_valid_until_utc=NOW+200,
+                nba_market_binding=(row,reference))
+            cache=app.bot_data['premium_reports']
+            cache[token]=entry
+            book=dict(id='fixture-book',name='Fixture Book')
+            card=dict(current=True,period='FULL',market='TOTAL',line=219.5,mean=218.,
+                available_at_utc=NOW-1,asof_utc=NOW,valid_until_utc=NOW+40, fixture_id=snapshot['fixture_id'],
+                tipoff_utc=snapshot['fixture_start_utc'],model_digest='b'*64,prediction_utc=candidate_time,
+                prices=dict(under=1.91,over=1.91),probabilities=dict(under=.53,push=0.,over=.47),
+                side='under',probability=.53,bookmaker=book,provider='The Odds API',method='NATIVE_RETRIEVAL',
+                post_tipoff=False,observation_sha256='c'*64,decision_sha256='d'*64)
+            evaluated=dict(current_assessment_sha256=reference.sha256,linked_original_snapshot_sha256=original_pin,
+                fixture_id=snapshot['fixture_id'],fixture_start_utc=snapshot['fixture_start_utc'],
+                prediction_generated_at_utc=candidate_time,model_digest='b'*64)
+            review=dict(market_candidate_snapshot=evaluated,cards=[card],
+                        market_review_status='REVIEW_ARCHIVED',market_source_status='FRESH')
+
+            async def click(section='market'):
+                query=SimpleNamespace(data=f'zui:{token}:{section}',answer=AsyncMock(),edit_message_text=AsyncMock())
+                update=SimpleNamespace(callback_query=query,effective_chat=SimpleNamespace(id=17))
+                await handler.callback(update,None)
+                query.answer.assert_awaited_once()
+                return query.edit_message_text.call_args.args[0]
+
+            with patch.object(IndexedMarketReader,'plan',return_value={'sha256':'protocol'}), \
+                    patch('hybrid_engine.provider_bridge.nba_provider_review',new=AsyncMock(return_value=review)) as prices:
+                self.assertIn('FIRST FORECAST',await click('archive'))
+                self.assertIn('ARŞİV PİYASA GÖZLEMİ',await click('market:0'))
+                prices.assert_not_awaited()
+                self.assertIn('Fixture Book',await click())
+                registry.for_version.assert_called_once_with(snapshot['fixture_id'],reference.version)
+                prices.assert_awaited_once_with(snapshot,service,bridge,assessment_reference=reference)
+                self.assertEqual(cache[token]['market_page_valid_until_utc'],[NOW+40])
+                self.assertEqual(cache[token]['summary'],'PINNED SCORE')
+                self.assertEqual(cache[token]['sections']['archive'],'FIRST FORECAST')
+                self.assertIn('Fixture Book',await click())
+                prices.assert_awaited_once()
+
+                clock.return_value=NOW+61
+                prices.return_value=dict(review,market_candidate_snapshot=dict(
+                    evaluated,current_assessment_sha256='e'*64))
+                archived=await click()
+                self.assertIn('doğrulanmış yeni fiyat yok',archived)
+                self.assertIn('ARŞİV PİYASA GÖZLEMİ',archived)
+                self.assertEqual(prices.await_count,2)
+                self.assertIn('ARŞİV PİYASA GÖZLEMİ',await click())
+                self.assertEqual(prices.await_count,2)
+
+                deadline=snapshot['fixture_start_utc']-300
+                cache[token]['current_assessment_valid_until_utc']=deadline+30
+                clock.return_value=deadline-5
+
+                async def arrives_at_cutoff(*_args,**_kwargs):
+                    clock.return_value=deadline
+                    return review
+
+                prices.side_effect=arrives_at_cutoff
+                self.assertIn('kontrol süresi doldu',await click())
+                self.assertEqual(cache[token]['market_page_valid_until_utc'],[NOW+40])
+                self.assertIn('kontrol süresi doldu',await click())
+                self.assertEqual(prices.await_count,3)
+            service.analyze.assert_not_awaited()
+            self.assertEqual(digest(ledger.get('NBA',snapshot['fixture_id'],snapshot['model_digest'])),original_pin)
+
     async def test_ptb_analyze_and_market_callback_use_provider_without_altering_forecast(self):
         import importlib
         from types import SimpleNamespace
@@ -646,7 +829,7 @@ def test_provider_panel_preserves_native_status_when_distribution_fails():
                                        discovery_source_pin='a',source_pin='b')}),
         read_receipt=lambda pin:{})
     with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
-         patch('hybrid_engine.current_market_review.admit_odds',return_value={}), \
+         patch('hybrid_engine.current_market_review.admit_odds_batch',return_value=[[]]), \
          patch('hybrid_engine.market_views.replay_nba',side_effect=RuntimeError(SECRET)):
         report=nba_provider_panel({},None,bridge,structured=True)
     assert report['market_source_status']=='SYNTHETIC_OBSERVED'
@@ -665,13 +848,34 @@ def test_provider_panel_refuses_bad_native_admission_without_model_replay():
                                        discovery_source_pin='a',source_pin='b')}),
         read_receipt=lambda pin:{})
     with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
-         patch('hybrid_engine.current_market_review.admit_odds',side_effect=ValueError(SECRET)), \
+         patch('hybrid_engine.current_market_review.admit_odds_batch',side_effect=ValueError(SECRET)), \
          patch('hybrid_engine.market_views.replay_nba') as replay:
         report=nba_provider_panel({},None,bridge,structured=True)
     replay.assert_not_called()
     assert report['market_review_status']=='NATIVE_PRICE_ADMISSION_FAILED'
     assert report['cards']==[]
     assert SECRET not in json.dumps(report)
+
+
+def test_selected_forecast_cannot_fall_back_to_a_different_market_distribution():
+    from types import SimpleNamespace
+    from hybrid_engine.assessment_selection import AssessmentReference
+    from hybrid_engine.provider_bridge import nba_provider_panel
+
+    reference=AssessmentReference('current:1','a'*64)
+    reader=SimpleNamespace(bound_market_context=Mock(return_value=None),available_market_context=Mock())
+    bridge=SimpleNamespace(assessments=reader,read_receipt=lambda pin:{},
+        collect=lambda snapshot:dict(status='OBSERVED',providers={'THE_ODDS_API':dict(
+            observations=[{}],discovery_source_pin='a',source_pin='b')}))
+    with patch('hybrid_engine.provider_bridge.render',return_value='NATIVE_SOURCE_REPORT'), \
+         patch('hybrid_engine.current_market_review.admit_odds_batch',return_value=[[]]), \
+         patch('hybrid_engine.market_views.replay_nba') as replay:
+        view=nba_provider_panel({},None,bridge,structured=True,assessment_reference=reference)
+    reader.bound_market_context.assert_called_once_with({},reference)
+    reader.available_market_context.assert_not_called()
+    replay.assert_not_called()
+    assert view['market_review_status']=='MODEL_DISTRIBUTION_UNAVAILABLE'
+    assert view['cards']==[] and 'NATIVE_SOURCE_REPORT' in view['html']
 
 
 def test_two_stage_review_keeps_native_evidence_on_model_timeout():

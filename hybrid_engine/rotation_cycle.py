@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import partial
 import time
 import logging
+import threading
 from core.team_identity import digest
 from hybrid_engine.data import Abstain,local_path
 from hybrid_engine.sqlite_read_guard import error_reason
@@ -14,12 +15,12 @@ HORIZON_SECONDS=36*3600
 START_LEAD_SECONDS=900
 log=logging.getLogger(__name__)
 
-def eligible(rows,now):
+def eligible(rows,now,*,minimum_lead=START_LEAD_SECONDS):
     grouped=defaultdict(list)
     for r in rows:grouped[r['fixture_id']].append(r)
     return sorted((v[0] for v in grouped.values() if len(v)==1
         and v[0]['league']=='NBA' and v[0]['actual'] is None
-        and now+START_LEAD_SECONDS<=v[0]['fixture_start_utc']<=now+HORIZON_SECONDS),
+        and now+minimum_lead<=v[0]['fixture_start_utc']<=now+HORIZON_SECONDS),
         key=lambda r:(r['fixture_start_utc'],r['fixture_id']))
 
 def publish(folder,prefix,payload,tip):
@@ -30,13 +31,14 @@ def publish(folder,prefix,payload,tip):
     publish_json(folder/(prefix+pin+'.json'),dict(payload=payload,sha256=pin))
     return pin
 
-def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
+def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=None,overtime_cache=None,projection_pin=None):
     from hybrid_engine import rotation_efficiency as factor
     from hybrid_engine import rotation_periods as period
     from hybrid_engine import rotation_joint as joint
     from hybrid_engine.adaptive_data import FeatureStore
     from hybrid_engine.historical_five import collect_historical
     from hybrid_engine.boxes import collect_boxes
+    from hybrid_engine.fixture_rotation_input import SOURCE, current_rotation, latest_projection_pins
     from hybrid_engine.player_inputs import load_snapshot
     root=local_path(root);folder=root/'player-shadow'
     tip=row['fixture_start_utc'];fid=row['fixture_id']
@@ -44,7 +46,8 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
     if digest(snapshot)!=row['snapshot_sha256'] or snapshot['fixture_start_utc']!=tip:
         raise ValueError('ROTATION_AUTO_SNAPSHOT_BINDING')
     cutoff=int(time.time())
-    if cutoff>=tip-START_LEAD_SECONDS:raise Abstain('ROTATION_AUTO_START_WINDOW_CLOSED')
+    start_lead=PREMATCH_MINIMUM_LEAD_SECONDS if minute_update else START_LEAD_SECONDS
+    if cutoff>=tip-start_lead:raise Abstain('ROTATION_AUTO_START_WINDOW_CLOSED')
     # Check historical residual availability before any new provider requests.
     pool=joint.residual_pool(rows,row,source_cutoff)
     store=FeatureStore(root/'adaptive-v2/inputs',[root/'live-nba/assets'],
@@ -60,12 +63,29 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
     b=period.fit(pgames,cutoff,players_enabled=True)
     if int(time.time())>=tip-PREMATCH_MINIMUM_LEAD_SECONDS:
         raise Abstain('ROTATION_AUTO_PUBLICATION_WINDOW_CLOSED')
-    # Existing box collector retains its cache, source cooldown and native identity checks.
-    # No current injury index or roster source calls are needed.
-    rotation=collect_historical(snapshot,root/'live-nba/assets',folder,
-        box_collector=partial(collect_boxes,fetcher=transport))
-    rotation={k:v for k,v in rotation.items() if k!='sha256'}
-    result=factor.compare(rotation,snapshot,control,candidate,int(time.time()))
+    now=int(time.time())
+    result=None
+    try:
+        key=(snapshot['fixture_id'],digest(snapshot))
+        available=latest_projection_pins(folder,{key},asof_utc=now).get(key) if not minute_update and not projection_pin else None
+        pin=minute_update[0] if minute_update else projection_pin or (available[0] if available else None)
+        if pin:
+            rotations,valid_until=current_rotation(folder,snapshot,pin,asof_utc=now)
+            prospective=factor.compare_exposures(rotations,pin,snapshot,control,candidate,now)
+            if min(prospective['player_candidate']['represented_minutes'])<=0:
+                raise Abstain('ROTATION_NO_FITTED_MINUTES_FOR_ONE_TEAM')
+            result=dict(prospective,rotation_source=SOURCE,rotation_valid_until_utc=valid_until)
+    except (ValueError,KeyError,TypeError,OSError) as exc:
+        if minute_update:
+            raise
+        log.info('Prospective rotation input unavailable: %s',error_reason(exc))
+    if result is None:
+        rotation=collect_historical(snapshot,root/'live-nba/assets',folder,
+            box_collector=partial(collect_boxes,fetcher=transport))
+        rotation={k:v for k,v in rotation.items() if k!='sha256'}
+        result=factor.compare(rotation,snapshot,control,candidate,int(time.time()))
+    rotation_basis=result.get('rotation_source')
+    rotation_expiry=result.get('rotation_valid_until_utc')
     for model in (control,candidate):
         publish(folder,'factor-model-',model['payload'],tip)
     factor_pin=publish(folder,'factor-score-',result,tip)
@@ -74,8 +94,15 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
     period_pin=publish(folder,'period-score-',result,tip)
     # Keep the exact source-time residual pool; new labels after the initial
     # decision are deliberately not admitted into this forecast.
+    sim,paths=joint.simulate(result['player_allocation']['quarters'],pool,with_paths=True)
+    overtime=None
+    if overtime_cache is not None:
+        from hybrid_engine.overtime_market_input import prepare
+        try:
+            overtime=prepare(store,snapshot,paths,asof_utc=int(time.time()),cache=overtime_cache)
+        except (ValueError,KeyError,TypeError,OSError,TimeoutError) as exc:
+            log.info('Rotation overtime input unavailable: %s',error_reason(exc))
     decision=int(time.time())
-    sim=joint.simulate(result['player_allocation']['quarters'],pool)
     pool_pin=publish(folder,'joint-pool-',pool,tip)
     receipt=dict(format=joint.VERSION,status='FORWARD_JOINT_RESEARCH',fixture_id=fid,
         fixture_start_utc=tip,generated_at_utc=decision,original_snapshot_sha256=row['snapshot_sha256'],
@@ -83,27 +110,72 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff):
         residual_games=len(pool),residual_pool_sha256=pool_pin,residual_cutoff_utc=source_cutoff,
         residual_model_digests=len({v['model_digest'] for v in pool}),simulation=sim,
         production_enabled=False,forecast_changed=False,calibrated=False)
+    if rotation_basis is not None:
+        if not decision<=int(time.time())<rotation_expiry:
+            raise Abstain('ROTATION_MINUTES_REVIEW_EXPIRED')
+        receipt.update(rotation_source=rotation_basis,rotation_valid_until_utc=rotation_expiry,
+                       rotation_input_sha256=pin)
+        if minute_update:
+            receipt.update(rotation_minutes_sha256=pin,rotation_predecessor_sha256=minute_update[1])
+    if overtime is not None:receipt['overtime_research']=overtime
     return publish(folder,'joint-score-',receipt,tip)
 
 class RotationCycle:
-    def __init__(self,root,ledger,transport,*,capture=capture_one,clock=time.time,forward_enabled=False,selective_enabled=False,refresh_enabled=False,half_reference_enabled=False):
+    def __init__(self,root,ledger,transport,*,capture=capture_one,clock=time.time,forward_enabled=False,selective_enabled=False,refresh_enabled=False,half_reference_enabled=False,overtime_research=False):
         self.root=local_path(root);self.ledger=local_path(ledger);self.transport=transport
         self.selective_enabled=False;self.forward_enabled=False;self.capture=capture;self.clock=clock;self.retry={};self.attempted={};self.completed=set()
+        self.minute_updates={}
+        self.overtime_cache={} if overtime_research else None
         self.refresh_enabled=False;self.refresh_turn=True;self.refresh_last=None
         # Legacy flags cannot override direction-first policy.
         self.half_reference_enabled=half_reference_enabled;self.half_attempted={};self.half_last='WAITING'
         self.minute_failures={}
         self.last=dict(status='WAITING',enabled=True)
+        self.request_lock=threading.Lock()
+        self.requested={}
+        self.request_event=asyncio.Event()
+        self.performance_last=None
+        self.performance_attempt_at=None
+
+    def request_fixture(self,snapshot,*,source_changed=False):
+        """Wake the serial rotation worker, without fitting in the Telegram handler."""
+        now=int(self.clock())
+        if not isinstance(snapshot,dict) or snapshot.get('league')!='NBA':return False
+        fid,tip=snapshot.get('fixture_id'),snapshot.get('fixture_start_utc')
+        if (not isinstance(fid,str) or not 0<len(fid)<=160 or type(tip) is not int
+                or not now+PREMATCH_MINIMUM_LEAD_SECONDS<tip<=now+HORIZON_SECONDS):return False
+        with self.request_lock:
+            self.requested={k:v for k,v in self.requested.items() if now<v}
+            new=fid not in self.requested
+            self.requested[fid]=tip-PREMATCH_MINIMUM_LEAD_SECONDS
+            self.requested=dict(sorted(self.requested.items(),key=lambda x:(x[1],x[0]))[:16])
+            accepted=fid in self.requested
+        if (new or source_changed) and accepted:self.request_event.set()
+        return accepted
+
+    def _forget_request(self,fid):
+        with self.request_lock:self.requested.pop(fid,None)
+
     def tick(self):
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
         from hybrid_engine.rotation_report import records
+        from hybrid_engine.fixture_rotation_input import SOURCE,latest_projection_pins
         now=int(self.clock())
         if not self.ledger.is_file():return dict(status='LEDGER_NOT_PRESENT',eligible=0)
         report=RuntimeLedgerReports(self.ledger).read('NBA',summarize=False)
         if report['status']!='VERIFIED_LIVE_REPORT':raise ValueError('ROTATION_AUTO_LEDGER_UNVERIFIED')
-        rows=eligible(report['forecasts'],now)
+        rows=eligible(report['forecasts'],now,minimum_lead=PREMATCH_MINIMUM_LEAD_SECONDS+1)
         keys={(r['fixture_id'],r['snapshot_sha256']) for r in rows}
+        with self.request_lock:
+            self.requested={k:v for k,v in self.requested.items() if now<v}
+            requested=set(self.requested)
         self.completed.intersection_update(keys)
+        self.minute_updates={k:v for k,v in self.minute_updates.items() if k in keys}
+        try:
+            minutes=latest_projection_pins(self.root/'player-shadow',keys,asof_utc=now)
+        except (ValueError,OSError) as exc:
+            log.warning('Prospective minute index unavailable: %s',error_reason(exc))
+            minutes={}
         self.minute_failures={k:v for k,v in self.minute_failures.items() if k in keys}
         self.retry={k:v for k,v in self.retry.items() if k in keys}
         self.attempted={k:v for k,v in self.attempted.items() if k in keys}
@@ -117,9 +189,11 @@ class RotationCycle:
                 if candidates:
                     r=min(candidates,key=lambda v:(self.half_attempted.get((v['fixture_id'],v['snapshot_sha256']),-1),v['fixture_start_utc'],v['fixture_id']))
                     key=(r['fixture_id'],r['snapshot_sha256']);self.half_attempted[key]=now
-                    old,_,_=records(self.root/'player-shadow',self.ledger,now=now,selector=r['fixture_id'])
-                    matches=[e for e in old if e[4]['snapshot_sha256']==key[1]]
-                    self.half_last=capture_half(self.root,matches[0]) if len(matches)==1 else 'HOLD_NO_RAW_RECEIPT'
+                    old,_,_=records(self.root/'player-shadow',self.ledger,now=now,selector=r['fixture_id'],include_minute_updates=True)
+                    matches=[e for e in old if e[4]['snapshot_sha256']==key[1]
+                             and now<e[3].get('rotation_valid_until_utc',r['fixture_start_utc'])]
+                    newest=max(matches,key=lambda e:(e[3].get('rotation_source')==SOURCE,e[:3]),default=None)
+                    self.half_last=capture_half(self.root,newest) if newest else 'HOLD_NO_RAW_RECEIPT'
                 else:self.half_last='HOLD_NO_LOCAL_REFERENCE'
             except Exception as exc:self.half_last='ABSTAIN:'+error_reason(exc)
         # Alternate refresh and first-capture lanes. A refresh failure never
@@ -135,18 +209,36 @@ class RotationCycle:
                 if self.refresh_last['status']=='CAPTURED_REFRESH':
                     return dict(status='REFRESHED',eligible=len(rows),completed=len(self.completed),refresh=self.refresh_last)
         # Never let a repeatedly failing earliest fixture monopolize the lane.
-        for row in sorted(rows,key=lambda r:(self.attempted.get((r['fixture_id'],r['snapshot_sha256']),-1),r['fixture_start_utc'],r['fixture_id'])):
+        for row in sorted(rows,key=lambda r:(self.attempted.get((r['fixture_id'],r['snapshot_sha256']),-1),
+                                                  r['fixture_id'] not in requested,r['fixture_start_utc'],r['fixture_id'])):
             key=(row['fixture_id'],row['snapshot_sha256'])
-            if key in self.completed or self.retry.get(key,0)>now:continue
-            # Check the archive on restart. A valid first receipt is immutable.
-            existing,_,_=records(self.root/'player-shadow',self.ledger,now=now,selector=row['fixture_id'])
-            if any(e[4]['snapshot_sha256']==key[1] for e in existing):
-                self.completed.add(key);continue
+            late=row['fixture_start_utc']-now<=START_LEAD_SECONDS
+            if self.retry.get(key,0)>now:continue
+            if key in self.minute_updates and (key not in minutes or self.minute_updates[key]==minutes[key][0]):continue
+            if (late or key in self.completed) and key not in minutes:continue
+            # Keep the first receipt; each newer fresh package may add a revision.
+            existing,_,_=records(self.root/'player-shadow',self.ledger,now=now,selector=row['fixture_id'],include_minute_updates=True)
+            prior=[e for e in existing if e[4]['snapshot_sha256']==key[1]]
+            minute_update=None
+            if prior:
+                self.completed.add(key)
+                first=min(prior,key=lambda e:e[:3])
+                latest=max(prior,key=lambda e:e[:3])
+                if key not in minutes or minutes[key][1]<latest[0]:continue
+                if latest[3].get('rotation_source')==SOURCE:
+                    used=latest[3].get('rotation_input_sha256') or latest[3].get('rotation_minutes_sha256')
+                    if used==minutes[key][0] or (used is None and minutes[key][1]<=latest[0]):continue
+                minute_update=(minutes[key][0],first[2])
+            if late and not minute_update:continue
             try:
                 self.attempted[key]=now
-                pin=self.capture(self.root,self.ledger,row,report['forecasts'],self.transport,source_cutoff=now)
+                options={'minute_update':minute_update} if minute_update else ({'projection_pin':minutes[key][0]} if key in minutes else {})
+                if self.overtime_cache is not None:options['overtime_cache']=self.overtime_cache
+                pin=self.capture(self.root,self.ledger,row,report['forecasts'],self.transport,source_cutoff=now,**options)
                 self.completed.add(key)
+                if minute_update:self.minute_updates[key]=minute_update[0]
                 self.minute_failures.pop(key,None)
+                self._forget_request(key[0])
                 forward=dict(status='DISABLED')
                 if self.forward_enabled:
                     try:
@@ -163,7 +255,7 @@ class RotationCycle:
                     except Exception as exc:
                         reason=str(exc)
                         selective=dict(status='ABSTAIN',reason=error_reason(exc))
-                return dict(status='CAPTURED',eligible=len(rows),fixture_id=key[0],
+                return dict(status='CAPTURED_MINUTE_UPDATE' if minute_update else 'CAPTURED',eligible=len(rows),fixture_id=key[0],
                     receipt_sha256=pin,completed=len(self.completed),calibrated=False,forward_correction=forward,selective=selective)
             except Exception as exc:
                 # Isolate failures per fixture; no new forecast is reported.
@@ -176,15 +268,36 @@ class RotationCycle:
                     retry_at_utc=self.retry[key],completed=len(self.completed))
         return dict(status='IDLE',eligible=len(rows),completed=len(self.completed),
                     retrying=sum(v>now for v in self.retry.values()),refresh=self.refresh_last)
+    def review_performance(self):
+        """Run the existing chronological result audit without changing a forecast."""
+        from hybrid_engine.rotation_report import records,result_metrics
+        from hybrid_engine.rotation_calibration import audit
+        now=int(self.clock())
+        folder=self.root/'player-shadow'
+        entries,excluded,duplicates=records(folder,self.ledger,now=now)
+        return dict(status='OBSERVED' if entries else 'NO_VERIFIED_RECORDS',
+            observed_at_utc=now,metrics=result_metrics(entries,now),
+            calibration=audit(entries,now),excluded=excluded,duplicates=duplicates)
+
     async def run(self):
         while True:
+            self.request_event.clear()
             try:self.last=await asyncio.to_thread(self.tick)
             except asyncio.CancelledError:raise
             except Exception as exc:
                 self.last=dict(status='ABSTAIN',reason=error_reason(exc),eligible=self.last.get('eligible',0),
                     completed=self.last.get('completed',0),counts_stale=True,retry_at_utc=int(self.clock())+RETRY_SECONDS)
                 log.warning('Rotation cycle tick failed: %s',error_reason(exc))
-            await asyncio.sleep(RETRY_SECONDS)
+            now=int(self.clock())
+            if (not self.request_event.is_set() and self.last.get('status')=='IDLE' and
+                    (self.performance_attempt_at is None or now-self.performance_attempt_at>=900)):
+                self.performance_attempt_at=now
+                try:self.performance_last=await asyncio.to_thread(self.review_performance)
+                except asyncio.CancelledError:raise
+                except Exception as exc:
+                    self.performance_last=dict(status='ABSTAIN',observed_at_utc=now,reason=error_reason(exc))
+            try:await asyncio.wait_for(self.request_event.wait(),timeout=RETRY_SECONDS)
+            except (asyncio.TimeoutError,TimeoutError):pass
 
     def render_status(self):
         from datetime import datetime
@@ -196,6 +309,13 @@ class RotationCycle:
             'Durum: '+r['status'], 'Uygun maç: '+str(r.get('eligible',0)),
             'Doğrulanmış/üretilmiş kayıt: '+str(r.get('completed',0))]
         if self.half_reference_enabled:lines.append('İddaa ilk yarı referansı: '+self.half_last)
+        if self.performance_last:
+            lines.append('Otomatik sonuç/kalibrasyon denetimi: '+self.performance_last['status'])
+            lines.append('Denetim zamanı: '+datetime.fromtimestamp(self.performance_last['observed_at_utc'],ZoneInfo('Europe/Istanbul')).strftime('%d.%m.%Y %H:%M TSİ'))
+            if self.performance_last.get('reason'):lines.append('Denetim engeli: '+self.performance_last['reason'])
+            for scope,m in self.performance_last.get('metrics',{}).items():
+                full=m.get('markets',{}).get('FULL')
+                if full:lines.append(f"{scope} · n={m['matched']} · Toplam MAE {full['mae']:.2f} · Bias {full['bias']:+.2f}")
         if r.get('counts_stale'):lines.append('Sayılar son başarılı döngüden; güncel okuma başarısız.')
         if r.get('reason'):lines.append('Engel: '+r['reason'])
         if r.get('status')=='ABSTAIN' and r.get('fixture_id'):lines.append('Engellenen hedef maç: '+r['fixture_id'])

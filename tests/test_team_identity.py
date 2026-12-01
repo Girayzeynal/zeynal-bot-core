@@ -61,6 +61,109 @@ class TeamIdentityTests(TestCase):
         self.assertEqual(self.resolve('Baskonia').provider_ids,(('EUROLEAGUE_LIVE','BAS'),))
         with self.assertRaises(ValueError):normalize_name('!!!')
 
+    def test_all_thirty_nba_abbreviations_and_official_pdf_codes(self):
+        # Fixture IDs below are synthetic; names and code spellings exercise
+        # the complete NBA mapping, not a live provider coverage assertion.
+        from team_identity_audit import code_coverage
+        from hybrid_engine.current_roster import _official_pdf_abbreviation
+        pairs=[
+            ('Atlanta Hawks','ATL','ATL'),('Boston Celtics','BOS','BOS'),
+            ('Brooklyn Nets','BKN','BKN'),('Charlotte Hornets','CHA','CHA'),
+            ('Chicago Bulls','CHI','CHI'),('Cleveland Cavaliers','CLE','CLE'),
+            ('Dallas Mavericks','DAL','DAL'),('Denver Nuggets','DEN','DEN'),
+            ('Detroit Pistons','DET','DET'),('Golden State Warriors','GS','GSW'),
+            ('Houston Rockets','HOU','HOU'),('Indiana Pacers','IND','IND'),
+            ('LA Clippers','LAC','LAC'),('Los Angeles Lakers','LAL','LAL'),
+            ('Memphis Grizzlies','MEM','MEM'),('Miami Heat','MIA','MIA'),
+            ('Milwaukee Bucks','MIL','MIL'),('Minnesota Timberwolves','MIN','MIN'),
+            ('New Orleans Pelicans','NO','NOP'),('New York Knicks','NY','NYK'),
+            ('Oklahoma City Thunder','OKC','OKC'),('Orlando Magic','ORL','ORL'),
+            ('Philadelphia 76ers','PHI','PHI'),('Phoenix Suns','PHX','PHX'),
+            ('Portland Trail Blazers','POR','POR'),('Sacramento Kings','SAC','SAC'),
+            ('San Antonio Spurs','SA','SAS'),('Toronto Raptors','TOR','TOR'),
+            ('Utah Jazz','UTAH','UTA'),('Washington Wizards','WSH','WAS')]
+        rows=[dict(id=str(i+1),displayName=name,abbreviation=espn)
+              for i,(name,espn,official) in enumerate(pairs)]
+        b=snapshot('NBA',rows=rows);before=deepcopy(b)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        for i,(name,espn,official) in enumerate(pairs):
+            with self.subTest(team=name):
+                self.assertEqual(_official_pdf_abbreviation(dict(name=name,abbreviation=espn)),official)
+                for label in (name,espn,official):
+                    t=self.registry.resolve('NBA','2026/2027',label,asof_utc=NOW)
+                    self.assertEqual(t.provider_ids,(('ESPN',str(i+1)),))
+        teams=self.registry.participants('NBA','2026/2027',asof_utc=NOW)
+        self.assertEqual(code_coverage(self.registry,teams,asof_utc=NOW)['matched'],30)
+        self.assertEqual(b,before)
+
+    def test_native_european_codes_cover_complete_season_catalog_shapes(self):
+        # Synthetic native catalogues: actual provider codes are never guessed.
+        from team_identity_audit import code_coverage
+        for league,prefix,count in [('EUROLEAGUE','E',20),('EUROCUP','U',32)]:
+            rows=[dict(code=prefix+str(i),name=prefix+' Club '+str(i),
+                       tvCode=prefix+'TV'+str(i),isVirtual=False) for i in range(count)]
+            b=snapshot(league,rows=rows)
+            registry=TeamIdentityRegistry()
+            registry.ingest(b,trusted_sha256=b['sha256'])
+            for row in rows:
+                for label in (row['code'],row['tvCode'],row['name']):
+                    t=registry.resolve(league,'2026/2027',label,asof_utc=NOW)
+                    self.assertEqual(t.provider_ids,(('EUROLEAGUE_LIVE',row['code']),))
+            teams=registry.participants(league,'2026/2027',asof_utc=NOW)
+            audit=code_coverage(registry,teams,asof_utc=NOW)
+            self.assertEqual(audit['matched'],count)
+            self.assertTrue(all(r['espn_team_id'] is None for r in audit['teams']))
+            with self.assertRaisesRegex(IdentityRefusal,'UNAVAILABLE'):
+                registry.resolve(league,'2026/2027',rows[0]['code'],asof_utc=NOW-2)
+
+    def test_derived_code_collision_never_overrides_existing_source_alias(self):
+        rows=[dict(id='1',displayName='Utah Jazz',abbreviation='UTAH'),
+              dict(id='2',displayName='Synthetic Other',abbreviation='UTA')]
+        b=snapshot('NBA',rows=rows)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
+            self.registry.resolve('NBA','2026/2027','UTA',asof_utc=NOW)
+        rows=[dict(code='ONE',name='First Club',tvCode='TWO',isVirtual=False),
+              dict(code='TWO',name='Second Club',isVirtual=False)]
+        b=snapshot('EUROCUP',rows=rows)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
+            self.registry.resolve('EUROCUP','2026/2027','TWO',asof_utc=NOW)
+
+    def test_real_eurocup_code_collision_is_resolved_only_in_source_field(self):
+        from team_identity_audit import code_coverage
+        rows=[dict(code='BUR',name='Tofas Bursa',tvCode='TOF',isVirtual=False),
+              dict(code='BGS',name='Recoletas Salud San Pablo Burgos',tvCode='BUR',isVirtual=False)]
+        b=snapshot('EUROCUP',rows=rows);before=deepcopy(b)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        def resolve(value,field,league='EUROCUP',at=NOW):
+            return self.registry.resolve_source_code(league,'2026/2027',value,source_field=field,asof_utc=at)
+        self.assertEqual(resolve('BUR','provider_id').provider_ids,(('EUROLEAGUE_LIVE','BUR'),))
+        self.assertEqual(resolve('BUR','tvCode').provider_ids,(('EUROLEAGUE_LIVE','BGS'),))
+        for command,pid in [('club:BUR','BUR'),('tv:BUR','BGS')]:
+            self.assertEqual(self.registry.resolve_command_name('EUROCUP','2026/2027',command,
+                asof_utc=NOW).provider_ids,(('EUROLEAGUE_LIVE',pid),))
+        with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
+            self.registry.resolve_command_name('EUROCUP','2026/2027','BUR',asof_utc=NOW)
+        with self.assertRaisesRegex(IdentityRefusal,'UNAVAILABLE'):
+            resolve('BUR','provider_id',at=NOW-2)
+        with self.assertRaisesRegex(IdentityRefusal,'UNSUPPORTED'):
+            resolve('BUR','nba_pdf_code')
+        with self.assertRaisesRegex(IdentityRefusal,'NOT_REGISTERED'):
+            resolve('BGS','tvCode')
+        teams=self.registry.participants('EUROCUP','2026/2027',asof_utc=NOW)
+        audit=code_coverage(self.registry,teams,asof_utc=NOW)
+        self.assertEqual(audit['matched'],0)
+        self.assertEqual(audit['source_field_matched'],2)
+        self.assertTrue(audit['all_source_fields_matched'])
+        self.assertEqual(b,before)
+        # Duplicate TV codes remain unsafe even with an explicit namespace.
+        rows[0]['tvCode']='BUR'
+        b=snapshot('EUROCUP',at=NOW,rows=rows)
+        self.registry.ingest(b,trusted_sha256=b['sha256'])
+        with self.assertRaisesRegex(IdentityRefusal,'AMBIGUOUS'):
+            resolve('BUR','tvCode')
+
     def test_ids_come_from_provider_identity_not_mutable_sponsor_names(self):
         old=self.resolve('Fenerbahçe Beko');changed=clubs();changed[1]['name']='Fenerbahce Another Sponsor Istanbul'
         new=snapshot(at=NOW,rows=changed);self.registry.ingest(new,trusted_sha256=new['sha256'])

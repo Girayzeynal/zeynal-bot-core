@@ -158,7 +158,7 @@ if [[ -z "$branch" && "${1:-}" == "--staging" && "$#" -eq 1 && "${ZEYNAL_ROTATIO
   echo "PINNED_ROTATION_STAGING: $ZEYNAL_ROTATION_STAGING_SHA"
 else
 case "$branch" in
-  feature/hybrid-market-roster-evidence-20261114|feature/issue90-nba-verification-20261118|feature/critical-integrity-audit-20261118|feature/europe-alias-replay-ui-20261118|feature/model-data-pipeline-audit-20261118|feature/issue90-chronological-engine-audit-20261118|feature/integrated-test-bot-20261119|feature/three-league-roster-integration-20261121|fix/telegram-current-panels-20261122|fix/v3-before-slow-v2-20261124|feat/first-forecast-walkforward-20261124|integration/nba-v3-calibration-20261124|feat/first-forecast-paired-diagnostics-20261124|feat/first-forecast-period-errors-20261124|integration/nba-three-axis-release-candidate-20261124) ;;
+  feature/hybrid-market-roster-evidence-20261114|feature/issue90-nba-verification-20261118|feature/critical-integrity-audit-20261118|feature/europe-alias-replay-ui-20261118|feature/model-data-pipeline-audit-20261118|feature/issue90-chronological-engine-audit-20261118|feature/integrated-test-bot-20261119|feature/three-league-roster-integration-20261121|fix/telegram-current-panels-20261122|fix/v3-before-slow-v2-20261124|feat/first-forecast-walkforward-20261124|integration/nba-v3-calibration-20261124|feat/first-forecast-paired-diagnostics-20261124|feat/first-forecast-period-errors-20261124|integration/nba-three-axis-release-candidate-20261124|fix/unified-market-runtime-20261129) ;;
   *) echo "WRONG_BRANCH: checkout an isolated test branch first" >&2; exit 2 ;;
 esac
 launcher_path="${PWD}/scripts/run_isolated_test_bot.sh"
@@ -169,6 +169,12 @@ if [[ "$(git branch --show-current)" != "${branch}" ]]; then
   exit 2
 fi
 git merge --ff-only FETCH_HEAD
+if [[ "$branch" == "fix/unified-market-runtime-20261129" ]] &&
+   [[ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ||
+      -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "Birleşik test sürümü yerelde değiştirilmiş. Mevcut dosyalar korundu; bot başlatılmadı." >&2
+  exit 2
+fi
 if [[ "$(sha256sum -- "${launcher_path}")" != "${launcher_before}" ]]; then
   # Bash can keep reading the old inode/buffer after Git replaces this file.
   # Reload before dispatching the requested mode; close the inherited lock so
@@ -281,6 +287,13 @@ if [[ ! -f "${model}" ]]; then
   echo "PINNED_MODEL_FILE_MISSING" >&2
   exit 2
 fi
+if [[ "${1:-}" == "--staging" ]] && ! "${test_python}" -B -c 'import pdfplumber' >/dev/null 2>&1; then
+  if ! timeout 90s "${test_python}" -B -m pip --disable-pip-version-check install \
+      --timeout 8 --retries 1 -r requirements-injury-research.txt ||
+     ! "${test_python}" -B -c 'import pdfplumber' >/dev/null 2>&1; then
+    echo "NBA_INJURY_PDF_DECODER_UNAVAILABLE: isolated bot will start without PDF extraction" >&2
+  fi
+fi
 export ZEYNAL_TEST_BOT_TOKEN="$(cat "${HOME}/.zeynal-elite-test-token")"
 # Dedicated isolated bot identity. Allow private environment overrides.
 export ZEYNAL_TEST_BOT_ID="${ZEYNAL_TEST_BOT_ID:-9126277519}"
@@ -299,6 +312,11 @@ candidate_args=(
   --result-poll-seconds 300
 )
 if [[ "${1:-}" == "--staging" ]]; then
+  if [[ "$(git branch --show-current)" == "fix/unified-market-runtime-20261129" || "${ZEYNAL_ROTATION_STAGING_SHA:-}" == "$(git rev-parse HEAD)" ]]; then
+    export ZEYNAL_TEST_ROTATION_AUTO_ENABLED="${ZEYNAL_TEST_ROTATION_AUTO_ENABLED:-1}"
+    export ZEYNAL_TEST_ROTATION_PREMIUM="${ZEYNAL_TEST_ROTATION_PREMIUM:-1}"
+    export ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH="${ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH:-1}"
+  fi
   exec "${test_python}" -B main.py --staging "${candidate_args[@]}"
 fi
 exec "${test_python}" -m hybrid_engine.test_bot "${candidate_args[@]}"

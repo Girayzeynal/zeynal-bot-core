@@ -81,7 +81,7 @@ def rotation_coverage_diagnostics(context,review,rosters,boxes,now):
     return result
 
 
-def collect(snapshot,assets,directory,*,reviewer=None,box_collector=collect_boxes):
+def collect(snapshot,assets,directory,*,reviewer=None,box_collector=collect_boxes,refresh_expired=False):
     root=local_path(directory); root.mkdir(parents=True,exist_ok=True)
     now=int(time.time()); before=digest(snapshot)
     result=dict(format='PLAYER_INPUT_COLLECTION_V1',fixture_id=snapshot['fixture_id'],
@@ -94,9 +94,18 @@ def collect(snapshot,assets,directory,*,reviewer=None,box_collector=collect_boxe
             old=prior[0]
             if old['projection']['payload']['original_snapshot_sha256']!=before:
                 raise ValueError('PLAYER_MINUTES_LINKED_TO_DIFFERENT_ORIGINAL_FORECAST')
-            result.update(status='EXISTING_MINUTES_REPLAY',projection=old['projection']['sha256'],
-                first_archived_at_utc=old['first_archived_at_utc'],new_record=False)
-            return result
+            if not refresh_expired:
+                current=(old['projection']['sha256'],old['first_archived_at_utc'])
+            else:
+                from hybrid_engine.fixture_rotation_input import latest_projection_pins
+                key=(snapshot['fixture_id'],before)
+                current=latest_projection_pins(root,{key},asof_utc=now).get(key)
+            if current:
+                result.update(status='EXISTING_MINUTES_REPLAY',projection=current[0],
+                    first_archived_at_utc=current[1],new_record=False)
+                return result
+            if now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+                raise Abstain('PLAYER_MINUTES_REFRESH_WINDOW_CLOSED')
         if now>=snapshot['fixture_start_utc']: raise Abstain('MATCH_STARTED_NO_PLAYER_INPUT_BACKFILL')
         audit_snapshot(snapshot,assets)
         ref=snapshot['input_asset']; path=local_path(Path(assets)/ref['file'])

@@ -40,6 +40,33 @@ def failure_report(exc):
         reason=text if text in SAFE_FAILURE_CODES else 'ISOLATED_TEST_BOT_FAILED',actual_telegram_delivery_verified=False)
 
 
+async def _refresh_open_nba_market(entry, service, bridge, deadline):
+    from hybrid_engine.current_assessment_ui import bound_current_market_cards, current_price_pages
+    from hybrid_engine.current_market_lookup import IndexedMarketReader
+    from hybrid_engine.isolated_execution import optional_source_thread
+    from hybrid_engine.market_direction_ui import order
+    from hybrid_engine.market_turkish import message
+    from hybrid_engine.player_inputs import load_snapshot
+    from hybrid_engine.provider_bridge import nba_provider_review
+
+    row,reference=entry['nba_market_binding']
+    snapshot=await optional_source_thread(load_snapshot,service.ledger.path,row['fixture_id'],verified_row=row)
+    selected=await optional_source_thread(IndexedMarketReader(bridge.assessments,reference).latest,snapshot)
+    if int(time.time())>=deadline:
+        return None,'Bu kartın güncel piyasa kontrol süresi doldu.'
+    review=await nba_provider_review(snapshot,service,bridge,assessment_reference=reference)
+    now=int(time.time())
+    if now>=deadline:
+        return None,'Bu kartın güncel piyasa kontrol süresi doldu.'
+    matching=bound_current_market_cards(snapshot,selected,dict(
+        research_market_snapshot=review['market_candidate_snapshot'],research_market_cards=review['cards']),now=now)
+    if not matching:
+        status=review['market_review_status']
+        source=(review['market_source_status'] if status=='NO_NATIVE_OBSERVATIONS' else status)
+        return None,'Bu kart için doğrulanmış yeni fiyat yok. '+message(source)+'.'
+    return current_price_pages(order(matching),deadline),None
+
+
 def configuration(env):
     missing=[n for n in REQUIRED if not env.get(n)]
     if missing:return dict(status='NOT_CONFIGURED',missing=missing,actual_telegram_delivery_verified=False)
@@ -249,9 +276,19 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     return dict(status='ABSTAIN',html=render_health(health)+'\nVar olan tahminler değiştirilmedi; sağlık denetimi bu analiz yayını durdurdu.')
                 response=dict(response,quality_audit=quality,html_parts=[*response['html_parts'],render_source_annotation(quality)])
                 from hybrid_engine.market_evidence_report import observed_market_evidence, render_quote_line
+                from hybrid_engine.assessment_selection import select_assessment
                 import html as _html
                 from datetime import datetime, timezone
                 snapshot=response['snapshot']
+                # Resolve the existing rotation before expensive provider/model work.
+                # The outer presenter receives this exact choice; an absent receipt
+                # wakes the worker early while other inputs are collected.
+                rotation_selection=None
+                rotation_reader=app.bot_data.get('rotation_selection_reader')
+                if callable(rotation_reader):
+                    rotation_selection=await rotation_reader(snapshot)
+                assessments=app.bot_data.get('current_assessments')
+                selection=await select_assessment(assessments,snapshot) if assessments is not None and rotation_selection is None else None
                 try:
                     evidence=observed_market_evidence(
                         nba_service.assets,
@@ -274,14 +311,22 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 direction_cards=[]
                 market_candidate_snapshot=None
                 market_candidate_cards=[]
+                native_price_pins=None
+                provider_report_pin=None
+                provider_source_html=None
                 market_source_status='PROVIDER_NOT_CONFIGURED' if provider_bridge is None else 'PROVIDER_REVIEW_PENDING'
                 if provider_bridge is not None:
                     started=time.monotonic()
                     try:
                         from hybrid_engine.provider_bridge import nba_provider_review
-                        provider_panel=await nba_provider_review(snapshot,nba_service,provider_bridge)
+                        binding={} if selection is None else dict(assessment_reference=selection.reference)
+                        if rotation_selection is not None:binding['source_only']=True
+                        provider_panel=await nba_provider_review(snapshot,nba_service,provider_bridge,**binding)
                         market_lines.append(provider_panel['html'])
                         direction_cards.extend(provider_panel['cards'])
+                        native_price_pins=provider_panel.get('native_price_pins')
+                        provider_report_pin=provider_panel.get('provider_report_pin')
+                        provider_source_html=provider_panel.get('provider_source_html')
                         market_candidate_snapshot=provider_panel.get('market_candidate_snapshot')
                         market_candidate_cards=provider_panel['cards'][:128] if market_candidate_snapshot else []
                         market_source_status=provider_panel.get('market_source_status','PROVIDER_STATUS_UNAVAILABLE')
@@ -310,7 +355,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except Exception as exc:
                     logging.getLogger(__name__).warning('Market source panel unavailable: %s',type(exc).__name__)
                     market_lines.append('Piyasa kaynak/dağılım denetimi tamamlanamadı; skor tahmini korunuyor. Kod: MARKET_PANEL_UNAVAILABLE')
-                response=dict(response)
+                response=dict(response,native_price_pins=native_price_pins,provider_report_pin=provider_report_pin,assessment_selection=selection,
+                              rotation_selection=rotation_selection,
+                              provider_source_html=provider_source_html)
                 from hybrid_engine.telegram_premium_ui import (
                     compact_summary,keyboard,detail_sections,direction_card_matches_snapshot)
                 import secrets
@@ -343,6 +390,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     home_team_id=str(snapshot['home'].get('team_id') or snapshot['home'].get('official_name')),
                     away_team_id=str(snapshot['away'].get('team_id') or snapshot['away'].get('official_name')))
                 market_pages=direction_pages(direction_cards)
+                first_market_pages=direction_pages([card for card in direction_cards
+                                                    if card not in market_candidate_cards])
                 market_html=market_pages[0] if market_pages else '<b>PİYASA</b>\nDoğrulanabilir barem yok; yön veya yüzde üretilmedi.\nSağlayıcı ayrıntıları: Model / Kaynak düğmesi.'
                 if len(bound_totals)!=len(current_totals):
                     market_html=('⚠️ <b>AYRI ARAŞTIRMA MODELİ</b>\n'
@@ -364,6 +413,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     tipoff_utc=snapshot['fixture_start_utc'],quote_valid_until_utc=min(expiry) if expiry else None,
                     research_market_snapshot=market_candidate_snapshot,
                     research_market_cards=market_candidate_cards,
+                    first_model_market_pages=first_market_pages or [
+                        'İlk tahminle eşleşen kayıtlı piyasa kartı yok. Kaynak denetimi Model / Kaynak bölümündedir.'],
                     research_market_source_status=market_source_status)
                 try:
                     from hybrid_engine.current_roster import context_for
@@ -546,6 +597,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         app.bot_data['adaptive_v2_worker']=AdaptiveWorker(root/'adaptive-v2',
             nba=nba_service if app.bot_data.get('nba_overnight_scheduler') else None,europe=europe_services,
             fetcher=transport or fetch_document,research_directory=adaptive_protocol)
+        if europe_services:
+            app.bot_data['europe_data_review'].rotation_box_directory=app.bot_data['adaptive_v2_worker'].store.boxes
         if app.bot_data['adaptive_v2_worker'].nba is not None:
             from hybrid_engine.native_fixture_recheck import NativeFixtureRecheck
             recheck=NativeFixtureRecheck(app.bot_data['adaptive_v2_worker'].transport)
@@ -562,11 +615,13 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         # experiment identity; V3's inherited pins do not cover this module.
         import hashlib as _protocol_hashlib
         assessment_source_pins=dict(assessment_pins())
-        assessment_source_pins['current_assessment_module_sha256']=_protocol_hashlib.sha256(
-            (Path(__file__).parent/'current_assessment.py').read_bytes()).hexdigest()
+        for module_name in ('current_assessment','nba_score_fallback','europe_current_team','overtime_market_input','overtime_research'):
+            assessment_source_pins[module_name+'_module_sha256']=_protocol_hashlib.sha256(
+                (Path(__file__).parent/(module_name+'.py')).read_bytes()).hexdigest()
         assessment_protocol=namespace(root,'current-assessment',policy=ASSESS_POLICY,
                                       source_pins=assessment_source_pins)
-        assessments=CurrentAssessments(assessment_protocol,app.bot_data['adaptive_v2_worker'],app.bot_data.get('issue90_research'))
+        assessments=CurrentAssessments(assessment_protocol,app.bot_data['adaptive_v2_worker'],app.bot_data.get('issue90_research'),
+            overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1')
         app.bot_data['research_protocol_directories']=dict(
             adaptive_v2=str(adaptive_protocol),nba_v3=str(v3_protocol) if app.bot_data['adaptive_v2_worker'].nba is not None else None,
             current_assessment=str(assessment_protocol))
@@ -585,10 +640,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         for bridge in (provider_bridge,getattr(app.bot_data.get('europe_data_review'),'bridge',None)):
             if bridge is not None:bridge.assessments=market_reader
         from hybrid_engine.current_assessment_ui import install_dual_clock_display
-        install_dual_clock_display(app.bot_data,assessments)
+        install_dual_clock_display(app.bot_data,assessments,provider_bridge=provider_bridge)
         if nba_service is not None and not replay_only and os.getenv('ZEYNAL_TEST_ROTATION_PREMIUM','0')=='1':
             from hybrid_engine.rotation_premium import install as install_rotation_premium
-            install_rotation_premium(app.bot_data,root/'player-shadow',nba_service.ledger.path,bridge=provider_bridge)
+            install_rotation_premium(app.bot_data,root/'player-shadow',nba_service.ledger.path,
+                                     bridge=provider_bridge,spawn=app.create_task)
     async def journal_write(key,event):
         request=app.bot.request
         if isinstance(request,AuditedRequest):return await request.append_journal(journal,key,event)
@@ -648,14 +704,19 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 await message.reply_text(part,parse_mode=None)
             raise ApplicationHandlerStop
         if mode=='acceptance' and len(args)==2:
-            from hybrid_engine.accuracy_delivery import read_accuracy, release_sha
+            from hybrid_engine.accuracy_delivery import read_accuracy, read_analysis, release_sha
             from hybrid_engine.runtime_reports import REPORT_ERRORS
             try:
                 status=await asyncio.to_thread(read_accuracy,journal,app.bot_data.get('last_accuracy_all_update'))
             except REPORT_ERRORS as exc:
                 status=dict(status='JOURNAL_READ_FAILED', error=failure(exc))
+            try:
+                analyses=await asyncio.to_thread(read_analysis,journal,
+                    dict(app.bot_data.get('last_analysis_delivery_updates',{})),chat_id)
+            except REPORT_ERRORS as exc:
+                analyses=dict(status='JOURNAL_READ_FAILED',error=failure(exc))
             report=dict(format='ISOLATED_ACCURACY_ACCEPTANCE_V1',running_release_sha=release_sha(),
-                        entry_profile=app.bot_data.get('entry_profile'),accuracy=status)
+                        entry_profile=app.bot_data.get('entry_profile'),accuracy=status,analysis_by_league=analyses)
             await message.reply_text(json.dumps(report,ensure_ascii=False,indent=2))
             raise ApplicationHandlerStop
         if mode not in ('all','nba','euroleague','eurocup','roster','research','data','providers','runtime','integrations','engines','predictions','playerimpact'):
@@ -848,6 +909,13 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
             if bridge is not None and getattr(bridge,'rule_book',None):
                 lines.append('Piyasa ödeme kuralı makbuzları: '+bridge.rule_book.status())
+            market_capture=app.bot_data.get('prematch_market_capture')
+            if market_capture:
+                from hybrid_engine.prematch_market_capture import status_text
+                lines.extend(league+' otomatik ML / Alt-Üst · '+status_text(status)
+                             for league,status in market_capture.league_status.items())
+            overtime_warmup=app.bot_data.get('nba_overtime_warmup')
+            if overtime_warmup:lines.append(overtime_warmup.render())
         overnight=app.bot_data.get('nba_overnight_scheduler')
         if mode in ('all','nba') and overnight:
             lines.append('NBA otomatik PREMATCH: AÇIK · gelecek 36 saat · son 5 dk yeni kayıt yok')
@@ -924,10 +992,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     from hybrid_engine.iddaa_bulletin import Bulletin, LEAGUES as bulletin_leagues
     bulletin = Bulletin(root/'iddaa-bulletin')
 
-    async def read_bulletin(league, fixture=None):
+    async def read_bulletin(league, fixture=None, *, return_observation=False):
         try:
-            return await asyncio.wait_for(optional_source_thread(bulletin.review, league, fixture), timeout=12)
-        except asyncio.TimeoutError:
+            options={'return_observation': True} if return_observation else {}
+            return await asyncio.wait_for(optional_source_thread(bulletin.review, league, fixture, **options), timeout=12)
+        except (asyncio.TimeoutError,TimeoutError):
             return 'İddaa · Bülten okuma süresi doldu.'
 
     async def bulletin_command(update, context):
@@ -1058,24 +1127,71 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     async def accuracy_all_command(update,context):
         if update.effective_chat is None or update.effective_chat.id!=chat_id:
             return
-        if [x.lower() for x in (context.args or [])]!=['all']:
-            return  # /accuracy NBA and /accuracy EUROCUP keep their existing handlers.
-        from hybrid_engine.unified_results_view import accuracy_sections
+        args = [x.lower() for x in (context.args or [])]
         candidate=app.bot_data.get('current_assessments')
         reader=app.bot_data['ledger_reports']
+        from hybrid_engine.runtime_reports import REPORT_ERRORS
+        bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
+        rotation_root=root/'player-shadow'
+        has_rotation=nba_service is not None and rotation_root.is_dir()
+
+        def review_market_directions(reports):
+            from hybrid_engine.market_direction_results import render
+            return render(root,reports,bridge=bridge,assessments=candidate)
+
+        def review_rotation_directions():
+            from hybrid_engine.rotation_direction_evidence import render_market_rates
+            return render_market_rates(rotation_root,nba_service.ledger.path,bridge)
+
+        if args and args[0]=='market':
+            if len(args)>2 or len(args)==2 and args[1].upper() not in LEAGUES:
+                await update.effective_message.reply_text('Kullanım · /accuracy market [NBA | EUROLEAGUE | EUROCUP]')
+                raise ApplicationHandlerStop
+            leagues=(args[1].upper(),) if len(args)==2 else LEAGUES
+            def team_market_report():
+                reports, errors = {}, []
+                for league in leagues:
+                    try:
+                        reports[league]=reader.read(league,None)
+                    except REPORT_ERRORS as exc:
+                        errors.append(f'{league} · Arşiv okunamadı · {failure(exc)}')
+                try:
+                    base=review_market_directions(reports)
+                except REPORT_ERRORS as exc:
+                    base='Takım modeli piyasa arşivi okunamadı · '+failure(exc)
+                return '\n\n'.join([base,*errors])
+
+            async def report_section(render,label):
+                try:
+                    return await optional_source_thread(render)
+                except REPORT_ERRORS as exc:
+                    return label+' · Okunamadı · '+failure(exc)
+
+            sections=[report_section(team_market_report,'Takım modeli piyasa yönü denetimi')]
+            if 'NBA' in leagues and has_rotation:
+                sections.append(report_section(review_rotation_directions,'NBA rotasyon piyasa yönü denetimi'))
+            value='\n\n'.join(await asyncio.gather(*sections))
+            from hybrid_engine.accuracy_delivery import release_sha
+            release=release_sha()
+            if release:
+                first,_,body=value.partition('\n')
+                value=first+'\nStaging sürümü · '+release+'\n'+body
+            for part in split_plain(value,limit=3200):
+                await update.effective_message.reply_text(part,parse_mode=None,disable_web_page_preview=True)
+            raise ApplicationHandlerStop
+        if args!=['all']:
+            return  # Preserve the existing single-league handlers.
+        from hybrid_engine.unified_results_view import accuracy_sections
         def review_iddaa(reports):
             from hybrid_engine.iddaa_comparison import render_comparison
             return render_comparison(bulletin.root,reports)
-        def review_market_directions(reports):
-            from hybrid_engine.market_direction_results import render
-            bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
-            return render(root,reports,bridge=bridge,assessments=candidate)
         from hybrid_engine.accuracy_delivery import send_accuracy
         receipt={}
         value=await asyncio.to_thread(accuracy_sections,reader,
             candidate=candidate.render_performance if candidate else None,
             market=review_iddaa if (bulletin.root/'first-half').is_dir() else None,
-            market_directions=review_market_directions, receipt=receipt)
+            market_directions=review_market_directions,
+            rotation_directions=review_rotation_directions if has_rotation else None, receipt=receipt)
         app.bot_data['last_accuracy_all_update']=update.update_id
         await send_accuracy(update,update.effective_message,list(split_plain(value,limit=3200)),receipt,journal_write)
         raise ApplicationHandlerStop
@@ -1089,6 +1205,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     if forward_el is not None or 'EUROLEAGUE' in europe_services:app.add_handler(CommandHandler('euroleague',isolated_fixtures),group=-50)
     if 'EUROCUP' in europe_services:app.add_handler(CommandHandler('eurocup',isolated_fixtures),group=-50)
     async def premium_callback(update,context):
+        from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
         query=update.callback_query
         if query is None or update.effective_chat is None or update.effective_chat.id!=chat_id:
             return
@@ -1104,16 +1221,70 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             await query.answer('Bu raporun oturumu sona erdi. /analyze ile tekrar açın.',show_alert=True)
             return
         if section=='iddaa':
-            from hybrid_engine.telegram_premium_ui import keyboard
-            await query.answer()
+            from hybrid_engine.iddaa_bulletin import fixture_pages
+            from hybrid_engine.telegram_premium_ui import cache_report, keyboard
             fixture = entry.get('europe_context') or entry.get('roster_context')
-            if replay_only or not fixture:
-                body = 'Bu kart için bülten eşleşmesi yok.'
-            else:
-                body = await read_bulletin(fixture['league'], dict(fixture, first_half_total=entry.get('iddaa_first_half_total')))
+            pages = entry.get('section_pages',{}).get('iddaa',[])
+            expires = entry.get('iddaa_bulletin_expires_at_utc',0)
+            now = int(time.time())
+            await query.answer()
+            if (page==0 and not replay_only and fixture and not entry.get('restored_archive_session')
+                    and now<fixture['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS and (not pages or now>=expires)):
+                observed = await read_bulletin(fixture['league'],fixture,return_observation=True)
+                if isinstance(observed,dict):
+                    pages = fixture_pages(observed)
+                    expires = min(observed['observed_at_utc']+60,fixture['fixture_start_utc'])
+                    if entry.get('rotation_research_receipt_sha256') and nba_service is not None:
+                        try:
+                            from hybrid_engine.rotation_premium import bound_iddaa_pages
+                            bound=await asyncio.wait_for(optional_source_thread(bound_iddaa_pages,
+                                root/'player-shadow',nba_service.ledger.path,fixture,
+                                entry['rotation_research_receipt_sha256'],observed),timeout=15)
+                        except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,asyncio.TimeoutError,TimeoutError):
+                            bound=None
+                        if bound:
+                            pages,expires=bound
+                        else:
+                            pages=['Bu kartın seçili modeline bağlı hesap doğrulanamadı; yalnız kaynak gözlemi.\n\n'+p for p in pages]
+                    elif entry.get('nba_market_binding') or entry.get('assessment_reference') is not None:
+                        try:
+                            from hybrid_engine.current_market_lookup import IndexedMarketReader,bound_iddaa_assessment_pages
+                            from hybrid_engine.player_inputs import load_snapshot
+                            reader=IndexedMarketReader(app.bot_data['current_assessments'])
+                            selected_context=fixture
+                            reference=entry.get('assessment_reference')
+                            if entry.get('nba_market_binding'):
+                                row,reference=entry['nba_market_binding']
+                                selected_context=await asyncio.wait_for(optional_source_thread(
+                                    load_snapshot,nba_service.ledger.path,row['fixture_id'],verified_row=row),timeout=5)
+                            bound=await asyncio.wait_for(optional_source_thread(
+                                bound_iddaa_assessment_pages,reader,selected_context,reference,observed,
+                                model_expiry=entry.get('current_assessment_valid_until_utc')),timeout=15)
+                        except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,asyncio.TimeoutError,TimeoutError):
+                            bound=None
+                        if bound:
+                            pages,expires=bound
+                        else:
+                            pages=['Seçili model ve bülten eşleşmedi; yalnız kaynak gözlemi.\n\n'+p for p in pages]
+                    if pages:
+                        entry=dict(entry,section_pages=dict(entry['section_pages'],iddaa=pages),
+                                   iddaa_bulletin_expires_at_utc=expires)
+                        cache_report(cache,token,entry)
+                elif not pages:
+                    pages=[observed]
+            if not pages:
+                pages=['Bu kart için doğrulanmış bülten satırı yok.']
+            if page>=len(pages):
+                await query.edit_message_text('Sayfa bulunamadı. İddaa düğmesini yeniden açın.',
+                    reply_markup=keyboard(token,include_iddaa=True,include_archive='archive' in entry['sections']))
+                return
+            body=pages[page]
+            if entry.get('restored_archive_session') or (expires and int(time.time())>=expires):
+                body='Arşiv bülteni · Fiyatlar önceki okumaya ait.\n\n'+body
             try:
                 await query.edit_message_text(body, parse_mode='HTML',
-                    reply_markup=keyboard(token, include_archive='archive' in entry['sections']))
+                    reply_markup=keyboard(token,section='iddaa',page=page,pages=len(pages),
+                        include_iddaa=True,include_archive='archive' in entry['sections']))
             except Exception as exc:
                 if 'Message is not modified' not in str(exc):
                     raise
@@ -1125,6 +1296,68 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         iddaa_available = (section=='market' and not replay_only and (entry.get('tipoff_utc') or 0)>int(time.time())
                            and bool(entry.get('europe_context') or entry.get('roster_context')))
         answered=False
+        rotation_refresh=app.bot_data.get('rotation_market_refresh')
+        stamp=int(time.time())
+        if (section=='market' and page==0 and callable(rotation_refresh)
+                and entry.get('rotation_research_receipt_sha256') and entry.get('roster_context')
+                and not replay_only
+                and not entry.get('restored_archive_session')
+                and stamp<min((entry.get('tipoff_utc') or 0)-PREMATCH_MINIMUM_LEAD_SECONDS,
+                              entry.get('current_assessment_valid_until_utc') or 0)
+                and stamp>=max(entry.get('rotation_market_refresh_expires_at_utc') or 0,
+                               entry.get('rotation_native_valid_until_utc') or 0,
+                               entry.get('rotation_market_retry_at_utc') or 0)):
+            from hybrid_engine.telegram_premium_ui import cache_report
+            await query.answer('Bu modelin piyasa fiyatları kontrol ediliyor…')
+            answered=True
+            try:
+                fresh=await asyncio.wait_for(optional_source_thread(
+                    rotation_refresh,entry['roster_context'],entry['rotation_research_receipt_sha256']),timeout=28)
+            except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,asyncio.TimeoutError,TimeoutError) as exc:
+                logging.getLogger(__name__).warning('Rotation market refresh unavailable: %s',failure(exc))
+                fresh=None
+            if fresh:
+                pages,expiry=fresh
+                pages=[*pages,*entry.get('rotation_market_fixed_pages',[])]
+                entry=dict(entry,sections=dict(entry['sections'],market='\n\n'.join(pages)),
+                           section_pages=dict(entry['section_pages'],market=pages),
+                           rotation_market_refresh_expires_at_utc=expiry)
+            else:
+                entry=dict(entry,rotation_market_retry_at_utc=int(time.time())+60)
+            cache_report(cache,token,entry)
+        if (section=='market' and len(parts)==3 and not replay_only and provider_bridge is not None
+                and nba_service is not None and entry.get('nba_market_binding')
+                and not entry.get('restored_archive_session')):
+            expiries=entry.get('market_page_valid_until_utc') or []
+            deadline=min(entry['current_assessment_valid_until_utc'],
+                         entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
+            if (stamp<deadline and stamp>=entry.get('nba_market_retry_at_utc',0)
+                    and (not expiries or any(expiry is None or stamp>=expiry for expiry in expiries))):
+                entry['nba_market_retry_at_utc']=stamp+60
+                await query.answer('Bu modelin piyasa fiyatları kontrol ediliyor…')
+                answered=True
+                try:
+                    fresh,note=await asyncio.wait_for(
+                        _refresh_open_nba_market(entry,nba_service,provider_bridge,deadline),
+                        timeout=min(28,max(0,deadline-time.time())))
+                except (asyncio.TimeoutError,TimeoutError):
+                    fresh,note=None,'Piyasa kontrolü süre sınırına ulaştı.'
+                except (ValueError,KeyError,TypeError,OSError,sqlite3.Error) as exc:
+                    logging.getLogger(__name__).warning('NBA market refresh unavailable: %s',type(exc).__name__)
+                    fresh,note=None,'Bu kartın tahmin veya fiyat kaydı doğrulanamadı.'
+                latest=cache.get(token)
+                if latest is not None and latest.get('nba_market_binding')==entry['nba_market_binding']:
+                    entry=latest
+                    if fresh:
+                        from hybrid_engine.telegram_premium_ui import cache_report
+                        pages,expiries=fresh
+                        entry=dict(entry,sections=dict(entry['sections'],market='\n\n'.join(pages)),
+                                   section_pages=dict(entry['section_pages'],market=pages),
+                                   market_page_valid_until_utc=expiries)
+                        entry.pop('nba_market_refresh_note',None)
+                        cache_report(cache,token,entry)
+                    else:
+                        entry['nba_market_refresh_note']=note
         if section in ('market','roster') and page==0 and entry.get('europe_context'):
             await query.answer('Güncel Avrupa kaynakları kontrol ediliyor…')
             answered=True
@@ -1132,7 +1365,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 reviewer=app.bot_data['europe_data_review']
                 # First market review may retrieve two bounded official club
                 # catalog receipts before the provider's 12s admission window.
-                review=await asyncio.wait_for(asyncio.to_thread(reviewer.review,entry['europe_context'],section),
+                binding=({'assessment_reference':entry['assessment_reference']}
+                         if section=='market' and 'assessment_reference' in entry else {})
+                review=await asyncio.wait_for(asyncio.to_thread(reviewer.review,entry['europe_context'],section,**binding),
                                             timeout=45 if section=='market' else 20)
                 if review['original_forecast_sha256']!=entry['europe_forecast_sha256'] or review['section']!=section:
                     raise ValueError('EUROPE_SOURCE_REVIEW_BINDING')
@@ -1140,10 +1375,16 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 from hybrid_engine.telegram_premium_ui import cache_report
                 entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
                 original=entry.get('europe_original_sections',{}).get(section,'')
-                entry['sections'][section]=review['html']+'\n\n<b>İLK TAHMİN / ARŞİV KANITI</b>\n'+original
+                entry['sections'][section]=review['html']
+                if section=='roster' or 'archive' not in entry['sections']:
+                    entry['sections'][section]+='\n\n<b>İLK TAHMİN / ARŞİV KANITI</b>\n'+original
                 entry['section_pages'][section]=split_blocks(entry['sections'][section].splitlines(),limit=3200)
                 if section=='market':
                     details=review.get('details',{})
+                    reference=binding.get('assessment_reference')
+                    reported=details.get('current_assessment_sha256')
+                    if binding and reported is not None and (reference is None or reference.sha256!=reported):
+                        raise ValueError('EUROPE_MARKET_ASSESSMENT_BINDING')
                     # 120-second review cache TTL is not the native price expiry.
                     entry['quote_valid_until_utc']=details.get('quote_valid_until_utc',review['valid_until_utc'])
                     if details.get('admitted_observations'):
@@ -1194,8 +1435,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         try:
             body,page_count=page_view(entry,section,page,now=int(time.time()))
         except ValueError:
-            await query.answer('Sayfa bulunamadı. Bölümü yeniden açın.',show_alert=True)
+            if not answered:await query.answer('Sayfa bulunamadı. Bölümü yeniden açın.',show_alert=True)
             return
+        if section=='market' and page==0 and entry.get('nba_market_refresh_note'):
+            from html import escape
+            body=escape(entry['nba_market_refresh_note'])+'\n\n'+body
         if not answered:await query.answer()
         try:
             await query.edit_message_text(body,parse_mode='HTML',
@@ -1279,15 +1523,31 @@ def build_candidate_application(args, build_app, *, staging=False):
             cycle=app.bot_data.get('research_cycle')
             if cycle:tasks.append(background_task(cycle.run(app)))
             else:tasks.append(background_task(adaptive.run(app)))
+        assessments=app.bot_data.get('current_assessments')
+        if staging and nba_service is not None and assessments and assessments.overtime_research:
+            from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
+            warmup=NBAOvertimeWarmup(assessments)
+            app.bot_data['nba_overtime_warmup']=warmup
+            tasks.append(asyncio.create_task(warmup.run()))
         if staging and not args.replay_only and nba_service is not None and os.getenv('ZEYNAL_TEST_ROTATION_AUTO_ENABLED','0')=='1':
             from hybrid_engine.rotation_cycle import RotationCycle
             rotation_cycle=RotationCycle(root,nba_service.ledger.path,transport,
                 forward_enabled=os.getenv('ZEYNAL_TEST_ROTATION_FORWARD_CALIBRATION','0')=='1',
                 selective_enabled=os.getenv('ZEYNAL_TEST_ROTATION_SELECTIVE','0')=='1',
                 refresh_enabled=os.getenv('ZEYNAL_TEST_ROTATION_REFRESH','0')=='1',
-                half_reference_enabled=True)
+                half_reference_enabled=True,
+                overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1')
             app.bot_data['rotation_cycle']=rotation_cycle
+            if adaptive is not None:
+                adaptive.rotation_wakeup=lambda snapshot:rotation_cycle.request_fixture(snapshot,source_changed=True)
             tasks.append(background_task(rotation_cycle.run()))
+        if (staging and nba_service is not None and provider_bridge is not None
+                and os.getenv('ZEYNAL_TEST_MARKET_AUTO_ENABLED','1')=='1'):
+            from hybrid_engine.prematch_market_capture import PrematchMarketCapture
+            market_capture=PrematchMarketCapture(root,nba_service,provider_bridge,
+                rotation_enabled='rotation_cycle' in app.bot_data,europe_review=app.bot_data.get('europe_data_review'))
+            app.bot_data['prematch_market_capture']=market_capture
+            tasks.append(asyncio.create_task(market_capture.run()))
         async def collect():
             while True:
                 from hybrid_engine.result_poll import poll_once
@@ -1324,10 +1584,14 @@ def build_candidate_application(args, build_app, *, staging=False):
     provider_bridge=None
     if not args.replay_only:
         from hybrid_engine.provider_bridge import ProviderBridge
+        from hybrid_engine.settlement_rules import RuleBook
         provider_bridge=ProviderBridge(data_access,root/'provider-evidence',
-            extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','0')=='1',
+            rule_book=RuleBook.configured(public_directory=root/'public-nba-settlement' if staging else None),
+            extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','1' if staging else '0')=='1',
+            extended_profile=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED_PROFILE','standard' if staging else 'full'),
             regions=os.getenv('ZEYNAL_TEST_ODDS_REGIONS','us'),
-            player_props=os.getenv('ZEYNAL_TEST_ODDS_PLAYER_PROPS','0')=='1')
+            player_props=os.getenv('ZEYNAL_TEST_ODDS_PLAYER_PROPS','0')=='1',
+            compare_secondary=staging)
     _,results=install_isolated_services(app,archive,root,chat_id=config['chat_id'],transport=transport,nba_service=nba_service,
         decision_layer=args.decision_layer,audit_report=audit_report,nba_replay=nba_replay,replay_only=args.replay_only,forward_el=forward_el,provider_bridge=provider_bridge,
         europe_directory=None if args.replay_only else local_path(args.europe_directory) if args.europe_directory else root/'europe')

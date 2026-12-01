@@ -17,7 +17,8 @@ from nba_command import nba_command
 from core.league_identity import resolve_league
 from universal_analysis import UniversalAnalyzeService,render_preflight
 from verified_analysis import production_service
-from ledger_reports import accuracy_command, compare_command, production_reports
+from ledger_reports import accuracy_command, compare_command
+from hybrid_engine.runtime_reports import production_reports
 from telegram_delivery import reply_analysis
 
 from faz13_engine import Faz13Engine, PrematchRequest

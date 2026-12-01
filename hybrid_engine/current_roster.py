@@ -257,12 +257,8 @@ def _official_pdf_abbreviation(team):
     bind_summary. A name or an abbreviation alone must never authorize an
     alias, and unfamiliar franchises retain their original source code.
     """
-    known={('newyorkknicks','NY'):'NYK',
-           ('neworleanspelicans','NO'):'NOP',
-           ('sanantoniospurs','SA'):'SAS',
-           ('goldenstatewarriors','GS'):'GSW'}
-    return known.get((team_key(team['name']),team['abbreviation']),
-                     team['abbreviation'])
+    from core.team_identity import nba_official_code
+    return nba_official_code(team['name'],team['abbreviation'])
 
 
 def nba_rows(extraction, teams, directories, context, report_at):
@@ -710,8 +706,8 @@ def render_review(review):
                 lines.append('Kaynakta ceza bildirimi var; bağımsız uygunluk denetimi yapılmadı.')
             if row['identity_status'] == 'PLAYER_ID_NOT_VERIFIED':
                 lines.append('Oyuncu kimliği bağımsız eşleşmedi; ham rapor satırı.')
-            if row.get('source_clock_precision') == 'MERIDIEM_NOT_STATED':
-                lines.append('NBA raporunda AM/PM yok; tarih/takım eşleştirmesi ESPN maç kaydına bağlı.')
+    if any(row.get('source_clock_precision')=='MERIDIEM_NOT_STATED' for row in rows):
+        lines.extend(['','Saat notu: PDF maç saati alanında AM/PM belirtilmemiş; tarih, sıralı takım çifti ve 12 saatlik saat değeri ESPN maç kaydıyla eşleştirildi. PDF yayın saati bu uyarıdan ayrıdır.'])
     if not rows:
         lines.append('Gösterilebilir oyuncu durum kaydı yok. Boş liste, tam kadro veya ceza yokluğu kanıtı değildir.')
     ref = review.get('official_report')
@@ -726,7 +722,9 @@ def render_review(review):
         lines.append('NBA dizini 403 verdi; açıkça eklenen taze resmî PDF bağlantısı kullanıldı. En güncel rapor olduğu doğrulanmadı.')
     elif review.get('official_discovery_mode')=='BOUNDED_PUBLIC_OFFICIAL_CDN':
         if review.get('official_pdf_clock_verified') is True and review.get('official_stage')=='FIXTURE_ROWS':
-            lines.append('İki resmî rapor dizini 403 verdi; resmî CDN üzerindeki sınırlı otomatik kontrolde PDF başlığı, yayın saati ve maç eşleşmesi doğrulandı. En son yayımlanan rapor olduğu ayrıca doğrulanmadı.')
+            matched=review.get('official_fixture_rows',0)>0
+            scope='maç oyuncu satırları eşleşti' if matched else 'bu maçın oyuncu satırları eşleşmedi'
+            lines.append('İki resmî rapor dizini 403 verdi; resmî CDN üzerindeki sınırlı otomatik kontrolde PDF başlığı ve yayın saati doğrulandı; '+scope+'. En son yayımlanan rapor olduğu ayrıca doğrulanmadı.')
         else:
             lines.append('İki resmî dizin 403 verdi; resmî CDN yedek erişimi denendi ancak rapor içeriğinin güvenilir maç doğrulaması tamamlanmadı.')
     if review.get('official_stage'):
@@ -744,7 +742,7 @@ def render_review(review):
         lines.append(esc(source['url']))
         lines.append('Kaynak SHA: '+source['body_sha256'][:12]+' · Erişim: '+tsi(source['observed_at_utc']))
     lines.extend(['', 'Kayıtlar kaynak gözlemidir; bağımsız tıbbi/ceza uygunluğu doğrulaması değildir.',
-        'İlk beş, dakika/rotasyon ve oyuncu etkisi doğrulanmadı; modele uygulanmadı.',
+        'Bu bölüm yalnız kaynak gözlemleridir; kesin ilk beş veya dakika bilgisi içermez. Burada yeni skor hesaplanmadı, kaynak gözlemleri doğrudan modele uygulanmadı.',
         'NOT_CALIBRATED · Güven endeksi yok'])
     return '\n'.join(lines)
 

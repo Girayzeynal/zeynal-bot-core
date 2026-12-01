@@ -1,5 +1,6 @@
 """Synthetic European provider/source integration; never external Telegram E2E."""
 import asyncio
+import gzip
 import hashlib
 import json
 from copy import deepcopy
@@ -19,6 +20,47 @@ from hybrid_engine.provider_bridge import ProviderBridge,SPORTS
 from hybrid_engine.europe_source_probe import fetch,_COOLDOWN
 from tests.test_europe_integration import Source
 from tests.test_season_archive_audit import NOW
+
+
+class EuropeanOfficialRotationEvidenceTests(TestCase):
+    def test_native_cup_minutes_and_league_overtime_keep_distinct_denominators(self):
+        from historical_research import historical_rows
+        from hybrid_engine.europe_models import catalog
+        from hybrid_engine.europe_rotation_history import rotation_history
+
+        packet = Path(__file__).resolve().parents[1] / 'docs/evidence/europe-native-rotation-20261130.json.gz'
+        with gzip.open(packet, 'rt', encoding='utf-8') as source:
+            cases = json.load(source)
+        for league, native_id, seconds, coach_ids in (
+                ('EUROCUP', 'U2026_128', 2400, ('008866', 'AIP')),
+                ('EUROLEAGUE', 'E2026_129', 2700, ('007973', '008017'))):
+            with self.subTest(league=league):
+                envelope = cases[league]
+                self.assertEqual(digest(envelope['payload']), envelope['sha256'])
+                native = envelope['payload']['catalog']
+                box = envelope['payload']['box']
+                bundle = catalog(native, league, 2026, max_age=None)
+                row, = [versions[0] for versions in historical_rows([(bundle, bundle['sha256'])])
+                        if versions and native_id in versions[0]['provider_fixture_ids']]
+                at = max(native['ingested_at_utc'], box['ingested_at_utc'])
+                context = dict(league=league, season=row['season'], fixture_id='archive-evidence-check',
+                    original_forecast_sha256=None, fixture_start_utc=at+1,
+                    **{side:dict(provider_id=row[side+'_team_id']) for side in ('home', 'away')})
+                report = rotation_history(context, [row], asof_utc=at,
+                    read_receipt=lambda url:box if url==box['source_url'] else None)
+                for side, coach in zip(('home', 'away'), coach_ids):
+                    team = report['teams'][side]
+                    if seconds == 2400:
+                        game, = team['verified_games']
+                        self.assertFalse(team['verified_overtime_games'])
+                        self.assertTrue(team['players'])
+                    else:
+                        game, = team['verified_overtime_games']
+                        self.assertFalse(team['verified_games'])
+                        self.assertFalse(team['players'])
+                    self.assertEqual(game['game_seconds'], seconds)
+                    self.assertEqual(game['coach_id'], coach)
+                self.assertIsNone(report['coach_effect'])
 
 
 class EuropeanSourceTests(IsolatedAsyncioTestCase):
@@ -78,10 +120,57 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
             self.assertEqual(r['details']['admitted_observations'],1,r['html'])
             self.assertIn('GÜNCEL PİYASA DEĞERLENDİRMESİ',r['html']);self.assertIn('Native Book',r['html'])
             self.assertIn('170.5',r['html']);self.assertIn('NOT_CALIBRATED',r['html'])
+            self.assertEqual(r['html'].count('170.5'),1)
             self.assertFalse(r['forecast_changed']);self.assertFalse(r['eligible_for_original_forecast_metrics'])
             self.assertEqual(r['source_context']['current_team_identity']['status'],'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
             self.assertEqual(before,self.originals())
             self.assertTrue(all('/injuries' not in u for _,u in self.calls))
+
+    async def test_roster_reads_native_history_with_separate_source_clocks_for_both_leagues(self):
+        from hybrid_engine.boxes import publish_json, url_for
+
+        boxes = self.root / 'boxes'
+        raw = boxes / 'box-receipts'
+        raw.mkdir(parents=True)
+        self.reviewer.rotation_box_directory = boxes
+        self.reviewer.native_roster_getter = Mock(side_effect=TimeoutError)
+        self.reviewer.getter = Mock(side_effect=TimeoutError)
+        for code, ctx in self.contexts.items():
+            owner, forecast = self.reviewer.resolve(ctx)
+            cut = owner.registry.read_asset(next(r for r in forecast['assets'] if r['file'].startswith('cut-')))
+            team = ctx['home']['provider_id']
+            rows = [r for r in cut['history'] if team in (r['home_team_id'], r['away_team_id'])][-3:]
+            self.assertEqual(len(rows), 3)
+            for row, observed, seconds in zip(rows, (self.now-1, self.now-1, self.now+1),
+                                                (1200, 1199, 1200)):
+                game = next(g for g in owner.fetcher.raw['data'] if g['identifier'] in row['provider_fixture_ids'])
+                document = {}
+                for side in ('local', 'road'):
+                    score = game[side]['score']; ft = 10 + score % 2; made = (score - 30 - ft) // 2
+                    club = row['home_team_id' if side == 'local' else 'away_team_id']
+                    document[side] = dict(total=dict(fieldGoalsMade2=made, fieldGoalsAttempted2=made+20,
+                        fieldGoalsMade3=10, fieldGoalsAttempted3=25, freeThrowsMade=ft, freeThrowsAttempted=ft+4,
+                        offensiveRebounds=10, defensiveRebounds=30, turnovers=12, foulsCommited=18, points=score),
+                        coach=dict(code='C-'+club), players=[dict(
+                            player=dict(club=dict(code=club), season=dict(code=game['identifier'].split('_')[0]),
+                                        person=dict(code=f'{club}-{i}')),
+                            stats=dict(timePlayed=seconds, points=0)) for i in range(10)])
+                url = url_for(row)
+                receipt = owner.fetcher.receipt(url, document)
+                receipt.update(observed_at_utc=observed, ingested_at_utc=observed)
+                publish_json(raw / (digest(dict(provider='EUROLEAGUE_LIVE', url=url)) + '.json'), receipt)
+            before = self.originals()
+            result = self.reviewer.review(ctx, 'roster')
+            rotation = result['details']['official_rotation_history']
+            self.assertEqual(rotation['original_forecast_sha256'],ctx['original_forecast_sha256'])
+            self.assertFalse(rotation['forecast_input'])
+            self.assertFalse(rotation['availability_verified'])
+            self.assertIsNone(rotation['coach_effect'])
+            home = rotation['teams']['home']
+            self.assertEqual([game['fixture_id'] for game in home['verified_games']], [rows[0]['fixture_id']])
+            self.assertEqual(home['players'][0]['mean_seconds_when_played'], 1200)
+            self.assertIn('Geçmiş resmî koç kimliği', result['html'])
+            self.assertEqual(before,self.originals())
 
     async def test_unavailable_eurocup_catalog_does_not_call_an_invented_event_endpoint(self):
         self.active='EUROCUP';self.available=False
@@ -99,6 +188,87 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         self.assertIn('Temel sorgu: periyot',r['html'])
         self.assertIn('FULL/TOTAL',r['html'])
         self.assertEqual(self.reviewer.review(ctx,'market'),r);self.assertEqual(len(self.calls),n)
+
+    async def test_last_five_minutes_do_not_start_a_manual_market_source_read(self):
+        ctx=self.contexts['EUROLEAGUE']
+        self.now=ctx['fixture_start_utc']-300
+        with patch.object(self.reviewer,'current_identity_context') as identity:
+            result=self.reviewer.review(ctx,'market')
+        self.assertEqual(result['status'],'PREMATCH_MARKET_WINDOW_CLOSED')
+        self.assertFalse(self.calls)
+        identity.assert_not_called()
+
+    async def test_scheduled_european_targets_use_first_archives_and_share_native_contract_writer(self):
+        from threading import Event
+        from types import SimpleNamespace
+        from hybrid_engine.assessment_selection import AssessmentReference
+        from hybrid_engine.decision_audit import trace_for
+        from hybrid_engine.decision_layer import DecisionDistribution,RuleEvidence
+        from hybrid_engine.prematch_market_capture import PrematchMarketCapture
+        from hybrid_engine.market_direction_results import audit_batch,read_wrapper
+
+        bridge=self.reviewer.bridge
+        bridge.assessments=object()
+        session=PrematchMarketCapture(self.root,None,bridge,rotation_enabled=False,europe_review=self.reviewer)
+        before=self.originals()
+        for code in self.services:
+            self.active=code
+            ctx=self.contexts[code]
+            tip=ctx['fixture_start_utc'];self.now=tip-600
+            team=next(iter(self.reviewer.pending_market_targets(code,tip-1,tip+1)))
+            self.assertEqual(team['snapshot_sha256'],ctx['original_forecast_sha256'])
+            self.assertEqual(self.reviewer.scheduled_market_context(team),ctx)
+            owner,p=self.reviewer.resolve(ctx)
+            replay=self.reviewer.distribution(owner,p,ctx)
+            pin='a'*64 if code=='EUROLEAGUE' else 'b'*64
+            evaluation=dict(ctx,record_type='CURRENT_RESEARCH_ASSESSMENT_V1',current_assessment_sha256=pin,
+                linked_original_snapshot_sha256=ctx['original_forecast_sha256'],parameter_fit_cutoff_utc=self.now)
+            distribution=DecisionDistribution(replay.forecast,trace_for(evaluation))
+            rule=RuleEvidence(dict(format='EXPLICIT_BOOK_SETTLEMENT_V1',bookmaker_id='native_book',league=code,
+                period='FULL',market='TOTAL',include_overtime=False,stake_rule='WHOLE_STAKE_WIN_LOSS_PUSH',
+                tie_policy='PUSH',observed_at_utc=self.now-30,ingested_at_utc=self.now-30,
+                effective_from_utc=self.now-30,effective_until_utc=None), 'shadow')
+            rule=RuleEvidence(rule.payload,digest(rule.payload))
+            bridge.rule_book=SimpleNamespace(rules=lambda _: {('native_book',code,'FULL','TOTAL'):rule})
+            selection=(None,AssessmentReference('protocol:1',pin),(evaluation,distribution),tip-300)
+            with patch.object(session,'_selection',return_value=selection):
+                self.assertEqual(session.tick(Event()),'ARCHIVED_PREMATCH_CONTRACT')
+            journal=self.root/'current'/'market'
+            batches=[(path,read_wrapper(path)['payload']) for path in journal.rglob('review-*.json')]
+            path,item=next((path,p) for path,p in batches if p['native_price_context']['league']==code)
+            self.assertEqual(item['current_assessment_sha256'],pin)
+            self.assertEqual(item['linked_original_snapshot_sha256'],ctx['original_forecast_sha256'])
+            self.assertIn('contract_sample_evidence',item)
+            self.assertEqual(session.league_status[code],'ARCHIVED_PREMATCH_CONTRACT')
+            from hybrid_engine.europe_reports import EuropeanReports
+            report=EuropeanReports(self.services[code]).read(code)
+            rows,excluded=audit_batch(path,bridge,report['forecasts'],allow_pending=True,
+                candidate_lookup=lambda p,e,c:self.assertEqual(p['current_assessment_sha256'],pin))
+            self.assertFalse(excluded)
+            self.assertEqual([r['outcome'] for r in rows],['PENDING_FINAL'])
+        self.assertEqual(before,self.originals())
+        self.assertFalse(any(provider=='API_BASKETBALL' for provider,_ in self.calls))
+
+    async def test_market_cache_is_partitioned_by_open_assessment_and_expires_with_quote(self):
+        from hybrid_engine.assessment_selection import AssessmentReference
+        ctx=self.contexts['EUROLEAGUE']
+        first=AssessmentReference('protocol:1','a'*64)
+        second=AssessmentReference('protocol:2','b'*64)
+
+        def calculate(_ctx,_owner,_record,*,assessment_reference):
+            return assessment_reference.version,dict(
+                current_assessment_sha256=assessment_reference.sha256,quote_valid_until_utc=self.now+5)
+
+        with patch.object(self.reviewer,'market',side_effect=calculate) as market:
+            a=self.reviewer.review(ctx,'market',assessment_reference=first)
+            b=self.reviewer.review(ctx,'market',assessment_reference=second)
+            self.assertEqual(self.reviewer.review(ctx,'market',assessment_reference=first),a)
+            self.assertEqual(market.call_count,2)
+            self.assertNotEqual(a['html'],b['html'])
+            self.assertEqual(a['valid_until_utc'],self.now+5)
+            self.now+=5
+            self.reviewer.review(ctx,'market',assessment_reference=first)
+            self.assertEqual(market.call_count,3)
 
     async def test_current_official_aliases_reach_native_quote_admission_without_forecast_changes(self):
         ctx=self.contexts['EUROLEAGUE'];before=deepcopy(ctx);originals=self.originals()

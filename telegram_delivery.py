@@ -108,6 +108,16 @@ async def reply_analysis(update,context,report,service):
         parts[-1]=render_timeline(parts[-1],times)
     journal=context.application.bot_data.get('delivery_journal')
     key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='ANALYZE')) if journal else None
+    acceptance=None
+    if journal:
+        from hybrid_engine.accuracy_delivery import release_sha
+        tokens=(getattr(update.message,'text',None) or '').split()
+        league=tokens[1].upper() if len(tokens)>1 else None
+        status=report.get('status')
+        if league in ('NBA','EUROLEAGUE','EUROCUP') and status in (
+                'ANALYSIS_OK','EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK','NBA_ARCHIVE_REPLAY_OK'):
+            acceptance=dict(league=league,release_sha=release_sha(),report_status=status,
+                has_buttons=report.get('reply_markup') is not None)
     for i,text in enumerate(parts):
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
         part_key=key+':part:'+str(i) if journal else None
@@ -121,6 +131,7 @@ async def reply_analysis(update,context,report,service):
             continue
         event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
             part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
+        if acceptance:event['release_acceptance']=acceptance
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
         try:sent=await update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
             reply_markup=report.get('reply_markup') if i==0 else None)
@@ -134,4 +145,7 @@ async def reply_analysis(update,context,report,service):
                 status='TELEGRAM_ACCEPTED' if stamp is not None else 'SERVER_DATE_UNAVAILABLE',
                 telegram_sent_at_utc=stamp,telegram_reply_at_utc=stamp,telegram_ack_at_utc=int(time.time()),
                 telegram_message_id=getattr(sent,'message_id',None)))
+    if acceptance:
+        context.application.bot_data.setdefault('last_analysis_delivery_updates',{})[acceptance['league']]=(
+            update.update_id,len(parts))
     return sent

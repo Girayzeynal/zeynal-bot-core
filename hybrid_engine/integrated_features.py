@@ -22,6 +22,7 @@ def features(state):
         'Tahmin listeleme: '+loaded('predictions_command'),
         'NBA otomatik PREMATCH: '+loaded('nba_overnight_scheduler'),
         'Avrupa otomatik PREMATCH: '+loaded('europe_prematch_scheduler'),
+        'Otomatik maç önü ML / Alt-Üst kaydı: '+loaded('prematch_market_capture')+' · /test research',
         'V2 güncel takım / box tempo adayları: '+loaded('adaptive_v2_worker'),
         'V3 rakip / form / korelasyonlu periyot adayı: '+loaded('issue90_research'),
         'Güncel değerlendirme / tam ortak yollar / ana analiz görünümü: '+loaded('current_assessments'),

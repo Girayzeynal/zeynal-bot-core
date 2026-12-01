@@ -147,6 +147,29 @@ def test_first_half_benchmark_matches_prematch_observation_only_once_and_verifie
         render_comparison(b.root, report())
 
 
+@pytest.mark.parametrize(('line','model','actual','expected'), [
+    (110.5, 111, 112, 'Doğru 1 · Yanlış 0 · Bareme eşit sonuç 0 · Yönsüz tahmin 0 · İsabet %100,0'),
+    (110.5, 111, 110, 'Doğru 0 · Yanlış 1 · Bareme eşit sonuç 0 · Yönsüz tahmin 0 · İsabet %0,0'),
+    (110.5, 110, 110, 'Doğru 1 · Yanlış 0 · Bareme eşit sonuç 0 · Yönsüz tahmin 0 · İsabet %100,0'),
+    (110, 111, 110, 'Doğru 0 · Yanlış 0 · Bareme eşit sonuç 1 · Yönsüz tahmin 0'),
+    (110.5, 110.5, 111, 'Doğru 0 · Yanlış 0 · Bareme eşit sonuç 0 · Yönsüz tahmin 1'),
+])
+def test_first_half_benchmark_direction(source, line, model, actual, expected):
+    from hybrid_engine.iddaa_comparison import render_comparison
+    bulletin, _, _, event, _ = source
+    event['m'][1]['sov'] = str(line)
+    bulletin.review('NBA')
+    forecast = dict(league='NBA', season='2026/2027', fixture_id='official', model_digest='a'*64,
+                    model_version='v1', home='Golden State Warriors', away='Sacramento Kings',
+                    actual=[110, actual - 25], actual_periods={'home': [28, 30, 28, 24],
+                    'away': [25, actual - 83, 30, 28]}, predicted_halves=[[59, model - 59], [55, 55]],
+                    fixture_start_utc=2000, first_archived_at_utc=950)
+    rendered = render_comparison(bulletin.root, {'NBA': {'forecasts': [forecast]}})
+    assert f'Yön · {expected}' in rendered
+    if 'İsabet' not in expected:
+        assert 'İsabet' not in rendered
+
+
 def test_archive_allows_reading_inside_five_minutes_but_excludes_it_from_performance(source):
     b, state, _, _, _ = source
     state['now'] = 1700
@@ -189,3 +212,60 @@ def test_exact_clippers_display_name_alias(source):
     assert '215,5' in b.review('NBA', ctx)
     ctx['home']['official_name'] = 'Los Angeles Lakers'
     assert 'tekil maç eşleşmedi' in b.review('NBA', ctx)
+
+
+def test_discover_additional_native_market_without_claiming_contract(source):
+    b,_,data,event,ctx=source
+    data[MARKETS]['m']['2_777']=dict(st=2,mt=2,mst=777,n='Test Handikap {0}')
+    event['m'].append(dict(i=777,t=2,st=777,s=1,sov='-3.5',
+                           o=[dict(n='Ev',odd=1.9),dict(n='Dep',odd=1.8)]))
+    observation=b.review('NBA',ctx,return_observation=True)
+    assert len(observation['events'][0]['quotes'])==2
+    assert any(r['id']==777 for r in observation['events'][0]['raw_markets'])
+    rendered=b.review('NBA',ctx)
+    assert 'Test Handikap -3.5' in rendered
+    assert 'model/ödeme kapsamı henüz eşlenmedi' in rendered
+
+
+def test_normalize_live_catalog_shapes_and_paginate_without_synthetic_odds(source):
+    from hybrid_engine.iddaa_bulletin import fixture_pages
+    b,_,data,event,ctx=source
+    specs=data[MARKETS]['m']
+    rows=[
+        (1,2,'Maç Sonucu (Uzt. Dahil)',None,['1','2']),
+        (2,115,'Handikaplı 1. Yarı Sonucu {h}','-3.5',['1','2']),
+        (2,776,'{0}. Çeyrek Sonucu','3',['1','0','2']),
+        (2,746,'Ev Sahibi 1. Yarı Altı/Üstü {0}','52.5',['Alt','Üst']),
+        (2,757,'4. Çeyrek Sonucu',None,['1','0','2']),
+        (2,760,'4. Çeyrek Altı/Üstü {0}','52.5',['Alt','Üst']),
+    ]
+    for t,st,label,line,opts in rows:
+        specs[f'{t}_{st}']=dict(st=2,mt=t,mst=st,n=label)
+        event['m'].append(dict(t=t,st=st,s=1,i=1000+st,sov=line,
+                               o=[dict(n=n,odd=1.8) for n in opts]))
+    snapshot=b.review('NBA',ctx,return_observation=True)
+    by={o['native_subtype']:o for o in snapshot['events'][0]['normalized_markets']}
+    assert by[2]['include_overtime'] is True and by[2]['prices']=={'home':1.8,'away':1.8}
+    assert by[115]['line']==-3.5 and by[115]['handicap_orientation']=='UNVERIFIED'
+    assert by[776]['period']=='3Q' and by[776]['prices']['draw']==1.8
+    assert by[776]['include_overtime'] is False
+    assert by[746]['period']=='1H' and by[746]['market']=='HOME'
+    assert by[757]['period']=='4Q' and by[757]['prices']['draw']==1.8
+    assert by[760]['period']=='4Q' and by[760]['include_overtime'] is False
+    assert all(o['price_published_at_utc'] is None and not o['model_matched'] for o in by.values())
+    pages=fixture_pages(snapshot)
+    assert all(len(p.encode('utf-16-le'))//2<=3650 for p in pages)
+    assert '\n'.join(pages).count('#1776')==1
+    assert 'Barem tarafı teyitsiz' in '\n'.join(pages)
+    assert 'ceyrek-toplam-sayi-alti-ustu-1-24603' in '\n'.join(pages)
+
+
+def test_catalog_labels_and_partial_outcomes_cannot_create_a_normalized_row(source):
+    b,_,data,event,ctx=source
+    data[MARKETS]['m']['2_619']=dict(st=2,mt=2,mst=619,n='Ev Sahibi Alt/Üst (Uzt. Dahil) {0}')
+    row=market(619,103.5)
+    row['o'].append(dict(n='Üçüncü',odd=0))
+    event['m'].append(row)
+    result=b.review('NBA',ctx,return_observation=True)['events'][0]
+    assert any(o['subtype']==619 for o in result['raw_markets'])
+    assert not any(o['native_subtype']==619 for o in result['normalized_markets'])

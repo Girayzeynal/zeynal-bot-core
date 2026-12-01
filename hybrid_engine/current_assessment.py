@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 from core.team_identity import digest
-from hybrid_engine import adaptive_models,nba_dynamic
+from hybrid_engine import adaptive_models,europe_current_team,nba_dynamic,nba_score_fallback
 from hybrid_engine.adaptive_research import Registry,read_wrapper
 from hybrid_engine.assessment_storage import encode_paths,decode_paths,native_asset,restore_native
 from hybrid_engine.boxes import publish_json
@@ -33,6 +33,8 @@ POLICY=dict(version=VERSION,refresh_seconds=V3_REFRESH_SECONDS,
     maximum_model_age_seconds=MAXIMUM_V3_MODEL_AGE_SECONDS,
     minimum_lead_seconds=PREMATCH_MINIMUM_LEAD_SECONDS,maximum_records=512,maximum_bytes=256*1024*1024,
     automatic_promotion=False,original_performance_eligible=False)
+EUROPE_TARGET_BOX_SHORTAGES=frozenset(('ADAPTIVE_SIX_BOX_GAMES_PER_TARGET_TEAM_REQUIRED',
+    'ADAPTIVE_TARGET_TEAM_BOX_HISTORY_STALE'))
 
 
 class AssessmentRegistry(Registry):
@@ -139,9 +141,13 @@ class AssessmentRegistry(Registry):
 
 
 class CurrentAssessments:
-    def __init__(self,directory,worker,study):
+    def __init__(self,directory,worker,study,*,overtime_research=False):
         self.root=local_path(directory);self.registry=AssessmentRegistry(self.root/'records')
         self.worker=worker;self.study=study;self.last_report=None;self.attempted={}
+        self.score_fit=None
+        self.europe_fits={}
+        self.overtime_research=overtime_research
+        self.overtime_fits={}
 
     def plan(self,create=False):
         path=self.root/'policy.json'
@@ -156,7 +162,44 @@ class CurrentAssessments:
             raise ValueError('CURRENT_ASSESSMENT_POLICY_CHANGED_NEW_STUDY_REQUIRED')
         return w
 
-    def _capture(self,case,model,plan):
+    def _fit_nba(self,season):
+        try:
+            return self.study.fit(season)[0],None
+        except Abstain as exc:
+            if str(exc) not in nba_score_fallback.BOX_SHORTAGE:
+                raise
+            return None,str(exc)
+
+    def _score_model(self,season):
+        cutoff=int(time.time())
+        slot=cutoff//nba_dynamic.POLICY['refresh_seconds']
+        cached=self.score_fit
+        if cached is None or cached[:2]!=(season,slot):
+            cohort=self.worker.store.cohort('NBA',int(season.split('/')[0]),cutoff)
+            model=nba_score_fallback.fit(cohort,cutoff_utc=cutoff)
+            self.score_fit=(season,slot,model)
+        return self.score_fit[2]
+
+    def _fit_europe(self,code,target):
+        cutoff=int(time.time())
+        league,season=target['league'],target['season']
+        slot=cutoff//adaptive_models.REFRESH_SECONDS
+        cached=self.europe_fits.get(code)
+        if cached is not None and cached[:2]==(season,slot):
+            return cached[2]
+        cohort=self.worker.store.cohort(code,int(season.split('/')[0]),cutoff)
+        if not cohort:
+            raise Abstain('CURRENT_EUROPE_REGULATION_HISTORY_UNAVAILABLE')
+        try:
+            model=self.worker.research.fit(cohort,league,season)[0]
+        except Abstain as exc:
+            if str(exc)!='ADAPTIVE_THIRTY_NATIVE_BOX_GAMES_REQUIRED':
+                raise
+            model=europe_current_team.fit(cohort,league=league,season=season,cutoff_utc=cutoff)
+        self.europe_fits[code]=(season,slot,model)
+        return model
+
+    def _capture(self,case,model,plan,*,box_shortage=None):
         target=case['target'];now=int(time.time());slot=now//POLICY['refresh_seconds']
         version=plan['sha256']+':'+str(slot)
         entry=self.registry.for_version(target['fixture_id'],version)
@@ -164,14 +207,57 @@ class CurrentAssessments:
         if old:
             if old['original_snapshot_sha256']!=case['original']:raise Abstain('CURRENT_ASSESSMENT_ORIGINAL_CONFLICT')
             self.registry.validate_assets(old);return old,False
-        cutoff=model['payload']['cutoff_utc']
-        if not 0<=now-cutoff<=POLICY['maximum_model_age_seconds']:raise Abstain('CURRENT_MODEL_TOO_OLD')
+        if model is not None and not 0<=now-model['payload']['cutoff_utc']<=POLICY['maximum_model_age_seconds']:
+            raise Abstain('CURRENT_MODEL_TOO_OLD')
         if now>=target['fixture_start_utc']-POLICY['minimum_lead_seconds']:raise Abstain('CURRENT_ASSESSMENT_SAFE_WINDOW_CLOSED')
         first=self.worker.verify(target)
-        if target['league']=='NBA':forecast=nba_dynamic.predict(model,target,cutoff_utc=now)
+        europe_box_shortage=None
+        if target['league']=='NBA':
+            if model is None and box_shortage is None:
+                raise ValueError('CURRENT_NBA_MODEL_REQUIRED')
+            if model is not None:
+                try:
+                    forecast=nba_dynamic.predict(model,target,cutoff_utc=now)
+                except Abstain as exc:
+                    if str(exc) not in nba_score_fallback.BOX_SHORTAGE:
+                        raise
+                    box_shortage=str(exc)
+            if box_shortage is not None:
+                snapshot=case['snapshot']
+                if (snapshot['fixture_id']!=target['fixture_id'] or digest(snapshot)!=case['original']
+                        or snapshot['scope']!='REGULATION_ONLY'):
+                    raise ValueError('SCORE_FALLBACK_ORIGINAL_BINDING')
+                model=self._score_model(target['season'])
+                now=int(time.time())
+                scores=[snapshot['prediction'][side] for side in ('home','away')]
+                forecast=nba_score_fallback.predict(model,target,scores,cutoff_utc=now,reason=box_shortage)
         else:
-            forecasts,_,_=adaptive_models.predict(model,target,cutoff_utc=now)
-            forecast=forecasts['PACE_EFFICIENCY']
+            if model['payload']['box_team'] is None:
+                europe_box_shortage='ADAPTIVE_THIRTY_NATIVE_BOX_GAMES_REQUIRED'
+            else:
+                try:
+                    forecasts,_,_=adaptive_models.predict(model,target,cutoff_utc=now)
+                except Abstain as exc:
+                    if str(exc) not in EUROPE_TARGET_BOX_SHORTAGES:
+                        raise
+                    europe_box_shortage=str(exc)
+                else:
+                    pace=forecasts['PACE_EFFICIENCY']
+                    forecast=Forecast(pace.model,pace.samples.mean(axis=0),samples=pace.samples,
+                        metadata=dict(pace.metadata,reported_distribution='JOINT_SAMPLES'))
+            if europe_box_shortage is not None:
+                forecast=europe_current_team.predict(model,target,cutoff_utc=now,box_reason=europe_box_shortage)
+        cutoff=model['payload']['cutoff_utc']
+        overtime=None
+        overtime_status='NO_VERIFIED_PATHS'
+        if self.overtime_research and forecast.model!=nba_score_fallback.VERSION:
+            from hybrid_engine.overtime_market_input import prepare
+            try:
+                overtime=prepare(self.worker.store,target,forecast.samples,asof_utc=int(time.time()),
+                                cache=self.overtime_fits)
+                overtime_status='EMPIRICAL_RESEARCH_PATHS_NOT_CALIBRATED'
+            except (ValueError,KeyError,TypeError,OSError,TimeoutError) as exc:
+                overtime_status=reason(exc)
         final=self.worker.verify(target);generated=int(time.time())
         if generated>=target['fixture_start_utc']-POLICY['minimum_lead_seconds']:raise Abstain('CURRENT_ASSESSMENT_SAFE_WINDOW_CLOSED')
         files=[f for f in self.registry.root.iterdir() if f.is_file()]
@@ -180,6 +266,7 @@ class CurrentAssessments:
         bands=prediction_intervals(forecast);q=forecast.summary()
         paths=dict(encode_paths(forecast.samples),summary=q,intervals=bands,
             model_artifact_sha256=model['sha256'],feature_cutoff_utc=now)
+        if overtime is not None:paths['overtime_research']=overtime
         refs=[self.registry.asset('model',model),self.registry.asset('native-source',native_asset(first)),
               self.registry.asset('native-source',native_asset(final)),self.registry.asset('joint-paths',paths)]
         m=q['metadata'];features=dict(team_efficiency='APPLIED',
@@ -188,7 +275,15 @@ class CurrentAssessments:
             periods='STOCHASTIC_CORRELATED' if m.get('deterministic_period_allocation') is False else 'MODEL_PERIOD_PATHS',
             players='NOT_APPLIED_REQUIRES_VERIFIED_MINUTES_AND_FITTED_PLAYER_MODEL',
             news='OBSERVATION_ONLY_NOT_PLAYER_EFFECT',rest_travel='NOT_APPLIED',
-            overtime='NO_VERIFIED_PATHS',market='SEPARATE_CURRENT_PRICE_REVIEW')
+            overtime=overtime_status,market='SEPARATE_CURRENT_PRICE_REVIEW')
+        if box_shortage is not None:
+            features.update(team_efficiency='ORIGINAL_MARGIN_AND_LEAGUE_TOTAL',
+                box_pace='NOT_APPLIED_INSUFFICIENT_BOX_HISTORY',opponent_form='ORIGINAL_MARGIN_ONLY',
+                market='NOT_APPLIED_SCORE_FALLBACK_ONLY')
+        if europe_box_shortage is not None:
+            features.update(team_efficiency='REGULATION_TEAM_ATTACK_DEFENSE',
+                box_pace='NOT_APPLIED_INSUFFICIENT_BOX_HISTORY',opponent_form='TEAM_MODEL_ONLY',
+                periods='STOCHASTIC_CORRELATED')
         body=dict(record_type=VERSION,version=version,protocol_sha256=plan['sha256'],
             runtime_implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             fixture=dict(target,canonical_id=target['fixture_id'],start_ts_utc=target['fixture_start_utc']),
@@ -221,8 +316,8 @@ class CurrentAssessments:
                and c['original']==pin and c['target']['league']=='NBA']
         if len(found)!=1:raise Abstain('CURRENT_FIXTURE_OR_ORIGINAL_NOT_ELIGIBLE')
         plan=self.plan(create=True)
-        model=self.study.fit(snapshot['season'])[0]
-        p,new=self._capture(found[0],model,plan)
+        model,box_shortage=self._fit_nba(snapshot['season'])
+        p,new=self._capture(found[0],model,plan,box_shortage=box_shortage)
         return dict(status='CURRENT_CANDIDATE_PUBLISHED' if new else 'CURRENT_CANDIDATE_REPLAY',
                     fixture_id=p['fixture']['canonical_id'],sha256=digest(p))
 
@@ -251,11 +346,10 @@ class CurrentAssessments:
             self.attempted[c['target']['fixture_id']]=now
             try:
                 t=c['target']
-                if t['league']=='NBA':model=self.study.fit(t['season'])[0]
-                else:
-                    rows=self.worker.store.cohort(c['code'],int(t['season'].split('/')[0]),int(time.time()))
-                    model=self.worker.research.fit(rows,t['league'],t['season'])[0]
-                p,new=self._capture(c,model,plan)
+                box_shortage=None
+                if t['league']=='NBA':model,box_shortage=self._fit_nba(t['season'])
+                else:model=self._fit_europe(c['code'],t)
+                p,new=self._capture(c,model,plan,box_shortage=box_shortage)
                 captures.append(dict(status='ARCHIVED' if new else 'REPLAY',fixture_id=t['fixture_id'],sha256=digest(p)))
             except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
                 captures.append(dict(status='ABSTAIN',fixture_id=c['target']['fixture_id'],
@@ -289,8 +383,18 @@ class CurrentAssessments:
         """
         from hybrid_engine.live_metrics import metrics
         mapped={}
+        now=int(time.time())
         for r in labels:
-            if r.get('actual') is None:continue
+            if (r.get('actual') is None or r.get('eligible_for_live_performance') is False
+                    or r.get('legacy_publication_clock_unrecorded')):
+                continue
+            label_clock=r.get('label_available_utc')
+            if type(label_clock) is not int or not r['fixture_start_utc']<label_clock<=now:
+                continue
+            # European components share the snapshot SHA. Pair against the
+            # same Bayes QMC component as the archived Telegram score.
+            if str(r.get('league','')).upper() in ('EUROLEAGUE','EUROCUP') and r.get('model_version')!='BAYES_QMC':
+                continue
             key=(r['fixture_id'],r['snapshot_sha256'])
             if key in mapped and any(mapped[key][k]!=r[k] for k in ('actual','actual_periods','fixture_start_utc')):
                 raise ValueError('CURRENT_ASSESSMENT_NATIVE_LABEL_CONFLICT')
@@ -383,6 +487,7 @@ class CurrentAssessments:
                 lines.append('İlk tahminle yayın saati doğrulanmış karşılaştırma: 0 eşleşen maç.')
         if not groups:lines.append('Henüz doğrulanmış sonuçla eşleşme yok.')
         lines.append('Sonuçlar yalnız kayıtlı ileri tarihli adaylara aittir; eski 54 maça sonradan tahmin yazılmaz.')
+        lines.append('Önceki araştırma kayıtları /test modelaudit komutunda.')
         return '\n'.join(lines+['İlk tahmin performansına eklenmez; üstünlük veya kalibrasyon kanıtı değildir.'])
 
     def render_rows(self,rows):
@@ -443,7 +548,7 @@ class CurrentAssessments:
 
     def market_context(self,context):
         p=self.latest(context)
-        if p is None:return None
+        if p is None or p['candidate']['model']==nba_score_fallback.VERSION:return None
         now=int(time.time());age=now-p['prediction_generated_at_utc']
         if not 0<=age<=POLICY['candidate_freshness_seconds'] or now>=p['fixture']['fixture_start_utc']:raise Abstain('CURRENT_ASSESSMENT_STALE_OR_STARTED')
         if now-p['parameter_fit_cutoff_utc']>POLICY['maximum_model_age_seconds']:raise Abstain('CURRENT_MODEL_TOO_OLD')
@@ -462,7 +567,15 @@ class CurrentAssessments:
             linked_original_snapshot_sha256=p['original_snapshot_sha256'],current_assessment_sha256=digest(p))
         from hybrid_engine.decision_audit import trace_for
         from hybrid_engine.decision_layer import DecisionDistribution
-        return snap,DecisionDistribution(forecast,trace_for(snap))
+        overtime=None
+        if 'overtime_research' in asset:
+            from hybrid_engine.overtime_market_input import replay
+            evidence=asset['overtime_research']
+            overtime=replay(evidence,p['fixture'],samples,
+                            regulation_issued_utc=p['prediction_generated_at_utc'])
+            snap['overtime_research_sample_sha256']=evidence['overtime_sample_sha256']
+            snap['overtime_research_model_sha256']=evidence['model']['sha256']
+        return snap,DecisionDistribution(forecast,trace_for(snap),overtime_paths=overtime)
 
     def available_market_context(self,context):
         try:return self.market_context(context)
@@ -478,11 +591,19 @@ class CurrentAssessments:
             return 'Güncel araştırma değerlendirmesi: kayıt henüz yok; ilk tahmin gösteriliyor.\nİlk modelin parametre yaşı: '+age
         q=p['candidate'];now=int(time.time())
         fresh=0<=now-p['prediction_generated_at_utc']<=POLICY['candidate_freshness_seconds'] and now<context['fixture_start_utc'] and now-p['parameter_fit_cutoff_utc']<=POLICY['maximum_model_age_seconds']
+        if q['model']==nba_score_fallback.VERSION:
+            detail=['İlk tahminin beklenen farkı korundu. Toplam doğrulanmış NBA skorlarıyla dengelendi.',
+                    'Box-score geçmişi yetersiz; piyasa yönü bu adaydan üretilmez.']
+        elif q['metadata'].get('box_shortage'):
+            detail=['Takım hücumu, savunması ve normal süre çeyrekleri kullanıldı.',
+                    'Box-score temposu için geçmiş veri yetersiz.']
+        else:
+            detail=['Tempo/verimlilik hesaba uygulandı; oyuncu, haber ve seyahat etkisi uygulanmadı.',
+                    'Tam ortak simülasyon yolları kayıtlı; piyasa aynı değerlendirmeyle karşılaştırılır.']
         return '\n'.join(['🧪 '+('GÜNCEL' if fresh else 'ARŞİV')+' ARAŞTIRMA DEĞERLENDİRMESİ',
             q['model'],f"Ev {q['home']:.2f} · Dep {q['away']:.2f} · Toplam {q['total']:.2f}",
             'Hesap: '+tsi(p['prediction_generated_at_utc'])+' · Model kesiti: '+tsi(p['parameter_fit_cutoff_utc']),
-            'Tempo/verimlilik hesaba uygulandı; oyuncu, haber ve seyahat etkisi uygulanmadı.',
-            'Tam ortak simülasyon yolları kayıtlı; piyasa aynı değerlendirmeyle karşılaştırılır.',
+            *detail,
             'NOT_CALIBRATED · İlk tahmin ve eski deney değiştirilmedi.',
             'Değerlendirme SHA: '+digest(p)[:16]])
 

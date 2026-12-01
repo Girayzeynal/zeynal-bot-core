@@ -76,14 +76,26 @@ def box_diagnostics(record,cut,outcome,receipt):
     baseline=record['models']['POSSESSION_ANALYTIC']['prediction'];prior_pace=baseline['metadata']['pace_mean']
     efficiency=baseline['total']/prior_pace;actual_total=sum(outcome['actual'])
     metrics={}
-    for side in ('home','away'):
+    rotation_observed=receipt['observed_at_utc']>row['fixture_start_utc']
+    for side,native in (('home','local'),('away','road')):
         b=box['teams'][side];prior=[item[1]['teams'][item[2]] for item in cut.features[side]['boxes']]
         attempts=sum(v['fga3'] for v in prior);makes=sum(v['fgm3'] for v in prior)
+        players=[p for p in box['players'] if p['side']==side]
+        game_seconds=(40+5*(len(row['periods'][side])-4))*60
+        minutes_total=sum(p['seconds_played'] for p in players)
+        minutes_verified=(rotation_observed and len({p['player_id'] for p in players})==len(players)
+                          and all(p['seconds_played']<=game_seconds for p in players)
+                          and minutes_total==5*game_seconds)
+        coach=receipt['document'][native].get('coach')
+        code=coach.get('code') if isinstance(coach,dict) else None
+        coach_id=code if rotation_observed and isinstance(code,str) and code.strip() else None
         metrics[side]=dict(estimated_possessions=b['possessions_estimate'],points_per_estimated_possession=b['points']/b['possessions_estimate'],
             three_point_made=b['fgm3'],three_point_attempted=b['fga3'],
             three_point_rate=b['fgm3']/b['fga3'] if b['fga3'] else None,
             prior_pooled_three_point_rate=makes/attempts if attempts else None,prior_box_games=len(prior),
-            rotation_causal_effect=None)
+            player_seconds_reported=minutes_total,player_seconds_expected=5*game_seconds,
+            player_seconds_verified=minutes_verified,postgame_coach_id=coach_id,
+            rotation_causal_effect=None,coach_effect=None)
     return dict(source_sha256=receipt['document_sha256'],source_url=receipt['source_url'],
         observed_at_utc=receipt['observed_at_utc'],teams=metrics,actual_estimated_pace=pace,
         possession_baseline_pace=prior_pace,actual_total=actual_total,possession_baseline_total=baseline['total'],

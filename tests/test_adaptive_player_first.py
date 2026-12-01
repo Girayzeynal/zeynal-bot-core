@@ -59,7 +59,8 @@ class FirstPlayerEvidenceOrderTests(IsolatedAsyncioTestCase):
         worker.refresh_native_history=lambda *args:actions.append("refresh")
         worker.labels=lambda:[]
         worker.journal=SimpleNamespace(publish=lambda _:None)
-        def minutes(*args):
+        def minutes(*args,**kwargs):
+            self.assertTrue(kwargs['refresh_expired'])
             actions.append("minutes")
             self.assertEqual(worker.progress["phase"],"PREGAME_PLAYER_MINUTES_SOURCE")
             self.assertEqual(worker.progress["player_input_status"],"RUNNING")

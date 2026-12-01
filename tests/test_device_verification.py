@@ -34,6 +34,22 @@ def suite():
 class DeliveryBindingTests(TestCase):
     def report(self,events):return evidence_report(events,asof_utc=200)
 
+    def test_release_acceptance_requires_complete_official_analysis_per_league(self):
+        from hybrid_engine.accuracy_delivery import read_analysis
+        events=suite()
+        command,ack,part=[e for e in events if e.get('update_id')==2]
+        part['release_acceptance']=dict(league='NBA',release_sha='b'*40,report_status='ANALYSIS_OK',has_buttons=True)
+        key=digest(dict(update_id=2,chat=17,kind='ANALYZE'))
+        events_by_key={key+':part:0:result':part,'received:2':command,digest(dict(chat=17,message=2)):ack}
+        with patch.dict('os.environ',{'ZEYNAL_RELEASE_SHA':'b'*40}):
+            r=read_analysis(events_by_key,{'NBA':(2,1)},17)
+            self.assertEqual(r['NBA']['status'],'LOCAL_OFFICIAL_API_RECEIPTS_VERIFIED')
+            self.assertEqual(r['EUROCUP']['status'],'NOT_OBSERVED')
+            wrong=read_analysis(events_by_key,{'EUROLEAGUE':(2,1)},17)
+            self.assertEqual(wrong['EUROLEAGUE']['status'],'RELEASE_UNCONFIRMED')
+            ack['transport']='MOCK_OR_UNATTESTED_ENDPOINT'
+            self.assertEqual(read_analysis(events_by_key,{'NBA':(2,1)},17)['NBA']['status'],'UNCONFIRMED')
+
     def test_complete_scope_requires_hash_bound_analysis_same_chat_and_bot(self):
         r=self.report(suite());self.assertTrue(r['complete_command_suite_verified'])
         self.assertEqual(r['complete_analysis_updates'],[2]);self.assertFalse(r['independent_server_signature'])
@@ -150,7 +166,9 @@ class DeviceReviewTests(TestCase):
                              'EUROLEAGUE':dict(status='FAILED',error='SQLITE_BUSY (SQLITE_BUSY/5)',elapsed_ms=200),
                              'EUROCUP':dict(status='READ',matched=13,eligible=12,elapsed_ms=55)},
                     optional={'candidate':dict(status='FAILED',error='REPORT_TIMEOUT'),
-                              'iddaa':dict(status='UNAVAILABLE')})
+                              'iddaa':dict(status='UNAVAILABLE'),
+                              'market_directions':dict(status='RENDERED'),
+                              'rotation_directions':dict(status='FAILED',error='REPORT_TIMEOUT')})
         record = dict(kind='ACCURACY_ALL_DELIVERY',update_id=command['update_id'],
                       chat_id=17,request_sha256=command['request_sha256'],release_sha=release,
                       prepared_at_utc=100,completed_at_utc=103,report=data,
@@ -164,6 +182,8 @@ class DeviceReviewTests(TestCase):
         self.assertEqual(good['report_status'],'PARTIAL_REPORT')
         self.assertEqual(good['leagues']['NBA']['matched'],74)
         self.assertEqual(good['leagues']['EUROLEAGUE']['error'],'SQLITE_BUSY (SQLITE_BUSY/5)')
+        self.assertEqual(good['optional']['market_directions'],dict(status='RENDERED'))
+        self.assertEqual(good['optional']['rotation_directions'],dict(status='FAILED',error='REPORT_TIMEOUT'))
         for altered in ([ack], [ack,dict(ack2,transport='MOCK_OR_UNATTESTED_ENDPOINT')],
                         [ack,dict(ack2,request_text_sha256='a'*64)], [ack,dict(ack2,bot_id=222)],
                         [ack,dict(ack2,ack_at_utc=104)]):

@@ -88,6 +88,29 @@ def _official_only_diagnostic_permission(review,records,now):
         records[0].get('status_updated_at_utc')==timestamp)
 
 
+def official_two_way_assignment(review,records,now):
+    """Narrow administrative exclusion, not medical corroboration.
+
+    Only an exact, fresh, fixture-bound official Out row explicitly labelled
+    G League - Two-Way with the captured PDF digest can establish zero minutes.
+    Never infer this status from roster type, missing ESPN rows, or injury text.
+    """
+    if not _official_only_diagnostic_permission(review,records,now):
+        return False
+    row=records[0]
+    note=row.get('note')
+    if type(note) is not str or re.fullmatch(
+            r'G\s*League\s*[-–—]\s*Two\s*[-–—]\s*Way',note.strip(),re.I) is None:
+        return False
+    count=review.get('official_fixture_rows')
+    if type(count) is not int or count<=0:
+        return False
+    url=review['official_report']['source_url']
+    return any(s.get('url')==url and type(s.get('body_sha256')) is str and
+               re.fullmatch('[0-9a-f]{64}',s['body_sha256']) is not None
+               for s in review['sources'])
+
+
 def official_available(review, row, now):
     return (review.get('official_pdf_clock_verified') is True and review.get('official_stage')=='FIXTURE_ROWS'
             and review.get('official_code')=='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED'
@@ -114,7 +137,7 @@ def projection(context,review,rosters,boxes,*,generated_at_utc,diagnostic_offici
         raise ValueError('SAME_PLAYER_ON_BOTH_CURRENT_TEAMS')
     if type(diagnostic_official_only) is not bool:
         raise ValueError('DIAGNOSTIC_MODE_BOOLEAN_REQUIRED')
-    result={}; history=[]; directory_pins={}; provisional_out=[]; extended_players=[]
+    result={}; history=[]; directory_pins={}; provisional_out=[]; extended_players=[]; administrative_out=[]
     for side in SIDES:
         team=context[side]['provider_id']; directory=rosters[side]
         players=directory['players']; observed=stamp(directory['observed_at_utc'])
@@ -176,6 +199,9 @@ def projection(context,review,rosters,boxes,*,generated_at_utc,diagnostic_offici
                             state=='Out' and
                             _official_only_diagnostic_permission(review,records,now)):
                         provisional_out.append(pid)
+                    elif (not diagnostic_official_only and sources=={'NBA_OFFICIAL_PDF'} and
+                          official_two_way_assignment(review,records,now)):
+                        administrative_out.append(pid)
                     else:
                         raise Abstain('ABSENCE_REQUIRES_BOTH_SOURCE_OBSERVATIONS')
                 excluded.add(pid)
@@ -211,6 +237,7 @@ def projection(context,review,rosters,boxes,*,generated_at_utc,diagnostic_offici
         minutes=capped_rotation(weights)
         result[side]=[dict(player_id=p,expected_minutes=m,
             status=('OUT_OFFICIAL_ONLY_DIAGNOSTIC_NOT_CORROBORATED' if p in provisional_out else
+                'OUT_OFFICIAL_TWO_WAY_ASSIGNMENT' if p in administrative_out else
                 'OUT_SOURCE_CORROBORATED') if p in excluded else
                 'OLDER_SAME_TEAM_PRIOR_OFFICIAL_AVAILABLE' if p in extra else
                 'PAST_ROTATION_PRIOR_NOT_CONFIRMED_AVAILABLE') for p,m in zip(players,minutes)]
@@ -238,6 +265,9 @@ def projection(context,review,rosters,boxes,*,generated_at_utc,diagnostic_offici
         actual=None,lineup_verified=False,confidence_index=None,**result)
     if extended_players:
         payload['extended_rotation_player_ids']=sorted(extended_players)
+    if administrative_out:
+        payload['official_two_way_assignment_player_ids']=sorted(set(administrative_out))
+        payload['assumptions'].append('OFFICIAL_FIXTURE_TWO_WAY_ASSIGNMENT_NOT_MEDICAL_CORROBORATION')
     return dict(payload=payload,sha256=digest(payload))
 
 
@@ -260,14 +290,19 @@ def validate_minutes(wrapped,*,asof_utc,fixture=None):
                 any(type(r['expected_minutes']) not in (int,float) or not math.isfinite(r['expected_minutes']) or
                     not 0<=r['expected_minutes']<=48+1e-8 for r in rows) or
                 any(r.get('status') not in ('OUT_SOURCE_CORROBORATED','PAST_ROTATION_PRIOR_NOT_CONFIRMED_AVAILABLE',
-                                          'OLDER_SAME_TEAM_PRIOR_OFFICIAL_AVAILABLE') or
-                    r['status']=='OUT_SOURCE_CORROBORATED' and r['expected_minutes']!=0 for r in rows) or
+                                          'OLDER_SAME_TEAM_PRIOR_OFFICIAL_AVAILABLE','OUT_OFFICIAL_TWO_WAY_ASSIGNMENT') or
+                    r['status'] in ('OUT_SOURCE_CORROBORATED','OUT_OFFICIAL_TWO_WAY_ASSIGNMENT') and r['expected_minutes']!=0 for r in rows) or
                 abs(sum(r['expected_minutes'] for r in rows)-240)>1e-6):
             raise ValueError('COMPLETE_UNIQUE_PLAYER_MINUTES_REQUIRED')
     extended = sorted(row['player_id'] for side in SIDES for row in p[side]
                       if row['status']=='OLDER_SAME_TEAM_PRIOR_OFFICIAL_AVAILABLE')
     if extended!=p.get('extended_rotation_player_ids',[]):
         raise ValueError('PLAYER_MINUTES_EXTENDED_HISTORY_IDENTITY')
+    administrative=sorted(row['player_id'] for side in SIDES for row in p[side]
+                          if row['status']=='OUT_OFFICIAL_TWO_WAY_ASSIGNMENT')
+    if administrative!=p.get('official_two_way_assignment_player_ids',[]) or (
+            bool(administrative)!=('OFFICIAL_FIXTURE_TWO_WAY_ASSIGNMENT_NOT_MEDICAL_CORROBORATION' in p['assumptions'])):
+        raise ValueError('PLAYER_MINUTES_ADMINISTRATIVE_ABSENCE_IDENTITY')
     return deepcopy(p)
 
 

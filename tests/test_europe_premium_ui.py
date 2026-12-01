@@ -153,7 +153,7 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         reviewer=self.app.bot_data['europe_data_review']
         with patch.object(reviewer,'review',return_value=r) as current:
             await self.click(token,'market')
-        current.assert_called_once_with(entry['europe_context'],'market')
+        current.assert_called_once_with(entry['europe_context'],'market',assessment_reference=None)
         self.assertIn('CURRENT_SOURCE_TEST',self.api.edits[-1]);self.assertEqual(before,self.files())
         roster=dict(r,section='roster')
         with patch.object(reviewer,'review',return_value=roster):
@@ -172,6 +172,23 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         with patch.object(reviewer,'review',return_value=dict(original_forecast_sha256='0'*64,section='market',html='UNTRUSTED')):
             await self.click(token,'market')
         self.assertNotIn('UNTRUSTED',self.api.edits[-1]);self.assertEqual(before,self.files())
+
+    async def test_europe_price_callback_rejects_a_different_assessment_of_same_fixture(self):
+        from hybrid_engine.assessment_selection import AssessmentReference
+        report=await self.open()
+        token=report['reply_markup'].inline_keyboard[0][0].callback_data.split(':')[1]
+        entry=self.app.bot_data['premium_reports'][token]
+        reference=AssessmentReference('p:1','a'*64)
+        entry['assessment_reference']=reference
+        reviewer=self.app.bot_data['europe_data_review']
+        review=dict(original_forecast_sha256=report['forecast_sha256'],section='market',
+                    valid_until_utc=self.clock+120,html='OTHER_MODEL_PRICE',
+                    details=dict(current_assessment_sha256='b'*64))
+        with patch.object(reviewer,'review',return_value=review) as read:
+            await self.click(token,'market')
+        read.assert_called_once_with(entry['europe_context'],'market',assessment_reference=reference)
+        self.assertNotIn('OTHER_MODEL_PRICE',self.api.edits[-1])
+        self.assertIn('EUROPE_SOURCE_REVIEW_UNAVAILABLE',self.api.edits[-1])
 
     async def test_nba_dispatch_output_is_unchanged(self):
         r=await self.app.bot_data['verified_analysis_service'].analyze('NBA','2026-11-11','A','B')

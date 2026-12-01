@@ -48,6 +48,29 @@ class RuntimeIdentityTests(IsolatedAsyncioTestCase):
         await ObservedAnalysis(base,state).analyze('NBA');out=json.dumps(describe(state))
         self.assertNotIn('/secret',out);self.assertNotIn('token=secret',out)
 
+    async def test_score_inputs_belong_to_the_presented_receipt_and_expire(self):
+        from hybrid_engine.active_engine_status import describe as engine_status
+
+        clock=1790000000
+        state={}
+        report=dict(status='ANALYSIS_OK',snapshot=dict(model_version='ORIGINAL',model_digest='a'*64),
+            presented_model=dict(role='ROTATION_ASSESSMENT',version='ROTATION_RESEARCH',
+                projection_sha256='b'*64,generated_at_utc=clock-30,valid_until_utc=clock+30,
+                score_inputs=dict(player_minutes='CORROBORATED_PREMATCH_MINUTES',periods='JOINT_ROTATION_PATHS',
+                    market='untrusted /private/key',secret='PRIVATE_STATUS')))
+        service=ObservedAnalysis(SimpleNamespace(analyze=AsyncMock(return_value=report)),state)
+        with patch('time.time',return_value=clock):
+            self.assertIs(await service.analyze('NBA'),report)
+            shown=describe(state)['last_analysis']['NBA']['presented_model']
+        self.assertEqual(shown['status'],'CURRENT_AT_INSPECTION')
+        self.assertEqual(shown['score_inputs'],dict(player_minutes='CORROBORATED_PREMATCH_MINUTES',
+            periods='JOINT_ROTATION_PATHS'))
+        check=engine_status(state,None,now=clock+30)
+        self.assertFalse(check['scoring']['main_model_uses_verified_player_minutes'])
+        self.assertEqual(check['last_presented_scores']['NBA']['status'],'WINDOW_CLOSED')
+        self.assertEqual(check['last_presented_scores']['NBA']['projection_sha256'],'b'*64)
+        self.assertEqual(check['last_presented_scores']['EUROCUP']['status'],'NO_ANALYSIS_OBSERVED')
+
     async def test_local_http_runtime_endpoint_preserves_ready_contract(self):
         with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_ONLY','ZEYNAL_RELEASE_SHA':'e'*40}):
             main=importlib.import_module('main')

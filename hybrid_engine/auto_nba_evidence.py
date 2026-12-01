@@ -56,6 +56,8 @@ async def collect_auto(snapshot,reviewer,assets,directory,*,now=None,
             raise ValueError('AUTOMATIC_ROSTER_FORECAST_BINDING')
         result['status']='ROSTER_OBSERVED'
         result['roster_status']=review.get('status')
+        result['roster_observed_at_utc']=review.get('observed_at_utc')
+        result['roster_valid_until_utc']=review.get('valid_until_utc')
         result['roster_report']=render_review(review)
         result['espn_observations']=sum(r.get('source')=='ESPN' for r in review.get('records',[]))
         result['official_pdf_observations']=sum(r.get('source')=='NBA_OFFICIAL_PDF'
@@ -75,10 +77,12 @@ async def collect_auto(snapshot,reviewer,assets,directory,*,now=None,
     try:
         collector=input_call or collect
         attempt=await asyncio.wait_for(asyncio.to_thread(
-            collector,snapshot,assets,local_path(directory),reviewer=reviewer),timeout=input_timeout)
+            collector,snapshot,assets,local_path(directory),reviewer=reviewer,refresh_expired=True),timeout=input_timeout)
         result['player_input_status']=attempt.get('status','UNKNOWN')
         result['player_input_reason']=attempt.get('reason')
         result['real_minutes_sha256']=attempt.get('projection')
+        result['minutes_first_archived_at_utc']=attempt.get('first_archived_at_utc')
+        result['minutes_new_record']=attempt.get('new_record') is True
         result['model_coefficients_applied']=False
         result['original_forecast_digest_verified']=bool(
             attempt.get('forecast_changed') is False)
@@ -101,7 +105,7 @@ def render_auto(result):
     esc=html.escape
     lines=['<b>OTOMATİK NBA OYUNCU / KADRO KONTROLÜ</b>',
         'Bu rapor için yeni Telegram komutu veya UserLAnd işlemi gerekmez.',
-        'İlk skor tahmini korunur; oyuncu katsayıları bu skor hesabına uygulanmadı.']
+        'İlk skor tahmini korunur. Bu bölüm kaynak ve dakika girdisi denetimidir; seçili skor modelinden ayrıdır.']
     status=result.get('status','UNKNOWN')
     if status=='ROSTER_OBSERVED':
         lines.append('ESPN gözlemleri: '+str(result.get('espn_observations',0))+
@@ -114,9 +118,20 @@ def render_auto(result):
     lines.append('Gerçek dakika paketi: '+esc(str(observed)))
     if result.get('player_input_reason'):
         lines.append('Engel: '+esc(str(result['player_input_reason'])))
-    if observed in ('PROSPECTIVE_MINUTES_ARCHIVED','EXISTING_MINUTES_REPLAY'):
-        lines.append('Gerçek dakika paketi kaydedildi; bağımsız kalibrasyon ve skora etki henüz doğrulanmadı.')
-    lines.append('Oyuncu etkili skor modeli: <b>BU ANALİZDE AKTİF DEĞİL</b>')
+    if observed=='PROSPECTIVE_MINUTES_ARCHIVED':
+        lines.append('Yeni maç önü dakika projeksiyonu arşivlendi; kesin ilk beş veya gerçekleşen dakika değildir.')
+    elif observed=='EXISTING_MINUTES_REPLAY':
+        lines.append('Geçerlilik kontrolünden geçen arşiv dakika paketi kullanıldı; yeni paket üretilmedi.')
+    selected=result.get('selected_rotation')
+    if selected:
+        lines.append('Gösterilen ayrı rotasyon modeli: '+esc(selected['pin'][:16])+
+            ' · '+('kart oluşturulurken geçerli' if selected['valid_until']>result.get('render_asof_utc',0)
+                       else 'kaynak süresi doldu; arşiv referansı'))
+        lines.append('Bu skorun dakika girdisi: '+esc(selected['minute_source']))
+    else:
+        lines.append('Bu kadro kontrolünde oyuncu etkili skor yeniden hesaplanmadı; ayrı rotasyon arşivinin durumu bu rapordan çıkarılamaz.')
+        lines.append('Bu kaynak denetiminde yeni skor: <b>BU ANALİZDE AKTİF DEĞİL</b>')
+    lines.append('Bağımsız kalibrasyon: doğrulanmadı.')
     return '\n'.join(lines)
 
 
@@ -150,12 +165,27 @@ def schedule_auto(app,league,report,chat_id,*,clock=time.time):
         forecast_changed=False,model_coefficients_applied=False,
         telegram_followup_delivery='NOT_ATTEMPTED')
 
+    attempt_receipt=state['auto_nba_last_attempt']
+
     async def work():
-        receipt=state['auto_nba_last_attempt']
+        receipt=attempt_receipt
         receipt['status']='RUNNING'
         try:
             result=await collect_auto(snapshot,config['reviewer'],config['assets'],
                                      config['directory'])
+            # Wake only the existing serial worker; never fit or fetch odds here.
+            if result.get('minutes_new_record') and result.get('player_input_status')=='PROSPECTIVE_MINUTES_ARCHIVED':
+                wake=getattr(state.get('rotation_cycle'),'request_fixture',None)
+                if callable(wake):
+                    try:wake(snapshot,source_changed=True)
+                    except (ValueError,KeyError,TypeError,RuntimeError):pass
+            selected=report.get('presented_model')
+            if isinstance(selected,dict) and selected.get('role')=='ROTATION_ASSESSMENT':
+                pin=selected.get('projection_sha256');until=selected.get('valid_until_utc')
+                inputs=selected.get('score_inputs') or {}
+                if isinstance(pin,str) and len(pin)==64 and type(until) is int:
+                    result['selected_rotation']=dict(pin=pin,valid_until=until,minute_source=str(inputs.get('player_minutes','UNKNOWN')))
+                    result['render_asof_utc']=int(clock())
             receipt.update(status='DATA_COLLECTION_FINISHED',
                 completed_at_utc=int(clock()),
                 roster_status=result.get('roster_status') or result['status'],
@@ -181,8 +211,10 @@ def schedule_auto(app,league,report,chat_id,*,clock=time.time):
                     section_pages=dict(entry['section_pages']))
                 new_entry['sections']['roster']=current
                 new_entry['section_pages']['roster']=split_blocks(current.splitlines(),limit=3200)
-                new_entry['roster_review_at_utc']=int(clock())
-                new_entry['roster_valid_until_utc']=int(clock())+300
+                now=int(clock())
+                observed=result.get('roster_observed_at_utc');valid=result.get('roster_valid_until_utc')
+                new_entry['roster_review_at_utc']=observed if type(observed) is int else now
+                new_entry['roster_valid_until_utc']=min(valid,snapshot['fixture_start_utc']) if type(valid) is int else now
                 new_entry['roster_auto_ready']=True
                 cache_report(state['premium_reports'],token,new_entry)
                 receipt['status']='ROSTER_BUTTON_UPDATED'

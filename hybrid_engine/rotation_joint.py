@@ -21,6 +21,33 @@ SCENARIOS=8192
 SEED=20261127
 MARKETS={'1Q':[0],'2Q':[1],'3Q':[2],'4Q':[3],'1H':[0,1],'2H':[2,3],'FULL':[0,1,2,3]}
 
+class RotationMarketPaths:
+    """Read the archived 8,192 rotation draws through the market value interface."""
+
+    def __init__(self, paths, full_scores=None):
+        self.paths=paths
+        self.full_scores=full_scores
+
+    def values(self,period,market,*,include_overtime=False):
+        if period not in MARKETS or market not in ('TOTAL','HOME','AWAY','HOME_HANDICAP','WINNER'):
+            raise ValueError('UNSUPPORTED_DISTRIBUTION_MARKET')
+        if include_overtime and period not in ('FULL','4Q','2H'):
+            raise Abstain('EARLY_PERIOD_OVERTIME_CONTRACT_UNSUPPORTED')
+        if include_overtime and self.full_scores is None:
+            raise Abstain('NO_VERIFIED_OVERTIME_SIMULATION_PATHS')
+        if include_overtime and period=='FULL':
+            scores=self.full_scores
+        else:
+            if self.paths is None:
+                raise Abstain('NO_DISTRIBUTION_FOR_REQUESTED_MARKET')
+            scores=self.paths[:,MARKETS[period],:].sum(axis=1)
+            if include_overtime:
+                scores=scores+(self.full_scores-self.paths.sum(axis=1))
+        if market=='TOTAL':return scores.sum(axis=1)
+        if market=='HOME':return scores[:,0]
+        if market=='AWAY':return scores[:,1]
+        return scores[:,0]-scores[:,1]
+
 def residual_pool(rows,target,cutoff):
     """First archived forecast per fixture, then require a known regulation label."""
     groups=defaultdict(list)
@@ -46,7 +73,7 @@ def residual_pool(rows,target,cutoff):
     if len(out)<2:raise Abstain('JOINT_RESIDUAL_HISTORY_INSUFFICIENT')
     return out
 
-def simulate(quarters,pool):
+def draw_paths(quarters,pool):
     q=np.asarray(quarters,dtype=float);e=np.asarray([r['errors'] for r in pool],dtype=float)
     if (q.shape!=(4,2) or not np.isfinite(q).all() or (q<0).any() or (q.sum(axis=0)<=0).any()
         or e.ndim!=3 or e.shape[1:]!=(4,2) or len(e)<2 or not np.isfinite(e).all()):
@@ -58,6 +85,10 @@ def simulate(quarters,pool):
     raw=q[None,:,:]+draw
     clipped=int((raw<0).any(axis=(1,2)).sum())
     paths=np.rint(np.maximum(raw,0)).astype(np.int32)
+    return q,paths,mean,clipped
+
+def simulate(quarters,pool,*,with_paths=False):
+    q,paths,mean,clipped=draw_paths(quarters,pool)
     report={}
     for label,idx in MARKETS.items():
         scores=paths[:,idx,:].sum(axis=1)
@@ -67,12 +98,13 @@ def simulate(quarters,pool):
             for k,v in cols.items()}
     totals=paths.sum(axis=1);margin=totals[:,0]-totals[:,1]
     if np.unique(totals.sum(axis=1)).size<2:raise Abstain('JOINT_TOTAL_VARIATION_UNSUPPORTED')
-    return dict(markets=report,scenarios=len(paths),seed=SEED,unique_game_totals=int(np.unique(totals.sum(axis=1)).size),
+    result=dict(markets=report,scenarios=len(paths),seed=SEED,unique_game_totals=int(np.unique(totals.sum(axis=1)).size),
         regulation_outcomes=dict(home=float(np.mean(margin>0)),tie=float(np.mean(margin==0)),away=float(np.mean(margin<0))),
         negative_path_clips=clipped,source_mean_residual=mean.tolist(),point_quarters=q.tolist(),
         point_team_scores=q.sum(axis=0).tolist(),point_total=float(q.sum()),
         scenario_sha256=digest(paths.tolist()),calibrated=False,
         uncertainty_scope='TRANSFERRED_CENTERED_ORIGINAL_FORECAST_ERRORS_NOT_CANDIDATE_CALIBRATION')
+    return (result,paths) if with_paths else result
 
 def main():
     from ledger_reports import LedgerReports

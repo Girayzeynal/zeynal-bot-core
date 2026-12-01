@@ -62,6 +62,21 @@ class CurrentReviewTests(unittest.TestCase):
         self.assertEqual(p['event_clock_binding']['payload']['prematch_deadline_utc'],self.snap['fixture_start_utc'])
         self.assertEqual(p['native_quote_sha256'],self.obs['payload']['source']['native_quote_sha256'])
 
+    def test_batch_admission_replays_receipt_once_and_rejects_tampered_member(self):
+        from hybrid_engine.current_market_review import admit_odds_batch
+        observations=odds_observations(self.detail,self.snap,discovery=self.catalog)[0]
+        expected=[admit_odds(o,self.snap,self.catalog,self.detail) for o in observations]
+        with patch('hybrid_engine.provider_bridge.odds_observations',wraps=odds_observations) as replay:
+            actual=admit_odds_batch(observations,self.snap,self.catalog,self.detail)
+            self.assertEqual(replay.call_count,1)
+        self.assertEqual([[q.sha256 for q in row] for row in actual],
+                         [[q.sha256 for q in row] for row in expected])
+        altered=deepcopy(observations[-1])
+        altered['payload']['quotes'][0]['line']+=1
+        altered['sha256']=digest(altered['payload'])
+        with self.assertRaisesRegex(ValueError,'NOT_IN_RECEIPTS'):
+            admit_odds_batch([observations[0],altered],self.snap,self.catalog,self.detail)
+
     def test_changed_line_rehashed_observation_not_accepted_as_native(self):
         o=deepcopy(self.obs);o['payload']['quotes'][0]['line']+=1;o['sha256']=digest(o['payload'])
         with self.assertRaisesRegex(ValueError,'NOT_IN_RECEIPTS'):admit_odds(o,self.snap,self.catalog,self.detail)
@@ -114,6 +129,94 @@ class CurrentReviewTests(unittest.TestCase):
     def test_verified_ot_rule_without_ot_samples_is_blocked(self):
         row=self.review(rules=self.with_rule(self.rule(overtime=True)))['rows'][0]
         self.assertEqual(row['status'],'NO_VERIFIED_OVERTIME_SIMULATION_PATHS');self.assertIsNone(row['expected_value'])
+
+    def test_scheduled_team_archive_requires_native_contract_and_uses_prepared_distribution(self):
+        from types import SimpleNamespace
+        from hybrid_engine.provider_bridge import nba_provider_panel
+        from hybrid_engine.assessment_selection import AssessmentReference
+        pin='a'*64
+        snapshot=dict(self.snap,parameter_fit_cutoff_utc=NOW-3600)
+        evaluation=dict(snapshot,current_assessment_sha256=pin,linked_original_snapshot_sha256=digest(snapshot),
+                        record_type='CURRENT_RESEARCH_ASSESSMENT_V1')
+        distribution=DecisionDistribution(self.dist.forecast,trace_for(evaluation))
+        obs=odds_observations(self.detail,snapshot,discovery=self.catalog)[0]
+        source=dict(status='CURRENT_OBSERVATIONS_NOT_HISTORICAL_FORECAST_INPUTS',
+                    configuration={'THE_ODDS_API':'CONFIGURED_NOT_TESTED'},providers={'THE_ODDS_API':dict(
+            observations=obs,discovery_source_pin=digest(self.catalog),source_pin=digest(self.detail))})
+        books={}
+        bridge=ProviderBridge(ProviderAccess({}),self.root/'native',rule_book=SimpleNamespace(rules=lambda _:books))
+        bridge.assessments=object()
+        bridge._save(self.catalog);bridge._save(self.detail)
+        args=dict(structured=True,source_report=source,assessment_reference=AssessmentReference('p:1',pin),
+                  require_contract=True,prepared_assessment=(evaluation,distribution),prematch_deadline=NOW+30)
+        view=nba_provider_panel(snapshot,None,bridge,**args)
+        self.assertEqual(view['market_review_status'],'NO_NATIVE_SETTLEMENT_MATCH')
+        self.assertFalse(list((self.root/'current-market-reviews').rglob('review-*.json')))
+        books.update(self.with_rule(self.rule()))
+        view=nba_provider_panel(snapshot,None,bridge,**args)
+        self.assertEqual(view['market_review_status'],'REVIEW_ARCHIVED')
+        self.assertEqual(len(list((self.root/'current-market-reviews').rglob('market-commit-*.json'))),1)
+
+    def test_rotation_uses_its_archived_overtime_with_a_matched_native_rule(self):
+        import os
+        from types import SimpleNamespace
+        from hybrid_engine.boxes import publish_json
+        from hybrid_engine.overtime_market_input import prepare
+        from hybrid_engine.rotation_direction_evidence import audit,capture,build
+        from hybrid_engine.rotation_joint import simulate
+        from hybrid_engine.rotation_premium import native_comparison
+        from tests.test_overtime_research import cohort
+
+        rule=self.rule(overtime=True)
+        bridge=ProviderBridge(ProviderAccess({}),self.root/'prices',
+            rule_book=SimpleNamespace(rules=lambda at:self.with_rule(rule)))
+        bridge._save(self.catalog);bridge._save(self.detail)
+        quarters=[[25,25]]*4
+        pool=[dict(errors=np.full((4,2),offset).tolist()) for offset in (-1,1)]
+        sim,paths=simulate(quarters,pool,with_paths=True)
+        pool_pin=digest(pool)
+        publish_json(self.root/('joint-pool-'+pool_pin+'.json'),dict(payload=pool,sha256=pool_pin))
+        row=dict(fixture_id=self.snap['fixture_id'],league='NBA',season=self.snap['season'],
+            fixture_start_utc=self.snap['fixture_start_utc'],snapshot_sha256=digest(self.snap))
+        p=dict(simulation=sim,residual_pool_sha256=pool_pin,original_snapshot_sha256=digest(self.snap),
+            fixture_start_utc=row['fixture_start_utc'],calibrated=False,forecast_changed=False,production_enabled=False)
+        raw=(NOW,NOW,'a'*64,p,row)
+        args=(raw,self.snap,bridge,digest(self.catalog),digest(self.detail),NOW)
+        self.assertEqual(build(*args,folder=self.root)['rows'][0]['status'],'OVERTIME_MODEL_UNAVAILABLE')
+        with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=(cohort(NOW),1,0)):
+            p['overtime_research']=prepare(None,self.snap,paths,asof_utc=NOW,cache={})
+        with patch('hybrid_engine.rotation_premium.replay_full_with_overtime',side_effect=ValueError('damaged sample')):
+            unavailable=build(*args,folder=self.root,presentation=True)['rows'][0]
+        self.assertEqual(unavailable['status'],'OVERTIME_MODEL_UNAVAILABLE')
+        self.assertNotIn('raw_contract_probabilities',unavailable)
+        market=build(*args,folder=self.root,presentation=True)['rows'][0]
+        self.assertEqual(market['status'],'VERIFIED_OVERTIME_POINT_DIRECTION')
+        self.assertGreater(market['point_mean'],sim['markets']['FULL']['total']['mean'])
+        self.assertAlmostEqual(sum(market['raw_contract_probabilities'].values()),1.)
+        summary,pages,_=native_comparison(raw,[market],NOW,paths)
+        self.assertIn('uzatma dahil',summary)
+        self.assertIn('Ham simülasyon',pages[-1])
+        row['actual']=None
+        self.assertEqual(capture(self.root,raw,self.snap,bridge,
+            native_pins=(digest(self.catalog),digest(self.detail))),'CAPTURED_DIRECTION_OBSERVATION')
+        for path in (*self.root.glob('rotation-direction-*.json'),*self.root.glob('direction-commit-*.json')):
+            os.utime(path,(NOW,NOW))
+        completed=row['fixture_start_utc']+3600
+        row.update(actual=[100,100],actual_periods=dict(home=[25]*4+[14],away=[25]*4+[13]),
+            final_with_ot=[114,113],label_available_utc=completed)
+        with patch('hybrid_engine.player_inputs.load_snapshot',return_value=self.snap):
+            measured=audit(self.root,[raw],completed,bridge=bridge)
+            rate=measured['market_rates'][0]
+            self.assertEqual(rate['outcomes'],{'WIN':1})
+            prices=market['prices']
+            expected_paired=int(prices['under']!=prices['over'])
+            self.assertEqual(rate['paired'],expected_paired)
+            self.assertEqual(rate['rotation_hits'],expected_paired)
+            self.assertEqual(rate['market_hits'],int(prices['over']<prices['under']))
+            row['final_with_ot']=[114,100]
+            denied=audit(self.root,[raw],completed,bridge=bridge)
+            self.assertEqual(denied['excluded'],{'ROTATION_NATIVE_FINAL_SCORE_CONFLICT':1})
+            self.assertEqual(denied['market_rates'],[])
 
     def test_rule_for_other_book_or_future_effective_date_not_accepted(self):
         for c in [dict(bookmaker_id='OTHER'),dict(effective_from_utc=NOW+1),dict(effective_until_utc=NOW)]:
@@ -383,6 +486,11 @@ class CurrentReviewTests(unittest.TestCase):
                 ot[reg[:,0]==reg[:,1],0]=1
                 distribution=DecisionDistribution(self.dist.forecast,self.dist.trace,overtime_paths=ot)
             review=evaluate(self.obs,distribution,asof_utc=NOW,native_quotes=self.quotes,rules=rules)
+            from hybrid_engine.market_direction_ui import cards, render
+            card,=cards(review,distribution.forecast,tipoff_utc=start,fixture_id=self.snap['fixture_id'])
+            self.assertIs(card['contract']['includes_overtime'],include_ot)
+            scope='uzatma dahil' if include_ot else 'normal süre'
+            self.assertIn(f'Kuralı eşleşmiş ham ödeme ({scope})',render(card))
             directory=self.root/('ot' if include_ot else 'reg')
             w=CurrentReviewJournal(directory).record(self.snap,distribution,[review],
                 decision_utc=NOW,native_context=self.snap)
@@ -507,3 +615,59 @@ class CurrentReviewTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+def test_same_game_benchmark_retains_first_distinct_contract_and_counts_pass():
+    from hybrid_engine.market_direction_results import same_game_benchmark
+    def row(fixture,line,decision,direction,actual,outcome,tag):
+        return dict(group=('NBA','2026/2027','v3','book','TOTAL',False,line,'m','r'),
+            strategy='CURRENT',fixture_id=fixture,decision_utc=decision,completed_at_utc=decision,
+            quote_sha256=tag,prices={'under':1.8,'over':2.0},direction=direction,actual_side=actual,
+            outcome=outcome,probabilities={'under':.45,'push':.1,'over':.45} if direction is None else
+            {'under':.3,'push':.1,'over':.6})
+    first=row('a',220.5,1,'over','over','WIN','a')
+    later=row('a',225.5,3,'over','under','LOSS','b')
+    ambiguous_a=row('b',221.5,2,'over','under','LOSS','c')
+    ambiguous_b=row('b',222.5,2,'over','under','LOSS','d')
+    passed=row('c',223.5,2,None,'under','PASS','e')
+    settled,=same_game_benchmark([later,ambiguous_a,first,ambiguous_b,passed])
+    assert settled['settled']==2 and settled['ambiguous']==1 and settled['passed']==1
+    assert settled['win']==1 and settled['loss']==0 and settled['hit_rate']==1
+    assert settled['matched_directions']==1 and settled['model_hits']==1 and settled['market_hits']==0
+    assert settled['brier_n']==2
+
+
+def test_market_candidate_audit_recovers_exact_old_eurocup_publication(tmp_path):
+    from hybrid_engine.boxes import publish_json
+    from hybrid_engine.current_assessment import AssessmentRegistry, VERSION
+    from hybrid_engine.market_direction_results import candidate_checker
+    from types import SimpleNamespace
+
+    old = tmp_path/'research-protocols'/'current-assessment'/'protocol-old'
+    registry = AssessmentRegistry(old/'records')
+    active = AssessmentRegistry(tmp_path/'research-protocols'/'current-assessment'/'protocol-active'/'records')
+    policy = dict(registered_at_utc=800,source_pins={'historical':digest('old')},
+                  policy=dict(version=VERSION,automatic_promotion=False))
+    protocol = digest(policy)
+    publish_json(old/'policy.json',dict(payload=policy,sha256=protocol))
+    model = digest('candidate')
+    original = digest('first-snapshot')
+    candidate = dict(model='EURO_TEST')
+    bands = dict(sample_sha256=digest('sample'))
+    art = registry.asset('joint-paths',dict(summary=candidate,intervals=bands,model_artifact_sha256=model))
+    fixture = dict(league='EuroCup',season='2026/2027',fixture_id='a',canonical_id='a',
+                   start_ts_utc=2000,fixture_start_utc=2000)
+    payload = dict(fixture=fixture,version=protocol+':0',protocol_sha256=protocol,record_type=VERSION,
+        original_snapshot_sha256=original,prediction_generated_at_utc=1000,
+        source_available_max_utc=900,assets=[art],candidate=candidate,intervals=bands,
+        production_enabled=False,actual=None)
+    with patch('time.time',return_value=1001):
+        written,_ = registry.record(payload)
+    cover = dict(current_assessment_sha256=digest(written),linked_original_snapshot_sha256=original,
+                 prediction_utc=1000,decision_utc=1010,sample_sha256=bands['sample_sha256'])
+    evaluation = dict(league='EUROCUP',season='2026/2027',fixture_id='a',
+                      fixture_start_utc=2000,model_digest=model,model_version='EURO_TEST')
+    check = candidate_checker(SimpleNamespace(registry=active),tmp_path)
+    check(cover,evaluation,1011)
+    with unittest.TestCase().assertRaisesRegex(ValueError,'CANDIDATE_PUBLICATION_SCOPE_CONFLICT'):
+        check(cover,dict(evaluation,league='EUROLEAGUE'),1011)

@@ -26,11 +26,21 @@ POLICY_SHA=digest(dict(version=VERSION,implementation_sha256=hashlib.sha256(Path
                       recommendations_enabled=False,forecast_retiming_allowed=False))
 
 
-def admit_odds(observation,snapshot,discovery,detail):
-    """Replay native parser membership; no caller-provided verification boolean."""
+def admit_odds_batch(observations,snapshot,discovery,detail):
+    """Authenticate the same immutable receipt pair once per batch, not per row."""
     from hybrid_engine.provider_bridge import odds_observations
     candidates,_=odds_observations(detail,snapshot,discovery=discovery)
-    if observation['sha256'] not in {r['sha256'] for r in candidates}:
+    pins={r['sha256'] for r in candidates}
+    return [_admit_member(observation,pins) for observation in observations]
+
+
+def admit_odds(observation,snapshot,discovery,detail):
+    """Replay native parser membership; no caller-provided verification boolean."""
+    return admit_odds_batch([observation],snapshot,discovery,detail)[0]
+
+
+def _admit_member(observation,pins):
+    if observation['sha256'] not in pins:
         raise ValueError('NATIVE_PRICE_OBSERVATION_NOT_IN_RECEIPTS')
     p=validate(observation['payload'])
     if digest(p)!=observation['sha256']:
@@ -130,6 +140,7 @@ def evaluate(observation,distribution,*,asof_utc,native_quotes=(),rules=None):
                 mass=dict(under=float(np.mean(contract<threshold)),push=float(np.mean(contract==threshold)),over=float(np.mean(contract>threshold)))
                 ev={s:mass[s]*(price-1)-mass['under' if s=='over' else 'over'] for s,price in row['prices'].items()}
                 item.update(raw_contract_probabilities=mass,conditional_probability_is_contract_settlement=True,
+                    contract_includes_overtime=rule.payload['include_overtime'],
                     expected_value=ev,status='NO_EDGE' if max(ev.values())<=0 else 'UNCALIBRATED')
                 item['price_benchmarks']['settlement_scope_verified']=True
                 no_push=1-mass['push'];bench=item['price_benchmarks']['no_vig']
@@ -155,6 +166,17 @@ class CurrentReviewJournal:
     def record(self,snapshot,distribution,reviews,*,decision_utc,native_context=None):
         with _JOURNAL_LOCK:
             return self._record(snapshot,distribution,reviews,decision_utc=decision_utc,native_context=native_context)
+
+    def has_prematch_commit(self, snapshot, batch):
+        from hybrid_engine.market_direction_results import read_wrapper
+        key=batch['manifest_sha256']
+        name='market-commit-'+key+'.json'
+        segment=fixture_journal_directory(self.root,snapshot['league'],snapshot['fixture_id'])
+        paths=[path for path in (self.root/name,segment/name) if path.is_file()]
+        if len(paths)!=1:return False
+        proof=read_wrapper(paths[0],65536)['payload']
+        return (proof['format']=='CURRENT_MARKET_DURABLE_COMMIT_V1' and proof['manifest_sha256']==key
+                and proof['batch_sha256']==batch['sha256'] and proof['eligible'] is True)
 
     def _record(self,snapshot,distribution,reviews,*,decision_utc,native_context=None):
         from hybrid_engine.intervals import prediction_intervals

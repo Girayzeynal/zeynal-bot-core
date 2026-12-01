@@ -110,20 +110,28 @@ def compare(summary,snapshot,control,candidate,now):
         or summary['fixture_start_utc']!=tip or summary['generated_at_utc']>now
         or not now<tip-PREMATCH_MINIMUM_LEAD_SECONDS):
         raise Abstain('FACTOR_FORECAST_BINDING_OR_CLOCK')
+    teams=[snapshot[s]['provider_id'] for s in ('home','away')]
+    if teams!=[summary['teams'][s]['team_id'] for s in ('home','away')]:
+        raise ValueError('FACTOR_TEAM_BINDING')
+    rotation=[rotation_from_summary(summary['teams'][s]) for s in ('home','away')]
+    return compare_exposures(rotation,digest(summary),snapshot,control,candidate,now)
+
+
+def compare_exposures(rotation,pin,snapshot,control,candidate,now):
+    tip=snapshot['fixture_start_utc'];fid=snapshot['fixture_id']
+    if not snapshot['prediction_generated_at_utc']<=now<tip-PREMATCH_MINIMUM_LEAD_SECONDS:
+        raise Abstain('FACTOR_FORECAST_BINDING_OR_CLOCK')
     a,b=control['payload'],candidate['payload']
     if (a['season']!=snapshot['season'] or b['season']!=snapshot['season']
         or a['training_sha256']!=b['training_sha256'] or a['cutoff_utc']!=b['cutoff_utc']
         or a['cutoff_utc']>now or fid in a['training_fixture_ids'] or fid in b['training_fixture_ids']):
         raise ValueError('FACTOR_TRAINING_BINDING')
     teams=[snapshot[s]['provider_id'] for s in ('home','away')]
-    if teams!=[summary['teams'][s]['team_id'] for s in ('home','away')]:
-        raise ValueError('FACTOR_TEAM_BINDING')
-    rotation=[rotation_from_summary(summary['teams'][s]) for s in ('home','away')]
     if set(rotation[0])&set(rotation[1]):raise Abstain('FACTOR_PLAYER_ON_BOTH_TEAMS')
     base=predict(control,*teams,rotation);player=predict(candidate,*teams,rotation)
     return dict(format=VERSION,status='FORWARD_FACTOR_RESEARCH',fixture_id=fid,
         fixture_start_utc=tip,generated_at_utc=now,original_snapshot_sha256=digest(snapshot),
-        rotation_sha256=digest(summary),model_sha256=candidate['sha256'],control_sha256=control['sha256'],
+        rotation_sha256=pin,model_sha256=candidate['sha256'],control_sha256=control['sha256'],
         original_prediction=snapshot['prediction'],team_control=base,player_candidate=player,
         training_games=b['training_games'],player_terms=len(b['players']),
         pace_delta=player['estimated_shared_possessions']-base['estimated_shared_possessions'],

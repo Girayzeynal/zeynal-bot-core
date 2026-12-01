@@ -40,6 +40,7 @@ class AdaptiveWorker:
         self.journal=EuropeanPrematchScheduler({},self.root/'attempts')
         self.seen=set();self.running=False;self.sequence=0;self.retry={};self.player_retry={}
         self.last_report=None;self.last_journal=0;self.group_reports={};self.refreshed=set()
+        self.rotation_wakeup=None
         self.progress=dict(phase='NOT_STARTED',phase_at_utc=None,
             started_at_utc=None,player_input_status='NO_ATTEMPT_OBSERVED')
 
@@ -173,13 +174,18 @@ class AdaptiveWorker:
             # Prospective player inputs accumulate without a night-time command.
             # A lack of official corroboration stays an explicit block.
             eligible=[c for c in cases if c['code']=='NBA' and self.player_retry.get(c['target']['fixture_id'],0)<=int(time.time())]
+            eligible.sort(key=lambda c:(self.player_retry.get(c['target']['fixture_id'],0),c['target']['fixture_start_utc']))
             player_case=None
             if not eligible:
                 self.progress['player_input_status']='NO_ELIGIBLE_NBA_OR_PRETIPOFF_SNAPSHOT'
             if eligible:
                 c=eligible[0];player_case=c;fid=c['target']['fixture_id'];self.player_retry[fid]=int(time.time())+900
                 self._phase('PREGAME_PLAYER_MINUTES_SOURCE',fixture_id=fid,player_input_status='RUNNING')
-                result=await asyncio.to_thread(collect_player_inputs,c['snapshot'],self.nba.assets,self.research.players)
+                result=await asyncio.to_thread(collect_player_inputs,c['snapshot'],self.nba.assets,self.research.players,refresh_expired=True)
+                if result.get('status') in ('PROSPECTIVE_MINUTES_ARCHIVED','EXISTING_MINUTES_REPLAY'):
+                    self.player_retry[fid]=int(time.time())+120
+                    if result.get('new_record') and callable(self.rotation_wakeup):
+                        self.rotation_wakeup(c['snapshot'])
                 self.progress['player_input_status']=result.get('status','UNKNOWN')
                 # Expose the exact source/eligibility blocker as soon as the
                 # player probe returns, even if expensive V2 box fitting runs.

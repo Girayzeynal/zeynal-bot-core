@@ -24,6 +24,47 @@ LEAGUES = {'NBA': (138, 'ABD Amerika Basketbol Ligi'), 'EUROLEAGUE': (251000, 'E
            'EUROCUP': (666, 'Eurocup')}
 TOTALS = {114: ('FULL_OT', 'Toplam Sayı Alt/Üst (Uzt. Dahil) {0}'),
           116: ('1H', '1. Yarı Toplam Sayı Alt/Üst {0}')}
+# Native basketball labels and outcome schemas observed together.
+# These scopes describe the bulletin. Settlement and publisher clocks need separate evidence.
+MARKET_SCHEMAS = {
+    (1, 2): ('Maç Sonucu (Uzt. Dahil)', 'FULL', 'WINNER', True),
+    (2, 113): ('Handikaplı Maç Sonucu (Uzt. Dahil) {h}', 'FULL', 'HANDICAP', True),
+    (2, 114): (TOTALS[114][1], 'FULL', 'TOTAL', True),
+    (2, 115): ('Handikaplı 1. Yarı Sonucu {h}', '1H', 'HANDICAP', False),
+    (2, 116): (TOTALS[116][1], '1H', 'TOTAL', False),
+    (2, 619): ('Ev Sahibi Alt/Üst (Uzt. Dahil) {0}', 'FULL', 'HOME', True),
+    (2, 620): ('Deplasman Alt/Üst (Uzt. Dahil) {0}', 'FULL', 'AWAY', True),
+    (2, 621): ('1. Yarı Sonucu', '1H', 'WINNER', False),
+    (2, 622): ('Maç Sonucu ve Alt/Üst (Uzt. Dahil) {0}', 'FULL', 'WINNER_TOTAL', True),
+    (2, 746): ('Ev Sahibi 1. Yarı Altı/Üstü {0}', '1H', 'HOME', False),
+    (2, 747): ('Deplasman 1. Yarı Altı/Üstü {0}', '1H', 'AWAY', False),
+    (2, 739): ('1. Çeyrek Sonucu', '1Q', 'WINNER', False),
+    (2, 749): ('1. Çeyrek Altı/Üstü {0}', '1Q', 'TOTAL', False),
+    (2, 755): ('2. Çeyrek Sonucu', '2Q', 'WINNER', False),
+    (2, 756): ('3. Çeyrek Sonucu', '3Q', 'WINNER', False),
+    (2, 757): ('4. Çeyrek Sonucu', '4Q', 'WINNER', False),
+    (2, 758): ('2. Çeyrek Altı/Üstü {0}', '2Q', 'TOTAL', False),
+    (2, 759): ('3. Çeyrek Altı/Üstü {0}', '3Q', 'TOTAL', False),
+    (2, 760): ('4. Çeyrek Altı/Üstü {0}', '4Q', 'TOTAL', False),
+    (2, 776): ('{0}. Çeyrek Sonucu', None, 'WINNER', False),
+}
+# Public rules are references for the matching native offer, not price
+# publication timestamps or settlement receipts for a particular fixture.
+HELP_BASE = 'https://www.iddaa.com/yardim/basketbol/detay/'
+MARKET_HELP = {
+    (1,2): 'mac-sonucu-283',
+    (2,113): 'handikapli-mac-sonucu-291',
+    (2,114): 'toplam-sayi-a-u-284',
+    (2,115): 'handikapli-ilk-yari-sonucu-285',
+    (2,116): 'ilk-yari-toplam-sayi-a-u-290',
+    (2,619): 'ev-sahibi-takim-alti-ustu-toplam-sayi-292',
+    (2,620): 'deplasman-takim-alti-ustu-toplam-sayi-293',
+    (2,621): 'ilk-yari-sonucu-286',
+    (2,622): 'mac-sonucu-ve-a-u-295',
+    (2,746): 'ev-sahibi-ilk-yari-alti-ustu-7463',
+    (2,747): 'deplasman-ilk-yari-alti-ustu-7464',
+    (2,776): '-0-ceyrek-sonucu-24602',
+}
 # Only explicit native city labels. Never use prefixes or an unordered team match.
 NBA_CITIES = dict(pair.split('|') for pair in (
     'Atlanta|Atlanta Hawks', 'Boston|Boston Celtics', 'Brooklyn|Brooklyn Nets',
@@ -98,6 +139,151 @@ def lines(event, config):
         elif found[key] != value:
             found[key] = None
     return [v for v in found.values() if v is not None]
+
+
+def raw_market_rows(event, config):
+    """Discover active market labels from the native catalog without guessing contracts."""
+    rows={}
+    conflicts=set()
+    markets = event.get('m')
+    if not isinstance(markets,list):
+        return []
+    # The upstream JSON reader already caps the complete document at 2 MiB.
+    for m in markets:
+        if not isinstance(m,dict) or m.get('s')!=1 or type(m.get('i')) is not int or m['i']<=0:continue
+        t,st=m.get('t'),m.get('st')
+        if type(t) is not int or type(st) is not int:continue
+        spec=config.get(f'{t}_{st}',{})
+        if (not isinstance(spec,dict)
+                or (spec.get('st'),spec.get('mt'),spec.get('mst'))!=(2,t,st)):
+            continue
+        label=spec.get('n')
+        if not isinstance(label,str) or not 0<len(label.strip())<=160:continue
+        raw=m.get('sov')
+        if raw is not None and (type(raw) not in (str,int,float) or len(str(raw))>40):continue
+        outcomes=m.get('o')
+        if not isinstance(outcomes,list) or not 1<=len(outcomes)<=32:continue
+        prices=[]
+        for o in outcomes:
+            if not isinstance(o,dict):continue
+            name,price=o.get('n'),o.get('odd')
+            if (isinstance(name,str) and 0<len(name.strip())<=100 and
+                type(price) in (int,float) and math.isfinite(price) and 1<price<=1001):
+                prices.append(dict(label=name,price=price))
+        if not prices:continue
+        row=dict(id=m['i'],type=t,subtype=st,label=label,line=None if raw is None else str(raw),
+                 outcomes=prices,native_outcome_count=len(outcomes))
+        key=m['i']
+        if key in rows and rows[key]!=row:conflicts.add(key)
+        else:rows[key]=row
+    return [v for k,v in rows.items() if k not in conflicts]
+
+
+def normalized_markets(rows, config):
+    """Normalize witnessed schemas, keeping the draw and the native handicap line."""
+    offers = []
+    for row in rows:
+        key = (row['type'],row['subtype'])
+        schema = MARKET_SCHEMAS.get(key)
+        if schema is None:
+            continue
+        label, period, market, ot = schema
+        definition = config.get(f'{key[0]}_{key[1]}', {})
+        if ((definition.get('st'),definition.get('mt'),definition.get('mst')) != (2,*key)
+                or ' '.join(row['label'].split()) != label):
+            continue
+        native = row['line']
+        line = None
+        if period is None:
+            if native not in ('1','2','3','4'):
+                continue
+            period = native+'Q'
+        elif market != 'WINNER':
+            try:
+                line = float(native)
+            except (ValueError,TypeError):
+                continue
+            if not math.isfinite(line) or abs(line) >= 1000 or (market != 'HANDICAP' and line <= 0):
+                continue
+        elif native is not None:
+            continue
+        if market in ('TOTAL','HOME','AWAY'):
+            side_map = {'Alt':'under','Üst':'over'}
+        elif market == 'WINNER_TOTAL':
+            side_map = {'1 ve Alt':'home_under','1 ve Üst':'home_over','2 ve Alt':'away_under','2 ve Üst':'away_over'}
+        elif market == 'WINNER' and period != 'FULL':
+            side_map = {'1':'home','0':'draw','2':'away'}
+        else:
+            side_map = {'1':'home','2':'away'}
+        prices = {o['label']:o['price'] for o in row['outcomes']}
+        if (set(prices) != set(side_map) or len(row['outcomes']) != len(side_map)
+                or row.get('native_outcome_count') != len(side_map)):
+            continue
+        offers.append(dict(native_market_id=row['id'],native_type=key[0],native_subtype=key[1],
+            period=period,market=market,line=line,prices={side_map[k]:v for k,v in prices.items()},
+            include_overtime=ot,handicap_orientation='UNVERIFIED' if market=='HANDICAP' else None,
+            price_published_at_utc=None,settlement_status='UNVERIFIED',model_matched=False))
+    return offers
+
+
+def fixture_pages(record, *, mapped_ids=(), comparison=None):
+    """Paginate one fixture without repeating the same observed price."""
+    from hybrid_engine.elite_render import split_blocks,units
+    event, = record['events']
+    heading = ('🇹🇷 <b>İddaa · '+html.escape(record['league'])+'</b>\n'+
+               html.escape(event['home'])+' – '+html.escape(event['away'])+' · '+tsi(event['start'])+'\n'+
+               'Son okuma '+tsi(record['observed_at_utc'])+' · Fiyat yayın saati bilinmiyor.')
+    known = {offer['native_market_id']:offer for offer in event.get('normalized_markets', [])}
+    skipped = set(mapped_ids)
+    blocks = []
+    for row in event.get('raw_markets', []):
+        native_id = row['id']
+        if native_id in skipped:
+            continue
+        offer = known.get(native_id)
+        status = 'Ödeme kapsamı teyitsiz'
+        if offer is not None:
+            if offer['include_overtime'] is True:
+                status = 'Uzatma dahil'
+            elif offer['include_overtime'] is False:
+                status = 'Normal süre bölümü'
+            help_path = MARKET_HELP.get((offer.get('native_type'),offer.get('native_subtype')))
+            if not help_path and offer['period'].endswith('Q'):
+                help_path = {'WINNER':'ceyrek-sonucu-7462','TOTAL':'-0-ceyrek-toplam-sayi-alti-ustu-1-24603'}.get(offer['market'])
+            if help_path:
+                status += f' · <a href="{HELP_BASE + help_path}">İddaa oyun kuralı</a>'
+            if offer['market'] == 'HANDICAP':
+                status += ' · Barem tarafı teyitsiz'
+        label, = raw_market_text([row])
+        if units(label)<=2450:
+            blocks.append(label+f' · {status} · #{native_id}')
+        else:
+            title, = raw_market_text([dict(row,outcomes=[])])
+            blocks.append(title+f'{status} · #{native_id}')
+            outcomes = row['outcomes']
+            for start in range(0,len(outcomes),2):
+                prices = ' / '.join(o['label']+' '+format(o['price'],'g') for o in outcomes[start:start+2])
+                blocks.append(html.escape(prices))
+        if offer is not None and comparison is not None:
+            reference = comparison(offer)
+            if reference:
+                blocks.append(reference)
+    return [heading+'\n\n'+page for page in split_blocks(blocks,limit=2750)]
+
+
+def raw_market_text(rows, *, mapped_ids=()):
+    """Raw observed labels only; the publisher has not attested time or settlement."""
+    mapped=set(mapped_ids)
+    out=[]
+    for row in rows:
+        if row['id'] in mapped:continue
+        label=row['label']
+        if row['line'] is not None:
+            placeholder = next((p for p in ('{0}','{h}') if p in label), None)
+            label = label.replace(placeholder,row['line'],1) if placeholder else label+' · '+row['line']
+        prices=' / '.join(o['label']+' '+format(o['price'],'g') for o in row['outcomes'])
+        out.append(html.escape(label+' · '+prices))
+    return out
 
 
 def matching(event, ctx):
@@ -186,8 +372,13 @@ class Bulletin:
             observed = []
             for e in sorted(events, key=lambda e: (e['d'], e['i'])):
                 quotes = lines(e, config['m'])
-                if quotes:
-                    observed.append(dict(id=e['i'], home=e['hn'], away=e['an'], start=e['d'], quotes=quotes))
+                raw=raw_market_rows(e,config['m']) if ctx is not None and not first_only else []
+                if quotes or raw:
+                    event_record=dict(id=e['i'], home=e['hn'], away=e['an'], start=e['d'], quotes=quotes)
+                    if raw:
+                        event_record['raw_markets']=raw
+                        event_record['normalized_markets']=normalized_markets(raw,config['m'])
+                    observed.append(event_record)
             if not observed:
                 return 'İddaa · '+league+' için eşleşmiş maç öncesi toplam baremi bulunamadı.'
             if int(self.clock()) >= min(e['start'] for e in observed):
@@ -221,6 +412,14 @@ class Bulletin:
                         relation = ('baremle aynı' if gap == 0 else
                                     f"baremin {abs(gap):.1f} sayı {'üstünde' if gap > 0 else 'altında'}")
                         section.append(f'İlk kayıtlı model · İlk yarı {mean:.1f} · {relation}'.replace('.', ','))
+                extra=raw_market_text(event.get('raw_markets',[]),mapped_ids=[q['native_market_id'] for q in event['quotes']])
+                if extra:
+                    section.append('Diğer kaynak baremleri · ham gözlem, model/ödeme kapsamı henüz eşlenmedi:')
+                    for i,line in enumerate(extra):
+                        if len('\n'.join(out+section+[line]).encode('utf-16-le'))//2>3400:
+                            section.append(f'Gösterilen ek barem {i}/{len(extra)}; tamamı yapılandırılmış gözlemde korunur.')
+                            break
+                        section.append(line)
                 if len('\n'.join(out + section).encode('utf-16-le')) // 2 > 3650:
                     break
                 out.extend(section)

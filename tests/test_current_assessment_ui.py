@@ -339,8 +339,8 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
             awaitable.close()  # Simulated wait_for never scheduled the read.
             raise LegacyAsyncioTimeout('EXPIRED')
 
-        with patch('hybrid_engine.current_assessment_ui.asyncio.TimeoutError',LegacyAsyncioTimeout), \
-                patch('hybrid_engine.current_assessment_ui.asyncio.wait_for',legacy_timeout), \
+        with patch('hybrid_engine.assessment_selection.asyncio.TimeoutError',LegacyAsyncioTimeout), \
+                patch('hybrid_engine.assessment_selection.asyncio.wait_for',legacy_timeout), \
                 patch('hybrid_engine.current_assessment_ui.time.time',return_value=NOW):
             out=await state['verified_analysis_service'].analyze('NBA','day','Home','Away')
         self.assertIn('CURRENT_READ_TIMEOUT',out['html'])
@@ -484,15 +484,17 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_candidate_price_appears_in_telegram_market_button(self):
         from core.team_identity import digest
+        from hybrid_engine.assessment_selection import AssessmentSelection
         from telegram import InlineKeyboardButton,InlineKeyboardMarkup
         context,current=CurrentPanelsTests().setup_case()
         current['source_available_max_utc']=NOW-70
         context.update(league='NBA',fixture_id='x',season='2026/2027',
             home=dict(provider_id='1',official_name='Home'),
             away=dict(provider_id='2',official_name='Away'),
-            prediction_generated_at_utc=NOW-86400,
+            prediction_generated_at_utc=NOW-86400,model_digest='original-model',
             prediction=dict(home=105.,away=115.,total=220.))
         token='b'*12
+        current.update(version='test:1',original_snapshot_sha256=digest(context))
         row=dict(current=True,fixture_id='x',tipoff_utc=context['fixture_start_utc'],
             period='FULL',market='TOTAL',line=219.5,mean=218.,
             model_digest='bound-research-model',prediction_utc=current['prediction_generated_at_utc'],
@@ -505,15 +507,18 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
             prediction_generated_at_utc=current['prediction_generated_at_utc'],
             model_digest='bound-research-model')
         response=dict(status='ANALYSIS_OK',snapshot=context,html='FIRST 220',
+            assessment_selection=AssessmentSelection(current),
             html_parts=['FIRST 220'],reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton('Piyasa',callback_data='zui:'+token+':market')]]))
         entry=dict(chat_id=17,summary='FIRST 220',
+            tipoff_utc=context['fixture_start_utc'],
             sections=dict(audit='HEALTH CARD',period='FIRST 1Q',ranges='FIRST RANGES',
                 market='FIRST MARKET'),section_pages=dict(audit=['HEALTH CARD']),
-            research_market_snapshot=market_snapshot,research_market_cards=[row])
+            research_market_snapshot=market_snapshot,research_market_cards=[
+                row,dict(row,period='1H',mean=109.,line=109.5,valid_until_utc=NOW+10)])
         state=dict(verified_analysis_service=SimpleNamespace(analyze=AsyncMock(return_value=response)),
             premium_reports={token:entry})
-        a=SimpleNamespace(latest=Mock(return_value=current))
+        a=SimpleNamespace(latest=Mock(side_effect=AssertionError('PROJECTION_MUST_NOT_BE_RESELECTED')))
         install_dual_clock_display(state,a)
         with patch('hybrid_engine.current_assessment_ui.time.time',return_value=NOW), \
                 patch('hybrid_engine.market_direction_ui.render',return_value='<b>VERIFIED 219.5</b>'), \
@@ -537,9 +542,18 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('DOĞRULANMIŞ FİYATLAR',market)
         self.assertNotIn('EŞLEŞMİŞ PİYASA HESABI YOK',market)
         self.assertIn('FIRST MARKET',state['premium_reports'][token]['sections']['archive'])
-        self.assertIn('FIRST MARKET',market)
-        self.assertIn('BAĞIMSIZ ÖNCEKİ MODEL / PİYASA İNCELEMESİ',market)
+        self.assertNotIn('FIRST MARKET',market)
         self.assertEqual(state['premium_reports'][token]['quote_valid_until_utc'],NOW+60)
+        self.assertEqual(entry['nba_market_binding'],(
+            dict(league='NBA',fixture_id='x',model_digest='original-model',snapshot_sha256=digest(context)),
+            AssessmentSelection(current).reference))
+        later, count=page_view(entry,'market',0,now=NOW+11)
+        early, _=page_view(entry,'market',1,now=NOW+11)
+        self.assertEqual(count,2)
+        self.assertNotIn('ARŞİV PİYASA GÖZLEMİ',later)
+        self.assertIn('ARŞİV PİYASA GÖZLEMİ',early)
+        self.assertIn('Piyasa düğmesini açın',early)
+        a.latest.assert_not_called()
 
     async def test_telegram_cached_buttons_are_rebound_to_same_new_candidate(self):
         from telegram import InlineKeyboardButton,InlineKeyboardMarkup
@@ -585,8 +599,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('ORIGINAL P50 220',entry['sections']['audit'])
         self.assertIn('ORIGINAL OLD PRICE',entry['sections']['archive'])
         self.assertNotIn('ORIGINAL OLD PRICE',entry['sections']['audit'])
-        self.assertIn('BAĞIMSIZ ÖNCEKİ MODEL / PİYASA İNCELEMESİ',entry['sections']['market'])
-        self.assertIn('ORIGINAL OLD PRICE',entry['sections']['market'])
+        self.assertNotIn('ORIGINAL OLD PRICE',entry['sections']['market'])
         self.assertTrue(entry['section_pages']['audit'][0].startswith('🛡 <b>TAHMİN SAĞLIK KARTI</b>'))
         self.assertIn('EŞLEŞMİŞ PİYASA HESABI YOK',entry['sections']['market'])
         self.assertIn('KEY_NOT_AVAILABLE_IN_TEST_PROCESS',entry['sections']['market'])
@@ -602,6 +615,42 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ORIGINAL 1Q 51',archived)
         self.assertNotIn('Medyan 218',archived)
         a.latest.assert_called_once_with(context)
+
+
+    async def test_fallback_uses_publication_clock_after_archived_price_review(self):
+        from telegram import InlineKeyboardButton,InlineKeyboardMarkup
+        from hybrid_engine.current_assessment import POLICY
+        from hybrid_engine.isolated_execution import OPTIONAL_SOURCE
+        context,latest=CurrentPanelsTests().setup_case()
+        context.update(league='NBA',fixture_id='x',
+            home=dict(official_name='Home'),away=dict(official_name='Away'))
+        latest.update(version='test:1',prediction_generated_at_utc=NOW-POLICY['candidate_freshness_seconds'],
+                      source_available_max_utc=NOW-3300)
+        token='a'*12
+        report=dict(status='ANALYSIS_OK',snapshot=context,html='FIRST SCORE',provider_report_pin='provider-pin',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Periyotlar',callback_data='zui:'+token+':period')]]))
+        entry=dict(summary='FIRST SCORE',chat_id=17,sections=dict(period='FIRST PERIOD',ranges='FIRST RANGE'),
+                   section_pages={})
+        reader=SimpleNamespace(latest=Mock(return_value=latest))
+        base=SimpleNamespace(analyze=AsyncMock())
+        state=dict(verified_analysis_service=base,premium_reports={token:entry})
+        install_dual_clock_display(state,reader,provider_bridge=object())
+        timestamp=NOW
+        def read_saved(*args):
+            nonlocal timestamp
+            self.assertTrue(OPTIONAL_SOURCE.get())
+            timestamp=NOW+1
+            return dict(market_candidate_snapshot={},cards=[],market_review_status='REVIEW_ARCHIVED')
+        with patch('hybrid_engine.current_market_lookup.IndexedMarketReader') as index, \
+                patch('hybrid_engine.current_market_lookup.review_saved_nba_source',side_effect=read_saved) as read, \
+                patch('hybrid_engine.current_assessment_ui.time.time',side_effect=lambda: timestamp):
+            index.return_value.available_market_context.return_value=None
+            result=await state['verified_analysis_service'].present(report,reuse_price_source=True)
+        read.assert_called_once()
+        base.analyze.assert_not_awaited()
+        self.assertFalse(entry['current_assessment_panels'])
+        self.assertNotIn('Beklenen toplam  218,0',result['html'])
+        self.assertIn('FIRST PERIOD',entry['sections']['archive'])
 
 
 class CurrentPanelsTests(unittest.TestCase):
@@ -762,4 +811,6 @@ class EuropeCurrentDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('OLD RANGE',entry['sections']['ranges'])
         self.assertIn('OLD Q',entry['sections']['archive'])
         self.assertIn('OLD RANGE',entry['sections']['archive'])
-        self.assertEqual(entry['sections']['market'],'OLD PRICE')
+        self.assertIn('OLD PRICE',entry['sections']['archive'])
+        self.assertNotIn('OLD PRICE',entry['sections']['market'])
+        self.assertNotIn('ORIGINAL BAYES',out['html'])

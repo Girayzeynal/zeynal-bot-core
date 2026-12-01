@@ -1,6 +1,6 @@
 """Descriptive first-half benchmark from the first witnessed pregame İddaa line."""
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
@@ -74,6 +74,7 @@ def render_comparison(root, reports):
     from hybrid_engine.unified_results_view import unwrap
     root = Path(root)
     errors = defaultdict(list)
+    directions = defaultdict(Counter)
     documents = {}
     for league, report in reports.items():
         for r in unwrap(report)['forecasts']:
@@ -87,13 +88,29 @@ def render_comparison(root, reports):
                 continue
             actual = sum(sum(r['actual_periods'][side][:2]) for side in ('home', 'away'))
             model = sum(r['predicted_halves'][0])
-            errors[(league,r['season'],r['model_version'],r['model_digest'])].append((model-actual, lines[0]-actual))
+            cohort = (league, r['season'], r['model_version'], r['model_digest'])
+            line = lines[0]
+            errors[cohort].append((model-actual, line-actual))
+            if model == line:
+                outcome = 'passed'
+            elif actual == line:
+                outcome = 'equal'
+            else:
+                outcome = 'correct' if (model > line) == (actual > line) else 'incorrect'
+            directions[cohort][outcome] += 1
     text = ['İddaa · İlk yarı toplamı · Aynı maçlarda ortalama mutlak hata',
             'İlk kayıtlı tahmin ve ilk gözlenen barem. Maç öncesi kayıt saatleri farklı olabilir.']
     if not errors:
         return '\n'.join([*text, 'Eşleşmiş sonuç henüz yok.'])
+    text.append('Yön, ilk tahminin ilk gözlenen baremin altında veya üstünde kalmasına göre ölçülür. '
+                'Betimsel ölçümdür. Ödeme kapsamı ve bahis performansı ayrı denetlenir.')
     for (league, season, version, pin), pairs in sorted(errors.items()):
         model, market = zip(*pairs)
         text.append(f'{league} {season} · {version} {pin[:8]} · {len(pairs)} maç · '
                     f'Model {mean(map(abs,model)):.2f} · Barem {mean(map(abs,market)):.2f}')
+        counts = directions[(league, season, version, pin)]
+        scored = counts['correct'] + counts['incorrect']
+        rate = f" · İsabet %{100 * counts['correct'] / scored:.1f}".replace('.', ',') if scored else ''
+        text.append(f"Yön · Doğru {counts['correct']} · Yanlış {counts['incorrect']} · "
+                    f"Bareme eşit sonuç {counts['equal']} · Yönsüz tahmin {counts['passed']}{rate}")
     return '\n'.join(text)

@@ -90,3 +90,73 @@ def render(report):
                                  ' · '+str(r['decimal_price'])))
     lines.append('Fiyat yayın zamanı ve ödeme kapsamı doğrulanmadı; güncel piyasa veya model yönü sayılmaz.')
     return '\n'.join(lines)
+
+
+# Documented native ID/name pairs, not inferred bookmaker settlement rules.
+# https://api-sports.io/documentation/basketball/basketball-v1.yaml
+REFERENCE_TYPES={2:('Home/Away','FULL','WINNER'),
+                 4:('Over/Under','FULL','TOTAL'),
+                 5:('Over/Under 1st Half','1H','TOTAL'),
+                 16:('Over/Under 1st Qtr','1Q','TOTAL'),
+                 18:('Home/Away - 1st Half','1H','WINNER'),
+                 19:('Home/Away - 1st Qtr','1Q','WINNER')}
+
+
+def reference_offers(report):
+    """Only complete two-sided labels; no claim about freshness or settlement."""
+    groups={}
+    for r in report.get('rows',[]):
+        spec=REFERENCE_TYPES.get(r['native_bet_id'])
+        if not spec or r['native_bet_name']!=spec[0]:continue
+        _,part,kind=spec
+        value=r['native_value']
+        if kind=='WINNER':
+            if value not in ('Home','Away'):continue
+            side,line=('over' if value=='Home' else 'under'),0.
+        else:
+            m=re.fullmatch(r'(Over|Under) ([0-9]{1,3}(?:\.[05])?)',value)
+            if not m:continue
+            side,line=m[1].lower(),float(m[2])
+        key=(r['bookmaker_id'],r['native_bet_id'],line)
+        entry=groups.setdefault(key,dict(bookmaker=r['bookmaker_name'],period=part,market=kind,
+                                         line=line,prices={},conflict=False))
+        if side in entry['prices'] or entry['bookmaker']!=r['bookmaker_name']:entry['conflict']=True
+        entry['prices'][side]=r['decimal_price']
+    return [r for r in groups.values() if not r['conflict'] and set(r['prices'])=={'over','under'}]
+
+
+def model_reference_pages(bridge,report_pin,snapshot,distribution,*,now):
+    """Replay the exact provider documents before a descriptive model comparison."""
+    from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+    from hybrid_engine.current_market_lookup import iddaa_distribution_reference
+    from hybrid_engine.elite_render import split_blocks
+    from telegram_delivery import tsi
+    if not isinstance(report_pin,str) or now>=snapshot['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:return []
+    report=bridge.read_receipt(report_pin)
+    if (digest(report)!=report_pin or report.get('format')!='ISOLATED_PROVIDER_REVIEW_V1'
+            or report.get('fixture_id')!=snapshot['fixture_id']
+            or type(report.get('prediction_utc')) is not int
+            or report['prediction_utc']!=snapshot.get('prediction_generated_at_utc')):return []
+    backup=report.get('providers',{}).get('API_BASKETBALL',{}).get('backup_prices',{})
+    if backup.get('status')!='BACKUP_NATIVE_LABELS_OBSERVED_TIME_UNVERIFIED':return []
+    f=bridge.read_receipt(backup['fixture_source_pin']);p=bridge.read_receipt(backup['source_pin'])
+    if digest(f)!=backup['fixture_source_pin'] or digest(p)!=backup['source_pin']:return []
+    query=parse_qs(urlsplit(f['source_url']).query)
+    native=inspect_receipt(f,p,snapshot,league_id=int(query['league'][0]),season=query['season'][0],
+                           game_id=backup['provider_fixture_id'],now=now)
+    if native['rows']!=backup['rows']:return []
+    lines=[]
+    for offer in reference_offers(native):
+        text=iddaa_distribution_reference(distribution,dict(offer,include_overtime=False))
+        if not text:continue
+        title=html.escape(offer['bookmaker']+' · '+offer['period']+' · '+offer['market'])
+        prices=offer['prices']
+        lower,upper=('DEP','EV') if offer['market']=='WINNER' else ('ALT','ÜST')
+        lines.extend([title+f" · {lower} {prices['under']:.2f} / {upper} {prices['over']:.2f}",text])
+        if offer['period']=='FULL':
+            extra=iddaa_distribution_reference(distribution,dict(offer,include_overtime=True))
+            if extra:lines.append(extra)
+    header=('📈 <b>API-BASKETBALL | KOŞULLU MODEL REFERANSI</b>\n'
+            'Okuma '+tsi(native['captured_at_utc'])+' · Fiyat yayın zamanı bilinmiyor. '
+            'Ödeme kapsamı doğrulanmadı; güncel yön, avantaj veya güven endeksi değildir.\n')
+    return [header+page for page in split_blocks(lines,limit=2700)] if lines else []

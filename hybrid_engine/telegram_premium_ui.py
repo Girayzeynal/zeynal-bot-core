@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime,timezone
 from zoneinfo import ZoneInfo
+from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from telegram_delivery import tsi
 
 def direction_card_matches_snapshot(snapshot,card):
@@ -102,11 +103,17 @@ def page_view(entry,section,page,*,now):
     if type(page) is not int or not 0<=page<len(values):raise ValueError('PREMIUM_PAGE_NOT_FOUND')
     text=values[page]
     tipoff_expired=(entry.get('tipoff_utc') is not None and now>=entry['tipoff_utc'])
-    quote_expired=(entry.get('quote_valid_until_utc') is not None and now>=entry['quote_valid_until_utc'])
+    market_expiries=entry.get('market_page_valid_until_utc')
+    expiry=entry.get('quote_valid_until_utc')
+    if section=='market' and isinstance(market_expiries,list) and len(market_expiries)==len(values):
+        expiry=market_expiries[page]
+    quote_expired=type(expiry) is int and now>=expiry
     compact_market = '📈 <b>Piyasa gözlemi</b>'
     if section=='summary' and (quote_expired or tipoff_expired or entry.get('restored_archive_session')):
         text=text.replace(compact_market, '📈 <b>Arşiv fiyatı</b>')
-    if section=='market' and (tipoff_expired or quote_expired):
+    if section in ('summary','period') and (quote_expired or tipoff_expired or entry.get('restored_archive_session')):
+        text=text.replace('Periyot / piyasa · normal süre','ARŞİV periyot / piyasa · önceki fiyatlar')
+    if section=='archive' or (section=='market' and (tipoff_expired or quote_expired or entry.get('restored_archive_session'))):
         # Re-label text only; do not alter immutable quote/decision records.
         text=text.replace('GÜNCEL ARAŞTIRMA ADAYI | DOĞRULANMIŞ FİYATLAR',
                           'ARŞİV ARAŞTIRMA ADAYI | ÖNCEKİ FİYAT GÖZLEMİ')
@@ -114,6 +121,8 @@ def page_view(entry,section,page,*,now):
                           'ARŞİV V3 PİYASA GÖZLEMİ | ÖNCEKİ FİYATLAR')
         text=text.replace('GÜNCEL AVRUPA TEMPO/VERİMLİLİK ADAYI | PİYASA KARŞILAŞTIRMASI',
                           'ARŞİV AVRUPA TEMPO/VERİMLİLİK ADAYI | ÖNCEKİ FİYATLAR')
+        text=text.replace('GÜNCEL AVRUPA TAKIM TAHMİNİ | PİYASA KARŞILAŞTIRMASI',
+                          'ARŞİV AVRUPA TAKIM TAHMİNİ | ÖNCEKİ FİYATLAR')
         text=text.replace('GÜNCEL PİYASA DEĞERLENDİRMESİ','ARŞİV PİYASA DEĞERLENDİRMESİ')
         text=text.replace('🎯 <b>MODEL YÖNÜ:', '🎯 <b>ARŞİV MODEL YÖNÜ:')
     if entry.get('restored_archive_session') is True:
@@ -142,7 +151,9 @@ def page_view(entry,section,page,*,now):
             text=text.replace('MODEL / İDDAA BAREMİ','ARŞİV MODEL / İDDAA BAREMİ')
             text=text.replace('İddaa · Son okuma','İddaa · Önceki okuma')
             text=text.replace('Sayısal model yönü:','Arşiv sayısal model yönü:')
-    native_expiry=entry.get('rotation_native_valid_until_utc')
+    native_expiry=(entry.get('rotation_market_refresh_expires_at_utc') if section=='market' else None)
+    if native_expiry is None:
+        native_expiry=entry.get('rotation_native_valid_until_utc')
     has_native=section in ('summary','period','market') and 'ROTASYON / PİYASA' in text
     if has_native and type(native_expiry) is int and (now>=native_expiry or tipoff_expired or entry.get('restored_archive_session')):
         text=text.replace('ROTASYON / PİYASA','ARŞİV ROTASYON / PİYASA')
@@ -152,7 +163,7 @@ def page_view(entry,section,page,*,now):
     if section in ('summary','market'):
         if entry.get('tipoff_utc') is not None and now>=entry['tipoff_utc']:
             text='Maç başladı; yalnız arşiv görünümü.\n\n'+text
-        elif entry.get('quote_valid_until_utc') is not None and now>=entry['quote_valid_until_utc']:
+        elif quote_expired:
             if section=='summary' and (compact_market in values[page] or
                     'Piyasa · Doğrulanmış maç toplamı baremi yok.' in values[page]):
                 return text,len(values)
@@ -162,8 +173,13 @@ def page_view(entry,section,page,*,now):
                 text=text.replace('Güncel piyasa kaynak gözlemleri Piyasa düğmesinde; kapsam ve kalibrasyon durumuna bakın.',
                     'Piyasa gözlemi eskidi; Piyasa düğmesiyle yeniden kontrol edin.')
                 return text,len(values)
+            detail='Arşiv görünümü · Ölçüm önceki kontrolden, fiyat yeniden sorgulanmadı. Güncellemek için /analyze kullanın.'
+            if section=='market' and entry.get('nba_market_binding'):
+                deadline=min(entry['current_assessment_valid_until_utc'],entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS)
+                detail=('Fiyat önceki kontrolde gözlendi. '+('Yeniden kontrol için Piyasa düğmesini açın.'
+                        if now<deadline else 'Bu kartın güncel piyasa kontrol süresi doldu.'))
             text=('⛔ <b>ARŞİV PİYASA GÖZLEMİ — GÜNCEL ORAN DEĞİL</b>\n'
-                  'Arşiv görünümü · Ölçüm önceki kontrolden, fiyat yeniden sorgulanmadı. Güncellemek için /analyze kullanın.\n\n'+text)
+                  +detail+'\n\n'+text)
     return text,len(values)
 
 def period_table(section_html):

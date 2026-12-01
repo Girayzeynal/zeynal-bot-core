@@ -29,7 +29,8 @@ def audit(entries,now):
         raw=np.array([[p['simulation']['markets'][f'{q}Q'][s]['mean'] for s in ('home','away')]
                       for q in range(1,5)],dtype=float)
         if raw.shape!=(4,2) or not np.isfinite(raw).all() or (raw<0).any():raise ValueError('CALIBRATION_RAW_SCORE')
-        group=groups[(row['season'],p['original_model_version'])]
+        scope=p.get('rotation_source') or ''
+        group=groups[(row['season'],p['original_model_version'],scope)]
         # Only labels strictly earlier than the original forecast decision.
         prior=[r for r in group if r['actual'] is not None and r['label']<g and r['decision']<g]
         n=len(prior)
@@ -47,7 +48,7 @@ def audit(entries,now):
             actual=actual,raw=raw,corrected=corrected,prior_n=n,prior_ids=[r['fixture_id'] for r in prior],
             bands=bands))
     reports=[]
-    for (season,version),rows in sorted(groups.items()):
+    for (season,version,scope),rows in sorted(groups.items()):
         matched=[r for r in rows if r['actual'] is not None]
         paired=[r for r in matched if r['prior_n']>0]
         markets={}
@@ -66,7 +67,8 @@ def audit(entries,now):
                 metrics['band'+str(level)]=dict(n=len(cases),coverage=sum(lo<=y<=hi for (lo,hi),y in cases)/len(cases) if cases else None,
                     mean_width=float(np.mean([hi-lo for (lo,hi),_ in cases])) if cases else None)
             markets[market]=metrics
-        reports.append(dict(season=season,model_version=version,matched=len(matched),
+        season_label=season+(' · Maç önü dakika projeksiyonu' if scope else '')
+        reports.append(dict(season=season_label,model_version=version,matched=len(matched),
             pending=len(rows)-len(matched),paired_correction_cases=len(paired),markets=markets,
             trace=[dict(fixture_id=r['fixture_id'],receipt=r['receipt'],decision=r['decision'],
                 prior_n=r['prior_n'],prior_ids=r['prior_ids'],settled=r['actual'] is not None) for r in rows]))

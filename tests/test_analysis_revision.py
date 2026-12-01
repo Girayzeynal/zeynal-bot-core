@@ -1,5 +1,6 @@
 """Real models/registries/handlers with synthetic sources, rules and Bot API only."""
 import asyncio
+import time
 from copy import deepcopy
 from datetime import datetime,timezone
 import json
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock,Mock,patch
 
 import numpy as np
 from core.team_identity import digest
-from hybrid_engine import nba_dynamic
+from hybrid_engine import adaptive_models, nba_dynamic
 from hybrid_engine.current_assessment import CurrentAssessments,install_display
 from hybrid_engine.data import Abstain
 from hybrid_engine.native_fixture_recheck import NativeFixtureRecheck
@@ -75,6 +76,55 @@ class AssessmentTests(TestCase):
         self.assertEqual(snap['linked_original_snapshot_sha256'],digest(self.original))
         self.assertEqual(dist.paths.shape,(10000,4,2))
 
+    def test_pinned_market_reader_keeps_open_report_on_same_record_after_refresh(self):
+        from hybrid_engine.assessment_selection import AssessmentSelection, AssessmentReference
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        from hybrid_engine.time_policy import V3_REFRESH_SECONDS
+        first,_=self.capture()
+        reference=AssessmentSelection(first).reference
+        self.h.now+=V3_REFRESH_SECONDS
+        second,_=self.capture()
+        reader=IndexedMarketReader(self.assess)
+        latest,_=reader.available_market_context(self.original)
+        pinned,_=reader.bound_market_context(self.original,reference)
+        self.assertEqual(latest['current_assessment_sha256'],digest(second))
+        self.assertEqual(pinned['current_assessment_sha256'],digest(first))
+        self.assertEqual(pinned['prediction_generated_at_utc'],first['prediction_generated_at_utc'])
+        with self.assertRaisesRegex(ValueError,'REFERENCE_MISMATCH'):
+            reader.bound_market_context(self.original,AssessmentReference(reference.version,'f'*64))
+        self.h.now+=V3_REFRESH_SECONDS
+        self.assertIsNone(reader.bound_market_context(self.original,reference))
+
+    def test_current_market_replays_overtime_only_from_the_archived_pregame_attachment(self):
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        from hybrid_engine.assessment_selection import AssessmentSelection
+        from tests.test_overtime_research import cohort
+
+        self.assess.overtime_research=True
+        self.worker.store=SimpleNamespace()
+        with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=(cohort(self.h.now),1,0)):
+            stored,new=self.capture()
+        self.assertTrue(new)
+        self.assertEqual(stored['features']['overtime'],'EMPIRICAL_RESEARCH_PATHS_NOT_CALIBRATED')
+        market=IndexedMarketReader(self.assess)
+        _,distribution=market.bound_market_context(self.original,AssessmentSelection(stored).reference)
+        regulation=distribution.paths.sum(axis=1)
+        tie=regulation[:,0]==regulation[:,1]
+        self.assertTrue(tie.any())
+        self.assertTrue(np.all(distribution.overtime[~tie]==0))
+        self.assertTrue(np.all(distribution.values('FULL','WINNER',include_overtime=True)!=0))
+        np.testing.assert_array_equal(distribution.values('FULL','TOTAL'),regulation.sum(axis=1))
+
+    def test_missing_overtime_data_does_not_stop_a_regulation_forecast(self):
+        self.assess.overtime_research=True
+        self.worker.store=SimpleNamespace()
+        with patch('hybrid_engine.overtime_market_input.earliest_rows',return_value=([],0,0)):
+            stored,new=self.capture()
+        self.assertTrue(new)
+        self.assertEqual(stored['features']['overtime'],'OVERTIME_INSUFFICIENT_NATIVE_PAST_GAMES')
+        _,dist=self.assess.market_context(self.original)
+        self.assertIsNone(dist.overtime)
+
     def test_retry_and_hourly_refresh_preserve_first_record_and_original(self):
         p,new=self.capture();before=self.files();self.h.now+=1
         q,new=self.capture();self.assertFalse(new);self.assertEqual(p,q);self.assertEqual(before,self.files())
@@ -90,6 +140,57 @@ class AssessmentTests(TestCase):
         self.h.now=self.target['fixture_start_utc']-300
         with self.assertRaises(Abstain):self.capture()
         self.assertEqual(self.assess.registry.records(),[])
+
+    def test_box_shortage_publishes_score_correction_and_preserves_original_margin(self):
+        from hybrid_engine import nba_score_fallback
+        from hybrid_engine.current_market_lookup import IndexedMarketReader
+        self.original.update(scope='REGULATION_ONLY', prediction=dict(home=127.,away=117.))
+        self.case['original']=digest(self.original)
+        self.worker.store=SimpleNamespace(cohort=Mock(return_value=self.rows))
+        self.study.fit=Mock(side_effect=Abstain('DYNAMIC_THIRTY_NATIVE_BOX_GAMES_REQUIRED'))
+        report=self.assess.tick()
+        self.assertEqual(report['candidate_published_count'],1)
+        p=self.assess.latest_display(self.original)
+        self.assertEqual(p['candidate']['model'],nba_score_fallback.VERSION)
+        self.assertEqual(p['features']['box_pace'],'NOT_APPLIED_INSUFFICIENT_BOX_HISTORY')
+        self.assertAlmostEqual(p['candidate']['margin'],10.)
+        league=p['candidate']['metadata']['league_total_median']
+        self.assertAlmostEqual(p['candidate']['total'],(244.+league)/2)
+        self.assertEqual(self.original['prediction'],dict(home=127.,away=117.))
+        self.assertIsNone(IndexedMarketReader(self.assess).available_market_context(self.original))
+        from hybrid_engine.current_assessment_ui import mobile_score
+        context=dict(self.original,home=dict(official_name='Ev sahibi'),away=dict(official_name='Deplasman'))
+        display=mobile_score(context,p,self.h.now)
+        self.assertIn('toplam dengeleme adayı',display)
+        self.assertIn('Box-score geçmişi yetersiz',display)
+        self.assertNotIn('Kayıtlı V3',display)
+
+    def test_recent_box_gap_uses_fallback_but_integrity_failure_does_not(self):
+        from hybrid_engine import nba_score_fallback
+        self.original.update(scope='REGULATION_ONLY', prediction=dict(home=119.,away=115.))
+        self.case['original']=digest(self.original)
+        self.worker.store=SimpleNamespace(cohort=Mock(return_value=self.rows))
+        with patch('hybrid_engine.nba_dynamic.predict',side_effect=ValueError('DYNAMIC_MODEL_PIN')):
+            report=self.assess.tick()
+        self.assertEqual(report['captures'][0]['reason'],'DYNAMIC_MODEL_PIN')
+        self.worker.store.cohort.assert_not_called()
+        with patch('hybrid_engine.nba_dynamic.predict',side_effect=Abstain('DYNAMIC_RECENT_TEAM_HISTORY_REQUIRED')):
+            report=self.assess.tick()
+        self.assertEqual(report['candidate_published_count'],1)
+        self.assertEqual(self.assess.latest_display(self.original)['candidate']['model'],nba_score_fallback.VERSION)
+
+    def test_score_fallback_ignores_post_cutoff_results_and_rejects_five_minute_boundary(self):
+        from hybrid_engine import nba_score_fallback
+        before=nba_score_fallback.fit(self.rows,cutoff_utc=self.h.now)
+        changed=deepcopy(self.rows)
+        for (r,) in changed:
+            if r['ingested_at_utc']>self.h.now:
+                r['periods']['away']=[99]*4
+        self.assertEqual(before,nba_score_fallback.fit(changed,cutoff_utc=self.h.now))
+        target=dict(self.target,fixture_start_utc=self.h.now+300)
+        with self.assertRaisesRegex(Abstain,'PREMATCH_CLOCK'):
+            nba_score_fallback.predict(before,target,[110,120],cutoff_utc=self.h.now,
+                                      reason='DYNAMIC_RECENT_TEAM_HISTORY_REQUIRED')
 
     def test_changed_original_or_samples_are_not_silently_replaced(self):
         p,_=self.capture()
@@ -256,7 +357,57 @@ class AssessmentTests(TestCase):
             self.assertTrue(new)
             snap,dist=assess.market_context(original)
             self.assertEqual(dist.paths.shape,(10000,4,2));self.assertEqual(snap['league'],code)
+            self.assertEqual(p['candidate']['winner'],dist.forecast.probabilities())
             self.assertEqual(p['features']['players'],'NOT_APPLIED_REQUIRES_VERIFIED_MINUTES_AND_FITTED_PLAYER_MODEL')
+
+            # Real fixture validation still works in both leagues without a
+            # box archive. Keep the full-game draws from the existing hierarchy.
+            from hybrid_engine.data import STRICT, feature_cut
+            rows_without_boxes=[[{k:v for k,v in r[0].items() if k!='box'}] for r in deepcopy(rows)]
+            for index,(row,) in enumerate(rows_without_boxes):
+                spread=index%9-4
+                for side in ('home','away'):
+                    row['periods'][side][0]+=spread
+                    row['periods'][side][1]-=spread
+            worker.store=SimpleNamespace(cohort=Mock(return_value=rows_without_boxes))
+            worker.research=AdaptiveResearch(self.root/code/'no-box-v2')
+            worker.research.plan(create=True)
+            fallback=CurrentAssessments(self.root/code/'no-box-current',worker,None)
+            plan=fallback.plan(create=True)
+            fitted=fallback._fit_europe(code,t)
+            self.assertIsNone(fitted['payload']['box_team'])
+            self.assertIs(fallback._fit_europe(code,t),fitted)
+            worker.store.cohort.assert_called_once()
+            p,new=fallback._capture(dict(target=t,original=digest(original)),fitted,plan)
+            self.assertTrue(new)
+            self.assertEqual(p['features']['box_pace'],'NOT_APPLIED_INSUFFICIENT_BOX_HISTORY')
+            _,dist=fallback.market_context(original)
+            original_fit=adaptive_models.hierarchy(fitted['payload']['team'])
+            cut=feature_cut(rows_without_boxes,t,mode=STRICT)
+            base=original_fit.predict(cut,method='RQMC_HALTON',bounded_workspace=True)
+            np.testing.assert_array_equal(base.samples.sum(axis=1),dist.paths.sum(axis=1))
+            self.assertGreater(np.std(dist.paths[:,0,:].sum(axis=1)),np.std(base.samples[:,0,:].sum(axis=1)))
+            self.assertEqual(p['candidate']['winner'],dist.forecast.probabilities())
+            self.assertIn('Box-score temposu için geçmiş veri yetersiz',fallback.render(original))
+
+            missing='ADAPTIVE_SIX_BOX_GAMES_PER_TARGET_TEAM_REQUIRED'
+            per_team=CurrentAssessments(self.root/code/'missing-team-box',worker,None)
+            with patch('hybrid_engine.adaptive_models.predict',side_effect=Abstain(missing)):
+                p,new=per_team._capture(dict(target=t,original=digest(original)),model,per_team.plan(create=True))
+            self.assertTrue(new)
+            self.assertEqual(p['candidate']['metadata']['box_shortage'],missing)
+
+            before_final=self.h.now
+            self.h.now=t['fixture_start_utc']+7200
+            qmc=dict(league=code,model_version='BAYES_QMC',fixture_id=t['fixture_id'],
+                fixture_start_utc=t['fixture_start_utc'],snapshot_sha256=digest(original),
+                label_available_utc=self.h.now,actual=[80,80],actual_periods=dict(home=[20]*4,away=[20]*4),
+                prediction=[82,81],prediction_generated_at_utc=before_final-10,first_archived_at_utc=before_final-9)
+            reference=dict(qmc,model_version='FAZ13_REFERENCE',prediction=[100,100])
+            group=per_team.performance([qmc,reference])['groups'][0]
+            self.assertEqual(group['paired']['first_forecast_total_mae'],3)
+            self.assertFalse(per_team.performance([dict(qmc,label_available_utc=self.h.now+1)])['groups'])
+            self.h.now=before_final
 
 
 class RuleBindingTests(TestCase):
@@ -518,3 +669,36 @@ class TelegramRevisionTests(IsolatedAsyncioTestCase):
         self.assertIn('GÜNCEL ARAŞTIRMA DEĞERLENDİRMESİ',sent)
         self.assertIn(f"Toplam {p['candidate']['total']:.2f}",sent);self.assertIn('İLK TAHMİN',sent)
         self.assertEqual(before,h.files());self.assertFalse(any(len(s.encode('utf-16-le'))//2>4096 for s in self.api.sent))
+
+
+def test_new_fixture_wakes_idle_research_cycle_without_waiting_for_poll():
+    async def exercise():
+        cycle=ResearchCycle(None,None)
+        calls=[]
+        first=asyncio.Event()
+        next_turn=asyncio.Event()
+
+        async def once(_):
+            calls.append(list(cycle.requested_fixtures))
+            if len(calls)==1:
+                first.set()
+            else:
+                next_turn.set()
+
+        cycle.once=once
+        task=asyncio.create_task(cycle.run(SimpleNamespace()))
+        try:
+            await asyncio.wait_for(first.wait(),1)
+            now=int(time.time())
+            request=dict(league='NBA',fixture_id='priority',fixture_start_utc=now+900)
+            assert cycle.request_fixture(request)
+            await asyncio.wait_for(next_turn.wait(),1)
+            assert calls==[[],['priority']]
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(exercise())

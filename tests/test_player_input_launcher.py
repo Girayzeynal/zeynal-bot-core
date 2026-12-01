@@ -149,6 +149,44 @@ class LauncherUpdateTests(TestCase):
         self.assertEqual(r['cwd'],str(self.checkout));self.assertEqual(r['release'],head)
         self.assertNotIn('SYNTHETIC_NOT_A_REAL_TOKEN',p.stdout+p.stderr)
 
+    def test_staging_prepares_injury_decoder_once_and_continues_when_install_fails(self):
+        self.branch='fix/unified-market-runtime-20261129'
+        self.setup_installation(self.current);self.bootstrap_bot_shim()
+        # The bounded Docker runner mounts its writable /tmp with noexec.
+        # Keep the real Python executable and intercept only the probe/pip calls.
+        (self.home/'sitecustomize.py').write_text('''import os
+from pathlib import Path
+import sys
+
+root = Path.home()
+installed = root / 'pdf-installed'
+if sys.orig_argv[1:] == ['-B', '-c', 'import pdfplumber']:
+    os._exit(0 if installed.is_file() else 1)
+if sys.orig_argv[1:4] == ['-B', '-m', 'pip']:
+    if 'requirements-injury-research.txt' not in sys.orig_argv or os.environ.get('ZEYNAL_TEST_BOT_TOKEN'):
+        os._exit(3)
+    with (root / 'pdf-install-log').open('a') as stream:
+        print('installed', file=stream)
+    if (root / 'simulate-install-error').is_file():
+        os._exit(1)
+    installed.touch()
+    os._exit(0)
+''')
+        (self.checkout/'main.py').write_text('print(\'{"module":"main.py"}\')\n')
+        env=dict(os.environ,HOME=str(self.home),PYTHONPATH=str(self.home),
+                 GIT_TERMINAL_PROMPT='0',ZEYNAL_TEST_BOT_TOKEN='')
+        def launch():
+            return subprocess.run(['bash',str(self.checkout/'scripts/run_isolated_test_bot.sh'),'--staging'],
+                env=env,capture_output=True,text=True,timeout=20)
+        for _ in range(2):
+            self.assertEqual(self.json_reply(launch())['module'],'main.py')
+        self.assertEqual((self.home/'pdf-install-log').read_text(),'installed\n')
+        (self.home/'pdf-installed').unlink()
+        (self.home/'simulate-install-error').touch()
+        failure=launch()
+        self.assertEqual(self.json_reply(failure)['module'],'main.py')
+        self.assertIn('NBA_INJURY_PDF_DECODER_UNAVAILABLE',failure.stderr)
+
     def test_extra_arguments_do_not_silently_start_a_different_mode(self):
         self.setup_installation(self.current); self.bootstrap_bot_shim()
         for args in (('--player-inputs-plan','unexpected'),('--player-shadow-results','unexpected'),

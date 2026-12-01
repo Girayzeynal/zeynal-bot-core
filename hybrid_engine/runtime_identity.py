@@ -6,6 +6,9 @@ from pathlib import Path
 
 from core.team_identity import digest
 
+SCORE_INPUTS=('team_efficiency','box_pace','opponent_form','periods','players','player_minutes',
+              'news','rest_travel','coach','overtime','market')
+
 
 def _pin(value,length):
     return value if type(value) is str and re.fullmatch('[0-9a-f]{'+str(length)+'}',value) else None
@@ -44,13 +47,46 @@ class ObservedAnalysis:
                 ctx=entry.get('europe_context',{})
                 if ctx.get('original_forecast_sha256')==pin:
                     version=ctx['model_version'];model=ctx['model_digest'];break
-        self.state.setdefault('last_analysis_identity',{})[code]=dict(
+        identity=dict(
             observed_at_utc=int(time.time()),service_class=_class(self.base),status=_label(report.get('status')),
             model_version=_label(version),model_digest=_pin(model,64),snapshot_sha256=_pin(pin,64),
             reason=_label(report.get('reason') or (report.get('preflight') or {}).get('reason')),
             fixture_id=_label(p.get('fixture_id') or (p.get('fixture') or {}).get('canonical_id')),
             new_record=report.get('new_record') is True,
             evidence='LAST_REPORT_RETURNED_TO_HANDLER_NOT_TELEGRAM_DELIVERY',actual_telegram_delivery_verified=False)
+        presented=report.get('presented_model')
+        if isinstance(presented,dict) and _pin(presented.get('projection_sha256'),64):
+            stamp=presented.get('generated_at_utc')
+            if type(stamp) is not int or not 0<stamp<=identity['observed_at_utc']:
+                stamp=None
+            expiry=presented.get('valid_until_utc')
+            inputs=presented.get('score_inputs')
+            identity['presented_model']=dict(
+                role=_label(presented.get('role')),version=_label(presented.get('version')),
+                projection_sha256=presented['projection_sha256'],
+                generated_at_utc=stamp,valid_until_utc=expiry if stamp and type(expiry) is int and expiry>stamp else None,
+                score_inputs={k:value for k in SCORE_INPUTS if isinstance(inputs,dict)
+                              and (value:=_label(inputs.get(k))) is not None})
+        self.state.setdefault('last_analysis_identity',{})[code]=identity
+
+
+def observed_scores(state, now):
+    """Summarize exactly what the handler last selected in each league."""
+    result={}
+    analyses=state.get('last_analysis_identity',{})
+    for league in ('NBA','EUROLEAGUE','EUROCUP'):
+        entry=analyses.get(league)
+        if entry is None:
+            result[league]=dict(status='NO_ANALYSIS_OBSERVED')
+            continue
+        p=entry.get('presented_model')
+        if not p:
+            result[league]=dict(status='NO_CURRENT_MODEL_PRESENTED',report_status=entry.get('status'),reason=entry.get('reason'))
+            continue
+        expiry=p.get('valid_until_utc')
+        status='CLOCK_UNVERIFIED' if expiry is None else 'WINDOW_CLOSED' if now>=expiry else 'CURRENT_AT_INSPECTION'
+        result[league]=dict(p,status=status)
+    return result
 
 
 def describe(state):
@@ -64,9 +100,13 @@ def describe(state):
     if folder is not None:
         path=Path(folder).absolute()
         location='DATA_VOLUME_PATH' if path==Path('/data') or Path('/data') in path.parents else 'APPLICATION_FILESYSTEM_PATH'
+    scores=observed_scores(state,int(time.time()))
+    analyses={league:dict(entry,presented_model=scores[league])
+              if league in scores and 'presented_model' in entry else entry
+              for league,entry in state.get('last_analysis_identity',{}).items()}
     return dict(format='READ_ONLY_ANALYSIS_RUNTIME_IDENTITY_V1',reported_release_sha=_pin(os.getenv('ZEYNAL_RELEASE_SHA'),40),
         entry_profile=state.get('entry_profile'),
-        service_chain=chain,last_analysis=state.get('last_analysis_identity',{}),
+        service_chain=chain,last_analysis=analyses,
         last_analysis_failure=state.get('last_analysis_failure',{}),
         identity_status='REPORT_OBSERVED' if state.get('last_analysis_identity') else 'SERVICE_LOADED_ANALYSIS_NOT_OBSERVED',
         legacy_baseline_location=location,data_mount_present=os.path.ismount('/data'),
