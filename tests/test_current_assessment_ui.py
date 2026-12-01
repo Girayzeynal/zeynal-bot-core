@@ -263,7 +263,7 @@ class DualClockDisplayTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     await asyncio.wait_for(
                         optional_source_thread(lambda:release.wait(3)),timeout=.04)
-                except TimeoutError:
+                except (TimeoutError,asyncio.TimeoutError):
                     pass
             return report
         _,current=CurrentPanelsTests().setup_case()
