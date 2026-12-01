@@ -52,5 +52,19 @@ class ClubShadowScreenTests(unittest.TestCase):
                 "source_url":"https://attacker@tofasspor.com/haberler"})
 
 
+    def test_all_unverified_club_urls_refused(self):
+        from hybrid_engine.official_all_82_club_batch import load_all_82
+        from hybrid_engine.official_club_coverage import load_coverage
+        coverage={x["club_key"]:x for x in load_coverage()["teams"]}
+        pending=[x for x in load_all_82()
+                 if coverage[x["club_key"]]["status"]=="OFFICIAL_NEWS_URL_NOT_VERIFIED"]
+        self.assertEqual(len(pending),76)
+        for club in pending:
+            with self.subTest(club=club["club_key"]):
+                article=dict(club_key=club["club_key"],league=club["league"],
+                             source_url=club["official_news_entry_url"])
+                with self.assertRaisesRegex(ValueError,"CLUB_NEWS_SOURCE_NOT_VERIFIED"):
+                    screen_registered_club_article(article)
+
 if __name__ == "__main__":
     unittest.main()
