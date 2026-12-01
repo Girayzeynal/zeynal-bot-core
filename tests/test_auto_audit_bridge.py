@@ -69,4 +69,28 @@ class AutoAuditTests(unittest.TestCase):
             save_local({"observed_at_utc":2},p)
             self.assertEqual(json.loads((p/"latest.json").read_text()),{"observed_at_utc":2})
 
+class ChronologicalTrialTests(unittest.TestCase):
+    def test_future_labels_and_duplicate_rows_excluded(self):
+        from hybrid_engine.auto_audit_bridge import chronological_bias_trial
+        def row(fid,generated,start,label):
+            return dict(fixture_id=fid*64,model_digest="a"*64,prediction=[110,110],
+                actual=[100,100],prediction_generated_at_utc=generated,
+                first_archived_at_utc=generated,fixture_start_utc=start,
+                label_available_utc=label,eligible_for_live_performance=True)
+        first=row("b",10,20,30)
+        second=row("c",30,40,50)
+        third=row("d",51,60,70)
+        bad=row("e",80,90,85)
+        duplicate=row("f",1,2,3)
+        result=chronological_bias_trial([third,first,second,bad,duplicate,duplicate])
+        group=result["cohorts"][0]
+        self.assertEqual(group["n"],3)
+        self.assertEqual(group["with_prior"],1)
+        self.assertEqual(group["max_prior"],2)
+        self.assertEqual(group["duplicate_rows_excluded"],2)
+        self.assertEqual(result["excluded_rows"],1)
+        self.assertAlmostEqual(group["candidate_total"]["mae"],(60-40/22)/3)
+        self.assertFalse(result["automatic_promotion"])
+
+
 if __name__=="__main__":unittest.main()
