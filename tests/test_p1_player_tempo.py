@@ -1,0 +1,71 @@
+"""Synthetic P1 math and production wiring; not observed predictive accuracy."""
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+import numpy as np
+from hybrid_engine.data import Abstain
+from hybrid_engine.integrated_player import rotation_score_delta
+from hybrid_engine.player_minutes import capped_rotation
+from verified_analysis import project_live_scores
+from historical_research import historical_rows
+from tests.test_historical_research import cohort
+
+
+class P1IntegrationTests(TestCase):
+    def setUp(self):
+        self.h=[str(i) for i in range(1,9)]
+        self.a=[str(i) for i in range(11,19)]
+        self.target=dict(league='NBA',season='S',fixture_id='target',home_team_id='H',away_team_id='A')
+        self.cut=SimpleNamespace(target=self.target,cutoff_utc=1000)
+        self.base=[dict(zip(ids,[30.]*8)) for ids in (self.h,self.a)]
+        self.inputs=dict(generated_at_utc=990,valid_until_utc=1100,context=dict(self.target),
+            review=dict(status='CURRENT_SOURCE_OBSERVATIONS',records=[]),minutes=None,minute_reason='UNCERTAIN',box_pins=[],
+            scenarios=dict(teams={s:dict(baseline_hypothetical_minutes=r) for s,r in zip(('home','away'),self.base)}))
+        self.games=[]
+        for i in range(8):
+            h=dict(zip(self.h,capped_rotation([10+i*5,50-i*4,30,30,30,30,30,30])))
+            a=dict(zip(self.a,capped_rotation([40,20+i,30,30,30,30,30,30])))
+            self.games.append(dict(fixture_id=str(i),league='NBA',season='S',home_team_id='H',away_team_id='A',
+                minutes=dict(home=h,away=a),pace=95.+i,ratings=[99.+i*4,115.-i]))
+    def compute(self):
+        with patch('hybrid_engine.rotation_efficiency.training_rows',return_value=(self.games,{})):
+            return rotation_score_delta(self.cut,[],self.inputs)
+    def test_matched_control_and_exact_decomposition(self):
+        r=self.compute()
+        self.assertEqual(r['rotation_input_kind'],'CONDITIONAL_HISTORICAL_ANCHOR')
+        self.assertIsNone(r['availability_probability']);self.assertFalse(r['lineup_verified'])
+        self.assertGreater(abs(r['player_delta']['home']),1e-6)
+        for s in ('home','away'):
+            self.assertAlmostEqual(r['player_delta'][s],r['historical_player_delta'][s]+r['rotation_delta'][s])
+            self.assertAlmostEqual(r['player_delta'][s],r['pace_score_delta'][s]+r['rating_score_delta'][s])
+            self.assertAlmostEqual(r['rotation_delta'][s],0.)
+            self.assertAlmostEqual(r['minutes_total'][s],240.)
+    def test_confirmed_out_and_uncertain_are_distinct(self):
+        self.inputs['review']['records']=[dict(team_id='H',player_id='1',status='Out',source=s) for s in ('ESPN','NBA_OFFICIAL_PDF')]
+        self.inputs['review']['records'].append(dict(team_id='H',player_id='2',status='Questionable',source='ESPN'))
+        r=self.compute();self.assertEqual(r['confirmed_absences']['home'],['1'])
+        self.assertEqual(r['unresolved_player_ids'],['2']);self.assertIsNone(r['conditional_sensitivity'][0]['probability'])
+        self.assertAlmostEqual(r['minutes_total']['home'],240.)
+        self.assertGreater(abs(r['rotation_delta']['home']),1e-6)
+    def test_stale_or_missing_history_abstains(self):
+        self.inputs['valid_until_utc']=1000
+        with self.assertRaises(Abstain):self.compute()
+        self.inputs['valid_until_utc']=1100;self.games=self.games[:5]
+        with self.assertRaises(Abstain):self.compute()
+    def test_production_single_delta_and_archive_fallback(self):
+        bundles=cohort();rows=[v[0] for v in historical_rows(bundles)];t=rows[-1];cutoff=t['fixture_start_utc']-1
+        history=[dict(canonical_id=r['fixture_id'],start_ts_utc=r['fixture_start_utc'],home_team_id=r['home_team_id'],
+            away_team_id=r['away_team_id'],periods=r['periods'],provider_fixture_ids=r['provider_fixture_ids']) for r in rows[:-1]]
+        args=(history,t['home_team_id'],t['away_team_id'],[b for b,_ in bundles[:-1]],t,cutoff)
+        candidate=dict(player_delta=dict(home=4.,away=-2.),prediction=dict(home=100.,away=90.),rotation_input_kind='CONDITIONAL_HISTORICAL_ANCHOR')
+        with patch('time.time',return_value=cutoff),patch('hybrid_engine.integrated_player.rotation_score_delta',return_value=candidate):
+            p,_=project_live_scores(*args,rotation_inputs={})
+        c=p['components'];r=c['player']
+        self.assertAlmostEqual(r['primary_after']['home']-r['primary_before']['home'],4.)
+        self.assertAlmostEqual(r['primary_after']['away']-r['primary_before']['away'],-2.)
+        np.testing.assert_allclose(np.asarray(c['uncorrected_quarters']).sum(axis=0),list(r['primary_after'].values()))
+        self.assertIn('unconditional_player_minutes',p['missing_data']);self.assertIn('injuries',p['missing_data'])
+        with patch('time.time',return_value=cutoff),patch('hybrid_engine.integrated_player.rotation_score_delta',side_effect=Abstain('NATIVE_FAIL')),patch('hybrid_engine.integrated_player.paired_player',return_value=dict(candidate)) as archive:
+            p,_=project_live_scores(*args,rotation_inputs={},player_directory='/synthetic')
+        archive.assert_called_once();self.assertEqual(p['components']['native_rotation_fit_reason'],'NATIVE_FAIL')
+        self.assertEqual(p['components']['player']['rotation_input_kind'],'ARCHIVED_MINUTE_PRIOR')

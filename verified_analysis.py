@@ -28,7 +28,7 @@ from verified_history import checked_fetch,nba_history
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_MC_RQMC_V3'
+MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V4'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
 MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
@@ -296,7 +296,16 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         if rotation_inputs is not None or player_directory:
             try:
                 from hybrid_engine.integrated_player import paired_player,rotation_score_delta
-                player=rotation_score_delta(cut,cohort,rotation_inputs) if rotation_inputs is not None else paired_player(cut,cohort,Path(player_directory))
+                player=None
+                if rotation_inputs is not None:
+                    try:
+                        player=rotation_score_delta(cut,cohort,rotation_inputs)
+                    except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
+                        components['native_rotation_fit_reason']=str(exc) if isinstance(exc,Abstain) else 'NATIVE_ROTATION_FIT_INVALID'
+                        if not player_directory:raise
+                if player is None:
+                    player=paired_player(cut,cohort,Path(player_directory))
+                    player['rotation_input_kind']='ARCHIVED_MINUTE_PRIOR'
                 delta=np.asarray([player['player_delta'][k] for k in ('home','away')])
                 # The two models were fitted on identical historical exposures;
                 # apply their signed difference only once, not both forecasts.
@@ -305,11 +314,15 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 if (means<0).any() or not np.isfinite(means).all():
                     means=before;raise ValueError('PLAYER_ADJUSTED_SCORE_INVALID')
                 components['player']=dict(player,active_for_primary_score=True,
+                    primary_before=dict(zip(('home','away'),map(float,before.sum(axis=0)))),
+                    primary_after=dict(zip(('home','away'),map(float,means.sum(axis=0)))),
                     status='PAIRED_SIGNED_DELTA_APPLIED_ONCE_UNCALIBRATED')
                 components['player_effect']='APPLIED_PAIRED_SIGNED_DELTA'
                 missing.remove('player_impact');missing.remove('rotation')
-                if rotation_inputs is not None and rotation_inputs.get('review',{}).get('status')=='CURRENT_SOURCE_OBSERVATIONS':
+                if player.get('rotation_input_kind')=='VALIDATED_MINUTE_PRIOR' and not player.get('unresolved_player_ids'):
                     missing.remove('injuries')
+                if player.get('rotation_input_kind')=='CONDITIONAL_HISTORICAL_ANCHOR':
+                    missing.append('unconditional_player_minutes')
             except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
                 components['player_reason']=str(exc) if isinstance(exc,Abstain) else 'PLAYER_WITNESS_OR_FIT_UNAVAILABLE'
         else:components['player_reason']='PLAYER_INPUT_DIRECTORY_NOT_CONFIGURED'
@@ -544,6 +557,14 @@ def render_analysis(p):
         pscore=player['prediction'];delta=player['player_delta']
         lines.append(f"Oyuncu/rotasyon (ana skorda): {pscore['home']:.2f} – {pscore['away']:.2f} | aynı eğitim kümesine göre fark {delta['home']:+.2f} / {delta['away']:+.2f}")
         lines.append('İşaretli oyuncu farkı bir kez uygulandı; dakika paketi tahmindir, kadro teyidi değildir.')
+        if player.get('primary_after'):
+            before,after=player['primary_before'],player['primary_after']
+            lines.append(f"Ana skor (simülasyon öncesi): {before['home']:.2f} / {before['away']:.2f} → {after['home']:.2f} / {after['away']:.2f}")
+        if player.get('rotation_input_kind')=='CONDITIONAL_HISTORICAL_ANCHOR':
+            lines.append('KOŞULLU tarihsel rotasyon; belirsiz oyuncuların katılım olasılığı bilinmiyor.')
+        if 'pace_selected' in player:
+            lines.append(f"Eşleşmiş tempo: {player['pace_control']:.2f} → {player['pace_selected']:.2f} pozisyon; oyuncu tempo ve verimlilik farkı tek kez uygulandı.")
+            d=player['rotation_delta'];lines.append(f"Rotasyon değişimi: {d['home']:+.2f} / {d['away']:+.2f} sayı.")
         for case in player.get('conditional_sensitivity',[])[:6]:
             d=case['score_delta_from_selected']
             lines.append(f"Belirsiz oyuncu {esc(case['player_id'])} yoksa: ek fark {d[0]:+.2f} / {d[1]:+.2f}; katılım olasılığı bilinmiyor.")

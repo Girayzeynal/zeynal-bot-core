@@ -122,8 +122,8 @@ def observed_rotation_inputs(report,catalogs,receipts,reviewer):
 
 def rotation_score_delta(cut,cohort,inputs):
     """Fit existing own/opponent player exposure design on historical boxes.
-    Compare two rotations INSIDE the same fitted score equation, not two
-    differently fitted team baselines. Unknown availability stays conditional.
+    Compare a same-cohort team-only control, historical player rotation,
+    and selected rotation. Unknown availability stays conditional.
     """
     import numpy as np
     from collections import Counter
@@ -135,8 +135,13 @@ def rotation_score_delta(cut,cohort,inputs):
     ctx=inputs['context'];review=inputs['review']
     if ctx['fixture_id']!=cut.target['fixture_id'] or ctx['season']!=cut.target['season']:
         raise ValueError('PREFORECAST_ROTATION_TARGET_MISMATCH')
+    if cut.target['league']!='NBA' or review.get('status')!='CURRENT_SOURCE_OBSERVATIONS':
+        raise Abstain('CURRENT_NBA_ROTATION_REVIEW_REQUIRED')
     games,excluded=training_rows(cohort,cut.cutoff_utc)
+    games=[g for g in games if g['season']==cut.target['season'] and g['fixture_id']!=cut.target['fixture_id']]
     if len(games)<2:raise Abstain('INSUFFICIENT_VERIFIED_PLAYER_BOX_PAIRS')
+    if any(sum(cut.target[s+'_team_id'] in (g['home_team_id'],g['away_team_id']) for g in games)<6 for s in ('home','away')):
+        raise Abstain('INSUFFICIENT_MATCHED_TEAM_PLAYER_HISTORY')
     teams=sorted({g[s+'_team_id'] for g in games for s in ('home','away')})
     counts=Counter(p for g in games for r in g['minutes'].values() for p,v in r.items() if v>0)
     players=sorted(sorted(counts,key=lambda p:(-counts[p],p))[:POLICY['maximum_players']])
@@ -148,23 +153,30 @@ def rotation_score_delta(cut,cohort,inputs):
         x.extend(pair);y.extend(g['ratings']);xp.append((pair[0]+pair[1])/2);yp.append(g['pace'])
     pfit=ridge(np.asarray(xp),np.asarray(yp),np.r_[1.,np.full(2*n,POLICY['pace_prior_team']),np.full(2*m,POLICY['pace_prior_player'])])
     rfit=ridge(np.asarray(x),np.asarray(y),np.r_[3.,np.full(2*n,POLICY['rating_prior_team']),np.full(2*m,POLICY['rating_prior_player'])])
+    width=1+2*n
+    control_p=ridge(np.asarray(xp)[:,:width],np.asarray(yp),np.r_[1.,np.full(2*n,POLICY['pace_prior_team'])])
+    control_r=ridge(np.asarray(x)[:,:width],np.asarray(y),np.r_[3.,np.full(2*n,POLICY['rating_prior_team'])])
     a,b=(cut.target[s+'_team_id'] for s in ('home','away'))
-    def predict(rotations):
+    def predict(rotations,*,control=False):
+        if set(rotations[0])&set(rotations[1]):raise Abstain('SAME_PLAYER_ON_BOTH_CURRENT_TEAMS')
         for r in rotations:
             if any(p not in players and v>0 for p,v in r.items()):
                 raise Abstain('ROTATION_PLAYER_NOT_IN_FITTED_BOX_HISTORY')
         v=design(teams,players,a,b,*rotations,True)
         w=design(teams,players,b,a,rotations[1],rotations[0],False)
-        pace=float(pfit['center']+np.dot((v+w)/2,pfit['coefficients']))
-        rating=np.array([rfit['center']+np.dot(i,rfit['coefficients']) for i in (v,w)])
+        pf,rf=pfit,rfit
+        if control:v,w,pf,rf=v[:width],w[:width],control_p,control_r
+        pace=float(pf['center']+np.dot((v+w)/2,pf['coefficients']))
+        rating=np.array([rf['center']+np.dot(i,rf['coefficients']) for i in (v,w)])
         scores=pace*rating/100
-        if pace<=0 or np.any(scores<=0) or not np.isfinite(scores).all():raise ValueError('INVALID_PLAYER_SCORE')
-        return scores
+        if not 50<=pace<=150 or not np.all((rating>=50)&(rating<=180)) or not np.isfinite(scores).all():
+            raise Abstain('INVALID_PLAYER_SCORE')
+        return scores,pace,rating
     sides=('home','away')
     rotations=inputs['scenarios']['teams']
     base=[rotations[s]['baseline_hypothetical_minutes'] for s in sides]
-    baseline=predict(base)
-    from hybrid_engine.current_roster import status_relationship
+    control,control_pace,control_rating=predict(base,control=True)
+    baseline,baseline_pace,baseline_rating=predict(base)
     confirmed=[];uncertain=[]
     for i,s in enumerate(sides):
         grouped={}
@@ -185,19 +197,33 @@ def rotation_score_delta(cut,cohort,inputs):
     if inputs['minutes'] is not None:
         packet=validate_minutes(inputs['minutes'],asof_utc=cut.cutoff_utc,fixture=cut.target)
         current=[{p['player_id']:p['expected_minutes'] for p in packet[s]} for s in sides]
-    adjusted=predict(current);delta=adjusted-baseline
+    if any(current[i].get(p,0)>1e-8 for i in range(2) for p in confirmed[i]):
+        raise Abstain('CONFIRMED_ABSENCE_MINUTES_CONFLICT')
+    adjusted,selected_pace,selected_rating=predict(current)
+    delta=adjusted-control
+    pace_delta=(selected_pace-control_pace)*control_rating/100
+    rating_delta=selected_pace*(selected_rating-control_rating)/100
+    def by_side(values):return dict(zip(sides,map(float,values)))
     sensitivity=[]
     for i,p in uncertain:
         hypothetical=list(current)
         try:
             hypothetical[i]=redistributed(i,confirmed[i]|{p})
-            candidate=predict(hypothetical)
+            candidate,_,_=predict(hypothetical)
             sensitivity.append(dict(player_id=p,side=sides[i],assumption='OUT_IF_NOT_AVAILABLE',
                 score_delta_from_selected=(candidate-adjusted).tolist(),probability=None))
         except (ValueError,KeyError,TypeError):continue
     return dict(status='FITTED_ROTATION_DELTA_FROM_OBSERVED_PAST_BOXES',active_for_primary_score=True,
         training_games=len(games),training_sha256=digest(games),minutes_total={s:sum(current[i].values()) for i,s in enumerate(sides)},
-        player_delta=dict(zip(sides,map(float,delta))),prediction=dict(zip(sides,map(float,adjusted))),
+        player_delta=by_side(delta),prediction=by_side(adjusted),
+        team_control=by_side(control),historical_player_baseline=by_side(baseline),
+        historical_player_delta=by_side(baseline-control),rotation_delta=by_side(adjusted-baseline),
+        pace_score_delta=by_side(pace_delta),rating_score_delta=by_side(rating_delta),
+        pace_control=control_pace,pace_historical=baseline_pace,pace_selected=selected_pace,
+        rating_control=by_side(control_rating),rating_historical=by_side(baseline_rating),rating_selected=by_side(selected_rating),
+        rotation_input_kind='VALIDATED_MINUTE_PRIOR' if inputs['minutes'] is not None else 'CONDITIONAL_HISTORICAL_ANCHOR',
+        unresolved_player_ids=sorted({p for _,p in uncertain}),
+        lineup_verified=False,training_exclusions=excluded,
         confirmed_absences={s:sorted(confirmed[i]) for i,s in enumerate(sides)},conditional_sensitivity=sensitivity,
         source_review_sha256=digest(review),source_valid_until_utc=inputs['valid_until_utc'],
         source_review=review,rotation_inputs=inputs['scenarios'],minutes=inputs['minutes'],
