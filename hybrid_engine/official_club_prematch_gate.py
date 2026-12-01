@@ -190,6 +190,12 @@ def assess_against_frozen_forecast(article, *, club, frozen=None,
                 preforecast_captured=(cutoff is not None and first is not None and
                     sealed is not None and first<=cutoff and sealed<=cutoff and
                     not any(x in reasons for x in (
+                    "ARTICLE_SOURCE_UNVERIFIED",
+                    "ARTICLE_CLUB_SCOPE_CONFLICT",
+                    "PRECISE_ARTICLE_PUBLICATION_CLOCK_UNVERIFIED",
+                    "PUBLICATION_AFTER_FIRST_CAPTURE",
+                    "PUBLICATION_AFTER_OBSERVATION",
+                    "ARTICLE_PUBLICATION_NOT_PRE_FORECAST",
                     "PINNED_FIRST_CAPTURE_RECEIPT_REQUIRED",
                     "FIRST_CAPTURE_RECEIPT_HASH_OR_CLOCK_INVALID",
                     "ARTICLE_OBSERVATION_CLOCK_UNVERIFIED",
