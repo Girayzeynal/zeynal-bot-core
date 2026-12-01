@@ -31,7 +31,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_MC_RQMC_V3'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -238,7 +238,7 @@ def adaptive_period_bias(records,target,cutoff,model_digest):
         n=n,weight=weight,raw_bias=residual.mean(axis=0).tolist(),fixture_ids=sorted(chosen))
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=()):
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -293,10 +293,10 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             missing.remove('pace')
         except (Abstain,ValueError,KeyError,TypeError) as exc:
             components['possession_reason']=str(exc) if isinstance(exc,Abstain) else 'INVALID_POSSESSION_INPUT'
-        if player_directory:
+        if rotation_inputs is not None or player_directory:
             try:
-                from hybrid_engine.integrated_player import paired_player
-                player=paired_player(cut,cohort,Path(player_directory))
+                from hybrid_engine.integrated_player import paired_player,rotation_score_delta
+                player=rotation_score_delta(cut,cohort,rotation_inputs) if rotation_inputs is not None else paired_player(cut,cohort,Path(player_directory))
                 delta=np.asarray([player['player_delta'][k] for k in ('home','away')])
                 # The two models were fitted on identical historical exposures;
                 # apply their signed difference only once, not both forecasts.
@@ -308,6 +308,8 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                     status='PAIRED_SIGNED_DELTA_APPLIED_ONCE_UNCALIBRATED')
                 components['player_effect']='APPLIED_PAIRED_SIGNED_DELTA'
                 missing.remove('player_impact');missing.remove('rotation')
+                if rotation_inputs is not None and rotation_inputs.get('review',{}).get('status')=='CURRENT_SOURCE_OBSERVATIONS':
+                    missing.remove('injuries')
             except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
                 components['player_reason']=str(exc) if isinstance(exc,Abstain) else 'PLAYER_WITNESS_OR_FIT_UNAVAILABLE'
         else:components['player_reason']='PLAYER_INPUT_DIRECTORY_NOT_CONFIGURED'
@@ -360,11 +362,13 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
 
 
 class VerifiedAnalyzeService:
-    def __init__(self,ledger,fetcher=fetch_document,*,release_sha='UNKNOWN',ledger_factory=None,configuration_error=None):
+    def __init__(self,ledger,fetcher=fetch_document,*,release_sha='UNKNOWN',ledger_factory=None,configuration_error=None,roster_reviewer=None):
         self.ledger=ledger;self.transport=fetcher;self.release_sha=release_sha;self.cache={}
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
+        self.roster_reviewer=roster_reviewer
+        self.native_roster_enabled=fetcher is fetch_document or roster_reviewer is not None
         self.identity=UniversalAnalyzeService(fetcher=self.fetch)
 
     def fetch(self,provider,url):
@@ -449,6 +453,18 @@ class VerifiedAnalyzeService:
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 catalogs.append(cat)
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
+            rotation_inputs=None;rotation_reason=None
+            if code=='NBA' and box_receipts and self.native_roster_enabled:
+                try:
+                    from hybrid_engine.current_roster import CurrentRosterReview
+                    from hybrid_engine.integrated_player import observed_rotation_inputs
+                    if self.roster_reviewer is None:
+                        from tempfile import mkdtemp
+                        self.roster_reviewer=CurrentRosterReview(Path(mkdtemp(prefix='zeynal-native-roster-')),
+                            bounded_public_pdf_fallback=True)
+                    rotation_inputs=await asyncio.to_thread(observed_rotation_inputs,report,catalogs,list(box_receipts.values()),self.roster_reviewer)
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
+                    rotation_reason=str(exc) if isinstance(exc,ValueError) and str(exc).isupper() else type(exc).__name__
             cutoff=int(time.time())
             target=dict(league=g['league'],season=report['season_id'],fixture_id=g['canonical_id'],
                 fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
@@ -464,7 +480,8 @@ class VerifiedAnalyzeService:
                 historical_records=(await asyncio.to_thread(LedgerReports(self.ledger.path).read,code)).get('forecasts',[])
             except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):pass
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records)
+                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs)
+            if rotation_reason:prediction['components']['native_rotation_reason']=rotation_reason
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -473,6 +490,10 @@ class VerifiedAnalyzeService:
             if checked.get('fixture')!=g or checked.get('reason') not in (None,'VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED'):
                 raise ValueError('FIXTURE_CHANGED_DURING_ANALYSIS')
             inputs.extend(_receipts.get())
+            if rotation_inputs is not None and int(time.time())>=rotation_inputs['valid_until_utc']:
+                prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
+                    report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),None,historical_records,None)
+                prediction['components']['native_rotation_reason']='ROSTER_INPUT_EXPIRED_BEFORE_PUBLICATION'
             pins=sorted({digest(p):p for p in inputs}.values(),key=digest)
             for pin in pins:require_fresh_source(pin)
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
@@ -523,6 +544,9 @@ def render_analysis(p):
         pscore=player['prediction'];delta=player['player_delta']
         lines.append(f"Oyuncu/rotasyon (ana skorda): {pscore['home']:.2f} – {pscore['away']:.2f} | aynı eğitim kümesine göre fark {delta['home']:+.2f} / {delta['away']:+.2f}")
         lines.append('İşaretli oyuncu farkı bir kez uygulandı; dakika paketi tahmindir, kadro teyidi değildir.')
+        for case in player.get('conditional_sensitivity',[])[:6]:
+            d=case['score_delta_from_selected']
+            lines.append(f"Belirsiz oyuncu {esc(case['player_id'])} yoksa: ek fark {d[0]:+.2f} / {d[1]:+.2f}; katılım olasılığı bilinmiyor.")
     ot=x.get('overtime') or {}
     if ot.get('status')=='EMPIRICAL_OT_NOT_CALIBRATED':
         lines.append(f"Uzatma dahil: {ot['home']:.2f} – {ot['away']:.2f} | Ev %{100*ot['home_win_probability']:.1f} | Dep %{100*ot['away_win_probability']:.1f}")
