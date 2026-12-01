@@ -236,7 +236,7 @@ def market(root,row,bridge,now):
                 for o in obs:
                     for q in o["payload"]["quotes"]:
                         part=q["period"];kind=q["market"]
-                        if part in ("FULL","1H","2H","1Q","2Q","3Q","4Q") and kind in ("TOTAL","WINNER","HOME_HANDICAP","HOME_TOTAL","AWAY_TOTAL"):
+                        if part in ("FULL","1H","2H","1Q","2Q","3Q","4Q") and kind in ("TOTAL","WINNER","HOME_HANDICAP","HOME","AWAY"):
                             counts[part+"/"+kind]+=1
             if v["observation_sha256"] not in seen[pair]:
                 raise ValueError("PRICE_CAPTURE_OBSERVATION_MISMATCH")
