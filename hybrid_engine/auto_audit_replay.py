@@ -196,6 +196,16 @@ def assessment(registry,p,row):
     return out
 
 
+def native_quote_counts(observations):
+    counts=Counter()
+    for o in observations:
+        for q in o["payload"]["quotes"]:
+            part=q["period"];kind=q["market"]
+            if part in ("FULL","1H","2H","1Q","2Q","3Q","4Q") and kind in ("TOTAL","WINNER","HOME_HANDICAP","HOME","AWAY"):
+                counts[part+"/"+kind]+=1
+    return counts
+
+
 def market(root,row,bridge,now):
     from hybrid_engine.current_market_review import fixture_journal_directory
     from hybrid_engine.market_direction_results import audit_batch,candidate_checker
@@ -233,11 +243,7 @@ def market(root,row,bridge,now):
                 requested.update(set(coverage["requested"])&allowed);returned.update(set(coverage["returned"])&allowed)
                 seen[pair]={o["sha256"] for o in obs}
                 out["native_observations_verified"]+=len(obs)
-                for o in obs:
-                    for q in o["payload"]["quotes"]:
-                        part=q["period"];kind=q["market"]
-                        if part in ("FULL","1H","2H","1Q","2Q","3Q","4Q") and kind in ("TOTAL","WINNER","HOME_HANDICAP","HOME","AWAY"):
-                            counts[part+"/"+kind]+=1
+                counts.update(native_quote_counts(obs))
             if v["observation_sha256"] not in seen[pair]:
                 raise ValueError("PRICE_CAPTURE_OBSERVATION_MISMATCH")
         out.update(native_coverage_status="NATIVE_PRICE_RECEIPTS_REPARSED",
