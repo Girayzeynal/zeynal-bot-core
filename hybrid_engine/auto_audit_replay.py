@@ -20,6 +20,10 @@ ROSTER_SCAN_PARTIAL_BUDGET SOURCE_BODY_HASH_MISMATCH ROSTER_FIXTURE_OR_HASH_MISM
 PARSED_TABLE_ROWS_REQUIRE_ID_VERIFICATION PDF_DEPENDENCY_MISSING PDF_WORKER_RESOURCE_OR_PARSE_FAILURE
 SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED NO_MATCHING_OFFICIAL_ROWS
 PROVIDER_REPORTED_ERROR PROSPECTIVE_MINUTES_ARCHIVED EXISTING_MINUTES_REPLAY
+PLAN_OR_SUBSCRIPTION_RESTRICTION_REPORTED SEASON_ERROR_REPORTED QUOTA_OR_RATE_LIMIT_REPORTED
+CREDENTIAL_OR_AUTH_ERROR_REPORTED QUERY_PARAMETER_ERROR_REPORTED UNCLASSIFIED_PROVIDER_ERROR
+VERIFIED_PROVIDER_SEASON EXACT_FIXTURE_MATCH_REQUIRED PREMATCH_FIXTURE_CROSSCHECKED
+PRIMARY_PRICES_PRESENT_SECONDARY_DEFERRED FIXTURE_QUERY SEASON_DISCOVERY LEAGUE_DISCOVERY
 NO_VERIFIED_OVERTIME_SIMULATION_PATHS NO_APPROVED_DISJOINT_CALIBRATION
 SETTLEMENT_RULE_UNVERIFIED LEGACY_PRICE_CONTEXT_MISSING MARKET_DURABLE_COMMIT_MISSING
 MARKET_PREMATCH_COMMIT_CLOCK VERIFIED_CONTRACT_PROBABILITIES_REQUIRED
@@ -195,20 +199,23 @@ def market(root,row,bridge,now):
     base=root/"current-market-reviews";fid=row["fixture_id"]
     files=set(base.glob("review-*.json"))|set(fixture_journal_directory(base,"NBA",fid).glob("review-*.json"))
     if len(files)>1024:return dict(status="MARKET_SCAN_BUDGET")
-    latest=None
+    latest=None;rejected=0
     for path in files:
         try:
             w=wrapper(root,path);p=w["payload"]
             if not p.get("reviews") or p["reviews"][0]["fixture"]["fixture_id"]!=fid:continue
+            manifest={k:v for k,v in p.items() if k not in ("recorded_at_utc","record_class","eligible_for_current_prematch_metrics")}
+            if digest(manifest)!=w["manifest_sha256"] or path.stem!="review-"+w["manifest_sha256"]:
+                raise ValueError("MARKET_MANIFEST_PIN")
             if latest is None or (p["decision_utc"],w["sha256"])>latest[:2]:
                 latest=(p["decision_utc"],w["sha256"],path,w)
-        except Exception:continue
-    if latest is None:return dict(status="NOT_ARCHIVED")
+        except Exception:rejected+=1
+    if latest is None:return dict(status="NOT_ARCHIVED_OR_INVALID",rejected_files=rejected)
     stamp,sha,path,w=latest;p=w["payload"]
     out=dict(status="LOCAL_MARKET_BATCH_PIN_MATCHED",sha256=sha,decision_utc=stamp,
-        native_observations_verified=0,contract_rows_verified=0,contract_exclusions={})
+        native_observations_verified=0,contract_rows_verified=0,contract_exclusions={},rejected_files=rejected)
     # Coverage and native quote evidence remain independent of contract eligibility.
-    requested=set();returned=set();seen=set();counts=Counter()
+    requested=set();returned=set();seen={};counts=Counter()
     allowed=set(CORE_MARKETS)|set(EXTRA_MARKETS)
     try:
         for v in p["reviews"]:
@@ -219,17 +226,21 @@ def market(root,row,bridge,now):
                     obs,_=odds_observations(detail,p["native_price_context"],discovery=discovery)
                 coverage=native_market_coverage(detail["document"],sorted(requested_market_keys(detail)),obs)
                 requested.update(set(coverage["requested"])&allowed);returned.update(set(coverage["returned"])&allowed)
-                seen.add(pair)
+                seen[pair]={o["sha256"] for o in obs}
                 out["native_observations_verified"]+=len(obs)
                 for o in obs:
                     for q in o["payload"]["quotes"]:
                         part=q["period"];kind=q["market"]
                         if part in ("FULL","1H","2H","1Q","2Q","3Q","4Q") and kind in ("TOTAL","WINNER","HOME_HANDICAP","HOME_TOTAL","AWAY_TOTAL"):
                             counts[part+"/"+kind]+=1
+            if v["observation_sha256"] not in seen[pair]:
+                raise ValueError("PRICE_CAPTURE_OBSERVATION_MISMATCH")
         out.update(native_coverage_status="NATIVE_PRICE_RECEIPTS_REPARSED",
             requested=sorted(requested),returned=sorted(returned),not_returned=sorted(requested-returned),
             admitted_quote_counts=dict(counts))
-    except Exception:out["native_coverage_status"]="NATIVE_PRICE_REPLAY_FAILED"
+    except Exception:
+        out["native_coverage_status"]="NATIVE_PRICE_REPLAY_FAILED"
+        out["native_observations_verified"]=0
     try:
         rows,excluded=audit_batch(path,bridge,[row],candidate_lookup=candidate_checker(None,root),
                                   now=now,allow_pending=True,packet=w)
@@ -240,6 +251,28 @@ def market(root,row,bridge,now):
         out["contract_status"]="REPLAY_COMPLETED_WITH_EXCLUSIONS" if excluded else "REPLAY_COMPLETED"
     except Exception as e:
         out.update(contract_status="CONTRACT_REPLAY_BLOCKED",contract_reason=code(str(e)))
+    return out
+
+
+def secondary(entry,bridge):
+    from hybrid_engine.provider_diagnostics import failure
+    stamp,sha,path,p=entry
+    if path.stem!="provider-"+sha or p.get("format")!="ISOLATED_PROVIDER_REVIEW_V1":
+        raise ValueError("PROVIDER_REPORT_PIN")
+    r=p.get("providers",{}).get("API_BASKETBALL") or {}
+    out=dict(status=code(r.get("status")),operation=code(r.get("operation")),
+             evaluated_at_utc=stamp,report_sha256=sha,receipt_verified=False,
+             season_status=code((r.get("season_selection") or {}).get("status")))
+    if r.get("source_pin"):
+        receipt=bridge.read_receipt(r["source_pin"])
+        out["receipt_verified"]=True
+        if r.get("status")=="PROVIDER_REPORTED_ERROR":
+            actual=failure(receipt,r.get("operation"))
+            out["error_codes"]=sorted(set(code(c) for c in actual["error_codes"]))
+            out["error_classification_matched"]=actual["error_codes"]==r.get("error_codes")
+    if (r.get("season_selection") or {}).get("catalog_source_pin"):
+        bridge.read_receipt(r["season_selection"]["catalog_source_pin"])
+        out["season_catalog_receipt_verified"]=True
     return out
 
 
@@ -262,6 +295,14 @@ def collect(root):
         lambda p:p["projection"]["payload"]["fixture_id"],lambda p:p["first_archived_at_utc"])
     collections,out["scans"]["collection"]=scan_latest(root,[shadow],"collection-*.json",targets,
         lambda p:p.get("fixture_id"),lambda p:p["evaluated_at_utc"])
+    providers={};provider_root=root/"provider-evidence"
+    for pattern in ("provider-*.json","segments/??/provider-*.json"):
+        found,scan=scan_latest(root,[provider_root],pattern,targets,
+            lambda p:p.get("fixture_id") if p.get("format")=="ISOLATED_PROVIDER_REVIEW_V1" and p.get("providers",{}).get("API_BASKETBALL") else None,
+            lambda p:p["evaluated_at_utc"],limit=8192,budget=12)
+        out["scans"]["provider_"+("segmented" if pattern.startswith("segments") else "legacy")]=scan
+        for fid,entry in found.items():
+            if fid not in providers or entry[:2]>providers[fid][:2]:providers[fid]=entry
     try:
         rotations,excluded,_=records(shadow,ledger,now=now,include_minute_updates=True)
         out["rotation_reader_exclusions"]=sum(excluded.values())
@@ -288,7 +329,8 @@ def collect(root):
             ("minutes",lambda:minutes(root,mins[fid],row),fid in mins),
             ("rotation",lambda:rotation(root,[e for e in rotations if e[4]["fixture_id"]==fid],row),rotations is not None),
             ("assessment",lambda:assessment(assessments[fid][1],assessments[fid][2],row),fid in assessments),
-            ("market",lambda:market(root,row,bridge,now),True)):
+            ("market",lambda:market(root,row,bridge,now),True),
+            ("secondary_provider",lambda:secondary(providers[fid],bridge),fid in providers)):
             try:case[name]=fn() if present else dict(status="NOT_FOUND_OR_READER_INCOMPLETE")
             except Exception as e:case[name]=dict(status="REPLAY_FAILED",reason=code(str(e)))
         if fid in collections:
