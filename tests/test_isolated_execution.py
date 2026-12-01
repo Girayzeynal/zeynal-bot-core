@@ -36,7 +36,7 @@ class IsolatedExecutionTests(IsolatedAsyncioTestCase):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises((TimeoutError,asyncio.TimeoutError)):
                 await asyncio.wait_for(optional_source_thread(lambda: 'never reached'),
                                        timeout=.03)
             current=await asyncio.wait_for(
