@@ -306,6 +306,9 @@ def collect(root):
         lambda p:p["projection"]["payload"]["fixture_id"],lambda p:p["first_archived_at_utc"])
     collections,out["scans"]["collection"]=scan_latest(root,[shadow],"collection-*.json",targets,
         lambda p:p.get("fixture_id"),lambda p:p["evaluated_at_utc"])
+    conditional,out["scans"]["conditional_score"]=scan_latest(root,[shadow],
+        "conditional-score-*.json",targets,lambda p:p.get("fixture_id"),lambda p:p["generated_at_utc"],
+        maximum=8*1024*1024)
     providers={};provider_root=root/"provider-evidence"
     for pattern in ("provider-*.json","segments/??/provider-*.json"):
         found,scan=scan_latest(root,[provider_root],pattern,targets,
@@ -354,6 +357,21 @@ def collect(root):
             case["collection"]=dict(status=code(p.get("status")),reason=code(p.get("reason")),
                                     evaluated_at_utc=number(p.get("evaluated_at_utc")))
         else:case["collection"]=dict(status="NOT_FOUND_OR_READER_INCOMPLETE")
+        if fid in conditional:
+            try:
+                stamp,sha,path,p=conditional[fid]
+                if (path.stem!="conditional-score-"+sha or p["original_snapshot_sha256"]!=row["snapshot_sha256"]
+                    or not stamp<=path.stat().st_mtime< p["valid_until_utc"]<=row["fixture_start_utc"]
+                    or p.get("availability_probability") is not None or p.get("production_enabled") is not False):
+                    raise ValueError("CONDITIONAL_SCORE_PIN_OR_CLOCK")
+                scored=[v for v in p["cases"] if v["status"]=="SCORED"]
+                values=[number(v["scores"]["total"]) for v in scored]
+                if not values or None in values:raise ValueError("CONDITIONAL_SCORE_VALUES")
+                case["conditional_score"]=dict(status="LOCAL_CONDITIONAL_RECEIPT_PIN_MATCHED_NOT_REPLAYED",
+                    sha256=sha,scored=len(scored),blocked=len(p["cases"])-len(scored),
+                    total_range=[min(values),max(values)],calibrated=False)
+            except Exception:case["conditional_score"]=dict(status="CONDITIONAL_RECEIPT_INVALID")
+        else:case["conditional_score"]=dict(status="NOT_FOUND_OR_READER_INCOMPLETE")
         out["cases"].append(case)
     out["assessment_scan_complete"]=not assessment_failed
     return out
