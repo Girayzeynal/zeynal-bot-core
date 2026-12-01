@@ -103,4 +103,16 @@ class RosterRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls),1)
 
 
+class NativeMarketCoverageTests(unittest.TestCase):
+    def test_canonical_team_totals_all_periods(self):
+        from hybrid_engine.auto_audit_replay import native_quote_counts
+        quotes=[dict(period=p,market=k) for p in ("FULL","1H","2H","1Q","2Q","3Q","4Q")
+                for k in ("HOME","AWAY","TOTAL","HOME_HANDICAP","WINNER")]
+        quotes.extend([dict(period="BAD",market="HOME"),dict(period="FULL",market="HOME_TOTAL")])
+        counts=native_quote_counts([dict(payload=dict(quotes=quotes))])
+        self.assertEqual(len(counts),35)
+        self.assertEqual(sum(counts.values()),35)
+        self.assertEqual(counts["4Q/AWAY"],1)
+
+
 if __name__=="__main__":unittest.main()
