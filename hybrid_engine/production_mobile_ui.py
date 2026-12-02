@@ -265,9 +265,9 @@ def decision_keyboard(token,*,section=None,page=0,pages=1):
     from hybrid_engine.telegram_premium_ui import keyboard
     rows=[list(row) for row in keyboard(token,section=section,page=page,pages=pages,include_archive=True).inline_keyboard]
     for i,row in enumerate(rows):
-        rows[i]=[InlineKeyboardButton('📈 Piyasa (3)',callback_data=b.callback_data)
-                 if b.callback_data=='zui:'+token+':market' else b for b in row]
-    rows.append([InlineKeyboardButton('🔄 Yenile',callback_data='zui:'+token+':refresh')])
+        rows[i]=[InlineKeyboardButton('📈 Piyasa (3)' if b.callback_data=='zui:'+token+':market' else b.text,
+                    callback_data=b.callback_data.replace('zui:','zdec:',1)) for b in row]
+    rows.append([InlineKeyboardButton('🔄 Yenile',callback_data='zdec:'+token+':refresh')])
     return InlineKeyboardMarkup(rows)
 
 
@@ -397,6 +397,7 @@ def decision_market_rows(entry,now):
         review=json.loads(rp.read_text())
         if review['sha256']!=p['source_review_sha256'] or digest(review['payload'])!=review['sha256'] or review['payload']['fixture_id']!=p['fixture_id']:
             raise ValueError('P0_MOBILE_REVIEW_PIN')
+        entry['decision_roster_records']=review['payload']['records']
         observations={}
         for row in review['payload']['records']:
             if row.get('player_id'):
@@ -437,6 +438,41 @@ def decision_market_rows(entry,now):
                 player_minutes='HISTORICAL_ROTATION' if primary=='S1' else 'CONDITIONAL_ROTATION',
                 injuries='HELD_CONDITIONAL' if paired['s2_conditional'] else 'ACCEPTED'))
         result['p0_mobile_card']=True
+    # Consolidate repetitive presentation warnings, preserving the canonical P0
+    # audit page, original archive and all source records.
+    audit_pages=list(existing('audit'))
+    head=audit_pages[:1] if candidate is not None else []
+    tail=audit_pages[1:] if candidate is not None else audit_pages
+    warnings=('⚠️ SÖZLEŞME UYUMU DOĞRULANMADI:', 'Başa baş yalnız oran matematiğidir;',
+        'Beklenen getiri ve karşılaştırılabilir avantaj: hesaplanamadı',
+        'Durum: Ödeme ve uzatma kuralı doğrulanmadı',
+        'Ham model · NOT_CALIBRATED · Güven endeksi: yok',
+        'Ödeme kapsamı ve oran matematiği: Model / Kaynak düğmesi.')
+    notes=[]
+    for value in tail:
+        for line in value.splitlines():
+            if any(decision_plain(line).startswith(w) for w in warnings) and line not in notes:notes.append(line)
+    raw_market=list(existing('market'))
+    trace=[]
+    for value in raw_market:
+        if 'ZAMAN DAMGALI FİYAT GÖZLEMİ' not in value:continue
+        lines=[]
+        for line in value.splitlines():
+            plain=decision_plain(line)
+            if any(plain.startswith(w) for w in warnings):
+                if line not in notes:notes.append(line)
+            elif plain.startswith(('Platform:','Beklenen ','Ham normal süre:','Baremle eşit skor:',
+                'Normal süre eşitliği:','Oranlar:','Fiyata erişim:','Değerlendirme:','Gözlem SHA:','Karar SHA:',
+                'Kuralı eşleşmiş ham ödeme')) or (' · ' in plain and line.startswith('<b>')):
+                lines.append(line)
+        if lines:trace.append('\n'.join(lines))
+    cleaned=[line for value in tail for line in value.splitlines()
+        if not any(decision_plain(line).startswith(w) for w in warnings)]
+    policy=['<b>ORTAK PİYASA / ÖDEME UYARILARI</b>',
+        '48 dk ham frekanslar kalibre değildir; uzatma/ödeme yalnız eşleşen sözleşmede geçerlidir.',
+        *notes]
+    pages('audit',head+extra('\n'.join(policy))+extra('\n'.join(cleaned))+
+        (extra('<b>BAĞLI FİYAT SATIRLARI — TAM KAYNAK İZİ</b>\n'+'\n\n'.join(trace)) if trace else []))
     summary=decision_compact_summary(summary,entry,original,candidate,blocked)
     if len(summary.encode('utf-16-le'))//2>3500:raise ValueError('P0_MOBILE_SUMMARY_BUDGET')
     entry['decision_card']=True
@@ -1000,6 +1036,7 @@ def decision_three_market_pages(entry,now):
         delta='' if r['delta'] is None else ' | Δ '+n(r['delta'],True)
         return html.escape(r['kind']+line+' | Model '+n(r['mean'])+delta+
             ' · '+r['platform'].split(' · ')[0]+' · '+r['scope']+
+            (' · '+r['probability'] if r['probability'] else '')+
             (' · '+r['odds'] if r['odds'] else ''))
     def unique(items):
         result={}
@@ -1023,7 +1060,7 @@ def decision_three_market_pages(entry,now):
         # Compact representative lines, not a recommendation/ranking.
         a.extend(fmt(r) for r in group[:2])
     if not main:a.append('Eşleşmiş ana barem bulunamadı.')
-    a.append('Tüm '+str(len(rows))+' bağlı kaynak satırı Model / Kaynak bölümünde.')
+    a.append('Δ, gösterilen yuvarlak model değerinden hesaplanır. '+str(len(rows))+' kaynak satırının ayrıntısı Model / Kaynak bölümünde.')
     b=['🇹🇷 <b>2/3 — İDDAA PROGRAMI</b>',note]
     iddaa=entry.get('section_pages',{}).get('iddaa',[])
     if iddaa:
@@ -1300,11 +1337,20 @@ async def details(update,context):
             players.append([person,line,None])
         if players and line.startswith('Kaynak durum zamanı: '):
             players[-1][2]=line.removeprefix('Kaynak durum zamanı: ')
+    if entry.get('decision_roster_records'):
+        from hybrid_engine.current_roster import STATUS
+        players=[]
+        for row in entry['decision_roster_records']:
+            if row.get('status') not in ('Out','Day-To-Day','Questionable','Doubtful','Suspended'):continue
+            stamp=row.get('status_updated_at_utc')
+            players.append([str(row['team_name'])+' · '+str(row['player_name']),
+                '• '+str(row['source'])+' · '+STATUS[row['status']],tsi(stamp) if type(stamp) is int else None])
     recent=[x for x in players if x[2] and x[2].startswith(today)]
     older=[x for x in players if x not in recent]
     result=[decision_roster_header(entry,now),'<b>Bugün tarihli kaynak durumları (TSİ)</b>']
-    for x in sorted(recent,key=lambda x:('Oynamayacak' not in x[1],x[0])):
+    for x in sorted(recent,key=lambda x:('Oynamayacak' not in x[1],x[0]))[:18]:
         result.append(html.escape(x[0]+' · '+x[1].removeprefix('• ')+' · '+x[2]))
+    if len(recent)>18:result.append('+'+str(len(recent)-18)+' güncel kaynak satırı; sonraki sayfalarda.')
     if not recent:result.append('Bugün tarihli ayrıştırılmış oyuncu gözlemi yok.')
     result.append('<b>Eski / saat belirsiz gözlemler</b> · '+str(len(older))+' kaynak satırı')
     for x in older[:12]:result.append(html.escape(x[0]+' · '+x[1].split(' · ')[-1]))
