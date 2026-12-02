@@ -574,7 +574,7 @@ def build_app(*, candidate_builder=None) -> Application:
     from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
     app.add_handler(CommandHandler("accuracy", production_accuracy_command))
     app.add_handler(CommandHandler("compare", compare_command))
-    from hybrid_engine.production_calibration import command as calibration_command
+    from hybrid_engine.calibration_telegram import command as calibration_command
     app.add_handler(CommandHandler("calibration", calibration_command))
     from hybrid_engine.production_mobile_ui import details as analysis_details
     app.add_handler(CommandHandler("analizdetay", analysis_details))

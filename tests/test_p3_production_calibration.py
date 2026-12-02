@@ -120,3 +120,25 @@ class P3CommandTests(IsolatedAsyncioTestCase):
         result=state['last_p3_calibration'];self.assertEqual(result['leagues']['EUROLEAGUE']['status'],'REVIEW_UNAVAILABLE')
         self.assertEqual(result['leagues']['EUROCUP']['verified_finals'],0)
         text=''.join(v.args[0] for v in reply.await_args_list);self.assertIn('Brier',text);self.assertNotIn('private path',text)
+
+
+class TelegramHistoricalCalibrationTests(IsolatedAsyncioTestCase):
+    async def test_one_command_includes_historical_detail_without_archive_write(self):
+        from hybrid_engine.calibration_telegram import command as detailed_command
+        with TemporaryDirectory() as tmp:
+            old=Path(tmp)/'old.sqlite';fixture(old,models=2)
+            current=Path(tmp)/'missing.sqlite'
+            before=hashlib.sha256(old.read_bytes()).hexdigest()
+            state={'ledger_reports':RuntimeLedgerReports(current),'calibration_archives':(old,)}
+            reply=AsyncMock()
+            await detailed_command(SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply)),
+                SimpleNamespace(application=SimpleNamespace(bot_data=state)))
+            text=''.join(v.args[0] for v in reply.await_args_list)
+            self.assertIn('AYRINTILI HATA DENETİMİ',text)
+            self.assertIn('Periyot | n | MAE | RMSE | Bias',text)
+            self.assertIn('Kronolojik skor düzeltmesi',text)
+            self.assertIn('İyileşen',text)
+            self.assertIn('P3 kohort kabulü',text)
+            self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(),before)
+            self.assertFalse(current.exists())
+            self.assertTrue(all(len(v.args[0].encode('utf-16-le'))//2<=3200 for v in reply.await_args_list))
