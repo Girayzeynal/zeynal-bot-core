@@ -34,7 +34,8 @@ ERRORS=(ValueError,KeyError,TypeError,OSError,RuntimeError,OverflowError,Attribu
 def publisher_key(url):
     # www and non-www are the same publishing authority. Never reset a
     # refusal by switching URL or hostname alias.
-    return (urlsplit(url).hostname or '').lower().removeprefix('www.')
+    host=(urlsplit(url).hostname or '').lower().removeprefix('www.')
+    return {'app.fcbayern.com':'fcbayern.com'}.get(host,host)
 
 
 def allowed(provider,url):
@@ -301,13 +302,19 @@ class LiveDataAgent:
         for i,path in enumerate(self.raw.glob('news-candidate-*.json')):
             if i>=MAX_FILES:raise ValueError('PARTICIPATION_ARCHIVE_SCAN_LIMIT')
             try:
-                if path.is_symlink() or path.stat().st_size>2*1024*1024:continue
+                if path.is_symlink() or path.stat().st_size>2*1024*1024:raise ValueError('RECEIPT_PATH_OR_SIZE')
                 obs=json.loads(path.read_text())
-                if path.name!='news-candidate-'+digest(obs)+'.json' or obs.get('url') not in urls:continue
+                if not isinstance(obs,dict) or path.name!='news-candidate-'+digest(obs)+'.json':raise ValueError('RECEIPT_SHA')
+                if obs.get('url') not in urls:continue
                 stamp=obs.get('observed_at_utc');ingested=obs.get('ingested_at_utc')
-                if type(stamp) is int and type(ingested) is int and 0<stamp<=ingested<=cutoff and cutoff-stamp<=PARTICIPATION_MAX_AGE:
+                if type(stamp) is not int or type(ingested) is not int or not 0<stamp<=ingested:
+                    raise ValueError('RECEIPT_CLOCK')
+                if ingested<=cutoff and cutoff-stamp<=PARTICIPATION_MAX_AGE:
                     observations.append(obs);total_bytes+=path.stat().st_size
-            except ERRORS:continue
+            except ERRORS as exc:
+                # A missing/corrupt newer conflict must not silently expose
+                # an older OUT as the only apparent evidence.
+                raise ValueError('PARTICIPATION_ARCHIVE_INTEGRITY_REFUSED') from exc
             # Never select a partial source set for primary admission.
             if total_bytes>32*1024*1024:raise ValueError('PARTICIPATION_WITNESS_BUDGET')
         return sorted(observations,key=digest)
@@ -323,19 +330,19 @@ class LiveDataAgent:
     def _restore_news_backoff(self):
         """Recover persisted rate-limit/refusal deadlines after a process restart."""
         if self.news_backoff_loaded:return
-        self.news_backoff_loaded=True
         for i,path in enumerate(self.raw.glob('news-candidate-*.json')):
-            if i>=MAX_FILES:break
+            if i>=MAX_FILES:raise ValueError('PARTICIPATION_BACKOFF_SCAN_LIMIT')
             try:
-                if path.is_symlink() or path.stat().st_size>2*1024*1024:continue
+                if path.is_symlink() or path.stat().st_size>2*1024*1024:raise ValueError('RECEIPT_PATH_OR_SIZE')
                 x=json.loads(path.read_text())
-                if path.name!='news-candidate-'+digest(x)+'.json':continue
+                if not isinstance(x,dict) or path.name!='news-candidate-'+digest(x)+'.json':raise ValueError('RECEIPT_SHA')
                 url=x['url'];host=publisher_key(url)
                 for mapping,key,field in ((self.news_next,url,'next_attempt_utc'),
                         (self.news_host_next,host,'host_retry_after_utc'),(self.news_attempts,url,'observed_at_utc')):
                     stamp=x.get(field)
                     if type(stamp) is int and stamp>0:mapping[key]=max(mapping.get(key,0),stamp)
-            except ERRORS:continue
+            except ERRORS as exc:raise ValueError('PARTICIPATION_BACKOFF_ARCHIVE_REFUSED') from exc
+        self.news_backoff_loaded=True
 
     def collect_euro_participation(self,ctx,*,prefer_official=False,call_limit=PER_CYCLE):
         """One actual public-source attempt within the existing cycle budget.
@@ -377,7 +384,7 @@ class LiveDataAgent:
             news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True,
                        participation_context=ctx,seen_articles=seen_articles)
         except ERRORS as exc:
-            news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_ADAPTER_ERROR',error=type(exc).__name__)
+            news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_ADAPTER_ERROR',error=type(exc).__name__,observed_at_utc=int(self.clock()))
         finished=int(self.clock())
         stamp=news.get('observed_at_utc')
         # Preserve actual index and article response clocks. Failure receipts
