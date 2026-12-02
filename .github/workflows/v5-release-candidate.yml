@@ -1,0 +1,37 @@
+name: P4 V5 release candidate
+on:
+  push:
+    branches:
+      - 'integration/v5-acceptance-20261202'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements.txt -r requirements-test.txt
+      - run: bash -n scripts/run_v5_acceptance.sh
+      - run: python -m py_compile main.py verified_analysis.py hybrid_engine/v5_acceptance.py
+      - run: python -m pytest -q tests/test_production_shadow_bridge.py tests/test_hybrid_telegram_runtime.py tests/test_hybrid_telegram_optin_contract.py tests/test_p1_player_tempo.py tests/test_p2_production_markets.py tests/test_p3_production_calibration.py tests/test_integrated_live_score.py tests/test_release_integration.py
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build --build-arg RELEASE_SHA="$GITHUB_SHA" -t zeynal-p4:ci .
+      - run: docker build -f Dockerfile.test -t zeynal-p4:tests .
+      - run: docker run --rm --network none zeynal-p4:tests python -m pytest -q
