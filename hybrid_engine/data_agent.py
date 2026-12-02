@@ -212,5 +212,7 @@ async def command(update,context):
         await update.effective_message.reply_text('Veri ajanı bu çalışma ortamında yapılandırılmadı.');return
     async with agent.lock:
         lines=agent.render()
+    live=context.application.bot_data.get('live_data_agent')
+    if live is not None:lines.extend(live.render())
     for part in split_blocks(lines,limit=3200):
         await update.effective_message.reply_text(part,disable_web_page_preview=True)

@@ -24,3 +24,7 @@ Aşama 2 ancak arşiv kanıtından sonra: mevcut ControlledTransport ile kontrol
 canlı adaptörler, provider-specific bütçeler, bağımsız kaynak karşılaştırması.
 Aşama 3: dondurulmuş veri paketiyle aynı maçlarda shadow A/B. Üretim değişikliği
 ancak kanıtlı kabulden sonra. Herhangi bir ücretli kaynak otomatik satın alınmaz.
+
+## Canlı shadow bağlantısı
+
+İzole V5 çalışırken ayrı ajan, 5 dakika döngüsü, en fazla 16 native JSON isteği/döngü, bir NBA takım geçmişi/döngü, takım başına bir saat aralık. ESPN ve resmî EuroLeague/EuroCup fikstürleri; NBA geçmişi ve box doğrulaması. Kanıtlar agent-live/receipts içinde içerik adresli, 256 MiB/4096 dosya üst sınırı. Ücretli piyasa çağrısı yok, üretim veri hattı değişmez. Ajanın sakatlık/dakika ve Avrupa box/oyuncu adaptörleri bu sürümde bağlı değil. 429 ve erişim hataları veri eksikliği olarak kalır. /agent arşiv ve canlı durumu ayrı gösterir.

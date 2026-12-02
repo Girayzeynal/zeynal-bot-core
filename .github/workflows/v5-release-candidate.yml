@@ -25,7 +25,7 @@ jobs:
       - run: python -m pip install -r requirements.txt -r requirements-test.txt
       - run: bash -n scripts/run_v5_acceptance.sh
       - run: python -m py_compile main.py verified_analysis.py hybrid_engine/v5_acceptance.py
-      - run: python -m pytest -q tests/test_production_shadow_bridge.py tests/test_hybrid_telegram_runtime.py tests/test_hybrid_telegram_optin_contract.py tests/test_p1_player_tempo.py tests/test_p2_production_markets.py tests/test_p3_production_calibration.py tests/test_integrated_live_score.py tests/test_release_integration.py tests/test_production_mobile_ui.py tests/test_runtime_reports.py tests/test_rotation_runtime_reader.py tests/test_data_agent.py tests/test_data_agent_benchmark.py
+      - run: python -m pytest -q tests/test_production_shadow_bridge.py tests/test_hybrid_telegram_runtime.py tests/test_hybrid_telegram_optin_contract.py tests/test_p1_player_tempo.py tests/test_p2_production_markets.py tests/test_p3_production_calibration.py tests/test_integrated_live_score.py tests/test_release_integration.py tests/test_production_mobile_ui.py tests/test_runtime_reports.py tests/test_rotation_runtime_reader.py tests/test_data_agent.py tests/test_data_agent_benchmark.py tests/test_data_agent_live.py
       - run: python -m hybrid_engine.data_agent_benchmark
   docker:
     runs-on: ubuntu-latest
