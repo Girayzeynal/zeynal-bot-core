@@ -33,5 +33,5 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --build-arg RELEASE_SHA="$GITHUB_SHA" -t zeynal-p4:ci .
-      - run: docker build -f Dockerfile.test -t zeynal-p4:tests .
+      - run: docker build --build-arg BASE_IMAGE=zeynal-p4:ci -f Dockerfile.test -t zeynal-p4:tests .
       - run: docker run --rm --network none zeynal-p4:tests python -m pytest -q
