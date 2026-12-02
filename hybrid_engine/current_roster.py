@@ -739,11 +739,11 @@ class CurrentRosterReview:
                         base['official_fixture_rejected_rows']=rejected
                         base['official_target_identity_unmatched']=sum(r.get('identity_status')!='EXACT_ESPN_ROSTER_MATCH' for r in official)
                         base['official_target_team_rows']={t['id']:sum(r['team_id']==t['id'] for r in official) for t in teams.values()}
-                        base['espn_directory_unmatched']=sum(directories.get(r['team_id'],{}).get(player_key(r['player_name']))!=r['player_id'] for r in rows)
+                        base['espn_directory_unmatched']=sum(directories.get(r['team_id'],{}).get(player_key(r['player_name']))!=r['player_id'] for r in rows if r['source']=='ESPN')
                         # Preserve the original source player ID as evidence but
                         # never feed a contradicted ID into the rotation path.
                         for r in rows:
-                            if r['team_id'] in directories and directories[r['team_id']].get(player_key(r['player_name']))!=r['player_id']:
+                            if r['source']=='ESPN' and r['team_id'] in directories and directories[r['team_id']].get(player_key(r['player_name']))!=r['player_id']:
                                 r['source_player_id']=r['player_id'];r['player_id']=None
                                 r['identity_status']='PLAYER_ID_NOT_VERIFIED'
                         base['official_target_status_conflicts']=[]
