@@ -161,7 +161,256 @@ def nba_p0_delivery_binding(report, state, parts, now):
         source_valid_until_utc=p['paired']['source_valid_until_utc'],
         fixture_start_utc=p['fixture_start_utc'])
 
+
+def install_decision_callbacks(application):
+    """UI-only handler ahead of the legacy premium callback; other cards pass through."""
+    from telegram.ext import CallbackQueryHandler,ApplicationHandlerStop
+    if application.bot_data.get('decision_callback_installed'):return
+
+    async def callback(update,context):
+        from hybrid_engine.production_mobile_ui import (
+            decision_keyboard,decision_three_market_pages,decision_roster_summary)
+        from hybrid_engine.telegram_premium_ui import page_view
+        from hybrid_engine.elite_render import split_blocks
+        from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+        query=update.callback_query
+        if query is None or update.effective_chat is None:return
+        fields=(query.data or '').split(':')
+        if len(fields) not in (3,4):return
+        _,token,section=fields[:3]
+        state=application.bot_data;cache=state.get('premium_reports',{})
+        entry=cache.get(token)
+        if not entry or not entry.get('decision_card'):return
+        if entry.get('chat_id')!=update.effective_chat.id:
+            await query.answer('Yetkisiz kart.',show_alert=True)
+            raise ApplicationHandlerStop
+        page=int(fields[3]) if len(fields)==4 else 0
+        now=int(time.time())
+        if section=='refresh':
+            if entry.get('restored_archive_session') or now>=entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+                await query.answer('Arşiv veya kapalı maç penceresi; yenilenemez.',show_alert=True)
+                raise ApplicationHandlerStop
+            # Use the actual selected analysis service, not a new engine or
+            # fabricated /analyze update. Existing admission remains unchanged.
+            locks=state.setdefault('decision_refresh_locks',{})
+            fid=entry['decision_fixture']['fixture_id']
+            if locks.get(fid):
+                await query.answer('Bu maçın yenilemesi zaten sürüyor.')
+                raise ApplicationHandlerStop
+            locks[fid]=True
+            await query.answer('Mevcut maç ve geçerli kaynak kayıtları kontrol ediliyor…')
+            try:
+                f=entry['decision_fixture'];service=state['verified_analysis_service']
+                result=await service.analyze(f['league'],f['day'],f['home'],f['away'])
+                from hybrid_engine.production_mobile_ui import compact_report
+                result=compact_report(result)
+                if (result.get('status')!='ANALYSIS_OK' or not result.get('p0_mobile_card') or
+                        result.get('snapshot',{}).get('fixture_id')!=fid or
+                        digest(result['snapshot'])!=entry['decision_original_sha256']):
+                    raise ValueError('DECISION_REFRESH_ORIGINAL_BINDING')
+                await reply_analysis(update,context,result,service)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning('Decision refresh unavailable: %s',type(exc).__name__)
+                await query.message.reply_text('Yenileme doğrulanamadı; önceki kart ve ilk tahmin korundu. '
+                    'P0 için geçerli arşiv kaydı gerekir.')
+            finally:
+                locks.pop(fid,None)
+            raise ApplicationHandlerStop
+        if section not in ('summary','period','ranges','market','audit','roster','archive'):
+            return
+        await query.answer()
+        view=entry
+        if section=='market':
+            # Page 2 uses the existing bulletin reader and same original match
+            # context. Raw program only unless already bound pages exist.
+            if page==1 and not entry.get('restored_archive_session') and now<entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+                fixture=entry.get('roster_context')
+                bulletin=state.get('iddaa_bulletin')
+                valid=entry.get('iddaa_bulletin_expires_at_utc',0)
+                if fixture and bulletin and (not entry.get('section_pages',{}).get('iddaa') or now>=valid):
+                    try:
+                        from hybrid_engine.isolated_execution import optional_source_thread
+                        from hybrid_engine.iddaa_bulletin import fixture_pages
+                        observed=await asyncio.wait_for(optional_source_thread(bulletin.review,'NBA',fixture,return_observation=True),timeout=12)
+                        if isinstance(observed,dict):
+                            pages=fixture_pages(observed)
+                            entry=dict(cache.get(token,entry),section_pages=dict(cache.get(token,entry)['section_pages']))
+                            entry['section_pages']['iddaa']=pages
+                            entry['iddaa_bulletin_expires_at_utc']=min(observed['observed_at_utc']+60,entry['tipoff_utc'])
+                            cache[token]=entry
+                    except (ValueError,KeyError,TypeError,OSError,RuntimeError,TimeoutError):
+                        pass
+            now=int(time.time())
+            pages=decision_three_market_pages(entry,now)
+            if not 0<=page<3:raise ApplicationHandlerStop
+            body=pages[page];count=3
+        else:
+            if section=='roster':
+                base=entry.get('section_pages',{}).get('roster',[])
+                fixed=entry.get('section_pages',{}).get('p0_roster',[])
+                view=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
+                view['section_pages']['roster']=[decision_roster_summary(entry,now),*fixed,*base]
+                view['sections']['roster']='\n\n'.join(view['section_pages']['roster'])
+                if fixed and 0<page<=len(fixed):
+                    view.update(roster_review_at_utc=entry['p0_candidate_source_cutoff_utc'],
+                                roster_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+            if entry.get('p0_candidate_sha256') and section in ('summary','period'):
+                view=dict(view,current_assessment_panels=True,
+                    current_assessment_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+            try:body,count=page_view(view,section,page,now=now)
+            except (ValueError,KeyError):raise ApplicationHandlerStop
+            if entry.get('p0_candidate_sha256') and section=='audit' and now>=entry['p0_candidate_valid_until_utc']:
+                body='⚠️ P0 kaynak süresi doldu; arşiv görünümü.\n\n'+body
+        if len(body.encode('utf-16-le'))//2>4096:
+            body='Bu sayfanın sunum sınırı aşıldı. İlk tahmin ve kaynak arşivi korundu.'
+        try:
+            sent=await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,
+                reply_markup=decision_keyboard(token,section=section,page=page,pages=count))
+            if section=='audit' and page==0 and entry.get('p0_initial_delivery_key'):
+                await asyncio.to_thread(record_nba_p0_detail_delivery,state['delivery_journal'],entry,token,body,sent,
+                    getattr(query.message,'message_id',None),getattr(update,'update_id',None))
+        except Exception as exc:
+            if 'Message is not modified' not in str(exc):
+                import logging
+                logging.getLogger(__name__).warning('Decision callback unconfirmed: %s',type(exc).__name__)
+        raise ApplicationHandlerStop
+
+    application.add_handler(CallbackQueryHandler(callback,
+        pattern=r'^zui:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|refresh)(?::[0-9]{1,3})?
+    now=int(time.time())
+    p=report.get('snapshot',{}).get('prediction',{})
+    if 'quarters' in p:assert_projection(p)
+    times=await asyncio.to_thread(timeline,report,service,now)
+    parts=list(report.get('html_parts') or [report['html']])
+    p0=await asyncio.to_thread(nba_p0_delivery_binding,report,context.application.bot_data,parts,now)
+    # The mobile candidate already identifies its own clock. The delivery
+    # journal below still binds the immutable original and Telegram response.
+    if not report.get('compact_candidate_summary'):
+        parts[-1]=render_timeline(parts[-1],times)
+    journal=context.application.bot_data.get('delivery_journal')
+    key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='REFRESH' if refresh else 'ANALYZE')) if journal else None
+    acceptance=None
+    if p0 and not journal:raise ValueError('P0_DELIVERY_JOURNAL_REQUIRED')
+    if journal:
+        from hybrid_engine.accuracy_delivery import release_sha
+        tokens=(getattr(message,'text',None) or '').split()
+        league=tokens[1].upper() if len(tokens)>1 else None
+        status=report.get('status')
+        if not refresh and league in ('NBA','EUROLEAGUE','EUROCUP') and status in (
+                'ANALYSIS_OK','EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK','NBA_ARCHIVE_REPLAY_OK'):
+            acceptance=dict(league=league,release_sha=release_sha(),report_status=status,
+                has_buttons=report.get('reply_markup') is not None)
+    for i,text in enumerate(parts):
+        if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
+        part_key=key+':part:'+str(i) if journal else None
+        request_pin=digest(update.callback_query.data if refresh else getattr(message,'text',''))
+        prior=await asyncio.to_thread(journal.get,part_key+':result') if journal else None
+        if p0 and int(time.time())>=min(p0['source_valid_until_utc'],p0['fixture_start_utc']-900):
+            raise ValueError('P0_DELIVERY_EXPIRED_BEFORE_SEND')
+        if prior:
+            if p0 and (prior.get('nba_p0_binding')!=p0 or prior.get('message_sha256')!=digest(text)):
+                raise ValueError('P0_DELIVERY_REPLAY_CONFLICT')
+            if prior.get('request_sha256')!=request_pin:raise ValueError('DELIVERY_UPDATE_ID_CONFLICT')
+            if prior['status']!='TELEGRAM_ACCEPTED':raise ValueError('PRIOR_DELIVERY_UNCONFIRMED_NEW_USER_COMMAND_REQUIRED')
+            from types import SimpleNamespace
+            sent=SimpleNamespace(date=datetime.fromtimestamp(prior['telegram_sent_at_utc'],timezone.utc),message_id=prior['telegram_message_id'])
+            continue
+        event=dict(record_type='TELEGRAM_REFRESH_DELIVERY' if refresh else 'TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
+            part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
+        if acceptance:event['release_acceptance']=acceptance
+        if p0:event['nba_p0_binding']=p0
+        if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
+        try:sent=await message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
+            reply_markup=report.get('reply_markup') if i==0 else None)
+        except Exception as exc:
+            if journal:await asyncio.to_thread(journal.append,part_key+':result',dict(event,status='NOT_CONFIRMED',error_type=type(exc).__name__))
+            raise
+        if journal:
+            date=getattr(sent,'date',None)
+            stamp=int(date.timestamp()) if isinstance(date,datetime) and date.tzinfo is not None else None
+            await asyncio.to_thread(journal.append,part_key+':result',dict(event,
+                status='TELEGRAM_ACCEPTED' if stamp is not None else 'SERVER_DATE_UNAVAILABLE',
+                telegram_sent_at_utc=stamp,telegram_reply_at_utc=stamp,telegram_ack_at_utc=int(time.time()),
+                telegram_message_id=getattr(sent,'message_id',None)))
+    if p0:
+        # Confirm all parts and specifically the scenario page. An HTTP ACK
+        # without a real message ID/time cannot close the isolated gate.
+        records=[]
+        for i,text in enumerate(parts):
+            rr=await asyncio.to_thread(journal.get,key+':part:'+str(i)+':result')
+            if (not rr or rr.get('status')!='TELEGRAM_ACCEPTED' or
+                    rr.get('nba_p0_binding')!=p0 or rr.get('message_sha256')!=digest(text) or
+                    type(rr.get('telegram_message_id')) is not int or rr['telegram_message_id']<=0 or
+                    type(rr.get('telegram_sent_at_utc')) is not int or
+                    type(rr.get('telegram_ack_at_utc')) is not int or
+                    not rr['attempted_at_utc']<=rr['telegram_ack_at_utc'] or
+                    not 0<rr['telegram_sent_at_utc']<=rr['telegram_ack_at_utc']<
+                        min(p0['source_valid_until_utc'],p0['fixture_start_utc']-900)):
+                raise ValueError('P0_TELEGRAM_ALL_PARTS_ACK_UNCONFIRMED')
+            records.append(dict(part_index=i,message_id=rr['telegram_message_id'],
+                message_sha256=rr['message_sha256'],telegram_sent_at_utc=rr['telegram_sent_at_utc'],
+                telegram_ack_at_utc=rr['telegram_ack_at_utc']))
+        if p0.get('mobile_card'):
+            # One actual summary message is not proof the detail was seen.
+            receipt=dict(status='ISOLATED_TELEGRAM_SUMMARY_DELIVERED_DETAILS_PENDING',
+                binding=p0,parts=records,completed_at_utc=max(x['telegram_ack_at_utc'] for x in records),
+                live_production_acceptance=False)
+            saved=await asyncio.to_thread(journal.append,key+':nba-p0-summary',receipt)
+            if saved!=receipt:raise ValueError('P0_SUMMARY_RECEIPT_CONFLICT')
+            entry=context.application.bot_data['premium_reports'].get(p0['card_token'])
+            if entry is None or entry.get('p0_candidate_sha256')!=p0['candidate_sha256']:
+                raise ValueError('P0_MOBILE_CACHE_CHANGED')
+            # In-memory only; restored sessions are archive views.
+            entry['p0_initial_delivery_key']=key
+        else:
+            await asyncio.to_thread(journal.append,key+':nba-p0-acceptance',
+                dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
+                    binding=p0,parts=records,completed_at_utc=max(x['telegram_ack_at_utc'] for x in records),
+                    live_production_acceptance=False))
+    if acceptance:
+        context.application.bot_data.setdefault('last_analysis_delivery_updates',{})[acceptance['league']]=(
+            update.update_id,len(parts))
+    return sent
+
+
+def record_nba_p0_detail_delivery(journal,entry,token,body,sent,message_id,update_id):
+    """Accept actual Telegram edit of the exact candidate detail, not a cached page."""
+    if entry.get('restored_archive_session') or not entry.get('p0_initial_delivery_key'):
+        return False
+    key=entry['p0_initial_delivery_key']
+    summary=journal.get(key+':nba-p0-summary')
+    if not summary or summary['status']!='ISOLATED_TELEGRAM_SUMMARY_DELIVERED_DETAILS_PENDING':
+        raise ValueError('P0_DETAIL_SUMMARY_RECEIPT_MISSING')
+    binding=summary['binding'];now=int(time.time())
+    deadline=min(binding['source_valid_until_utc'],binding['fixture_start_utc']-900)
+    edit_date=getattr(sent,'edit_date',None)
+    stamp=int(edit_date.timestamp()) if isinstance(edit_date,datetime) and edit_date.tzinfo is not None else None
+    if (not binding.get('mobile_card') or binding['card_token']!=token or
+            binding['candidate_sha256']!=entry.get('p0_candidate_sha256') or
+            binding['candidate_page_sha256']!=entry.get('p0_candidate_page_sha256') or
+            digest(body)!=binding['candidate_page_sha256'] or
+            len(summary['parts'])!=1 or type(message_id) is not int or message_id<=0 or
+            summary['parts'][0]['message_id']!=message_id or getattr(sent,'message_id',None)!=message_id or
+            type(update_id) is not int or type(stamp) is not int or
+            not summary['parts'][0]['telegram_sent_at_utc']<=stamp<=now<deadline):
+        return False
+    detail=dict(section='audit',page=0,delivery_kind='TELEGRAM_EDIT_ACK',
+        callback_update_id=update_id,message_id=message_id,message_sha256=digest(body),
+        telegram_sent_at_utc=stamp,telegram_ack_at_utc=now)
+    receipt=dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
+        binding=binding,parts=summary['parts'],detail_delivery=detail,completed_at_utc=now,
+        live_production_acceptance=False)
+    saved=journal.append(key+':nba-p0-acceptance',receipt)
+    return saved.get('binding')==binding and saved.get('detail_delivery',{}).get('message_sha256')==digest(body)
+),group=-51)
+    application.bot_data['decision_callback_installed']=True
+
+
 async def reply_analysis(update,context,report,service):
+    refresh=getattr(update,'callback_query',None) is not None
+    message=update.effective_message if refresh else update.message
+    if report.get('p0_mobile_card'):install_decision_callbacks(context.application)
     now=int(time.time())
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
