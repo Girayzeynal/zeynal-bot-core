@@ -134,6 +134,7 @@ def _official_team_key(league, name):
             "hapoeltelaviv":"euroleague_hapoel_tel_aviv",
             "crvenazvezda":"euroleague_crvena_zvezda_belgrade",
             "anadoluefes":"euroleague_anadolu_efes_istanbul",
+            "efes":"euroleague_anadolu_efes_istanbul",
         })
         candidate=aliases.get(key)
         known={c["club_key"] for c in load_all_82() if c["league"]==league}
@@ -367,7 +368,7 @@ def _article_links_for_fixture(body,spec,ctx):
         key=_word_text(label+" "+parsed.path+" "+nearby)
         if side:
             # A preview may not mention injury in its headline.
-            if not any(_contains_words(key,n) for n in names):continue
+            if not any(_contains_words(key,n) for n in names) and not any(term in key for term in ("injury","injur","sakatlik","sakat","lesion","parte medico","medical report","roster update","kadro")):continue
             if spec["name"]=="euroleague_anadolu_efes_istanbul" and not re.fullmatch(r"/(?:(?:tr|en)/)?(?:news|haberler|haber)/[^/]{5,200}/?",parsed.path):continue
             if spec["name"]=="euroleague_valencia_basket" and not re.fullmatch(r"/(?:(?:es|en|va|ca)/)?(?:(?:news|noticias)/)?[a-zA-Z0-9-]{12,180}/?",parsed.path):continue
         elif not (spec["name"]=="BASKETNEWS" and parsed.path=="/news-212393-euroleague-injury-report-updated.html"):
@@ -377,7 +378,7 @@ def _article_links_for_fixture(body,spec,ctx):
                 continue
         if not _article_matches_index_competition(spec["url"],url):continue
         score=sum(term in key for term in ("injur","sakat","lesion","baja","preview","previa","mac oncesi","round","jornada","kadro"))
-        if side and any(_contains_words(label,n) for n in names):score+=2
+        if side and any(_contains_words(key,n) for n in names):score+=8
         found[url]=(score,label[:120],url)
     return [dict(title=title,url=url) for _,title,url in sorted(found.values(),key=lambda x:(-x[0],x[2]))[:12]]
 
@@ -799,12 +800,16 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
     text=" ".join(main.get_text(" ",strip=True).split())[:24000]
     heading=" ".join(t.get_text(" ",strip=True) for t in main.find_all("h1",limit=1))
     if soup.title:heading+=" "+soup.title.get_text(" ",strip=True)
-    norm=_word_text(text);opp=_opponent_names(ctx,side)
+    opp=_opponent_names(ctx,side)
+    # Match scope comes from the title and lead, not past-round references
+    # elsewhere in the article. A later player's clause is checked separately.
+    lead=" ".join(p.get_text(" ",strip=True) for p in main.find_all("p",limit=2))
+    norm=_word_text(heading+" "+lead)
     rounds={int(x) for x in re.findall(r"\b(?:round|jornada|hafta)\s+([1-9][0-9]?)\b",norm)}
     rounds.update(int(x) for x in re.findall(r"\b([1-9][0-9]?)\s+(?:inci\s+)?hafta\b",norm))
     # Explicit round proof remains mandatory. Do not reinterpret a nearby
     # publication date as a fixture date; reject multiple round scopes.
-    if rounds!={rnd} or not any(_contains_words(text,n) for n in opp):
+    if rounds!={rnd} or not any(_contains_words(heading+" "+lead,n) for n in opp):
         reject("ARTICLE_FIXTURE_SCOPE_MISMATCH");return []
     heading_match=any(_contains_words(heading,n) for n in opp)
     # A headline spanning another named opponent is not a single-match scope.
@@ -826,6 +831,9 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
         explicit=any(_contains_words(sentence,n) for n in opp)
         if not (heading_match or explicit):continue
         key=_word_text(sentence)
+        explicit_rounds={int(x) for x in re.findall(r"\b(?:round|jornada|hafta)\s+([1-9][0-9]?)\b",key)}
+        if explicit_rounds and explicit_rounds!={rnd}:
+            reject("ARTICLE_FIXTURE_SCOPE_MISMATCH");continue
         # Other fixture mentions cannot inherit this headline's scope.
         if re.search(r"\b(?:previous game|last game|next game|last week|gecen mac|onceki mac|sonraki mac|proximo partido|partido anterior)\b",key):continue
         if any(c["league"]==ctx["league"] and c["club_key"] not in (own,other) and
@@ -860,35 +868,69 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
     return found
 
 def _editorial_article_candidates(body,ctx,names):
-    """Bound a dated Eurohoops round report to explicitly named team/player.
-    Reports remain advisory; syndication is not independent corroboration."""
+    """Eurohoops fixture/team headings and explicit roster status clauses.
+    Editorial reports, including claims quoted from clubs, remain advisory.
+    Historical DNP and general injury descriptions are not match decisions.
+    """
     rows=_page_candidates(body,"https://www.eurohoops.net/en/euroleague/",participation=True)[0]
     rnd=ctx.get("native_round")
     if type(rnd) is not int:return []
     soup=BeautifulSoup(body,"html.parser")
-    for tag in soup(["script","style","nav","footer","header","form","noscript"]):tag.decompose()
+    for tag in soup(["script","style","nav","footer","header","form","noscript","aside"]):tag.decompose()
     main=soup.find("article") or soup.find("main")
     if main is None:return rows
-    text=" ".join(main.get_text(" ",strip=True).split())[:24000]
-    if not re.search(rf"\bround\s+{rnd}\b",_word_text(text)):return rows
-    for sentence in re.split(r"(?<=[.!?;])\s+|\n",text):
-        normalized=_word_text(sentence)
-        if len(sentence)>700 or re.search(r"\b(?:if|could|may|might|unless|not ruled out)\b",normalized):continue
-        matching=[(side,pid,name) for (side,pid),name in names.items() if _contains_words(sentence,name)]
-        if len(matching)!=1:continue
-        side,pid,name=matching[0]
-        official=ctx[side]["official_name"]
-        team_aliases=(official,)+_opponent_names(ctx,"away" if side=="home" else "home")
-        if not any(_contains_words(sentence,n) for n in team_aliases):continue
-        n=re.escape(_word_text(name))
-        if re.search(rf"\b{n}\s+(?:will not play|will miss|is ruled out|is out)\b",normalized):
-            rows.append(dict(player_text=name,team_text=official,source_round=rnd,
-                source_reported_status="OUT_TEXT_CANDIDATE"))
-        elif re.search(rf"\b{n}\s+(?:is doubtful|is questionable|is uncertain|is a game time decision)\b",normalized):
-            rows.append(dict(player_text=name,team_text=official,source_round=rnd,
-                source_reported_status="QUESTIONABLE_SITE_REPORTED"))
+    title=" ".join([soup.title.get_text(" ",strip=True) if soup.title else ""]+
+        [t.get_text(" ",strip=True) for t in main.find_all("h1",limit=1)])
+    if not re.search(rf"\bround\s+{rnd}\b",_word_text(title)):return rows
+    keys={side:_official_team_key(ctx["league"],ctx[side]["official_name"]) for side in ("home","away")}
+    if not all(keys.values()) or keys["home"]==keys["away"]:return rows
+    fixture=False;side=None
+    def add_group(phrase,state,original):
+        roster={_word_text(name):name for (s,pid),name in names.items() if s==side and isinstance(name,str)}
+        # Every member of a grouped assertion must map uniquely; never assign
+        # a status to a nearby player merely because their name occurs.
+        pieces=[x.strip() for x in re.split(r"\s+and\s+|,",phrase.strip()) if x.strip()]
+        if not pieces or any(_word_text(x) not in roster for x in pieces):return
+        for x in pieces:
+            name=roster[_word_text(x)]
+            rows.append(dict(player_text=name,team_text=ctx[side]["official_name"],source_round=rnd,
+                source_reported_status=state,evidence_text=original[:700],
+                absence_reason=None))
+    for tag in main.find_all(["h2","h3","h4","p","li"]):
+        text=" ".join(tag.get_text(" ",strip=True).split())
+        if tag.name in ("h2","h3"):
+            fixture=False;side=None
+            # Match order must be the native home/away order. Start time in
+            # heading may be printed in local timezone; it is not a clock pin.
+            parts=re.split(r"\s+vs\.?\s+",re.sub(r"\s*\([^()]*\)\s*$","",text),maxsplit=1,flags=re.I)
+            if len(parts)==2:
+                fixture=(_official_team_key(ctx["league"],parts[0])==keys["home"] and
+                         _official_team_key(ctx["league"],parts[1])==keys["away"])
+            continue
+        if tag.name=="h4":
+            club=_official_team_key(ctx["league"],text)
+            side=next((s for s in keys if keys[s]==club),None) if fixture else None
+            continue
+        if not fixture or side is None or not 0<len(text)<=700:continue
+        # Split only explicit contrast clauses; preserve commas in named lists.
+        for clause in re.split(r"\s+while\s+|;\s*",text,flags=re.I):
+            if re.search(r"\b(?:not yet|not ruled out|not confirmed|unless|previous game|last game)\b",clause,re.I):continue
+            # Current fixture section supplies team and opponent identity;
+            # require a current/present status, never past-tense missed/DNP.
+            status_re=r"(?P<names>.+?)\s+(?:is|are)\s+(?P<status>ruled out|questionable|doubtful|a game-time decision|game-time decisions|listed as available|available)\b(?P<tail>.*)"
+            m=re.fullmatch(status_re,clause.strip(),re.I)
+            if not m:continue
+            tail=_word_text(m["tail"]);other="away" if side=="home" else "home"
+            stated_rounds={int(n) for n in re.findall(r"\bround\s+([1-9][0-9]?)\b",tail)}
+            if stated_rounds and stated_rounds!={rnd}:continue
+            current=(stated_rounds=={rnd} or any(_contains_words(tail,n) for n in _opponent_names(ctx,side))
+                or bool(re.search(r"\b(?:this|the)\s+(?:game|match|fixture)\b",tail)))
+            if not current:continue
+            status=m["status"].casefold()
+            mapped=("OUT_TEXT_CANDIDATE" if status=="ruled out" else
+                "CLEARED_SITE_REPORTED" if status in ("available","listed as available") else "QUESTIONABLE_SITE_REPORTED")
+            add_group(m["names"],mapped,clause)
     return rows
-
 
 def bind_participation(ctx,registration,observations,cutoff):
     """Bind actual captured HTML to exact registered IDs; never infer healthy.
