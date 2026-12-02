@@ -344,6 +344,39 @@ class LiveDataAgent:
             except ERRORS as exc:raise ValueError('PARTICIPATION_BACKOFF_ARCHIVE_REFUSED') from exc
         self.news_backoff_loaded=True
 
+    def euro_participation_schedule(self,ctx,*,call_limit=PER_CYCLE,required_first=()):
+        """Read-only scheduling diagnostics, not evidence of source access.
+        All official sources precede editorial sources. Oldest attempts
+        win inside each tier, including after a restart.
+        """
+        from hybrid_engine.europe_injury_public_sources import participation_sources,participation_priority
+        self._restore_news_backoff()
+        now=int(self.clock());limit=min(PER_CYCLE,call_limit)
+        required=frozenset(required_first)
+        def tier(spec):
+            if spec['kind'] in ('OFFICIAL_LEAGUE','OFFICIAL_CLUB_INDEX'):return 0
+            if spec['name'] in required:return 1
+            return 2
+        specs=sorted(participation_sources(ctx),key=lambda spec:(
+            tier(spec),self.news_attempts.get(spec['url'],0),participation_priority(spec),spec['name']))
+        rows=[]
+        for spec in specs:
+            url=spec['url'];host=publisher_key(url)
+            host_next=self.news_host_next.get(host,0)
+            source_next=self.news_next.get(url,0)
+            if now>=ctx['fixture_start_utc']:status='POST_TIPOFF_NO_NEW_NEWS'
+            elif now<host_next:status='PUBLISHER_COOLDOWN_NO_REQUEST'
+            elif now<source_next:status='SOURCE_COOLDOWN_NO_REQUEST'
+            elif self.storage_limited or self.bytes+2*1024*1024>DISK_CAP or self.files>=MAX_FILES:
+                status='PARTICIPATION_STORAGE_LIMIT_NO_REQUEST'
+            elif self.calls+2>limit:status='AGENT_CYCLE_BUDGET'
+            else:status='ELIGIBLE_NOT_ATTEMPTED'
+            rows.append(dict(spec,source=spec['name'],status=status,priority_tier=tier(spec),
+                next_attempt_utc=max(host_next,source_next),host_retry_after_utc=host_next,
+                source_retry_after_utc=source_next,remaining_cycle_requests=max(0,limit-self.calls),
+                actual_http_attempted=False))
+        return rows
+
     def collect_euro_participation(self,ctx,*,prefer_official=False,call_limit=PER_CYCLE,required_first=()):
         """One actual public-source attempt within the existing cycle budget.
         The opt-in live acceptance test uses this same path.
@@ -355,26 +388,35 @@ class LiveDataAgent:
         if self.storage_limited or self.bytes+2*1024*1024>DISK_CAP or self.files>=MAX_FILES:
             return dict(status='PARTICIPATION_STORAGE_LIMIT_NO_REQUEST')
         limit=min(PER_CYCLE,call_limit)
-        specs=[x for x in participation_sources(ctx) if now>=self.news_next.get(x['url'],0)
-               and now>=self.news_host_next.get(publisher_key(x['url']),0)]
-        if not specs:return dict(status='NO_ELIGIBLE_SOURCE_COOLDOWN')
-        if self.calls+2>limit:return dict(status='AGENT_CYCLE_BUDGET')
-        # Official sources first near tip, but oldest eligible source wins
-        # within each tier and blocked publishers are never queried.
-        required_first=frozenset(required_first)
-        spec=min(specs,key=lambda x:(x['name'] not in required_first,(participation_priority(x)>0) if prefer_official else False,
-            self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
+        plan=self.euro_participation_schedule(ctx,call_limit=limit,required_first=required_first)
+        specs=[x for x in plan if x['status']=='ELIGIBLE_NOT_ATTEMPTED']
+        if not specs:
+            return dict(status='AGENT_CYCLE_BUDGET' if self.calls+2>limit else 'NO_ELIGIBLE_SOURCE_COOLDOWN',
+                deferred_sources=plan)
+        spec=specs[0]
+        # Reserve at least two requests (robots + index) for the remaining
+        # eligible official sources, plus an optional wider read when room
+        # permits. Do not spend that reserve on nested editorial articles.
+        later_official=sum(x['priority_tier']==0 for x in specs[1:])
+        remaining=limit-self.calls
+        reserve=min(3*later_official,max(0,remaining-2))
+        attempt_limit=min(limit,self.calls+min(5,remaining-reserve))
+        before_calls=self.calls
         seen_articles=set()
         for obs in self._participation_receipts(ctx,now):
             if obs.get('url')==spec['url'] and obs.get('article_fixture_id')==ctx.get('fixture_id'):
                 for article in obs.get('participation_articles') or []:
-                    if isinstance(article,dict) and isinstance(article.get('url'),str):seen_articles.add(article['url'])
+                    if (isinstance(article,dict) and isinstance(article.get('url'),str)
+                        and article.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY'
+                        and article.get('http_status')==200 and article.get('participation_body_b64')):
+                        seen_articles.add(article['url'])
         self.news_attempts[spec['url']]=now
         self.news_next[spec['url']]=now+300
         failures=[]
         def budgeted(url,**kw):
-            if self.calls>=limit:return dict(status='AGENT_CYCLE_BUDGET')
+            if self.calls>=attempt_limit:return dict(status='AGENT_CYCLE_BUDGET')
             if publisher_key(url)!=publisher_key(spec['url']) or failures:return dict(status='PUBLISHER_BLOCKED_NO_REQUEST')
+            if int(self.clock())>=ctx['fixture_start_utc']:return dict(status='POST_TIPOFF_NO_NEW_NEWS')
             if int(self.clock())<self.news_host_next.get(publisher_key(url),0):return dict(status='PUBLISHER_COOLDOWN_NO_REQUEST')
             self.calls+=1
             self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
@@ -386,7 +428,8 @@ class LiveDataAgent:
             return answer
         try:
             news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True,
-                       participation_context=ctx,seen_articles=seen_articles)
+                       participation_context=ctx,seen_articles=seen_articles,
+                       remaining_requests=lambda:max(0,attempt_limit-self.calls))
         except ERRORS as exc:
             news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_ADAPTER_ERROR',error=type(exc).__name__,observed_at_utc=int(self.clock()))
         finished=int(self.clock())
@@ -396,9 +439,12 @@ class LiveDataAgent:
         if type(stamp) is not int or not 0<stamp<=finished:
             news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_OBSERVATION_CLOCK_REFUSED',observed_at_utc=finished)
         news['ingested_at_utc']=finished;host=publisher_key(spec['url'])
+        news['actual_request_count']=self.calls-before_calls
+        news['official_reserve_requests']=reserve
         # 900s success overlaps the unchanged 1800s evidence age.
         # 300s transient retry; never retry a denied host by switching its URL.
         delay=900 if news.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY' else 300
+        if news.get('article_fetch_status')=='ARTICLE_DEFERRED_CYCLE_BUDGET':delay=300
         if news.get('status') in ('SOURCE_ROBOTS_DISALLOW','SOURCE_ROBOTS_INVALID'):
             delay=21600
             self.news_host_next[host]=max(self.news_host_next.get(host,0),finished+delay)
@@ -423,6 +469,8 @@ class LiveDataAgent:
         return dict(source=spec['name'],status=news['status'] if path else 'SOURCE_RECEIPT_NOT_PERSISTED',
             http_status=news.get('http_status'),candidates=news.get('candidate_count',0),
             stored=path is not None,player_status_verified=False,next_attempt_utc=news['next_attempt_utc'],
+            actual_request_count=news['actual_request_count'],official_reserve_requests=reserve,
+            article_fetch_status=news.get('article_fetch_status'),
             host_retry_after_utc=news['host_retry_after_utc'])
 
     def _euro_task(self,g,rows,year,now):
@@ -484,6 +532,7 @@ class LiveDataAgent:
                 reports.append(observed)
                 if not observed.get('source'):break
             report['news']=reports or [dict(status='AGENT_CYCLE_BUDGET')]
+            report['news_schedule']=self.euro_participation_schedule(ctx,call_limit=limit)
         except ERRORS as exc:report['news']=reports+[dict(status='UNAVAILABLE',error=type(exc).__name__)]
         for row in pending[:3]:
             self.euro_box_attempts[row['fixture_id']]=now
