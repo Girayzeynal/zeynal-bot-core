@@ -211,3 +211,18 @@ def test_legacy_sqlite_exact_message_fallback(message,expected):
     exc=sqlite3.OperationalError(message)
     assert not hasattr(exc,'sqlite_errorcode')
     assert failure(exc)==expected
+
+
+def test_release_metadata_is_opt_in_and_preserves_legacy_report(tmp_path):
+    path=tmp_path/'games.sqlite'
+    ten_game_ledger(path,count=3)
+    before=path.read_bytes()
+    reader=RuntimeLedgerReports(path)
+    legacy=LedgerReports(path).read('NBA')
+    assert reader.read('NBA')==legacy
+    extended=reader.read('NBA',include_release=True)
+    assert len(extended['forecasts'])==len(legacy['forecasts'])
+    for row,original in zip(extended['forecasts'],legacy['forecasts']):
+        assert 'release_sha' in row
+        assert {k:v for k,v in row.items() if k!='release_sha'}==original
+    assert path.read_bytes()==before

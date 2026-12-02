@@ -109,7 +109,7 @@ class RuntimeLedgerReports(LedgerReports):
                 rows.append(row)
             return rows
 
-    def read(self, league=None, fixture_id=None, *, fit=None, archived_by=None, settled_only=False, summarize=True):
+    def read(self, league=None, fixture_id=None, *, fit=None, archived_by=None, settled_only=False, summarize=True, include_release=False):
         code = resolve_league(league).code if league is not None else None
         if fixture_id is not None and (not isinstance(fixture_id,str) or not 1<=len(fixture_id)<=128 or any(c.isspace() for c in fixture_id)):
             raise ValueError('REPORT_FIXTURE_ID_REQUIRED')
@@ -154,10 +154,11 @@ class RuntimeLedgerReports(LedgerReports):
                 snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=quarters,
                 winner=p['prediction'].get('winner'), intervals=p.get('intervals'), predicted_halves=halves,
                 uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
-                release_sha=p.get('release_sha'),
                 prediction_generated_at_utc=generated, parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),
                 first_archived_at_utc=completed, home=p['home'].get('official_name',p['home']['provider_id']),
                 away=p['away'].get('official_name',p['away']['provider_id']))
+            if include_release:
+                item['release_sha']=p.get('release_sha')
             if outcome is not None:
                 result = self._result(outcome, outcome_pin, p)
                 if result['observed_at_utc'] <= start:

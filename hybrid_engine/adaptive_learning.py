@@ -37,7 +37,7 @@ def read_memory(path,archives,league,cutoff):
         if not p.is_absolute() or p.resolve()!=p or p in seen:continue
         seen.add(p)
         try:
-            report=RuntimeLedgerReports(p).read(league,archived_by=cutoff,settled_only=True,summarize=False)
+            report=RuntimeLedgerReports(p).read(league,archived_by=cutoff,settled_only=True,summarize=False,include_release=True)
             if report.get('status')!='VERIFIED_LIVE_REPORT':continue
             rows.extend(dict(r,memory_origin='PRIMARY' if i==0 else 'DONOR') for r in report['forecasts'])
         except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,RuntimeError):continue
