@@ -347,7 +347,6 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         try:
                             from market_snapshot_store import MarketSnapshotStore
                             from sharp_guard import MarketSnapshot
-                            import time
                             market_path = os.getenv("MARKET_SNAPSHOT_DB", "/data/market_snapshots.sqlite").strip()
                             safe_path = os.path.realpath(market_path) if market_path else ""
                             safe_storage = (
@@ -398,7 +397,6 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if ledger_ready:
                 try:
                     from prediction_ledger import PredictionLedger, PredictionRecord
-                    import time
                     prediction_ts = int(time.time())
                     if fixture_start_utc is None or prediction_ts >= fixture_start_utc:
                         logger.warning("Prediction ledger skipped: fixture already started")
@@ -439,7 +437,6 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 from market_snapshot_store import MarketSnapshotStore
                 from sharp_guard import audit_market
-                import time
                 market_path = os.getenv("MARKET_SNAPSHOT_DB", "/data/market_snapshots.sqlite").strip()
                 safe_path = os.path.realpath(market_path) if market_path else ""
                 if (safe_path and os.path.ismount("/data")
