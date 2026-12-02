@@ -261,7 +261,7 @@ def install_decision_callbacks(application):
                 if fixed and 0<page<=len(fixed):
                     view.update(roster_review_at_utc=entry['p0_candidate_source_cutoff_utc'],
                                 roster_valid_until_utc=entry['p0_candidate_valid_until_utc'])
-            if entry.get('p0_candidate_sha256') and section in ('summary','period'):
+            if entry.get('p0_candidate_sha256') and section in ('summary','period','ranges'):
                 view=dict(view,current_assessment_panels=True,
                     current_assessment_valid_until_utc=entry['p0_candidate_valid_until_utc'])
             try:body,count=page_view(view,section,page,now=now)
