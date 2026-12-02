@@ -31,6 +31,12 @@ MAX_FILES=4096
 ERRORS=(ValueError,KeyError,TypeError,OSError,RuntimeError,OverflowError,AttributeError)
 
 
+def publisher_key(url):
+    # www and non-www are the same publishing authority. Never reset a
+    # refusal by switching URL or hostname alias.
+    return (urlsplit(url).hostname or '').lower().removeprefix('www.')
+
+
 def allowed(provider,url):
     p=urlsplit(url)
     if p.scheme!='https' or p.username or p.password or p.port or p.fragment:return False
@@ -288,19 +294,31 @@ class LiveDataAgent:
         return dict(league=target['league'],season=season,fixture_id=target['fixture_id'],
                     teams=teams,scope='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY')
 
-    def archived_euro_participation(self,ctx,registration,cutoff):
-        from hybrid_engine.europe_injury_public_sources import bind_participation,PARTICIPATION_MAX_AGE
-        observations=[]
+    def _participation_receipts(self,ctx,cutoff):
+        from hybrid_engine.europe_injury_public_sources import participation_sources,PARTICIPATION_MAX_AGE
+        urls={x['url'] for x in participation_sources(ctx)}
+        observations=[];total_bytes=0
         for i,path in enumerate(self.raw.glob('news-candidate-*.json')):
-            if i>=MAX_FILES:break
+            if i>=MAX_FILES:raise ValueError('PARTICIPATION_ARCHIVE_SCAN_LIMIT')
             try:
                 if path.is_symlink() or path.stat().st_size>2*1024*1024:continue
                 obs=json.loads(path.read_text())
-                if path.name!='news-candidate-'+digest(obs)+'.json':continue
-                stamp=obs.get('observed_at_utc')
-                if type(stamp) is int and 0<=cutoff-stamp<=PARTICIPATION_MAX_AGE:observations.append(obs)
+                if path.name!='news-candidate-'+digest(obs)+'.json' or obs.get('url') not in urls:continue
+                stamp=obs.get('observed_at_utc');ingested=obs.get('ingested_at_utc')
+                if type(stamp) is int and type(ingested) is int and 0<stamp<=ingested<=cutoff and cutoff-stamp<=PARTICIPATION_MAX_AGE:
+                    observations.append(obs);total_bytes+=path.stat().st_size
             except ERRORS:continue
-        return bind_participation(ctx,registration,observations,cutoff)
+            # Never select a partial source set for primary admission.
+            if total_bytes>32*1024*1024:raise ValueError('PARTICIPATION_WITNESS_BUDGET')
+        return sorted(observations,key=digest)
+
+    def archived_euro_participation(self,ctx,registration,cutoff):
+        from hybrid_engine.europe_injury_public_sources import bind_participation
+        observations=self._participation_receipts(ctx,cutoff)
+        packet=bind_participation(ctx,registration,observations,cutoff)
+        # The analysis service replays the exact raw receipts, then strips
+        # raw bytes from the forecast snapshot. Archive files remain pinned.
+        return dict(packet,raw_receipts=observations)
 
     def _restore_news_backoff(self):
         """Recover persisted rate-limit/refusal deadlines after a process restart."""
@@ -312,14 +330,14 @@ class LiveDataAgent:
                 if path.is_symlink() or path.stat().st_size>2*1024*1024:continue
                 x=json.loads(path.read_text())
                 if path.name!='news-candidate-'+digest(x)+'.json':continue
-                url=x['url'];host=urlsplit(url).hostname
+                url=x['url'];host=publisher_key(url)
                 for mapping,key,field in ((self.news_next,url,'next_attempt_utc'),
                         (self.news_host_next,host,'host_retry_after_utc'),(self.news_attempts,url,'observed_at_utc')):
                     stamp=x.get(field)
                     if type(stamp) is int and stamp>0:mapping[key]=max(mapping.get(key,0),stamp)
             except ERRORS:continue
 
-    def collect_euro_participation(self,ctx):
+    def collect_euro_participation(self,ctx,*,prefer_official=False,call_limit=PER_CYCLE):
         """One actual public-source attempt within the existing cycle budget.
         The opt-in live acceptance test uses this same path.
         """
@@ -327,28 +345,46 @@ class LiveDataAgent:
         now=int(self.clock())
         if now>=ctx['fixture_start_utc']:return dict(status='POST_TIPOFF_NO_NEW_NEWS')
         self._restore_news_backoff()
+        if self.storage_limited:return dict(status='PARTICIPATION_STORAGE_LIMIT_NO_REQUEST')
+        limit=min(PER_CYCLE,call_limit)
         specs=[x for x in participation_sources(ctx) if now>=self.news_next.get(x['url'],0)
-               and now>=self.news_host_next.get(urlsplit(x['url']).hostname,0)]
+               and now>=self.news_host_next.get(publisher_key(x['url']),0)]
         if not specs:return dict(status='NO_ELIGIBLE_SOURCE_COOLDOWN')
-        if self.calls+2>PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
-        spec=min(specs,key=lambda x:(self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
+        if self.calls+2>limit:return dict(status='AGENT_CYCLE_BUDGET')
+        # Official sources first near tip, but oldest eligible source wins
+        # within each tier and blocked publishers are never queried.
+        spec=min(specs,key=lambda x:((participation_priority(x)>0) if prefer_official else False,
+            self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
+        seen_articles=set()
+        for obs in self._participation_receipts(ctx,now):
+            if obs.get('url')==spec['url'] and obs.get('article_fixture_id')==ctx.get('fixture_id'):
+                for article in obs.get('participation_articles') or []:
+                    if isinstance(article,dict) and isinstance(article.get('url'),str):seen_articles.add(article['url'])
         self.news_attempts[spec['url']]=now
         self.news_next[spec['url']]=now+300
         failures=[]
         def budgeted(url,**kw):
-            if self.calls>=PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
+            if self.calls>=limit:return dict(status='AGENT_CYCLE_BUDGET')
+            if publisher_key(url)!=publisher_key(spec['url']) or failures:return dict(status='PUBLISHER_BLOCKED_NO_REQUEST')
+            if int(self.clock())<self.news_host_next.get(publisher_key(url),0):return dict(status='PUBLISHER_COOLDOWN_NO_REQUEST')
             self.calls+=1
             self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
             answer=request(url,**kw)
+            answer=dict(answer,observed_at_utc=int(self.clock()))
             if answer.get('http_status') in (401,403,429):failures.append(answer)
             return answer
         try:
             news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True,
-                       participation_context=ctx)
+                       participation_context=ctx,seen_articles=seen_articles)
         except ERRORS as exc:
             news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_ADAPTER_ERROR',error=type(exc).__name__)
-        news['observed_at_utc']=int(self.clock());news['ingested_at_utc']=int(self.clock())
-        finished=news['observed_at_utc'];host=urlsplit(spec['url']).hostname
+        finished=int(self.clock())
+        stamp=news.get('observed_at_utc')
+        # Preserve actual index and article response clocks. Failure receipts
+        # may use completion time; never refresh a successful document clock.
+        if type(stamp) is not int or not 0<stamp<=finished:
+            news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_OBSERVATION_CLOCK_REFUSED',observed_at_utc=finished)
+        news['ingested_at_utc']=finished;host=publisher_key(spec['url'])
         # 900s success overlaps the unchanged 1800s evidence age.
         # 300s transient retry; never retry a denied host by switching its URL.
         delay=900 if news.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY' else 300
@@ -419,6 +455,22 @@ class LiveDataAgent:
                     if row['fixture_start_utc']<old['observed_at_utc'] and normalize_box(row,old)['regulation_eligible']:continue
             except ERRORS:pass
             if now-self.euro_box_attempts.get(row['fixture_id'],0)>=3600:pending.append(row)
+        # Near-tip public evidence gets a bounded share of the SAME 16-call
+        # cycle, leaving room for up to three historical box requests.
+        ctx=dict(league=league,season=season,fixture_id=g['canonical_id'],fixture_start_utc=g['start_ts_utc'],
+            home_team_id=g['home_team_id'],away_team_id=g['away_team_id'],native_round=g.get('native_round'),
+            home=dict(official_name=g['names']['home']),away=dict(official_name=g['names']['away']))
+        reports=[]
+        try:
+            limit=PER_CYCLE-min(3,len(pending))
+            near=0<g['start_ts_utc']-now<=5400
+            for _ in range(3 if near else 1):
+                if self.calls+2>limit:break
+                observed=self.collect_euro_participation(ctx,prefer_official=near,call_limit=limit)
+                reports.append(observed)
+                if not observed.get('source'):break
+            report['news']=reports or [dict(status='AGENT_CYCLE_BUDGET')]
+        except ERRORS as exc:report['news']=reports+[dict(status='UNAVAILABLE',error=type(exc).__name__)]
         for row in pending[:3]:
             self.euro_box_attempts[row['fixture_id']]=now
             try:
@@ -426,12 +478,6 @@ class LiveDataAgent:
                 box=normalize_box(row,receipt)
                 self._save(self.raw,'box',box);report['boxes']+=1
             except ERRORS:report['box_rejected']+=1
-        try:
-            ctx=dict(league=league,season=season,fixture_id=g['canonical_id'],fixture_start_utc=g['start_ts_utc'],
-                home_team_id=g['home_team_id'],away_team_id=g['away_team_id'],native_round=g.get('native_round'),
-                home=dict(official_name=g['names']['home']),away=dict(official_name=g['names']['away']))
-            report['news']=self.collect_euro_participation(ctx)
-        except ERRORS as exc:report['news']=dict(status='UNAVAILABLE',error=type(exc).__name__)
         return report
 
     def _catalog(self,provider,url,year,competition=None):
@@ -527,7 +573,7 @@ class LiveDataAgent:
         eu_eligible=[g for g in euro_targets if now-self.euro_tasks.get(g['canonical_id'],0)>=900]
         # Alternate eligible league tasks; prioritize near-tip NBA injuries.
         if eu_eligible and (not roster_targets or now-self.last_euro>=900) and (not eligible or self.last_euro<=self.last_nba):
-            g=min(eu_eligible,key=lambda x:(self.euro_tasks.get(x['canonical_id'],0),x['start_ts_utc'],x['canonical_id']))
+            g=min(eu_eligible,key=lambda x:(x['start_ts_utc']-now>5400,self.euro_tasks.get(x['canonical_id'],0),x['start_ts_utc'],x['canonical_id']))
             self.euro_tasks[g['canonical_id']]=now;self.last_euro=now
             try:result['europe']=self._euro_task(g,euro_rows['U' if g['league']=='EuroCup' else 'E'],year,now)
             except ERRORS as exc:result['europe']=dict(status='PARTIAL_OR_UNAVAILABLE',error=type(exc).__name__)
@@ -619,7 +665,7 @@ class LiveDataAgent:
         lines.append(f'Tahmin veri aktarımı (NBA canlı önbellek, toplam): {nba_hits} | mevcut kaynağa dönüş {nba_fallbacks}')
         lines.append(f'NBA geçmiş maç arşiv indeksi: {nba_index} | kullanılan arşiv adedi her tahminde ayrı gösterilir.')
         lines.append(f'Avrupa arşivlenmiş box aktarımı (toplam): {eu_hits} | indeks {eu_index}')
-        lines.append('Avrupa güncel dakika/oyuncu etkisi ve piyasa ödeme kuralı henüz modele bağlı değil.')
+        lines.append('Avrupa resmî OUT kanıtı ve oyuncu etkisi analiz başına kabul edilir; canlı etki ve piyasa ödeme kuralı ayrıca doğrulanmalıdır.')
         lines.append('Gözlenen veri ≠ eksiksiz veri. Canlı skor faydası ölçülmedi.')
         return lines
 
