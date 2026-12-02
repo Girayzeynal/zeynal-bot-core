@@ -937,7 +937,12 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None,*,di
         present=[]
         for (s,pid),name in names.items():
             if s!=side or not isinstance(name,str):continue
-            spellings=(name,*((aliases or {}).get((s,pid),())))
+            # Native season registration uses "SURNAME, GIVEN NAME".
+            # Reorder only the explicit comma-separated display convention,
+            # never tokenize or fuzzily match a partial name in article prose.
+            parts=[p.strip() for p in name.split(",")]
+            display=" ".join(reversed(parts)) if len(parts)==2 and all(parts) else name
+            spellings=(display,name,*((aliases or {}).get((s,pid),())))
             matches=[n for n in spellings if _contains_words(sentence,n)]
             if matches:present.append((pid,name,max(matches,key=len)))
         if len(present)!=1:
@@ -1114,6 +1119,7 @@ def bind_participation(ctx,registration,observations,cutoff):
             source_state["collection_published_at_utc"]=meta["collection_published_utc"]
             source_state["collection_modified_at_utc"]=meta["collection_modified_utc"]
             source_state["publication_time_status"]=meta["publication_time_status"]
+            source_state["rederived_article_links"]=len(_article_links_for_fixture(body,spec,ctx))
             if not candidates and not _article_links_for_fixture(body,spec,ctx):
                 if spec["name"]=="euroleague_anadolu_efes_istanbul" and b"/_next/static/chunks/app/" in body:
                     source_state["discovery_status"]="NO_STATIC_FIXTURE_LINK_DYNAMIC_PAGE_UNVERIFIED"
@@ -1209,6 +1215,11 @@ def bind_participation(ctx,registration,observations,cutoff):
                             # admission or source publication verification.
                             if (official_article and ameta["publication_time_status"]=="ARTICLE_PUBLICATION_TIME_MISSING"
                                 and ameta.get("publication_date")
+                                # Date only is not a time pin. Allow a
+                                # conservative recent-day diagnostic, not
+                                # admission to a rotation or forecast.
+                                and 0<=(datetime.fromtimestamp(stamp_a,ZoneInfo("Europe/Madrid")).date()
+                                    -datetime.fromisoformat(ameta["publication_date"]).date()).days<=1
                                 and _verified_robots(parent) and _verified_robots(article)):
                                 for c in _club_article_rows(raw,ctx,spec,names,None,stamp_a,diagnostics=counts,
                                     diagnostic_only=True,aliases=aliases):
@@ -1226,6 +1237,7 @@ def bind_participation(ctx,registration,observations,cutoff):
                                         player_identity_verified=True,fixture_scope_verified=True,publication_time_verified=False,
                                         official_report_verified=False,actual_participation_verified=False,availability_probability=None,
                                         model_input=False,reason="ARTICLE_PUBLICATION_TIME_MISSING"))
+                                    source_state["held_article_statement_count"]=source_state.get("held_article_statement_count",0)+1
                             continue
                         if official_article:
                             rows=_club_article_rows(raw,ctx,spec,names,ap,stamp_a,diagnostics=counts,aliases=aliases)
