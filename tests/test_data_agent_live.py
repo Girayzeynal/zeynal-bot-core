@@ -260,68 +260,221 @@ def test_euro_participation_source_failures_use_same_agent_path(tmp_path,monkeyp
         assert agent.collect_euro_participation(ctx).get('source')!=report['source']
 
 
-def test_euro_participation_live_acceptance(tmp_path):
-    """Opt-in actual network, actual native fixture/rosters, no mock or fake IDs.
-    Failure means live acceptance has NOT been established.
-    """
-    import os,time,json
+# Only the opt-in real-data acceptance tests use this persistent directory.
+# Ordinary offline unit tests remain isolated.
+import pytest
+
+
+@pytest.fixture
+def euro_live_acceptance(request):
+    import os,time,json,fcntl
+    from pathlib import Path
+    from zipfile import ZipFile
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    import pytest
-    from hybrid_engine.europe_injury_public_sources import participation_sources,_official_team_key
+    from core.team_identity import digest
+    from hybrid_engine.europe_injury_public_sources import _official_team_key
     from hybrid_engine.europe_native_roster_source import endpoint
     from verified_history import checked_fetch
-    if os.getenv('ZEYNAL_LIVE_PARTICIPATION')!='1':
-        pytest.skip('Explicit live source test disabled')
-    day=os.getenv('ZEYNAL_LIVE_FIXTURE_DAY','2026-12-03')
-    home=os.getenv('ZEYNAL_LIVE_HOME','Anadolu Efes Istanbul')
-    away=os.getenv('ZEYNAL_LIVE_AWAY','Valencia Basket')
-    local=datetime.fromisoformat(day);year=local.year if local.month>=7 else local.year-1
-    agent=LiveDataAgent(tmp_path/'live')
-    cat=agent._catalog('EUROLEAGUE_LIVE',f'https://api-live.euroleague.net/v2/competitions/E/seasons/E{year}/games',year,'E')
-    native={x['identifier']:x for x in cat['payload']['raw']['data']}
-    keys=(_official_team_key('EUROLEAGUE',home),_official_team_key('EUROLEAGUE',away))
-    assert all(keys), 'LIVE_TARGET_TEAM_IDENTITY_UNKNOWN'
-    matches=[]
-    for g in cat['payload']['fixtures']:
-        if datetime.fromtimestamp(g['start_ts_utc'],ZoneInfo('Europe/Istanbul')).date().isoformat()!=day:continue
-        x=native[g['provider_fixture_ids'][0]]
-        names=[x[k]['club']['name'] for k in ('local','road')]
-        if tuple(_official_team_key('EUROLEAGUE',n) for n in names)==keys:matches.append((g,x,names))
-    assert len(matches)==1,'LIVE_EXACT_FIXTURE_NOT_FOUND'
-    g,x,names=matches[0]
-    assert not g['completed'] and int(time.time())<g['start_ts_utc'],'LIVE_PREMATCH_WINDOW_CLOSED'
-    target=dict(league=g['league'],season=f'{year}/{year+1}',fixture_id=g['canonical_id'],
-        fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
-    ctx=dict(target,league='EUROLEAGUE',home=dict(official_name=names[0]),away=dict(official_name=names[1]))
-    if type(x.get('round')) is int:ctx['native_round']=x['round']
-    for side in ('home','away'):
-        checked_fetch(agent.fetch,'EUROLEAGUE_LIVE',endpoint('EUROLEAGUE',target['season'],target[side+'_team_id']))
-    reg=agent.archived_euro_registration(target,int(time.time()))
-    assert reg is not None,'LIVE_NATIVE_ROSTER_UNAVAILABLE'
+    flag=('ZEYNAL_LIVE_BOX_ROTATION' if request.node.name=='test_euro_real_box_rotation_acceptance'
+          else 'ZEYNAL_LIVE_PARTICIPATION')
+    if os.getenv(flag)!='1':pytest.skip('Explicit actual-source acceptance disabled')
+    configured=os.getenv('ZEYNAL_LIVE_ACCEPTANCE_ROOT')
+    assert configured,'LIVE_PERSISTENT_ACCEPTANCE_ROOT_REQUIRED'
+    root=Path(configured).expanduser().absolute()
+    assert root.resolve()==root and root!=Path.home(),'LIVE_ACCEPTANCE_PATH_REFUSED'
+    agent=LiveDataAgent(root)
+    # A single process may spend this root's cycle budget. Keep the clock
+    # across test invocations and restarts; never reset it by deleting files.
+    fd=os.open(root/'.acceptance-cycle.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'r+') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:pytest.fail('LIVE_ACCEPTANCE_ROOT_IN_USE')
+        agent._disk()
+        assert not agent.storage_limited,'LIVE_ACCEPTANCE_STORAGE_LIMIT'
+        seed=os.getenv('ZEYNAL_LIVE_ACCEPTANCE_SEED')
+        if seed:
+            # Restore only exact, immutable news receipts, not generated
+            # predictions or reconstructed data with refreshed timestamps.
+            with ZipFile(Path(seed).expanduser()) as z:
+                assert z.testzip() is None
+                for member in z.infolist():
+                    n=member.filename
+                    if not n.startswith('news-candidate-'):continue
+                    assert Path(n).name==n and member.file_size<=2*1024*1024
+                    obj=json.loads(z.read(member))
+                    assert n=='news-candidate-'+digest(obj)+'.json'
+                    assert agent._save(agent.raw,'news-candidate',obj) is not None
+        agent._restore_news_backoff()
+        agent._index_archive()
+        now=int(time.time());last=lock.read().strip()
+        assert not last or (last.isdigit() and 0<int(last)<=now-300), 'LIVE_SHARED_CYCLE_COOLDOWN_OR_CLOCK_INVALID'
+        lock.seek(0);lock.truncate();lock.write(str(now));lock.flush();os.fsync(lock.fileno())
+        day=os.getenv('ZEYNAL_LIVE_FIXTURE_DAY','2026-12-03')
+        home=os.getenv('ZEYNAL_LIVE_HOME','Anadolu Efes Istanbul')
+        away=os.getenv('ZEYNAL_LIVE_AWAY','Valencia Basket')
+        local=datetime.fromisoformat(day);year=local.year if local.month>=7 else local.year-1
+        cat=agent._catalog('EUROLEAGUE_LIVE',f'https://api-live.euroleague.net/v2/competitions/E/seasons/E{year}/games',year,'E')
+        native={x['identifier']:x for x in cat['payload']['raw']['data']}
+        keys=(_official_team_key('EUROLEAGUE',home),_official_team_key('EUROLEAGUE',away))
+        assert all(keys),'LIVE_TARGET_TEAM_IDENTITY_UNKNOWN'
+        matches=[]
+        for g in cat['payload']['fixtures']:
+            if datetime.fromtimestamp(g['start_ts_utc'],ZoneInfo('Europe/Istanbul')).date().isoformat()!=day:continue
+            x=native[g['provider_fixture_ids'][0]]
+            names=[x[k]['club']['name'] for k in ('local','road')]
+            if tuple(_official_team_key('EUROLEAGUE',n) for n in names)==keys:matches.append((g,x,names))
+        assert len(matches)==1,'LIVE_EXACT_FIXTURE_NOT_FOUND'
+        g,x,names=matches[0]
+        assert not g['completed'] and int(time.time())<g['start_ts_utc'],'LIVE_PREMATCH_WINDOW_CLOSED'
+        target=dict(league=g['league'],season=f'{year}/{year+1}',fixture_id=g['canonical_id'],
+            fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
+        ctx=dict(target,league='EUROLEAGUE',home=dict(official_name=names[0]),away=dict(official_name=names[1]))
+        if type(x.get('round')) is int:ctx['native_round']=x['round']
+        for side in ('home','away'):
+            checked_fetch(agent.fetch,'EUROLEAGUE_LIVE',endpoint('EUROLEAGUE',target['season'],target[side+'_team_id']))
+        reg=agent.archived_euro_registration(target,int(time.time()))
+        assert reg is not None,'LIVE_NATIVE_ROSTER_UNAVAILABLE'
+        try:yield agent,cat,g,target,ctx,reg
+        finally:
+            print('ACTUAL_CYCLE_REQUESTS:',agent.calls,'/',PER_CYCLE)
+            assert agent.calls<=PER_CYCLE,'LIVE_SHARED_CYCLE_BUDGET_EXCEEDED'
+
+
+def test_euro_participation_live_acceptance(euro_live_acceptance):
+    """Strict actual source checks; a cooldown is not a successful access."""
+    import time,json
+    from hybrid_engine.europe_injury_public_sources import participation_sources
+    agent,cat,g,target,ctx,reg=euro_live_acceptance
     specs=participation_sources(ctx)
     required={'OFFICIAL_LEAGUE','BASKETNEWS','BASKETBALL_SPHERE'}
     assert required<={s['name'] for s in specs},'LIVE_REQUIRED_SOURCE_MISSING'
     reports=[]
-    for spec in specs:
-        agent.calls=0 # same bounded per-attempt agent budget, no repeated source retry
-        reports.append(agent.collect_euro_participation(ctx))
+    # All attempts, including robots and nested reads, share one 16-call
+    # budget; mandatory sources first. Never reset calls inside this loop.
+    for _ in specs:
+        report=agent.collect_euro_participation(ctx,required_first=required)
+        reports.append(report)
+        if not report.get('source'):break
     packet=agent.archived_euro_participation(ctx,reg,int(time.time()))
     print(json.dumps(dict(fixture=target,attempts=reports,source_status=packet['source_status'],
-        bound_rows=len(packet['source_rows'])),ensure_ascii=False,indent=2))
+        bound_rows=len(packet['source_rows']),official_report_verified_count=packet['official_report_verified_count'],
+        publisher_backoff=agent.news_host_next),ensure_ascii=False,indent=2))
     assert packet['actual_participation_verified'] is False and packet['availability_probability'] is None
     for row in packet['source_rows']:
         assert row['fixture_id']==target['fixture_id']
         assert row['player_id'] in reg['teams'][row['side']]['players']
         assert row['actual_participation_verified'] is False and row['availability_probability'] is None
-    # An HTTP failure is a real observation, not a passing source-access gate.
     observed={r.get('source'):r for r in reports}
-    for name in required:
+    for name in sorted(required):
         r=observed.get(name,{})
         assert r.get('stored') is True and r.get('http_status')==200 and r.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY',f'LIVE_SOURCE_NOT_VERIFIED: {name}: {r}'
     bound={r['source'] for r in packet['source_rows']}
     assert {'BASKETNEWS','BASKETBALL_SPHERE'}<=bound,'LIVE_EDITORIAL_PLAYER_BINDING_NOT_VERIFIED'
     assert 'OFFICIAL_LEAGUE' in bound or any(s['name'] in bound for s in specs if s['kind']=='OFFICIAL_CLUB_INDEX'),'LIVE_OFFICIAL_PLAYER_BINDING_NOT_VERIFIED'
+    assert packet['official_report_verified_count']>0,'LIVE_PRECISE_OFFICIAL_REPORT_NOT_VERIFIED'
+
+
+def test_euro_real_box_rotation_acceptance(euro_live_acceptance):
+    """New actual native box-score check; no editorial HTTP or synthetic data.
+    S0/S1 can be verified independently; a positive S2 requires actual OUT.
+    """
+    import os,time,json,math
+    from historical_research import historical_rows
+    from hybrid_engine.boxes import url_for,normalize_box
+    from verified_history import checked_fetch
+    from verified_analysis import project_live_scores
+    from core.team_identity import digest
+    agent,cat,g,target,ctx,reg=euro_live_acceptance
+    now=int(time.time())
+    rows=[v[-1] for v in historical_rows([(cat,cat['sha256'])])]
+    by_side={}
+    for side in ('home','away'):
+        club=target[side+'_team_id']
+        by_side[side]=sorted((r for r in rows
+            if r['league']==target['league'] and r['season']==target['season']
+            and r['fixture_start_utc']<now and r.get('periods') is not None
+            and all(len(r['periods'][s])==4 for s in ('home','away'))
+            and club in (r['home_team_id'],r['away_team_id'])),
+            key=lambda r:r['fixture_start_utc'],reverse=True)[:10]
+    order={}
+    for pair in zip(by_side['home']+[None]*10,by_side['away']+[None]*10):
+        for row in pair:
+            if row is not None:order.setdefault(row['fixture_id'],row)
+    cached={r['source_url'] for r in agent.archived_euro_boxes(cat,target,now)}
+    rejected=[]
+    for row in order.values():
+        if agent.calls>=PER_CYCLE:break
+        url=url_for(row)
+        if url in cached:continue
+        try:
+            receipt=checked_fetch(agent.fetch,'EUROLEAGUE_LIVE',url)
+            box=normalize_box(row,receipt)
+            if not box['regulation_eligible'] or agent._save(agent.raw,'box',box) is None:
+                rejected.append(dict(fixture_id=row['fixture_id'],reason='REGULATION_OR_STORAGE_REFUSED'))
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError) as exc:
+            rejected.append(dict(fixture_id=row['fixture_id'],reason=str(exc)[:120]))
+    cutoff=int(time.time())
+    assert cutoff<target['fixture_start_utc'],'LIVE_PREMATCH_WINDOW_CLOSED'
+    receipts=agent.archived_euro_boxes(cat,target,cutoff)
+    packet=agent.archived_euro_participation(ctx,reg,cutoff)
+    require_out=os.getenv('ZEYNAL_LIVE_REQUIRE_OUT')=='1'
+    games=[x for x in cat['payload']['fixtures'] if x['completed'] and x['periods'] is not None and x['start_ts_utc']<cutoff]
+    prediction,_=project_live_scores(games,target['home_team_id'],target['away_team_id'],[cat],target,cutoff,
+        box_receipts=receipts,euro_registration=reg,euro_participation=packet,
+        euro_participation_context=ctx,euro_official_out_enabled=require_out)
+    ep=prediction['components'].get('europe_player_shadow') or {}
+    summary=dict(fixture=target,cutoff_utc=cutoff,catalog_sha256=cat['sha256'],
+        receipt_count=len(receipts),box_rejected=rejected,
+        receipt_pins=[dict(url=r['source_url'],sha256=r['document_sha256'],receipt_sha256=digest(r),
+                           observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc']) for r in receipts],
+        status=ep.get('status'),reason=ep.get('reason'),history_games=ep.get('history_games'),
+        registered_minute_coverage=ep.get('registered_minute_coverage'),training_sha256=ep.get('training_sha256'),
+        historical_expected_minutes=ep.get('historical_expected_minutes'),expected_minutes=ep.get('expected_minutes'),
+        paired_score_models=ep.get('paired_score_models'),paired_qmc_scores=ep.get('paired_qmc_scores'),
+        official_out_status=ep.get('official_out_status'),participation_changes_primary=ep.get('participation_changes_primary'),
+        official_reports=packet.get('official_report_verified_count'),primary_score={k:prediction[k] for k in ('home','away','total')})
+    print(json.dumps(summary,ensure_ascii=False,indent=2,allow_nan=False))
+    assert ep.get('active_for_primary_score') is True,'REAL_BOX_MODEL_NOT_ACTIVE'
+    assert ep.get('calibration_status')=='NOT_CALIBRATED'
+    assert ep.get('paired_same_seed') is True and ep.get('training_sha256')
+    for side in ('home','away'):
+        assert ep['history_games'][side]>=6,'REAL_HISTORY_LESS_THAN_SIX'
+        assert ep['registered_minute_coverage'][side]>=.85
+        for rotations in (ep['historical_expected_minutes'],ep['expected_minutes']):
+            values=rotations[side]
+            assert set(values)<=set(reg['teams'][side]['players'])
+            assert sum(v>0 for v in values.values())>=6
+            assert all(math.isfinite(v) and 0<=v<=40+1e-8 for v in values.values())
+            assert abs(sum(values.values())-200)<=1e-7
+        assert math.isclose(sum(prediction['quarters'][side]),prediction[side],abs_tol=1e-7)
+        assert math.isclose(sum(prediction['halves'][side]),prediction[side],abs_tol=1e-7)
+        for i in (0,1):
+            assert math.isclose(sum(prediction['quarters'][side][2*i:2*i+2]),prediction['halves'][side][i],abs_tol=1e-7)
+    paired=ep['paired_qmc_scores']
+    assert paired['seed']==prediction['qmc']['seed']
+    assert math.isclose(prediction['home']+prediction['away'],prediction['total'],abs_tol=1e-7)
+    for k in ('home','away','total'):
+        assert math.isclose(paired['S1_historical_rotation'][k]-paired['S0_team_control'][k],paired['delta_historical'][k],abs_tol=1e-7)
+    if require_out:
+        assert packet['official_report_verified_count']>0,'NO_REAL_OFFICIAL_REPORT'
+        assert ep.get('participation_changes_primary') is True,'REAL_OFFICIAL_OUT_NOT_APPLIED'
+        joint=ep['official_out_joint']
+        assert any(joint['excluded_player_ids'].values())
+        for side,ids in joint['excluded_player_ids'].items():
+            for pid in ids:
+                assert ep['historical_expected_minutes'][side].get(pid,0)>0
+                assert ep['expected_minutes'][side].get(pid,0)==0
+        for k in ('home','away','total'):
+            assert math.isclose(paired['S2_official_out_rotation'][k],prediction[k],abs_tol=1e-7)
+            assert math.isclose(paired['S2_official_out_rotation'][k]-paired['S1_historical_rotation'][k],paired['delta_injury'][k],abs_tol=1e-7)
+            assert math.isclose(paired['delta_total'][k],paired['delta_historical'][k]+paired['delta_injury'][k],abs_tol=1e-7)
+    else:
+        assert ep.get('participation_changes_primary') is False
+        assert paired['S2_official_out_rotation'] is None
+        for k in ('home','away','total'):
+            assert math.isclose(paired['S1_historical_rotation'][k],prediction[k],abs_tol=1e-7)
+    print('REAL_BOX_S0_S1_S2_PASS' if require_out else 'REAL_BOX_S0_S1_PASS_S2_NOT_REQUESTED')
 
 
 def test_euro_resilience_retry_after_survives_restart(tmp_path,monkeypatch):
