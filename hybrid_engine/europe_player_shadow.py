@@ -43,7 +43,7 @@ def euro_rotation(weights):
     return values.tolist()
 
 
-def candidate(cut,registration,participation=None,*,allow_official_out=False):
+def candidate(cut,registration,participation=None,*,allow_official_out=False,require_verified_reports=False):
     target=cut.target;now=cut.cutoff_utc
     if target['league'] not in ('EuroLeague','EuroCup') or not registration:
         raise Abstain('EURO_REGISTRATION_UNAVAILABLE')
@@ -191,11 +191,22 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False):
                     and len(r['source_document_sha256'])==64
                     and all(c in '0123456789abcdef' for c in r['source_document_sha256'])
                     and ((r['source']=='OFFICIAL_LEAGUE' and r.get('source_kind')=='OFFICIAL_LEAGUE'
-                          and r.get('source_url')=='https://www.euroleaguebasketball.net/en/euroleague/injury-report/'
+                          and isinstance(r.get('source_url'),str)
+                          and (r.get('source_url')=='https://www.euroleaguebasketball.net/en/euroleague/injury-report/'
+                               or (require_verified_reports and r.get('official_report_verified') is True
+                                   and r['source_url'].startswith('https://www.euroleaguebasketball.net/')))
                           and r.get('source_scope')=='ROUND_REPORT_MATCHED_NOT_LINEUP')
                          or (r['source'].startswith(('euroleague_','eurocup_')) and r.get('source_kind')=='OFFICIAL_CLUB_INDEX'
                              and isinstance(r.get('source_url'),str) and r['source_url'].startswith('https://')
                              and r.get('source_scope')=='OFFICIAL_CLUB_MATCH_OUT_REPORTED'))]
+                if require_verified_reports:
+                    pins=participation.get('archive_receipt_pins')
+                    eligible=[r for r in eligible if isinstance(pins,list)
+                        and r.get('source_receipt_sha256') in pins
+                        and r.get('official_report_verified') is True
+                        and r.get('player_identity_verified') is True
+                        and r.get('fixture_scope_verified') is True
+                        and r.get('publication_time_verified') is True]
                 if eligible and pid in rotations[side]:
                     official_out[side].add(pid)
                     official_evidence.append(dict(side=side,player_id=pid,player_name=item.get('player_name'),
@@ -226,12 +237,16 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False):
                 if len(ids)<6 or not (set(ids)|official_out[side])<=set(pix):
                     raise Abstain('EURO_OUT_REPLACEMENT_UNSUPPORTED_BY_FIT')
                 alternate[side]=dict(zip(ids,euro_rotation([rotations[side][pid] for pid in ids])))
+            for side in SIDES:
+                if len([m for m in alternate[side].values() if m>0])<6 or any(not 0<=m<=DURATION+1e-8 for m in alternate[side].values()) or abs(sum(alternate[side].values())-TEAM_MINUTES)>1e-7:
+                    raise Abstain('EURO_OUT_ROTATION_CONSERVATION')
             rr,qq=(alternate[s] for s in SIDES)
             selected=predict_pair(fitted,vector(h,a,rr,qq,True),vector(a,h,qq,rr,False))
             joint=dict(expected_minutes=alternate,score=dict(zip(SIDES,map(float,selected))),
                 score_delta=dict(zip(SIDES,map(float,selected-historical_player))),
                 excluded_player_ids={s:sorted(official_out[s]) for s in SIDES},evidence=official_evidence,
                 valid_until_utc=min([r['observed_at_utc']+1800 for e in official_evidence for r in e['source_rows']]
+                    +[r['source_published_at_utc']+48*3600 for e in official_evidence for r in e['source_rows']]
                     +[registration['teams'][s]['observed_at_utc']+3600 for s in SIDES]))
             out_status='OFFICIAL_OUT_JOINT_SHADOW_READY'
             if allow_official_out is True:
@@ -239,7 +254,14 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False):
                 out_status='OFFICIAL_OUT_JOINT_APPLIED_NOT_CALIBRATED'
         except (Abstain,ValueError,KeyError,TypeError,np.linalg.LinAlgError):
             out_status='OFFICIAL_OUT_JOINT_ROTATION_REFUSED'
+    s0=dict(zip(SIDES,map(float,control)));s1=dict(zip(SIDES,map(float,historical_player)))
+    s2=joint['score'] if joint is not None else None
     return dict(participation=participation,participation_scenarios=cases,
+        paired_score_models=dict(S0_team_control=s0,S1_historical_rotation=s1,S2_official_out_rotation=s2,
+            delta_historical={s:s1[s]-s0[s] for s in SIDES},
+            delta_injury={s:s2[s]-s1[s] for s in SIDES} if s2 is not None else None,
+            delta_total={s:s2[s]-s0[s] for s in SIDES} if s2 is not None else None),
+        verified_report_gate_required=require_verified_reports is True,
         historical_expected_minutes=historical_rotations,
         historical_player_model=dict(zip(SIDES,map(float,historical_player))),
         official_out_status=out_status,official_out_joint=joint,official_out_opt_in=allow_official_out is True,
