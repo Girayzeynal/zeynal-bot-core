@@ -417,71 +417,109 @@ def decision_three_market_pages(entry,now):
 
 def decision_roster_header(entry,now):
     start=entry['tipoff_utc'];lead=start-now
-    window='AÇIK' if 900<lead<=5400 else 'HENÜZ AÇILMADI' if lead>5400 else 'KAPANDI'
-    return ('🏥 <b>KADRO / SAKATLIK</b>\nPDF kabul penceresi: '+tsi(start-5400)+' – '+tsi(start-900)+
-            ' (son sınır hariç)\nDurum: '+window+'\nKaynak gözlemi ≠ kesin katılım.')
+    window='AÇIK' if 900<lead<=5400 else 'BEKLEMEDE' if lead>5400 else 'KAPALI'
+    span='–'.join(datetime.fromtimestamp(start-x,IST).strftime('%H:%M') for x in (5400,900))
+    valid=entry.get('p0_candidate_valid_until_utc',0)
+    current=type(valid) is int and now<valid and not entry.get('restored_archive_session')
+    return ('🏥 <b>Kadro / Sakatlık</b>\n'+span+' TSİ (son hariç) · '+window+
+            ' · '+('P0 kaynak geçerli' if current else 'P0 kaynak güncel değil')+' · Katılım teyitsiz.')
+
+
+def decision_roster_name(value):
+    import re
+    value=str(value or '').strip()
+    if ',' in value:
+        last,first=value.split(',',1)
+        value=first.strip()+' '+last.strip()
+    value=re.sub(r'(?<=[a-z])(?=(?:Jr\.|Sr\.|III|II|IV)$)',' ',value)
+    return ' '.join(value.split())
+
+
+def decision_roster_note(value):
+    import re
+    value=str(value or '').strip()
+    value=re.sub(r'^Injury/Illness\s*-\s*','',value,flags=re.I)
+    value=value.replace('GLeague','G League').replace('OnAssignment','On Assignment').replace('Two-Way','Two-Way')
+    value=re.sub(r'(?<=[a-z])(?=[A-Z])',' ',value)
+    value=' · '.join(part.strip() for part in value.split('·') if part.strip())
+    return value[:90]
+
+
+def decision_roster_groups(entry,now):
+    """Compact view only. Match the immutable review to exact roster IDs."""
+    from hybrid_engine.current_roster import team_key,player_key,STATUS
+    teams=entry.get('decision_roster_teams') or {}
+    directories=entry.get('decision_roster_directories') or {}
+    if len(teams)!=2 or set(teams)!=set(directories):return {},0,False
+    for tid in teams:
+        d=directories[tid]
+        if (d.get('team_id')!=tid or d.get('complete') is not True or d.get('http_status')!=200
+                or not isinstance(d.get('players'),list) or not isinstance(d.get('name_to_id'),dict)
+                or len(d['players'])!=len(set(d['players']))
+                or set(d['players'])!=set(d['name_to_id'].values())):
+            return {},0,False
+    if set(directories[next(iter(teams))]['players']) & set(directories[next(reversed(teams))]['players']):
+        return {},0,False
+    grouped={};excluded=0
+    for r in entry.get('decision_roster_records') or []:
+        if not isinstance(r,dict):
+            excluded+=1;continue
+        tid=r.get('team_id');pid=r.get('player_id');src=r.get('source')
+        if (tid not in teams or not isinstance(pid,str) or src not in ('ESPN','NBA_OFFICIAL_PDF')
+                or r.get('status') not in STATUS
+                or team_key(str(r.get('team_name') or ''))!=team_key(teams[tid])
+                or pid not in directories[tid]['players']
+                or directories[tid]['name_to_id'].get(player_key(str(r.get('player_name') or '')))!=pid
+                or r.get('identity_status')!=('SOURCE_PLAYER_ID' if src=='ESPN' else 'EXACT_ESPN_ROSTER_MATCH')):
+            excluded+=1;continue
+        grouped.setdefault((tid,pid),[]).append(r)
+    return grouped,excluded,True
 
 
 def decision_roster_summary(entry,now):
-    import re
-    full='\n'.join(entry.get('section_pages',{}).get('roster',[]))
-    players=[];person=None;last=None
-    status_map={'Oynamayacak':'OUT','Gün gün izleniyor':'Day-to-Day',
-        'Oynaması belirsiz':'Questionable','Oynaması zor':'Doubtful','Cezalı':'Suspended'}
-    for line in decision_plain(full).splitlines():
-        if re.match(r'^.+? · .+$',line) and not line.startswith(('•','Kaynak','Kontrol','NBA','NOT_','Durum','İlk','Ham','Normal','Bu ')):
-            person=line;last=None
-        if person and line.startswith('• ') and any(x in line for x in status_map):
-            last=[person,line.removeprefix('• '),None,''];players.append(last)
-        if last is not None and line.startswith('Kaynak durum zamanı: '):
-            last[2]=line.removeprefix('Kaynak durum zamanı: ')
-        if last is not None and line.startswith('Kaynak notu: '):
-            last[3]=line.removeprefix('Kaynak notu: ')
-    if entry.get('decision_roster_records'):
-        players=[]
-        for row in entry['decision_roster_records']:
-            if row.get('status') not in ('Out','Day-To-Day','Questionable','Doubtful','Suspended'):continue
-            stamp=row.get('status_updated_at_utc')
-            players.append([str(row['team_name'])+' · '+str(row['player_name']),
-                str(row['source'])+' · '+str(row['status']),tsi(stamp) if type(stamp) is int and stamp>0 else None,
-                str(row.get('note') or '')])
-    def recent(row):
-        try:
-            stamp=datetime.strptime(row[2],'%d.%m.%Y %H:%M:%S TSİ').replace(tzinfo=IST).timestamp()
-            return 0<=now-stamp<=86400
-        except (ValueError,TypeError):return False
-    latest=[x for x in players if recent(x)]
-    older=[x for x in players if not recent(x)]
+    groups,excluded,bound=decision_roster_groups(entry,now)
     result=[decision_roster_header(entry,now)]
-    if entry.get('decision_roster_records'):
-        current=now<entry.get('p0_candidate_valid_until_utc',0) and not entry.get('restored_archive_session')
-        result.append('P0 kaynak paketi: '+('geçerli' if current else 'arşiv')+' · kesin katılım değil.')
-        result.append('Kaynak kesiti: '+tsi(entry.get('p0_candidate_source_cutoff_utc')))
-        result.append('S1/S2 dakika ayrıntısı sonraki sayfalarda.')
-    else:
-        for line in decision_plain(full).splitlines():
-            if line.startswith(('ESPN gözlemleri:','Resmî PDF durumu:','Gerçek dakika paketi:','Kontrol:')):
-                result.append(html.escape(line))
-    result+=['','<b>🔴 Son 24 saat — kaynak durumları</b>']
-    for x in sorted(latest,key=lambda x:('Oynamayacak' not in x[1] and 'Out' not in x[1],x[0]))[:16]:
-        team,_,name=x[0].partition(' · ')
-        status=x[1]
-        for a,b in status_map.items():status=status.replace(a,b)
-        result.append('• <b>'+html.escape(name or team)+'</b> — '+html.escape(status+' · '+(x[2] or 'zaman yok')+(' · '+x[3][:80] if x[3] else '')))
-    if len(latest)>16:result.append('+'+str(len(latest)-16)+' kaynak satırı; sonraki sayfalarda.')
-    if not latest:result.append('Son 24 saat tarihli ayrıştırılmış kayıt yok.')
-    result+=['','<b>📁 Önceki / saati belirsiz kayıtlar</b>']
-    grouped=defaultdict(list)
-    for x in older:
-        team,_,name=x[0].partition(' · ')
-        grouped[team].append((name or team)+' ('+((x[2] or 'tarih yok')[:10])+')')
-    for team,values in grouped.items():
-        result.append(html.escape(team+' ('+str(len(values))+'): '+', '.join(values[:12])+(' …' if len(values)>12 else '')))
-    if not older:result.append('Eski kaynak satırı yok.')
-    result.append('Kaynak kayıtları kesin katılım değildir; ayrıntılar sonraki sayfalarda.')
+    if not bound:
+        return '\n'.join(result+['Kimlik bağlı kısa liste yok; ham gözlem ve kanıtlar sonraki sayfalarda.'])
+    teams=entry['decision_roster_teams']
+    status={'Out':'OUT','Day-To-Day':'Day-to-Day'}
+    labels={'NBA_OFFICIAL_PDF':'PDF','ESPN':'ESPN'}
+    recent=defaultdict(list);older=defaultdict(list)
+    for (tid,pid),rows in groups.items():
+        def clock(r):
+            v=r.get('status_updated_at_utc')
+            return v if type(v) is int and 0<v<=now else 0
+        # Preserve every distinct source status; matching statuses render once.
+        # Older source observations remain visible as older, not independent proof.
+        display=next((r for r in rows if r['source']=='ESPN'),rows[0])
+        name=decision_roster_name(display['player_name'])
+        statuses=defaultdict(list);notes=[]
+        for r in sorted(rows,key=lambda r:(r['source']!='NBA_OFFICIAL_PDF',-clock(r))):
+            src=labels[r['source']]
+            if clock(r)==0 or now-clock(r)>86400:src+=' (eski/saat belirsiz)'
+            label=status.get(r['status'],r['status'])
+            if src not in statuses[label]:statuses[label].append(src)
+            note=decision_roster_note(r.get('note'))
+            if note and note.casefold() not in [n.casefold() for n in notes]:notes.append(note)
+        states=' / '.join(label+' ['+'/'.join(sources)+']' for label,sources in statuses.items())
+        latest=max(clock(r) for r in rows)
+        line='• <b>'+html.escape(name)+'</b> — '+html.escape(states+(' · '+' / '.join(notes[:2]) if notes else ''))
+        if latest and now-latest<=86400:
+            recent[tid].append(('OUT' not in statuses,name,line))
+        else:
+            date=datetime.fromtimestamp(latest,IST).strftime('%d.%m') if latest else 'tarih yok'
+            older[tid].append(name+' — '+states+' ('+date+')')
+    for tid,team in teams.items():
+        result+=['','<b>'+html.escape(team)+'</b>']
+        result.extend(line for _,_,line in sorted(recent[tid]))
+        if older[tid]:
+            result.append('Eski/belirsiz: '+html.escape('; '.join(sorted(older[tid]))))
+        if not recent[tid] and not older[tid]:result.append('Eşleşmiş durum satırı yok; tam kadro kanıtı değildir.')
+    if excluded:result.append('Kimliği/kadrosu eşleşmeyen '+str(excluded)+' ham satır kısa listede gösterilmedi.')
+    result.append('Tekil oyuncu: '+str(len(groups))+' · Ayrıntılı kaynak saatleri ve S1/S2 dakikaları sonraki sayfalarda.')
     value='\n'.join(result)
     if len(value.encode('utf-16-le'))//2>3500:
-        return decision_roster_header(entry,now)+'\nAyrıntılı kaynak kayıtları sonraki sayfalarda.'
+        return decision_roster_header(entry,now)+'\nKısa liste mesaj sınırını aştı; ayrıntılı kanıtlar sonraki sayfalarda.'
     return value
 
 
@@ -677,6 +715,10 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         if review['sha256']!=p['source_review_sha256'] or digest(review['payload'])!=review['sha256'] or review['payload']['fixture_id']!=p['fixture_id']:
             raise ValueError('P0_MOBILE_REVIEW_PIN')
         entry['decision_roster_records']=review['payload']['records']
+        # Identity evidence is copied for rendering only, not altered.
+        entry['decision_roster_teams']={str(original[side]['provider_id']):original[side]['official_name']
+            for side in ('home','away')}
+        entry['decision_roster_directories']=review['payload'].get('directory_witnesses',{})
         observations={}
         for row in review['payload']['records']:
             if row.get('player_id'):
