@@ -226,3 +226,13 @@ def test_europe_result_and_frozen_candidate_in_same_existing_workers(tmp_path):
         assert len(out)==1 and out[0]['n']==1
         assert out[0]['candidate']['total']['mae']<out[0]['baseline']['total']['mae']
         assert settle_europe(ledger,fetcher=fetch)['EUROLEAGUE']['settled']==0 and len(calls)==1
+
+
+def test_europe_adaptive_memory_matches_native_name_to_ledger_code():
+    from hybrid_engine.adaptive_learning import clean_rows,V5
+    r=row(0,league='EUROLEAGUE',model_version=V5,actual=[100,100],
+          actual_periods={'home':[25]*4,'away':[25]*4})
+    other=row(1,league='EUROCUP',model_version=V5)
+    primary,donors,conflicts=clean_rows([r,other],dict(league='EuroLeague',season=r['season'],fixture_id='future'),NOW,MODEL)
+    assert len(primary)==1 and primary[0][0]['league']=='EUROLEAGUE'
+    assert not donors and conflicts==0

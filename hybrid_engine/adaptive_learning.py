@@ -49,7 +49,14 @@ def shape(a):
 
 
 def clean_rows(rows,target,cutoff,model_digest):
-    selected=first_rows([r for r in rows if r.get('league')==target['league']
+    from core.league_identity import resolve_league
+    league=resolve_league(target['league']).code
+    def matches(r):
+        try:return resolve_league(r['league']).code==league
+        except (ValueError,KeyError,TypeError):return False
+    # The native European catalog uses mixed case; the ledger uses codes.
+    # Normalize only for matching, never change the immutable row.
+    selected=first_rows([r for r in rows if matches(r)
         and r.get('season')==target['season'] and r.get('fixture_id')!=target.get('fixture_id')],cutoff)
     primary={};donors={};conflicts=set();truth={}
     for r in selected:
