@@ -357,13 +357,18 @@ def _article_links_for_fixture(body,spec,ctx):
             if not _safe_url(url) or parsed.hostname!=root.hostname or url.rstrip("/")==spec["url"].rstrip("/"):continue
         except ValueError:continue
         label=" ".join(anchor.get_text(" ",strip=True).split())
-        key=_word_text(label+" "+parsed.path)
+        parent=anchor.find_parent(["article","li"]) or anchor.parent
+        nearby=" ".join(parent.get_text(" ",strip=True).split()) if parent else ""
+        if len(nearby)>500:nearby=""
+        key=_word_text(label+" "+parsed.path+" "+nearby)
         if side:
             # A preview may not mention injury in its headline.
             if not any(_contains_words(key,n) for n in names):continue
             if spec["name"]=="euroleague_anadolu_efes_istanbul" and not re.fullmatch(r"/tr/news/[^/]{5,200}/?",parsed.path):continue
             if spec["name"]=="euroleague_valencia_basket" and not re.fullmatch(r"/(?:(?:es|en|va|ca)/)?[a-zA-Z0-9-]{12,180}/?",parsed.path):continue
-        elif not any(x in key for x in ("injury report","injury update","sakatlik raporu")):
+        elif (not any(x in key for x in ("injury report","injury update","sakatlik raporu"))
+              or type(ctx.get("native_round")) is not int
+              or not re.search(rf"\bround\s+{ctx['native_round']}\b",key)):
             continue
         found[url]=(label[:120],url)
         if len(found)>=12:break
@@ -372,7 +377,6 @@ def _article_links_for_fixture(body,spec,ctx):
 
 def _capture_fixture_article(spec,link,requester,now):
     """Use the same robots/HTTP gate as the index. No redirect or bypass."""
-    import base64
     # Bound the nested receipt to 256 KiB to preserve the 2 MiB archive envelope.
     def bounded(url,**kw):
         kw["limit"]=min(kw.get("limit",MAX_BYTES),MAX_BYTES)
@@ -657,7 +661,7 @@ def _basketlogy_card_candidates(body,ctx,names):
     soup=BeautifulSoup(body[:MAX_INDEX_BYTES],"html.parser")
     pieces=list(soup.stripped_strings)[:12000]
     statuses={"oynamayacak":"OUT_SITE_REPORTED","supheli":"QUESTIONABLE_SITE_REPORTED",
-              "oynasi supheli":"QUESTIONABLE_SITE_REPORTED","oynayabilir":"QUESTIONABLE_SITE_REPORTED"}
+              "oynamasi supheli":"QUESTIONABLE_SITE_REPORTED","oynayabilir":"QUESTIONABLE_SITE_REPORTED"}
     found={}
     for i,part in enumerate(pieces):
         key=_word_text(part)
@@ -718,6 +722,37 @@ def _club_article_rows(body,ctx,spec,names,published,stamp):
     return list(found.values())
 
 
+def _editorial_article_candidates(body,ctx,names):
+    """Bound a dated Eurohoops round report to explicitly named team/player.
+    Reports remain advisory; syndication is not independent corroboration."""
+    rows=_page_candidates(body,"https://www.eurohoops.net/en/euroleague/",participation=True)[0]
+    rnd=ctx.get("native_round")
+    if type(rnd) is not int:return []
+    soup=BeautifulSoup(body,"html.parser")
+    for tag in soup(["script","style","nav","footer","header","form","noscript"]):tag.decompose()
+    main=soup.find("article") or soup.find("main")
+    if main is None:return rows
+    text=" ".join(main.get_text(" ",strip=True).split())[:24000]
+    if not re.search(rf"\bround\s+{rnd}\b",_word_text(text)):return rows
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n",text):
+        normalized=_word_text(sentence)
+        if len(sentence)>700 or re.search(r"\b(?:if|could|may|might|unless|not ruled out)\b",normalized):continue
+        matching=[(side,pid,name) for (side,pid),name in names.items() if _contains_words(sentence,name)]
+        if len(matching)!=1:continue
+        side,pid,name=matching[0]
+        official=ctx[side]["official_name"]
+        team_aliases=(official,)+_opponent_names(ctx,"away" if side=="home" else "home")
+        if not any(_contains_words(sentence,n) for n in team_aliases):continue
+        n=re.escape(_word_text(name))
+        if re.search(rf"\b{n}\s+(?:will not play|will miss|is ruled out|is out)\b",normalized):
+            rows.append(dict(player_text=name,team_text=official,source_round=rnd,
+                source_reported_status="OUT_TEXT_CANDIDATE"))
+        elif re.search(rf"\b{n}\s+(?:is doubtful|is questionable|is uncertain|is a game time decision)\b",normalized):
+            rows.append(dict(player_text=name,team_text=official,source_round=rnd,
+                source_reported_status="QUESTIONABLE_SITE_REPORTED"))
+    return rows
+
+
 def bind_participation(ctx,registration,observations,cutoff):
     """Bind actual captured HTML to exact registered IDs; never infer healthy.
     The target fixture is the consumer context, not proof of publisher scope.
@@ -771,8 +806,9 @@ def bind_participation(ctx,registration,observations,cutoff):
         stamp=obs["observed_at_utc"];ingested=obs["ingested_at_utc"]
         source_state=dict(source=spec["name"],status=obs.get("status","SOURCE_RECEIPT_INVALID"),
             observed_at_utc=stamp,http_status=obs.get("http_status"),matched_rows=0,
-            rejection_counts={},article_links=len(obs.get("fixture_article_links",[])),
-            article_status=[a.get("status") for a in obs.get("participation_articles",[]) if isinstance(a,dict)])
+            rejection_counts={},article_links=len(obs["fixture_article_links"]) if isinstance(obs.get("fixture_article_links"),list) else 0,
+            article_status=[a.get("status") for a in obs["participation_articles"] if isinstance(a,dict)]
+                if isinstance(obs.get("participation_articles"),list) else [])
         result["source_status"].append(source_state)
         if obs.get("status")!="SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY" or obs.get("incomplete_html"):continue
         if obs.get("http_status") not in (None,200):
@@ -814,12 +850,14 @@ def bind_participation(ctx,registration,observations,cutoff):
             row=dict(identity,side=side,team_id=ctx[side+"_team_id"],player_id=pid,player_name=names[(side,pid)],
                      source=spec["name"],priority=participation_priority(spec),source_url=url,
                      source_document_sha256=obs["document_sha256"],source_round=source_round,source_published_at_utc=published,
+                     source_http_status=obs.get("http_status"),source_kind=spec["kind"],
                      observed_at_utc=stamp,ingested_at_utc=ingested,source_scope=scope,reported_status=status,
                      actual_participation_verified=False,availability_probability=None)
             result["source_rows"].append(row);grouped.setdefault((side,pid),[]).append(row)
             source_state["matched_rows"]+=1
         # Re-derive club article evidence from the immutable nested raw receipt.
-        if obs.get("article_fixture_id")==ctx["fixture_id"] and spec["kind"]=="OFFICIAL_CLUB_INDEX":
+        if (obs.get("article_fixture_id")==ctx["fixture_id"] and isinstance(obs.get("participation_articles"),list)
+            and (spec["kind"]=="OFFICIAL_CLUB_INDEX" or spec["name"]=="EUROHOOPS")):
             approved={x["url"] for x in _article_links_for_fixture(body,spec,ctx)}
             for article in obs.get("participation_articles",[])[:1]:
                 try:
@@ -831,16 +869,23 @@ def bind_participation(ctx,registration,observations,cutoff):
                     meta=parse_metadata(raw,observed_at_utc=stamp)
                     if meta["publication_time_status"]!="PRECISE_PAGE_PUBLICATION_TIME":continue
                     ap=meta["published_utc"]
-                    for c in _club_article_rows(raw,ctx,spec,names,ap,stamp):
+                    if type(ap) is not int or not 0<=stamp-ap<=48*3600:continue
+                    official_article=spec["kind"]=="OFFICIAL_CLUB_INDEX"
+                    candidates=(_club_article_rows(raw,ctx,spec,names,ap,stamp) if official_article
+                                else _editorial_article_candidates(raw,ctx,names))
+                    for c in candidates:
                         club=_official_team_key(league,c["team_text"])
                         matches=lookup.get((club,player_key(c["player_text"])),[])
-                        if len(matches)!=1:continue
+                        if len(matches)!=1 or (official_article and club!=spec["name"]):continue
                         side,pid=matches[0]
+                        status=PARTICIPATION_STATUSES.get(c.get("source_reported_status"))
+                        if status is None or (c.get("source_round") is not None and c["source_round"]!=ctx.get("native_round")):continue
                         row=dict(identity,side=side,team_id=ctx[side+"_team_id"],player_id=pid,player_name=names[(side,pid)],
-                            source=spec["name"],priority=0,source_url=article["url"],
+                            source=spec["name"],priority=participation_priority(spec),source_url=article["url"],
                             source_document_sha256=article["document_sha256"],source_round=c["source_round"],
                             source_published_at_utc=ap,observed_at_utc=stamp,ingested_at_utc=ingested,
-                            source_scope="OFFICIAL_CLUB_MATCH_OUT_REPORTED",reported_status="OUT",
+                            source_http_status=article["http_status"],source_kind=spec["kind"],
+                            source_scope="OFFICIAL_CLUB_MATCH_OUT_REPORTED" if official_article else "EDITORIAL_ROUND_ADVISORY",reported_status=status,
                             actual_participation_verified=False,availability_probability=None)
                         result["source_rows"].append(row);grouped.setdefault((side,pid),[]).append(row)
                         source_state["matched_rows"]+=1
@@ -854,8 +899,8 @@ def bind_participation(ctx,registration,observations,cutoff):
             evidence_sha256=digest(reports),reported_absence_candidate=bool(statuses & {"OUT","QUESTIONABLE"}),
             primary_rotation_policy="HISTORICAL_MINUTE_REFERENCE",
             official_match_out_candidate=(statuses=={"OUT"} and any(
-                r["source_scope"]=="OFFICIAL_CLUB_MATCH_OUT_REPORTED" or
-                (r["source"]=="OFFICIAL_LEAGUE" and r["source_scope"]=="ROUND_REPORT_MATCHED_NOT_LINEUP")
+                r.get("source_http_status")==200 and (r["source_scope"]=="OFFICIAL_CLUB_MATCH_OUT_REPORTED" or
+                (r["source"]=="OFFICIAL_LEAGUE" and r["source_scope"]=="ROUND_REPORT_MATCHED_NOT_LINEUP"))
                 for r in reports)),
             secondary_rotation_policy="ABSENT_HYPOTHESIS_ONLY" if statuses & {"OUT","QUESTIONABLE"} else "NONE",
             actual_participation_verified=False,availability_probability=None))
