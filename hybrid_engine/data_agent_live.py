@@ -676,7 +676,7 @@ class LiveDataAgent:
         if set(found)!=wanted:raise ValueError('NBA_P0_EXACT_FIXTURE_NOT_FOUND')
         return year,list(found.values())
 
-    def nba_p0_rosters(self,targets,year):
+    def nba_p0_rosters(self,targets,year,*,preview=False):
         from hybrid_engine.current_roster import CurrentRosterReview,PREFIX,roster_ids,player_key
         if self.roster_reviewer is None:
             self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
@@ -684,8 +684,9 @@ class LiveDataAgent:
         reports=[]
         for g in targets:
             now=int(self.clock())
-            if not 900<g['start_ts_utc']-now<=5400:
-                reports.append(dict(fixture_id=g['canonical_id'],status='OUTSIDE_NBA_ROSTER_90_TO_15_MINUTE_WINDOW'))
+            lead=g['start_ts_utc']-now
+            if not (5400<lead<=36*3600 if preview else 900<lead<=5400):
+                reports.append(dict(fixture_id=g['canonical_id'],status='OUTSIDE_NBA_ROSTER_PREVIEW_WINDOW' if preview else 'OUTSIDE_NBA_ROSTER_90_TO_15_MINUTE_WINDOW'))
                 continue
             if self.calls+2>PER_CYCLE or self.storage_limited or self.bytes>=DISK_CAP-100*1024*1024 or self.files>=MAX_FILES-32:
                 reports.append(dict(fixture_id=g['canonical_id'],status='BUDGET_OR_STORAGE_DEFERRED'))
@@ -758,7 +759,8 @@ class LiveDataAgent:
             directory_pin=digest(witness) if self._save(self.raw,'nba-p0-directory',witness) is not None else None
             directory_ok=bool(directory_ok and directory_pin);p02=bool(p02 and directory_ok)
             reports.append(dict(fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
-                directory_receipt_sha256=directory_pin,status=review['status'],p01_pdf_evidence=p01,p02_identity_evidence=p02,
+                directory_receipt_sha256=directory_pin,status=review['status'],preview_only=preview,
+                p01_pdf_evidence=p01,p02_identity_evidence=p02,
                 roster_directory_evidence=directory_ok,directory_failures=directory_failures,
                 official_extraction_receipt_sha256=extraction_pin,
                 full_report_completeness_verified=False,source_review_sha256=review_pin if durable else None,
@@ -956,7 +958,7 @@ def nba_p0_main():
     p.add_argument('--root',required=True)
     p.add_argument('--day',required=True)
     p.add_argument('--match',action='append',required=True,help='Home team|Away team')
-    p.add_argument('--phase',choices=('history','roster'),required=True)
+    p.add_argument('--phase',choices=('history','roster-preview','roster'),required=True)
     args=p.parse_args()
     pairs=[tuple(x.split('|')) for x in args.match]
     if any(len(x)!=2 or not all(y.strip() for y in x) for x in pairs):p.error('exact home|away required')
@@ -980,10 +982,11 @@ def nba_p0_main():
                 result['teams']=coverage
                 result['status']='P03_HISTORY_EVIDENCE_READY' if all(x['history_ready'] for x in coverage.values()) else 'P03_HISTORY_INCOMPLETE'
             else:
-                reports=agent.nba_p0_rosters(targets,year)
+                reports=agent.nba_p0_rosters(targets,year,preview=args.phase=='roster-preview')
                 result['reports']=reports
-                result['status']='P01_P02_MATCHED_EVIDENCE_OBSERVED_COMPLETENESS_OPEN' if all(
-                    x.get('p01_pdf_evidence') and x.get('p02_identity_evidence') for x in reports) else 'P01_P02_EVIDENCE_INCOMPLETE'
+                result['status']='PREWINDOW_SOURCE_PREVIEW_NOT_NEAR_TIP_ACCEPTANCE' if args.phase=='roster-preview' else (
+                    'P01_P02_MATCHED_EVIDENCE_OBSERVED_COMPLETENESS_OPEN' if all(
+                    x.get('p01_pdf_evidence') and x.get('p02_identity_evidence') for x in reports) else 'P01_P02_EVIDENCE_INCOMPLETE')
     except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError) as exc:
         result['reason']=str(exc)[:200]
     result['actual_cycle_requests']=agent.calls;result['request_limit']=PER_CYCLE
