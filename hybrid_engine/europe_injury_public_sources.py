@@ -988,7 +988,7 @@ def bind_participation(ctx,registration,observations,cutoff):
         stamp=obs["observed_at_utc"];ingested=obs["ingested_at_utc"]
         source_state=dict(source=spec["name"],status=obs.get("status","SOURCE_RECEIPT_INVALID"),
             observed_at_utc=stamp,http_status=obs.get("http_status"),matched_rows=0,
-            rejection_counts={},article_links=len(obs["fixture_article_links"]) if isinstance(obs.get("fixture_article_links"),list) else 0,
+            official_report_verified_count=0,rejection_counts={},article_links=len(obs["fixture_article_links"]) if isinstance(obs.get("fixture_article_links"),list) else 0,
             article_status=[a.get("status") for a in obs["participation_articles"] if isinstance(a,dict)]
                 if isinstance(obs.get("participation_articles"),list) else [])
         result["source_status"].append(source_state)
@@ -1041,6 +1041,7 @@ def bind_participation(ctx,registration,observations,cutoff):
                      actual_participation_verified=False,availability_probability=None)
             result["source_rows"].append(row);grouped.setdefault((side,pid),[]).append(row)
             source_state["matched_rows"]+=1
+            if row["official_report_verified"]:source_state["official_report_verified_count"]+=1
         # Re-derive each still-fresh article from its own parent index and
         # exact bytes. Never redate an old article from the newest index.
         if spec["kind"]=="OFFICIAL_CLUB_INDEX" or spec["name"] in ("EUROHOOPS","BASKETNEWS","OFFICIAL_LEAGUE"):
