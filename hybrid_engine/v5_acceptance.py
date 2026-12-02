@@ -31,6 +31,7 @@ async def build(root):
     app = build_app(candidate_builder=Application.builder().request(request))
     state = app.bot_data
     service = VerifiedAnalyzeService(ledger, release_sha=sha)
+    service.evidence_dir=root/'assets'
     state.update(entry_profile='V5_ISOLATED_ACCEPTANCE', verified_analysis_service=service,
                  nba_fixture_loader=service.list_nba_games, ledger_reports=LedgerReports(ledger.path),
                  expected_model_version=MODEL_VERSION, expected_model_digest=MODEL_DIGEST)

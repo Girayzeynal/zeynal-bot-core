@@ -35,6 +35,14 @@ MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).par
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
+def source_key(pin):
+    return (pin.get('source_url',pin.get('url')),pin.get('document_sha256'),pin.get('observed_at_utc'),pin.get('ingested_at_utc'))
+
+
+def unique_pins(pins):
+    return sorted({digest(p):p for p in pins}.values(),key=digest)
+
+
 def project_scores(history,home_id,away_id,*,simulate=True):
     """Original FAZ13 formula retained for historical replay compatibility."""
     series={}
@@ -327,6 +335,8 @@ class VerifiedAnalyzeService:
         self.calibration_archives=()
         self.euro_box_archive=None
         self.euro_registration_archive=None
+        self.evidence_dir=None
+        self.evidence_refs={}
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
@@ -353,8 +363,46 @@ class VerifiedAnalyzeService:
                 if size<=16*1024*1024:
                     self.cache[(provider,url)]=deepcopy(r);self.cache_sizes[(provider,url)]=size
         receipts=_receipts.get()
-        if receipts is not None and r.get('status')=='DOCUMENT_RECEIVED':receipts.append({k:v for k,v in r.items() if k!='document'})
+        if receipts is not None and r.get('status')=='DOCUMENT_RECEIVED':
+            receipts.append({k:v for k,v in r.items() if k!='document'})
+            self._capture_source(r)
         return r
+
+    def _capture_source(self,r):
+        # Only the explicitly configured isolated evidence directory. Existing
+        # ledgers and original documents are never rewritten. Evidence failure
+        # remains visible as missing coverage, not a fabricated receipt.
+        if self.evidence_dir is None:return
+        try:
+            from hybrid_engine.boxes import publish_json
+            from hybrid_engine.data import local_path
+            if (r.get('status')!='DOCUMENT_RECEIVED' or r.get('http_status')!=200
+                or r.get('provider') not in ('ESPN','EUROLEAGUE_LIVE')
+                or digest(r['document'])!=r.get('document_sha256')):return
+            key=source_key(r);pin=digest(r);ref=dict(file='source-'+pin+'.json',sha256=pin)
+            root=local_path(self.evidence_dir)
+            root.mkdir(mode=0o700,parents=True,exist_ok=True)
+            path=root/ref['file']
+            if len((json.dumps(r,sort_keys=True,allow_nan=False)+'\n').encode())>4*1024*1024:return
+            if not path.exists():publish_json(path,r)
+            from hybrid_engine.prediction_audit import Assets
+            if digest(Assets(root).read(ref))!=pin:return
+            self.evidence_refs[key]=ref
+            while len(self.evidence_refs)>512:self.evidence_refs.pop(next(iter(self.evidence_refs)))
+            return ref
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError):return
+
+    def _source_evidence(self,pins,history):
+        refs={};historical={}
+        for p in pins:
+            key=source_key(p);ref=self.evidence_refs.get(key)
+            if ref:refs[key]=ref
+        for r in history:
+            ref=self._capture_source(r)
+            if ref:historical[source_key(r)]=ref
+        return (list({x['sha256']:x for x in refs.values()}.values()),
+                list({x['sha256']:x for x in historical.values()}.values()),
+                sum(source_key(p) in refs for p in pins))
 
     async def list_nba_games(self,day):
         from nba_command import parse_espn_scoreboard,utc_dates_for_turkey_day
@@ -481,6 +529,11 @@ class VerifiedAnalyzeService:
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                 report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs,**euro_kwargs)
             if rotation_reason:prediction['components']['native_rotation_reason']=rotation_reason
+            # Freeze model-input clocks BEFORE the publication-only recheck.
+            feature_pins=unique_pins([*inputs,*_receipts.get()])
+            if any(not 0<p['observed_at_utc']<=p['ingested_at_utc']<=cutoff for p in feature_pins):
+                raise ValueError('FEATURE_INPUT_AFTER_MODEL_CUTOFF')
+            before_recheck=len(_receipts.get())
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -488,6 +541,7 @@ class VerifiedAnalyzeService:
             checked=await self.identity.preflight(code,day,home,away)
             if checked.get('fixture')!=g or checked.get('reason') not in (None,'VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED'):
                 raise ValueError('FIXTURE_CHANGED_DURING_ANALYSIS')
+            publication_pins=unique_pins(_receipts.get()[before_recheck:])
             inputs.extend(_receipts.get())
             if rotation_inputs is not None and int(time.time())>=rotation_inputs['valid_until_utc']:
                 prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
@@ -503,8 +557,10 @@ class VerifiedAnalyzeService:
             # Preserve admitted quote payloads inside the immutable snapshot; no mutable lookup on replay.
             admitted={r['quote_sha256'] for r in prediction.get('market',[])}
             prediction['market_quote_evidence']=[q for q in {q['sha256']:q for q in quotes if q.get('sha256') in admitted}.values()]
-            pins=sorted({digest(p):p for p in inputs}.values(),key=digest)
+            pins=unique_pins(inputs)
             for pin in pins:require_fresh_source(pin)
+            historic=[r for r in box_receipts.values() if source_key(r) not in {source_key(p) for p in pins}]
+            source_assets,historical_assets,matched=await asyncio.to_thread(self._source_evidence,pins,historic)
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
                 league=code,season=report['season_id'],fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],scope='REGULATION_ONLY',
@@ -512,6 +568,11 @@ class VerifiedAnalyzeService:
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,prediction_generated_at_utc=cutoff,intervals=prediction.get('intervals'),input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
+                feature_input_clocks=feature_pins,publication_input_clocks=publication_pins,
+                feature_source_digest=digest(feature_pins),publication_source_digest=digest(publication_pins),
+                source_assets=source_assets,historical_source_assets=historical_assets,
+                source_evidence=dict(status='COMPLETE_PIN_COVERAGE' if matched==len(pins) and pins else 'PARTIAL_OR_UNAVAILABLE',
+                    matched_pins=matched,total_pins=len(pins),historical_receipts=len(historic),historical_assets=len(historical_assets)),
                 missing_data=prediction['missing_data'],calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return analysis_response(saved,created)

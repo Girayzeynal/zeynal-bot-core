@@ -174,10 +174,19 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
 
     async def test_euroleague_produces_scores_without_espn_or_fabricated_pace(self):
         fetch=fetcher();s=VerifiedAnalyzeService(self.ledger,fetch)
+        s.evidence_dir=self.ledger.path.parent/'assets'
         r=await s.analyze('EUROLEAGUE','2026-11-11','Paris Basketball','Fenerbahçe Beko')
         self.assertEqual(r['status'],'ANALYSIS_OK');self.assertIn('40 dk',r['html'])
         self.assertIn('Tempo, kadro',r['html']);self.assertNotIn('48 dk',r['html'])
         p=r['snapshot']['prediction'];self.assertAlmostEqual(sum(p['quarters']['home']),p['home'])
+        snap=r['snapshot'];self.assertTrue(snap['source_assets'])
+        self.assertEqual(snap['source_evidence']['status'],'COMPLETE_PIN_COVERAGE')
+        self.assertTrue(snap['feature_input_clocks'] and snap['publication_input_clocks'])
+        from hybrid_engine.prediction_audit import Assets
+        from hybrid_engine.data_agent import source_audit
+        evidence=source_audit(snap,Assets(s.evidence_dir))
+        self.assertEqual(evidence['pin_matches'],len(snap['input_clocks']))
+        self.assertEqual(evidence['late'],0)
         self.assertTrue(all(c.args[0]=='EUROLEAGUE_LIVE' for c in fetch.call_args_list))
         again=await s.analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertEqual(r['snapshot'],again['snapshot']);self.assertFalse(again['new_record'])

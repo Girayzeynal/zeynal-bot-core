@@ -42,6 +42,10 @@ def source_audit(snapshot,assets):
     result=dict(expected=len(refs),matched=0,invalid=0,missing=0,
                 pin_count=len(pins),pin_matches=0,late=0,unique_sources=0)
     keys=set()
+    publication=snapshot.get('publication_input_clocks') or []
+    feature=snapshot.get('feature_input_clocks') or []
+    def key(p):return (p.get('source_url',p.get('url')),p.get('document_sha256'),p.get('observed_at_utc'),p.get('ingested_at_utc'))
+    pubkeys={key(p) for p in publication}-{key(p) for p in feature}
     for ref in refs:
         try:
             r=assets.read(ref)
@@ -50,7 +54,8 @@ def source_audit(snapshot,assets):
                 or not isinstance(r.get('source_url'),str)
                 or digest(r['document'])!=r.get('document_sha256')):
                 result['invalid']+=1;continue
-            if not clock_ok(r.get('observed_at_utc'),r.get('ingested_at_utc'),generated):
+            cutoff=snapshot.get('created_at_utc') if key(r) in pubkeys else generated
+            if not clock_ok(r.get('observed_at_utc'),r.get('ingested_at_utc'),cutoff):
                 result['late']+=1;continue
             result['matched']+=1
             keys.add((r['source_url'],r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc']))
@@ -74,11 +79,20 @@ def inspect_snapshot(row,snapshot,assets):
     flags['fixture']=OBS
     pins=snapshot.get('input_clocks') or []
     if not pins:flags['source_clock']=GAP
-    elif (clock_ok(generated,row['first_archived_at_utc'],tip-LEAD-1)
-          and all(clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),generated) for p in pins)
-          and digest(pins)==snapshot.get('source_digest')):
-        flags['source_clock']=OBS
-    else:flags['source_clock']=BAD
+    else:
+        feature=snapshot.get('feature_input_clocks')
+        publication=snapshot.get('publication_input_clocks')
+        if feature is None and publication is None:
+            ordered=all(clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),generated) for p in pins)
+        elif isinstance(feature,list) and isinstance(publication,list):
+            ordered=(bool(feature) and {digest(p) for p in pins}=={digest(p) for p in feature+publication}
+                and digest(feature)==snapshot.get('feature_source_digest')
+                and digest(publication)==snapshot.get('publication_source_digest')
+                and all(clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),generated) for p in feature)
+                and all(clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),row['first_archived_at_utc']) for p in publication))
+        else:ordered=False
+        flags['source_clock']=OBS if (clock_ok(generated,row['first_archived_at_utc'],tip-LEAD-1)
+            and ordered and digest(pins)==snapshot.get('source_digest')) else BAD
     audit=source_audit(snapshot,assets)
     # V5 legacy snapshots combine feature pins and the subsequent identity
     # recheck. A late pin is not by itself proof of model data leakage.
@@ -89,7 +103,7 @@ def inspect_snapshot(row,snapshot,assets):
     audit['clock_digest_mismatch_records']=int(bool(pins) and digest(pins)!=snapshot.get('source_digest'))
     audit['clock_invalid_order_or_post_archive_pins']=sum(not clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),archived) for p in pins)
     audit['clock_post_generation_prearchive_pins']=sum(clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),archived)
-        and type(generated) is int and p['ingested_at_utc']>generated for p in pins)
+        and type(generated) is int and p['ingested_at_utc']>generated for p in (snapshot.get('feature_input_clocks') if isinstance(snapshot.get('feature_input_clocks'),list) else pins))
     if audit['invalid'] or audit['late']:flags['raw_source']=BAD
     elif not audit['expected'] or audit['missing'] or not pins or audit['pin_matches']!=len(pins):
         flags['raw_source']=GAP
@@ -198,7 +212,7 @@ class DataAgent:
         lines.append(f"Girdi pin eşleşmesi {s['pin_matches']}/{s['pin_count']} | kayıt denetim hatası {sum(self.failures.values())}")
         lines.append(f"Saat ayrımı: son 5 dk/geçersiz yayın saati {s['clock_late_publication_records']} kayıt | kaynak pin özeti uyuşmazlığı {s['clock_digest_mismatch_records']} kayıt")
         lines.append(f"Bozuk sıra veya arşiv sonrası {s['clock_invalid_order_or_post_archive_pins']} pin | skor kesimi sonrası, arşiv öncesi {s['clock_post_generation_prearchive_pins']} pin")
-        lines.append('Eski V5 son fikstür kontrolü ile model girdi pinleri ayrı değil; kesim sonrası pin tek başına veri sızıntısı kanıtı değildir.')
+        lines.append('Eski V5 pinleri ayrı değil; yeni kayıtlarda model ve yayın pinleri ayrı denetlenir. Eski kesim sonrası pin tek başına veri sızıntısı kanıtı değildir.')
         lines.append('Gözlem ≠ bağımsız kaynak onayı. Tamamlanan tarama ≠ eksiksiz veri.')
         lines.append('Arşiv değişmediyse ve hata yoksa tarama tekrarlanmaz. Canlı kaynak durumu ayrı gösterilir.')
         return lines
