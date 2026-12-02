@@ -46,6 +46,14 @@ def read_entry(path,directory,now):
     ref=official_nba_injury_report_reference(p['url'],retrieved_at_utc=p['received_at_utc'],prediction_utc=p['received_at_utc'])
     if ref['report_timestamp_utc']!=p['report_timestamp_utc']: raise ValueError('EXPLICIT_REPORT_ENTRY_CLOCK')
     assert_report_title(dict(report_titles=[p['report_title']]),ref)
+    pin=p['pdf_sha256']
+    if not isinstance(pin,str) or not re.fullmatch('[0-9a-f]{64}',pin):raise ValueError('EXPLICIT_REPORT_PDF_PIN')
+    pdf=root/('pdf-'+pin+'.pdf')
+    if pdf.is_symlink() or not pdf.is_file() or not 8<=pdf.stat().st_size<=8*1024*1024:
+        raise ValueError('EXPLICIT_REPORT_PDF_PATH')
+    body=pdf.read_bytes()
+    if not body.startswith(b'%PDF-') or hashlib.sha256(body).hexdigest()!=pin:
+        raise ValueError('EXPLICIT_REPORT_PDF_PIN')
     return p,w['sha256']
 
 
@@ -73,11 +81,12 @@ def select_link(directory,season,now):
 
 def import_link(url,directory,*,getter=None,extractor=None,clock=time.time):
     # Imports are explicit offline actions. Credentials and guesses are unnecessary.
-    from hybrid_engine.current_roster import native_get,pdf_extract
+    from hybrid_engine.current_roster import native_get,pdf_extract,persistent_roster_request
     getter=getter or native_get; extractor=extractor or pdf_extract
     root=local_path(directory); now=int(clock()); ref=reference(url,now)
-    receipt=getter(url,deadline=time.monotonic()+12)
-    if receipt.get('status')!='RECEIVED': raise ValueError('EXPLICIT_REPORT_SOURCE_UNAVAILABLE')
+    receipt=persistent_roster_request(root,getter,url,deadline=time.monotonic()+12,clock=clock)
+    if receipt.get('status')!='RECEIVED' or receipt.get('http_status',200)!=200:
+        raise ValueError('EXPLICIT_REPORT_SOURCE_UNAVAILABLE')
     body=receipt['body']; pin=receipt['body_sha256']
     if (receipt['url']!=url or type(body) is not bytes or not body.startswith(b'%PDF-') or
             not 8<=len(body)<=8*1024*1024 or hashlib.sha256(body).hexdigest()!=pin or
@@ -96,7 +105,10 @@ def import_link(url,directory,*,getter=None,extractor=None,clock=time.time):
     extraction=extractor(pdf,deadline=time.monotonic()+6)
     if extraction.get('status')!='PARSED_TABLE_ROWS_REQUIRE_ID_VERIFICATION':
         raise ValueError('EXPLICIT_REPORT_PARSER_UNAVAILABLE')
-    if extraction.get('source_pdf_sha256')!=pin: raise ValueError('EXPLICIT_REPORT_EXTRACTION_PIN')
+    rows=extraction.get('rows')
+    if (extraction.get('source_pdf_sha256')!=pin or not isinstance(rows,list) or not rows
+            or len(rows)>500 or extraction.get('rows_sha256')!=digest(rows)):
+        raise ValueError('EXPLICIT_REPORT_EXTRACTION_PIN')
     assert_report_title(extraction,ref)
     path=root/('link-'+digest(dict(url=url,pdf_sha256=pin))+'.json')
     if path.exists():
@@ -107,7 +119,9 @@ def import_link(url,directory,*,getter=None,extractor=None,clock=time.time):
     p=dict(format=FORMAT,url=url,pdf_sha256=pin,report_timestamp_utc=ref['report_timestamp_utc'],
         received_at_utc=receipt['observed_at_utc'],first_archived_at_utc=archived,
         discovery_mode='USER_SUPPLIED_OFFICIAL_CDN_URL',latest_report_verified=False,
-        report_title=extraction['report_titles'][0],production_enabled=False)
+        report_title=extraction['report_titles'][0],production_enabled=False,
+        source_http_status=receipt.get('http_status'),rows_sha256=extraction['rows_sha256'],
+        parsed_row_count=len(rows))
     publish_json(path,dict(payload=p,sha256=digest(p)))
     return dict(status='EXPLICIT_OFFICIAL_LINK_ARCHIVED',entry_sha256=digest(p),
         report_timestamp_utc=p['report_timestamp_utc'],first_archived_at_utc=archived,
@@ -121,7 +135,8 @@ def main():
     try: report=import_link(args.url,args.directory)
     except (ValueError,KeyError,TypeError,OSError) as exc:
         codes={'EXPLICIT_REPORT_TOO_OLD','EXPLICIT_REPORT_SOURCE_UNAVAILABLE','EXPLICIT_REPORT_PARSER_UNAVAILABLE',
-            'EXPLICIT_REPORT_TITLE_NOT_VERIFIED','EXPLICIT_REPORT_TITLE_CLOCK_MISMATCH'}
+            'EXPLICIT_REPORT_TITLE_NOT_VERIFIED','EXPLICIT_REPORT_TITLE_CLOCK_MISMATCH',
+            'EXPLICIT_REPORT_EXTRACTION_PIN','NBA_BACKOFF_ARCHIVE_REFUSED'}
         report=dict(status='BLOCKED',reason=str(exc) if str(exc) in codes else 'EXPLICIT_REPORT_VALIDATION_FAILED',
             forecast_created=False,production_changed=False)
     report.update(pdf_dependency_available=importlib.util.find_spec('pdfplumber') is not None,
