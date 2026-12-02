@@ -439,7 +439,7 @@ def decision_roster_note(value):
     import re
     value=str(value or '').strip()
     value=re.sub(r'^Injury/Illness\s*-\s*','',value,flags=re.I)
-    value=value.replace('GLeague','G League').replace('OnAssignment','On Assignment').replace('Two-Way','Two-Way')
+    value=value.replace('GLeague-','G League · ').replace('GLeague','G League').replace('OnAssignment','On Assignment')
     value=re.sub(r'(?<=[a-z])(?=[A-Z])',' ',value)
     value=' · '.join(part.strip() for part in value.split('·') if part.strip())
     return value[:90]
@@ -493,6 +493,10 @@ def decision_roster_summary(entry,now):
         # Older source observations remain visible as older, not independent proof.
         display=next((r for r in rows if r['source']=='ESPN'),rows[0])
         name=decision_roster_name(display['player_name'])
+        if ' ' not in name:
+            # Prefer the same verified player's already separated PDF name.
+            alternative=next((r for r in rows if ',' in r['player_name']),None)
+            if alternative:name=decision_roster_name(alternative['player_name'])
         statuses=defaultdict(list);notes=[]
         for r in sorted(rows,key=lambda r:(r['source']!='NBA_OFFICIAL_PDF',-clock(r))):
             src=labels[r['source']]
@@ -500,7 +504,10 @@ def decision_roster_summary(entry,now):
             label=status.get(r['status'],r['status'])
             if src not in statuses[label]:statuses[label].append(src)
             note=decision_roster_note(r.get('note'))
-            if note and note.casefold() not in [n.casefold() for n in notes]:notes.append(note)
+            # Suppress word-order/punctuation duplicates, retain differing reasons.
+            import re
+            key=lambda v:sorted(re.findall(r'\w+',v.casefold()))
+            if note and key(note) not in [key(n) for n in notes]:notes.append(note)
         states=' / '.join(label+' ['+'/'.join(sources)+']' for label,sources in statuses.items())
         latest=max(clock(r) for r in rows)
         line='• <b>'+html.escape(name)+'</b> — '+html.escape(states+(' · '+' / '.join(notes[:2]) if notes else ''))
