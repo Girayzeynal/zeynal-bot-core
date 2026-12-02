@@ -176,6 +176,14 @@ def score_cards(snapshot,created):
         q=eu['shadow_score'];lines.append(f"Avrupa koşullu oyuncu adayı: {n(q['home'])} – {n(q['away'])} | toplam {n(q['total'])}")
         lines.append(f"200 dk/takım · {eu['training_games']} geçmiş maç · katılım teyitsiz, ana tahmin değişmedi.")
     elif eu:lines.append('Avrupa oyuncu adayı: '+html.escape(str(eu.get('reason','VERİ YETERSİZ'))))
+    participation=player.get('participation') or {}
+    if participation:
+        lines.append('Katılım bildirimi: '+html.escape(str(participation.get('status','UNKNOWN')))+' | '+str(len(participation.get('source_rows',[])))+' kaynak satırı; kesin kadro değil.')
+        for case in player.get('participation_scenarios',[])[:6]:
+            name=html.escape(str(case.get('player_name') or case['player_id']))
+            if case['status']=='CONDITIONAL_ONLY':
+                d=case['score_delta_from_selected'];lines.append(f"{name} ({html.escape(case['reported_status'])}) yoksa: {n(d['home'],True)} / {n(d['away'],True)}; koşullu.")
+            else:lines.append(name+': '+html.escape(case['status']))
     if pace.get('active_for_primary_score'):
         value=player.get('pace_selected',pace['prediction']['metadata']['pace_mean'])
         lines.append(('Takım tempo referansı: ' if eu.get('active_for_primary_score') else 'Tempo: ')+n(value)+' pozisyon')

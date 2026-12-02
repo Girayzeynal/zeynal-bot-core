@@ -32,7 +32,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/causal_probability_trial.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/causal_probability_trial.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/europe_injury_public_sources.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -272,7 +272,7 @@ def adaptive_period_bias(records,target,cutoff,model_digest):
     return bias_review(records,target,cutoff,model_digest)
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None):
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None,euro_participation=None):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -368,7 +368,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
             try:
                 from hybrid_engine.europe_player_shadow import candidate
-                candidate_player=candidate(cut,euro_registration)
+                candidate_player=(candidate(cut,euro_registration,euro_participation) if euro_participation is not None else candidate(cut,euro_registration))
                 delta=np.asarray([candidate_player['player_delta'][k] for k in ('home','away')],dtype=float)
                 adjusted=means+means/means.sum(axis=0)*delta
                 if not np.isfinite(adjusted).all() or np.any(adjusted<0):raise ValueError('EURO_PLAYER_ADJUSTED_SCORE_INVALID')
@@ -456,6 +456,7 @@ class VerifiedAnalyzeService:
         self.euro_box_archive=None
         self.nba_summary_archive=None
         self.euro_registration_archive=None
+        self.euro_participation_archive=None
         self.evidence_dir=None
         self.evidence_refs={}
         self.ledger_factory=ledger_factory
@@ -539,6 +540,7 @@ class VerifiedAnalyzeService:
             if parsed['status']!='OFFICIAL_SEASON_REGISTRATION_OBSERVED' or parsed['mapped_player_ids']!=parsed['named_players']:
                 raise ValueError('EURO_REGISTRATION_ID_COVERAGE')
             teams[side]=dict(team_id=club,players=sorted(p['player_id'] for p in parsed['registered_players']),
+                player_names={p['player_id']:p['name'] for p in parsed['registered_players']},
                 observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],
                 document_sha256=r['document_sha256'],receipt_sha256=digest(r),source_url=url)
         return dict(league=target['league'],season=season,fixture_id=target['fixture_id'],
@@ -686,6 +688,16 @@ class VerifiedAnalyzeService:
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError):
                     market_status={'PROVIDER_BRIDGE':'INITIALIZATION_OR_COLLECTION_UNAVAILABLE'}
             cutoff=int(time.time())
+            if code!='NBA' and self.euro_participation_archive is not None and euro_kwargs.get('euro_registration'):
+                try:
+                    pc=dict(target,league=code,home=report['home'],away=report['away'])
+                    native_rows=[x for x in cat['payload']['raw']['data'] if x.get('identifier') in g['provider_fixture_ids']]
+                    if len(native_rows)==1:
+                        native_round=native_rows[0].get('round')
+                        if type(native_round) is int and 1<=native_round<=99:pc['native_round']=native_round
+                    packet=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],cutoff)
+                    euro_kwargs['euro_participation']=packet
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError):pass
             if code=='NBA':
                 from hybrid_engine.observed_markets import observe_espn
                 n_before=len(quotes)
@@ -803,6 +815,15 @@ def render_analysis(p):
         if 'pace_selected' in player:
             lines.append(f"Eşleşmiş tempo: {player['pace_control']:.2f} → {player['pace_selected']:.2f} pozisyon; oyuncu tempo ve verimlilik farkı tek kez uygulandı.")
             d=player['rotation_delta'];lines.append(f"Rotasyon değişimi: {d['home']:+.2f} / {d['away']:+.2f} sayı.")
+        participation=player.get('participation') or {}
+        if participation:
+            lines.append(f"Avrupa katılım bildirimi: {esc(participation['status'])} | {len(participation.get('source_rows',[]))} kaynak satırı. Kesin katılım değil.")
+            for case in player.get('participation_scenarios',[])[:12]:
+                name=esc(str(case.get('player_name') or case['player_id']))
+                if case['status']=='CONDITIONAL_ONLY':
+                    d=case['score_delta_from_selected']
+                    lines.append(f"{name} ({esc(case['reported_status'])}) yoksa: {d['home']:+.2f} / {d['away']:+.2f}; olasılık atanmadı.")
+                else:lines.append(f"{name}: {esc(case['status'])}")
         for case in player.get('conditional_sensitivity',[])[:6]:
             d=case['score_delta_from_selected']
             lines.append(f"Belirsiz oyuncu {esc(case['player_id'])} yoksa: ek fark {d[0]:+.2f} / {d[1]:+.2f}; katılım olasılığı bilinmiyor.")

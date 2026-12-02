@@ -281,10 +281,25 @@ class LiveDataAgent:
             if parsed['status']!='OFFICIAL_SEASON_REGISTRATION_OBSERVED' or parsed['mapped_player_ids']!=parsed['named_players']:
                 return None
             teams[side]=dict(team_id=club,players=sorted(p['player_id'] for p in parsed['registered_players']),
+                player_names={p['player_id']:p['name'] for p in parsed['registered_players']},
                 observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],
                 document_sha256=r['document_sha256'],receipt_sha256=digest(r),source_url=url)
         return dict(league=target['league'],season=season,fixture_id=target['fixture_id'],
                     teams=teams,scope='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY')
+
+    def archived_euro_participation(self,ctx,registration,cutoff):
+        from hybrid_engine.europe_injury_public_sources import bind_participation,PARTICIPATION_MAX_AGE
+        observations=[]
+        for i,path in enumerate(self.raw.glob('news-candidate-*.json')):
+            if i>=MAX_FILES:break
+            try:
+                if path.is_symlink() or path.stat().st_size>2*1024*1024:continue
+                obs=json.loads(path.read_text())
+                if path.name!='news-candidate-'+digest(obs)+'.json':continue
+                stamp=obs.get('observed_at_utc')
+                if type(stamp) is int and 0<=cutoff-stamp<=PARTICIPATION_MAX_AGE:observations.append(obs)
+            except ERRORS:continue
+        return bind_participation(ctx,registration,observations,cutoff)
 
     def _euro_task(self,g,rows,year,now):
         from hybrid_engine.europe_native_roster_source import endpoint,parse_native
@@ -339,19 +354,21 @@ class LiveDataAgent:
             except ERRORS:report['box_rejected']+=1
         # A single robots-gated public index per task, no paid or inferred status.
         try:
-            from hybrid_engine.europe_injury_public_sources import sources_for,probe,request
+            from hybrid_engine.europe_injury_public_sources import participation_sources,participation_priority,probe,request
             ctx=dict(league=league,fixture_id=g['canonical_id'],fixture_start_utc=g['start_ts_utc'],
                 home=dict(official_name=g['names']['home']),away=dict(official_name=g['names']['away']))
-            specs=[x for x in sources_for(ctx) if now-self.news_attempts.get(x['url'],0)>=1800]
+            specs=[x for x in participation_sources(ctx) if now-self.news_attempts.get(x['url'],0)>=1800]
             if specs and self.calls+2<=PER_CYCLE:
-                spec=min(specs,key=lambda x:(self.news_attempts.get(x['url'],0),x['name']))
+                spec=min(specs,key=lambda x:(self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
                 self.news_attempts[spec['url']]=now
                 def budgeted(url,**kw):
                     if self.calls>=PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
                     self.calls+=1
                     self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
                     return request(url,**kw)
-                news=probe(spec,requester=budgeted,now=now,read_article=False)
+                news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True)
+                # Actual observation completion, not the cycle-start clock.
+                news['observed_at_utc']=int(self.clock());news['ingested_at_utc']=int(self.clock())
                 self._save(self.raw,'news-candidate',news)
                 report['news']=dict(source=spec['name'],status=news['status'],candidates=news.get('candidate_count',0),
                                     player_status_verified=False)

@@ -74,6 +74,7 @@ async def build(root):
     service.nba_summary_archive=state['live_data_agent'].archived_nba_summary
     service.euro_box_archive=state['live_data_agent'].archived_euro_boxes
     service.euro_registration_archive=state['live_data_agent'].archived_euro_registration
+    service.euro_participation_archive=state['live_data_agent'].archived_euro_participation
     app.add_handler(CommandHandler('agent',agent_command))
     app.add_error_handler(error)
     return app,config

@@ -120,3 +120,38 @@ def test_nba_archive_index_preserves_old_summary_clock(tmp_path):
     assert b.archived_nba_summary(url,stamp+3600)==r
     assert b.archived_nba_summary(url,stamp-1) is None
     assert b.archived_nba_summary(url,stamp+8*86400) is None
+
+
+def test_euro_participation_agent_exact_player_conflict_and_missing(tmp_path):
+    import base64,hashlib
+    from hybrid_engine.data_agent_live import LiveDataAgent
+    from hybrid_engine.europe_injury_public_sources import participation_sources
+    from core.team_identity import digest
+    from datetime import datetime,timezone
+    now=int(datetime(2026,12,2,13,tzinfo=timezone.utc).timestamp())
+    ctx=dict(league='EUROLEAGUE',season='2026/2027',fixture_id='a'*64,fixture_start_utc=now+99000,
+        home_team_id='IST',away_team_id='VBC',home=dict(official_name='Anadolu Efes Istanbul'),
+        away=dict(official_name='Valencia Basket'),native_round=15)
+    reg=dict(league='EuroLeague',season=ctx['season'],fixture_id=ctx['fixture_id'],teams={
+        'home':dict(team_id='IST',players=['P1','P2'],player_names={'P1':'Bruno Fernando','P2':'Other Player'},observed_at_utc=now-5,ingested_at_utc=now-5),
+        'away':dict(team_id='VBC',players=['P3'],player_names={'P3':'Jasiel Rivero'},observed_at_utc=now-5,ingested_at_utc=now-5)})
+    agent=LiveDataAgent(tmp_path/'participation')
+    def store(name,status):
+        spec=next(x for x in participation_sources(ctx) if x['name']==name)
+        html=f'<table><tr><th>Player</th><th>Team</th><th>Status</th><th>Round</th></tr><tr><td>Bruno Fernando</td><td>Anadolu Efes</td><td>{status}</td><td>Round 15</td></tr></table>'.encode()
+        row=dict(source=name,url=spec['url'],kind=spec['kind'],status='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY',
+            observed_at_utc=now-2,ingested_at_utc=now-1,incomplete_html=False,
+            document_sha256=hashlib.sha256(html).hexdigest(),participation_body_b64=base64.b64encode(html).decode())
+        assert agent._save(agent.raw,'news-candidate',row)
+    empty=agent.archived_euro_participation(ctx,reg,now)
+    assert empty['status']=='NO_ADMITTED_REPORTS'
+    assert all(x['resolved_status']=='UNKNOWN' for x in empty['players'])
+    store('BASKETNEWS','Doubtful');store('BASKETBALL_SPHERE','Out')
+    packet=agent.archived_euro_participation(ctx,reg,now)
+    assert packet['status']=='REPORTS_BOUND_CONDITIONAL_ONLY'
+    p1=next(x for x in packet['players'] if x['player_id']=='P1')
+    assert p1['resolved_status']=='CONFLICT' and p1['preferred_source']=='BASKETNEWS'
+    assert p1['reported_absence_candidate'] and p1['availability_probability'] is None
+    assert not p1['actual_participation_verified']
+    assert all(x['resolved_status']=='UNKNOWN' for x in packet['players'] if x['player_id']!='P1')
+    assert agent.archived_euro_participation(ctx,reg,now+1801)['status']=='NO_ADMITTED_REPORTS'

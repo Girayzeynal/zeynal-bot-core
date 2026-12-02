@@ -227,13 +227,13 @@ def _page_candidates(body,source_url):
     soup=BeautifulSoup(body[:MAX_INDEX_BYTES],"html.parser")
     statuses={"out":"OUT_SITE_REPORTED","doubtful":"DOUBTFUL_SITE_REPORTED",
               "day to day":"DAY_TO_DAY_SITE_REPORTED","cleared":"CLEARED_SITE_REPORTED",
-              "questionable":"QUESTIONABLE_SITE_REPORTED"}
+              "questionable":"QUESTIONABLE_SITE_REPORTED","uncertain":"QUESTIONABLE_SITE_REPORTED"}
     found={};conflicts=set()
     # Basketball Sphere has TWO distinct layouts: newest league-wide
     # Player/Team/Status rows and 20 per-club Player/Status tables. Formerly
     # only the first six tables were inspected and all club sections missed.
-    club_sections=("basketballsphere.com"==urlsplit(source_url).hostname and
-                   urlsplit(source_url).path.startswith("/en/injuries/euroleague/"))
+    host=urlsplit(source_url).hostname
+    club_sections=(host=="basketballsphere.com" and urlsplit(source_url).path.startswith("/en/injuries/euroleague/")) or host in ("basketnews.com","www.euroleaguebasketball.net")
     labels={"player":("player","playername","oyuncu","oyuncuadi"),
             "team":("team","club","takim"),
             "status":("status","injurystatus","availability","durum","injury")}
@@ -251,7 +251,7 @@ def _page_candidates(body,source_url):
             # A table without a Team column MUST be directly preceded by
             # a recognized club heading, not merely a generic league heading.
             prior=table.find_previous(["h2","h3","h4"])
-            if prior is None or prior.name not in ("h3","h4"):continue
+            if prior is None or (prior.name not in ("h3","h4") and host=="basketballsphere.com"):continue
             label=prior.get_text(" ",strip=True)
             if _official_team_key("EUROLEAGUE",label) is None:
                 continue
@@ -269,7 +269,10 @@ def _page_candidates(body,source_url):
             if not all(key) or len(player)>85 or len(team)>90:continue
             mapped=statuses.get(status.casefold().strip())
             if mapped is None:continue
+            round_index=next((i for i,h in enumerate(headings) if h in ("round","gameround","matchday")),None)
+            round_match=re.fullmatch(r"(?:Round\s+)?([1-9][0-9]?)",cells[round_index].get_text(" ",strip=True),re.I) if round_index is not None and round_index<len(cells) else None
             value=dict(player_text=player[:85],team_text=team[:90],
+                       source_round=int(round_match.group(1)) if round_match else None,
                        source_reported_status=mapped,
                        official_player_id=None,fixture_id=None,
                        source_publication_verified=False,
@@ -304,7 +307,7 @@ def _page_candidates(body,source_url):
     return rows,links
 
 
-def probe(spec,*,requester=request,now=None,read_article=False):
+def probe(spec,*,requester=request,now=None,read_article=False,capture_participation=False):
     """Robots must be readable and allow the index URL BEFORE fetching."""
     timestamp=int(time.time()) if now is None else int(now)
     name=spec.get("name");url=spec.get("url")
@@ -362,7 +365,11 @@ def probe(spec,*,requester=request,now=None,read_article=False):
         # under that article's own robots policy; never follow a redirect.
         from hybrid_engine.europe_injury_article_source import observe_article
         articles=[observe_article(spec,links[0],requester=requester,now=timestamp)]
-    return dict(result,status=("SOURCE_INDEX_PARTIAL_CANDIDATES_ONLY" if partial
+    captured={}
+    if capture_participation and not partial:
+        import base64
+        captured["participation_body_b64"]=base64.b64encode(body).decode("ascii")
+    return dict(result,**captured,status=("SOURCE_INDEX_PARTIAL_CANDIDATES_ONLY" if partial
                                 else "SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY"),
                 incomplete_html=partial,captured_bytes=len(body),index_byte_limit=limit,
                 title=_title(body),document_sha256=hashlib.sha256(body).hexdigest(),
@@ -535,3 +542,104 @@ def render(report):
                   "Kaynak sayfası bulunması oyuncunun maçta OUT/AVAILABLE olduğunu kanıtlamaz.",
                   "Yayın anı ve maça özel oyuncu eşleştirmesi doğrulanmadan skor değişmez."])
     return "\n".join(lines)
+
+
+# A separate admission policy in the existing public-source adapter.
+# Observed reports are never a medical or match-appearance attestation.
+PARTICIPATION_PRIORITY={"OFFICIAL_LEAGUE":0,"OFFICIAL_CLUB_INDEX":0,"BASKETNEWS":1,"BASKETBALL_SPHERE":2}
+PARTICIPATION_MAX_AGE=1800
+PARTICIPATION_STATUSES={"OUT_SITE_REPORTED":"OUT","OUT_TEXT_CANDIDATE":"OUT",
+    "DOUBTFUL_SITE_REPORTED":"QUESTIONABLE","DAY_TO_DAY_SITE_REPORTED":"QUESTIONABLE",
+    "QUESTIONABLE_SITE_REPORTED":"QUESTIONABLE","CLEARED_SITE_REPORTED":"CLEARED"}
+
+
+def participation_sources(ctx):
+    rows=[x for x in sources_for(ctx) if x["name"]=="BASKETBALL_SPHERE" or x["kind"]=="OFFICIAL_CLUB_INDEX"]
+    if ctx.get("league")=="EUROLEAGUE":
+        rows.extend([dict(name="OFFICIAL_LEAGUE",url="https://www.euroleaguebasketball.net/en/euroleague/injury-report/",kind="OFFICIAL_LEAGUE"),
+                     dict(name="BASKETNEWS",url="https://basketnews.com/leagues/25-euroleague/injured.html",kind="SECONDARY_EDITORIAL")])
+    return rows
+
+
+def participation_priority(spec):
+    return PARTICIPATION_PRIORITY.get(spec.get("name"),PARTICIPATION_PRIORITY.get(spec.get("kind"),99))
+
+
+def bind_participation(ctx,registration,observations,cutoff):
+    """Bind actual captured HTML to exact registered IDs; never infer healthy.
+    The target fixture is the consumer context, not proof of publisher scope.
+    Only conditional sensitivity may consume these records.
+    """
+    import base64
+    from core.team_identity import digest
+    from hybrid_engine.europe_injury_advisory import name_key as player_key
+    from hybrid_engine.official_club_sources import parse_metadata
+    league=ctx["league"];specs={x["url"]:x for x in participation_sources(ctx)}
+    identity={k:ctx[k] for k in ("league","season","fixture_id","fixture_start_utc","home_team_id","away_team_id")}
+    result=dict(identity,format="EURO_PLAYER_FIXTURE_PARTICIPATION_V1",asof_utc=cutoff,
+                source_rows=[],players=[],source_status=[],actual_participation_verified=False,
+                availability_probability=None,model_input="CONDITIONAL_SENSITIVITY_ONLY")
+    if not 0<cutoff<ctx["fixture_start_utc"]:raise ValueError("PARTICIPATION_AFTER_TIPOFF")
+    if (not registration or registration.get("fixture_id")!=ctx["fixture_id"] or registration.get("season")!=ctx["season"]
+        or str(registration.get("league","")).upper()!=league):
+        return dict(result,status="NO_MATCHED_REGISTRATION")
+    lookup={};names={}
+    for side in ("home","away"):
+        reg=registration["teams"][side];team=ctx[side+"_team_id"]
+        club=_official_team_key(league,ctx[side]["official_name"])
+        if reg["team_id"]!=team or not 0<reg["observed_at_utc"]<=reg["ingested_at_utc"]<=cutoff or cutoff-reg["observed_at_utc"]>3600:
+            return dict(result,status="REGISTRATION_IDENTITY_OR_CLOCK_REFUSED")
+        for pid in reg["players"]:
+            name=reg.get("player_names",{}).get(pid)
+            names[(side,pid)]=name
+            key=player_key(name)
+            if key and club:lookup.setdefault((club,key),[]).append((side,pid))
+    newest={}
+    for obs in observations:
+        spec=specs.get(obs.get("url"));stamp=obs.get("observed_at_utc");ingested=obs.get("ingested_at_utc")
+        if (not spec or obs.get("source")!=spec["name"] or obs.get("kind")!=spec["kind"]
+            or type(stamp) is not int or type(ingested) is not int
+            or not 0<stamp<=ingested<=cutoff or cutoff-stamp>PARTICIPATION_MAX_AGE):continue
+        if obs["url"] not in newest or ingested>newest[obs["url"]]["ingested_at_utc"]:newest[obs["url"]]=obs
+    grouped={}
+    for url,obs in sorted(newest.items()):
+        spec=specs[url];stamp=obs["observed_at_utc"];ingested=obs["ingested_at_utc"]
+        result["source_status"].append(dict(source=spec["name"],status=obs.get("status"),observed_at_utc=stamp))
+        if obs.get("status")!="SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY" or obs.get("incomplete_html"):continue
+        try:
+            body=base64.b64decode(obs["participation_body_b64"],validate=True)
+            if not 0<len(body)<=MAX_INDEX_BYTES or hashlib.sha256(body).hexdigest()!=obs["document_sha256"]:continue
+            candidates,_=_page_candidates(body,url)
+            meta=parse_metadata(body,observed_at_utc=stamp)
+            published=meta["published_utc"] if meta["publication_time_status"]=="PRECISE_PAGE_PUBLICATION_TIME" else None
+            if meta["publication_time_status"]=="PUBLICATION_AFTER_OBSERVATION":continue
+        except (KeyError,TypeError,ValueError,OverflowError):continue
+        for c in candidates:
+            status=PARTICIPATION_STATUSES.get(c.get("source_reported_status"))
+            club=_official_team_key(league,c.get("team_text"))
+            key=player_key(c.get("player_text"))
+            matches=lookup.get((club,key),[])
+            if status is None or len(matches)!=1:continue
+            side,pid=matches[0]
+            if spec["kind"]=="OFFICIAL_CLUB_INDEX" and spec["name"]!=club:continue
+            source_round=c.get("source_round");native_round=ctx.get("native_round")
+            if source_round is not None and native_round is not None and source_round!=native_round:continue
+            scope="TEAM_CURRENT_ADVISORY"
+            if (type(source_round) is int and source_round==native_round and published is not None
+                and 0<=stamp-published<=48*3600):
+                scope="ROUND_REPORT_MATCHED_NOT_LINEUP"
+            row=dict(identity,side=side,team_id=ctx[side+"_team_id"],player_id=pid,player_name=names[(side,pid)],
+                     source=spec["name"],priority=participation_priority(spec),source_url=url,
+                     source_document_sha256=obs["document_sha256"],source_round=source_round,source_published_at_utc=published,
+                     observed_at_utc=stamp,ingested_at_utc=ingested,source_scope=scope,reported_status=status,
+                     actual_participation_verified=False,availability_probability=None)
+            result["source_rows"].append(row);grouped.setdefault((side,pid),[]).append(row)
+    for (side,pid),name in sorted(names.items()):
+        reports=sorted(grouped.get((side,pid),[]),key=lambda x:(x["priority"],-x["ingested_at_utc"],x["source"]))
+        statuses={x["reported_status"] for x in reports}
+        resolved="UNKNOWN" if not reports else "CONFLICT" if len(statuses)>1 else reports[0]["reported_status"]
+        result["players"].append(dict(side=side,team_id=ctx[side+"_team_id"],player_id=pid,player_name=name,
+            resolved_status=resolved,preferred_source=reports[0]["source"] if reports else None,
+            evidence_sha256=digest(reports),reported_absence_candidate=bool(statuses & {"OUT","QUESTIONABLE"}),
+            actual_participation_verified=False,availability_probability=None))
+    return dict(result,status="REPORTS_BOUND_CONDITIONAL_ONLY" if result["source_rows"] else "NO_ADMITTED_REPORTS")

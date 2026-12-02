@@ -43,7 +43,7 @@ def euro_rotation(weights):
     return values.tolist()
 
 
-def candidate(cut,registration):
+def candidate(cut,registration,participation=None):
     target=cut.target;now=cut.cutoff_utc
     if target['league'] not in ('EuroLeague','EuroCup') or not registration:
         raise Abstain('EURO_REGISTRATION_UNAVAILABLE')
@@ -118,19 +118,49 @@ def candidate(cut,registration):
     x=np.asarray(x);xp=np.asarray(xp);y=np.asarray(y);yp=np.asarray(yp)
     h,a=(target[s+'_team_id'] for s in SIDES);r,q=(rotations[s] for s in SIDES)
     v,w=vector(h,a,r,q,True),vector(a,h,q,r,False)
-    def fit_predict(include):
+    def fit_pair(include):
         k=width+2*m if include else width
         ps=np.r_[1.,np.full(2*n,POLICY['pace_prior_team']),np.full(2*m,POLICY['pace_prior_player'])][:k]
         rs=np.r_[3.,np.full(2*n,POLICY['rating_prior_team']),np.full(2*m,POLICY['rating_prior_player'])][:k]
-        pf=ridge(xp[:,:k],yp,ps);rf=ridge(x[:,:k],y,rs)
+        return k,ridge(xp[:,:k],yp,ps),ridge(x[:,:k],y,rs)
+    def predict_pair(fitted,v,w):
+        k,pf,rf=fitted
         pace=float(pf['center']+np.dot((v[:k]+w[:k])/2,pf['coefficients']))
         ratings=np.asarray([rf['center']+np.dot(z[:k],rf['coefficients']) for z in (v,w)])
         score=pace*ratings/100
         if not np.isfinite(score).all() or not 0<pace<=150 or np.any(score<=0):
             raise Abstain('EURO_PLAYER_SCORE_INVALID')
         return score
-    control=fit_predict(False);player=fit_predict(True)
-    return dict(status='EURO_CONDITIONAL_PLAYER_SHADOW_NOT_CALIBRATED',active_for_primary_score=False,
+    fitted=fit_pair(True)
+    control=predict_pair(fit_pair(False),v,w);player=predict_pair(fitted,v,w)
+    cases=[]
+    if participation is not None:
+        if (str(participation.get('league','')).upper()!=str(target['league']).upper()
+            or any(participation.get(k)!=target[k] for k in ('fixture_id','season','fixture_start_utc','home_team_id','away_team_id'))
+            or participation.get('asof_utc')!=now or participation.get('actual_participation_verified') is not False):
+            raise ValueError('EURO_PARTICIPATION_CONTEXT')
+        for item in participation.get('players',[]):
+            side=item['side'];pid=item['player_id']
+            if (side not in SIDES or item.get('team_id')!=target[side+'_team_id']
+                or pid not in directories[side] or item.get('availability_probability') is not None
+                or item.get('actual_participation_verified') is not False or not item.get('reported_absence_candidate')):continue
+            case=dict(side=side,player_id=pid,player_name=item.get('player_name'),reported_status=item['resolved_status'],
+                      evidence_sha256=item['evidence_sha256'],assumption='PLAYER_ABSENT_HYPOTHESIS',
+                      availability_probability=None,primary_changed=False)
+            original=rotations[side]
+            if pid not in original:
+                cases.append(dict(case,status='NO_POSITIVE_HISTORICAL_MINUTES'));continue
+            try:
+                ids=sorted(p for p in original if p!=pid)
+                replacement=dict(zip(ids,euro_rotation([original[p] for p in ids])))
+                alternate=dict(rotations);alternate[side]=replacement
+                rr,qq=(alternate[s] for s in SIDES)
+                score=predict_pair(fitted,vector(h,a,rr,qq,True),vector(a,h,qq,rr,False))
+                cases.append(dict(case,status='CONDITIONAL_ONLY',expected_minutes=dict(replacement,**{pid:0.}),
+                    score_delta_from_selected=dict(zip(SIDES,map(float,score-player)))))
+            except (Abstain,ValueError,np.linalg.LinAlgError):
+                cases.append(dict(case,status='INSUFFICIENT_KNOWN_REPLACEMENT_ROTATION'))
+    return dict(participation=participation,participation_scenarios=cases,status='EURO_CONDITIONAL_PLAYER_SHADOW_NOT_CALIBRATED',active_for_primary_score=False,
         duration_minutes=DURATION,minutes_total={s:sum(rotations[s].values()) for s in SIDES},
         expected_minutes=rotations,registered_minute_coverage=coverage,
         unknown_current_minutes_player_ids=unknown,history_games=history_counts,training_games=len(games),
