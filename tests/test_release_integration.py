@@ -289,7 +289,7 @@ def test_nba_history_archive_reuse_requires_fresh_schedule_and_matching_result()
     with patch('time.time',return_value=NOW):
         expected,pins=nba_history(src,'1',2026,NOW)
         saved={}
-        for call in src.call_args_list:
+        for call in list(src.call_args_list):
             provider,url=call.args
             if '/summary?event=' in url:
                 r=src(provider,url);r['observed_at_utc']=NOW-3600;r['ingested_at_utc']=NOW-3600

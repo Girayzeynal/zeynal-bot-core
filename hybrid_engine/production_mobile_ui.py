@@ -146,6 +146,10 @@ def score_cards(snapshot,created):
         lines.append(f"Uzatma dahil: {n(ot['home'])} – {n(ot['away'])} | Ev {percent(ot['home_win_probability'])} · Dep. {percent(ot['away_win_probability'])}")
     if ot.get('status')=='RATE_OT_NOT_CALIBRATED':
         lines.append('Uzatma: 5 dk skor hızı modeli; ampirik teyit yok.')
+    if 'agent_nba_archived_summary_count' in c:
+        lines.append(f"Ajan: {c['agent_nba_archived_summary_count']} geçmiş maç belgesi model girdisinde kullanıldı.")
+    if 'agent_europe_box_sources' in c:
+        lines.append(f"Ajan: {len(c['agent_europe_box_sources'])} Avrupa geçmiş box belgesi aday girdi; kabul edilen box: {c.get('box_rows_accepted',0)}.")
     player=c.get('player') or {};pace=c.get('possession') or {}
     if player.get('active_for_primary_score'):
         d=player['player_delta']
