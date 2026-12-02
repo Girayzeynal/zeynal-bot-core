@@ -322,6 +322,10 @@ class ProductionResultPathTests(TestCase):
         with patch('hybrid_engine.production_results.settle',return_value=dict(status='SOURCE_INCOMPLETE')) as settle:
             r=collect(service,fetcher=fetch)
         settle.assert_called_once_with(ledger,fetcher=fetch);self.assertEqual(r['status'],'SOURCE_INCOMPLETE')
+        fetch.assert_not_called()
+        self.assertEqual(r['leagues']['EUROLEAGUE']['status'],'ARCHIVE_UNAVAILABLE')
+        self.assertEqual(r['leagues']['EUROCUP']['status'],'ARCHIVE_UNAVAILABLE')
+        self.assertEqual(r['all_leagues_settled'],0)
 
 
 class Issue90ForwardTests(TestCase):

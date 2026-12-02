@@ -15,7 +15,18 @@ def settle_europe(ledger, *, fetcher=fetch_document):
     from core.team_identity import digest
     from hybrid_engine.runtime_reports import RuntimeLedgerReports
     from season_archive_inventory import archive_catalog
-    now=int(time.time());reader=RuntimeLedgerReports(ledger.path);reports={}
+    # Preserve the service-owned ledger contract. A delegated NBA settlement
+    # may support a ledger object without a local path; never substitute a
+    # default database or let unavailable European reading abort NBA results.
+    try:
+        path=getattr(ledger,'path',None)
+        if path is None:raise ValueError('EURO_RESULT_LEDGER_PATH_UNAVAILABLE')
+        reader=RuntimeLedgerReports(path)
+    except (ValueError,TypeError,OSError,AttributeError) as exc:
+        return {league:dict(status='ARCHIVE_UNAVAILABLE',settled=0,
+            reason='SERVICE_OWNED_LEDGER_PATH_UNAVAILABLE',error_type=type(exc).__name__)
+            for league in ('EUROLEAGUE','EUROCUP')}
+    now=int(time.time());reports={}
     for league,competition in (('EUROLEAGUE','E'),('EUROCUP','U')):
         try:
             report=reader.read(league,summarize=False)
