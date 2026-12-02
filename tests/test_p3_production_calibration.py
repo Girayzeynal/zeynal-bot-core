@@ -191,3 +191,38 @@ class AdaptiveMemoryTests(TestCase):
         shift,info=learn(rows,TARGET,NOW,MODEL)
         self.assertFalse(info['guard_passed'])
         np.testing.assert_array_equal(shift,0)
+
+
+def test_europe_result_and_frozen_candidate_in_same_existing_workers(tmp_path):
+    from hybrid_engine.production_results import settle_europe
+    from hybrid_engine.production_calibration import european_player_review
+    from live_analysis_ledger import LiveAnalysisLedger
+    from tests.test_release_integration import live_payload
+    from tests.test_season_archive_audit import euro,START
+    from season_archive_inventory import archive_catalog
+    from core.team_identity import digest
+    from unittest.mock import patch
+    native={'total':1,'data':[euro()]}
+    with patch('time.time',return_value=NOW):
+        catalog=archive_catalog(native,provider='EUROLEAGUE_LIVE',competition_code='E',season_start_year=2026,observed_at_utc=NOW-1,ingested_at_utc=NOW)
+    g=catalog['payload']['fixtures'][0]
+    ledger=LiveAnalysisLedger(tmp_path/'euro.sqlite')
+    p=live_payload(START);p.update(league='EUROLEAGUE',fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
+        home={'provider_id':'HOM'},away={'provider_id':'AWY'},scope='REGULATION_ONLY',prediction_generated_at_utc=START-1001,
+        input_clocks=[dict(observed_at_utc=START-1002,ingested_at_utc=START-1002)])
+    p['prediction']=dict(home=88,away=84,quarters={'home':[22]*4,'away':[21]*4},
+        components={'europe_player_shadow':dict(primary_unchanged=True,active_for_primary_score=False,primary_score={'home':88,'away':84},
+            shadow_score={'home':84,'away':80,'total':164},shadow_quarters={'home':[21]*4,'away':[20]*4})})
+    with patch('time.time',return_value=START-1000):ledger.commit(p)
+    calls=[]
+    def fetch(provider,url):
+        calls.append(url)
+        return dict(status='DOCUMENT_RECEIVED',provider=provider,source_url=url,http_status=200,document=native,
+            document_sha256=digest(native),observed_at_utc=NOW-1,ingested_at_utc=NOW)
+    with patch('time.time',return_value=NOW):
+        result=settle_europe(ledger,fetcher=fetch)
+        assert result['EUROLEAGUE']['settled']==1 and result['EUROCUP']['due']==0 and len(calls)==1
+        out=european_player_review(RuntimeLedgerReports(ledger.path),NOW+1)
+        assert len(out)==1 and out[0]['n']==1
+        assert out[0]['candidate']['total']['mae']<out[0]['baseline']['total']['mae']
+        assert settle_europe(ledger,fetcher=fetch)['EUROLEAGUE']['settled']==0 and len(calls)==1

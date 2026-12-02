@@ -93,6 +93,15 @@ async def command(update,context):
         if item['error_memory']:
             lines.append(f"Hafıza toplam bias {number(item['error_memory']['total']['bias'],True)} | periyot MAE {number(item['error_memory']['period_total']['mae'])}")
         lines.append("Düzeltme yeni tahminde yeniden hesaplanır; eski kayıt değiştirilmez.")
+    lines.extend(['','ZEYNAL | AVRUPA OYUNCU ADAYI — GERÇEK SONUÇ DENETİMİ'])
+    reviews=result.get('europe_player_review',[])
+    if not reviews:lines.append('Henüz eşleşmiş sonuçlu aday yok veya arşiv okunamadı.')
+    for item in reviews:
+        b,s=item['baseline'],item['candidate']
+        lines.append(f"{item['league']} {item['season']} | n={item['n']} | SHA {item['model_digest'][:12]}")
+        for key,label in [('team','Takım'),('total','Toplam'),('quarter','Çeyrek toplamı')]:
+            lines.append(f"{label} MAE/RMSE: {number(b[key]['mae'])}/{number(b[key]['rmse'])} → {number(s[key]['mae'])}/{number(s[key]['rmse'])}")
+        lines.append('Eş maçlar, dondurulmuş aday; otomatik terfi yok.')
     archives=state.get('calibration_archives',())
     if archives:
         extra=await asyncio.to_thread(history_lines,state.get('ledger_reports'),archives)

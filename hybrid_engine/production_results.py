@@ -10,6 +10,47 @@ from hybrid_engine.nba_ledger_settlement import settle
 from season_archive_collect import fetch_document
 
 
+def settle_europe(ledger, *, fetcher=fetch_document):
+    """Native results only, one request per due league/season."""
+    from core.team_identity import digest
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    from season_archive_inventory import archive_catalog
+    now=int(time.time());reader=RuntimeLedgerReports(ledger.path);reports={}
+    for league,competition in (('EUROLEAGUE','E'),('EUROCUP','U')):
+        try:
+            report=reader.read(league,summarize=False)
+            if report['status']!='VERIFIED_LIVE_REPORT':
+                reports[league]=dict(status=report['status'],settled=0);continue
+            due=[x for x in report['forecasts'] if x['actual'] is None and x['fixture_start_utc']<now]
+            inserted=0;errors={}
+            for season in sorted({x['season'] for x in due}):
+                try:
+                    year=int(season.split('/')[0])
+                    if season!=f'{year}/{year+1}':raise ValueError('EURO_RESULT_SEASON')
+                    url=f'https://api-live.euroleague.net/v2/competitions/{competition}/seasons/{competition}{year}/games'
+                    x=fetcher('EUROLEAGUE_LIVE',url);at=int(time.time())
+                    if x.get('status')!='DOCUMENT_RECEIVED':
+                        errors[season]=x.get('status','SOURCE_UNAVAILABLE');continue
+                    if (x.get('provider')!='EUROLEAGUE_LIVE' or x.get('source_url')!=url or x.get('http_status')!=200
+                        or digest(x['document'])!=x.get('document_sha256')
+                        or any(type(x.get(k)) is not int for k in ('observed_at_utc','ingested_at_utc'))
+                        or not 0<x['observed_at_utc']<=x['ingested_at_utc']<=at
+                        or at-x['observed_at_utc']>300):
+                        raise ValueError('EURO_RESULT_RECEIPT_INVALID')
+                    catalog=archive_catalog(x['document'],provider='EUROLEAGUE_LIVE',competition_code=competition,
+                        season_start_year=year,observed_at_utc=x['observed_at_utc'],ingested_at_utc=x['ingested_at_utc'],
+                        regular_season_filter=True)
+                    inserted+=ledger.reconcile(catalog,trusted_sha256=catalog['sha256'])
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
+                    errors[season]=type(exc).__name__
+            final=reader.read(league,summarize=False)
+            reports[league]=dict(status='SOURCE_INCOMPLETE' if errors else 'CHECKED',
+                due=len(due),settled=inserted,pending=final.get('pending'),errors=errors)
+        except Exception as exc:
+            reports[league]=dict(status='FAILED',error_type=type(exc).__name__,settled=0)
+    return reports
+
+
 def collect(service, *, fetcher=fetch_document):
     if service is None or getattr(service,'configuration_error',None):
         return dict(status='ABSTAIN',reason='VERIFIED_RELEASE_SERVICE_NOT_CONFIGURED')
@@ -19,7 +60,10 @@ def collect(service, *, fetcher=fetch_document):
         ledger=factory() if factory is not None else None
     if ledger is None:return dict(status='ABSTAIN',reason='EXISTING_VERIFIED_LEDGER_NOT_AVAILABLE')
     # Does not call analyze, construct a forecast, or change a snapshot.
-    return settle(ledger,fetcher=fetcher)
+    try:nba=settle(ledger,fetcher=fetcher)
+    except Exception as exc:nba=dict(status='FAILED',error_type=type(exc).__name__,settled=0)
+    europe=settle_europe(ledger,fetcher=fetcher)
+    return dict(nba,leagues=dict(NBA=nba,**europe),all_leagues_settled=nba.get('settled',0)+sum(x.get('settled',0) for x in europe.values()))
 
 
 async def run(app):

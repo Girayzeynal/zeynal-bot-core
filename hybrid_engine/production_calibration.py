@@ -164,6 +164,41 @@ def render(result):
     return '\n'.join(lines)
 
 
+def european_player_review(reader,now):
+    """Only pre-recorded candidates compared with identical native finals."""
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    from core.team_identity import digest
+    out=[]
+    if getattr(reader,'path',None) is None:return out
+    for league in ('EUROLEAGUE','EUROCUP'):
+        report=RuntimeLedgerReports(reader.path).read(league,summarize=False,include_shadow=True)
+        if report.get('status')!='VERIFIED_LIVE_REPORT':continue
+        groups=defaultdict(list)
+        for row in first_rows(report['forecasts'],now):
+            sh=row.get('europe_player_shadow') or {}
+            try:
+                if sh.get('primary_unchanged') is not True or sh.get('active_for_primary_score') is not False:continue
+                q=sh['shadow_score'];a=np.asarray(row['actual'],dtype=float)
+                p=np.asarray(row['prediction'],dtype=float);s=np.asarray([q['home'],q['away']],dtype=float)
+                if not np.isfinite(np.r_[p,s,a]).all() or np.any(s<0) or abs(q['total']-s.sum())>1e-6:continue
+                if not np.allclose([sh['primary_score'][k] for k in ('home','away')],p,rtol=0,atol=1e-6):continue
+                sq=np.asarray([sh['shadow_quarters'][k] for k in ('home','away')],dtype=float).T
+                pq=np.asarray(row['predicted_quarters'],dtype=float)
+                aq=np.asarray([row['actual_periods'][k][:4] for k in ('home','away')],dtype=float).T
+                if any(x.shape!=(4,2) or not np.isfinite(x).all() for x in (sq,pq,aq)):continue
+                if np.any(sq<0) or not np.allclose(sq.sum(axis=0),s,atol=1e-6) or not np.array_equal(aq.sum(axis=0),a):continue
+                groups[(row['season'],row['model_digest'])].append((row,p-a,s-a,pq-aq,sq-aq))
+            except (ValueError,KeyError,TypeError):continue
+        for (season,model),rows in sorted(groups.items()):
+            b=np.asarray([x[1] for x in rows]);s=np.asarray([x[2] for x in rows])
+            bp=np.asarray([x[3] for x in rows]);sp=np.asarray([x[4] for x in rows])
+            out.append(dict(league=league,season=season,model_digest=model,n=len(rows),
+                baseline=dict(team=error_stats(b),total=error_stats(b.sum(axis=1)),quarter=error_stats(bp.sum(axis=2))),
+                candidate=dict(team=error_stats(s),total=error_stats(s.sum(axis=1)),quarter=error_stats(sp.sum(axis=2))),
+                snapshot_pins_sha256=digest([x[0]['snapshot_sha256'] for x in rows]),automatic_promotion=False))
+    return out
+
+
 async def refresh(state):
     lock=state.setdefault('_p3_calibration_lock',asyncio.Lock())
     async with lock:
@@ -178,6 +213,8 @@ async def refresh(state):
                 result['adaptive_memory']=await asyncio.to_thread(memory_review,reader,state.get('calibration_archives',()),result['observed_at_utc'],MODEL_DIGEST)
             except (ValueError,KeyError,TypeError,OSError,RuntimeError):
                 result['adaptive_memory_unavailable']=True
+        try:result['europe_player_review']=await asyncio.to_thread(european_player_review,reader,result['observed_at_utc'])
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError):result['europe_player_review_unavailable']=True
         state['last_p3_calibration']=result
         return result
 
