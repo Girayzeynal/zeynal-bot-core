@@ -54,6 +54,54 @@ def capped_rotation(weights):
     return out.tolist()
 
 
+
+def nba_participation_gate(review, now):
+    """Source row admission is not full-report or independent availability proof."""
+    official=review.get('official_report') or {}
+    rows=[r for r in review.get('records',[]) if r.get('source')=='NBA_OFFICIAL_PDF']
+    reasons=[]
+    if review.get('full_report_completeness_verified') is not True:
+        reasons.append('FULL_REPORT_COMPLETENESS_UNVERIFIED')
+    if not rows or any(r.get('independent_status_verified') is not True for r in rows):
+        reasons.append('INDEPENDENT_STATUS_UNVERIFIED')
+    if any(r.get('source_clock_precision')=='MERIDIEM_NOT_STATED' for r in rows):
+        reasons.append('FIXTURE_MERIDIEM_UNVERIFIED')
+    if official.get('extraction_verified') is not True:
+        reasons.append('OFFICIAL_REPORT_EXTRACTION_FLAG_UNVERIFIED')
+    if (review.get('official_pdf_clock_verified') is not True or
+            review.get('official_worker_row_schema_verified') is not True or
+            review.get('official_pdf_http_status')!=200 or
+            review.get('official_stage')!='FIXTURE_ROWS' or
+            review.get('official_code')!='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' or
+            any(review.get(k)!=0 for k in ('official_target_identity_unmatched',
+                'official_fixture_rejected_rows','espn_directory_unmatched')) or
+            review.get('official_target_status_conflicts')!=[] or
+            not review.get('observed_at_utc',0)<=now<review.get('valid_until_utc',0) or
+            not 0<=now-(official.get('report_timestamp_utc') or 0)<=1800 or
+            any(not re.fullmatch('[0-9a-f]{64}',str(review.get(k))) for k in
+                ('official_pdf_sha256','official_extraction_receipt_sha256','official_rows_sha256'))):
+        reasons.append('CURRENT_PDF_FIXTURE_EVIDENCE_INCOMPLETE')
+    return dict(eligible=not reasons,reasons=reasons,
+        full_report_completeness_verified=review.get('full_report_completeness_verified') is True,
+        independent_status_verified=bool(rows) and all(r.get('independent_status_verified') is True for r in rows),
+        extraction_verified=official.get('extraction_verified') is True,
+        meridiem_verified=bool(rows) and not any(r.get('source_clock_precision')=='MERIDIEM_NOT_STATED' for r in rows))
+
+
+def checked_scenario_minutes(base, excluded):
+    """Preserve historical support, zero only explicitly selected absences."""
+    if not isinstance(base,dict) or not set(excluded)<=set(base):
+        raise Abstain('ROTATION_EXCLUSION_IDENTITY_UNVERIFIED')
+    players=sorted(base)
+    if any(not re.fullmatch('[0-9]{1,15}',str(p)) for p in players):
+        raise ValueError('ROTATION_PLAYER_ID_INVALID')
+    if any(not math.isfinite(v) or not 0<=v<=48+1e-8 for v in base.values()) or abs(sum(base.values())-240)>1e-6:
+        raise ValueError('ROTATION_BASELINE_NOT_240')
+    minutes=dict(zip(players,capped_rotation([0. if p in excluded else base[p] for p in players])))
+    if any(minutes[p]!=0 for p in excluded):
+        raise ValueError('ROTATION_OUT_NOT_ZERO')
+    return minutes
+
 def _official_only_diagnostic_permission(review,records,now):
     """A source-verified, uncorroborated NBA Out can be examined, NOT published.
 
