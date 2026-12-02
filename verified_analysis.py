@@ -334,6 +334,7 @@ class VerifiedAnalyzeService:
         self.ledger=ledger;self.transport=fetcher;self.release_sha=release_sha;self.cache={}
         self.calibration_archives=()
         self.euro_box_archive=None
+        self.nba_summary_archive=None
         self.euro_registration_archive=None
         self.evidence_dir=None
         self.evidence_refs={}
@@ -435,7 +436,7 @@ class VerifiedAnalyzeService:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
                 return analysis_response(old,False)
             market_receipts=[deepcopy(v) for (provider,url),v in list(self.cache.items()) if provider=='ESPN' and '/scoreboard?' in url]
-            catalogs=[];box_receipts={};euro_archive_pins=[];euro_archive_status='NOT_APPLICABLE'
+            catalogs=[];box_receipts={};euro_archive_pins=[];euro_archive_status='NOT_APPLICABLE';nba_archive_receipts={}
             def history_fetch(provider,url):
                 receipt=self.fetch(provider,url)
                 if receipt.get('status')=='DOCUMENT_RECEIVED' and '/summary?event=' in url:
@@ -443,13 +444,18 @@ class VerifiedAnalyzeService:
                 return receipt
             def collect_catalog(b):
                 self.ledger.reconcile(b,trusted_sha256=b['sha256']);catalogs.append(b)
+            def collect_archived(r,b):
+                # Do not write a historical receipt as a newly learned result.
+                # A separate result worker retains settlement authority.
+                catalogs.append(b);box_receipts[r['source_url']]=r;nba_archive_receipts[r['source_url']]=r
             snapshot=await asyncio.to_thread(self.identity.participants.load,code,year)
             inputs=list(snapshot['payload']['source_pins'].values())
             if code=='NBA':
                 games=[]
                 for team in (report['home'],report['away']):
                     rows,pins=await asyncio.to_thread(nba_history,history_fetch,team['provider_id'],year,int(time.time()),
-                        result_sink=collect_catalog)
+                        result_sink=collect_catalog,historical_loader=self.nba_summary_archive,
+                        historical_sink=collect_archived)
                     games.extend(rows);inputs.extend(pins)
                 unique={}
                 for row in games:
@@ -547,6 +553,9 @@ class VerifiedAnalyzeService:
                 prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                     report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),None,historical_records,None)
                 prediction['components']['native_rotation_reason']='ROSTER_INPUT_EXPIRED_BEFORE_PUBLICATION'
+            if code=='NBA':
+                prediction['components']['agent_nba_archived_summary_count']=len(nba_archive_receipts)
+                prediction['components']['agent_nba_archived_summary_sources']=[dict(receipt_sha256=digest(r),source={k:x for k,x in r.items() if k!='document'}) for r in nba_archive_receipts.values()]
             if code!='NBA':
                 prediction['components']['agent_europe_box_status']=euro_archive_status
                 # Historical final boxes are not current-fixture source pins.
@@ -560,6 +569,8 @@ class VerifiedAnalyzeService:
             pins=unique_pins(inputs)
             for pin in pins:require_fresh_source(pin)
             historic=[r for r in box_receipts.values() if source_key(r) not in {source_key(p) for p in pins}]
+            if any(not 0<r['observed_at_utc']<=r['ingested_at_utc']<=cutoff for r in historic):
+                raise ValueError('HISTORICAL_SOURCE_AFTER_MODEL_CUTOFF')
             source_assets,historical_assets,matched=await asyncio.to_thread(self._source_evidence,pins,historic)
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
                 league=code,season=report['season_id'],fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],

@@ -59,7 +59,7 @@ class LiveDataAgent:
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
         self.admitted={};self.admission_lock=threading.Lock();self.handoff_hits=0
         self.last_euro=0;self.last_nba=0
-        self.euro_history_index={};self.history_index_ready=False;self.euro_handoff_hits=0
+        self.euro_history_index={};self.nba_history_index={};self.history_index_ready=False;self.euro_handoff_hits=0
 
     def _progress(self,provider=None,stage=None):
         # Publish a fresh, immutable status summary before blocking I/O.
@@ -136,7 +136,7 @@ class LiveDataAgent:
             if path is None:
                 self.counts['RECEIPT_NOT_PERSISTED_STORAGE_LIMIT']+=1
             else:
-                if provider=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people')):
+                if (provider=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people'))) or (provider=='ESPN' and '/summary?event=' in url):
                     self._remember_euro(url,r['ingested_at_utc'],path)
                 with self.admission_lock:
                     self.admitted[(provider,url)]=(r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc'])
@@ -171,9 +171,10 @@ class LiveDataAgent:
 
     def _remember_euro(self,url,stamp,path):
         with self.admission_lock:
-            old=self.euro_history_index.get(url)
+            index=self.nba_history_index if '/summary?event=' in url else self.euro_history_index
+            old=index.get(url)
             if old is None or (stamp,path.name)>(old[0],old[1].name):
-                self.euro_history_index[url]=(stamp,path)
+                index[url]=(stamp,path)
 
     def _index_archive(self):
         # No live fetch or arbitrary file path supplied by an external source.
@@ -187,13 +188,14 @@ class LiveDataAgent:
                 envelope=json.loads(path.read_text())
                 if path.name!='source-'+digest(envelope)+'.json':continue
                 r=envelope['receipt'];url=r['source_url'];stamp=r['ingested_at_utc']
-                if (envelope['format']=='AGENT_SOURCE_ENVELOPE_V1' and r['provider']=='EUROLEAGUE_LIVE'
-                    and allowed(r['provider'],url) and url.endswith(('/stats','/people')) and type(stamp) is int):
+                if (envelope['format']=='AGENT_SOURCE_ENVELOPE_V1' and allowed(r['provider'],url) and type(stamp) is int
+                    and ((r['provider']=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people'))) or
+                         (r['provider']=='ESPN' and '/summary?event=' in url))):
                     self._remember_euro(url,stamp,path)
             except ERRORS:continue
         self.history_index_ready=True
 
-    def _historical_receipt(self,path,expected_url,cutoff,*,registration=False):
+    def _historical_receipt(self,path,expected_url,cutoff,*,registration=False,provider='EUROLEAGUE_LIVE'):
         if path.parent!=self.raw or path.is_symlink() or path.stat().st_size>32768:
             raise ValueError('AGENT_HISTORY_ENVELOPE_PATH')
         envelope=json.loads(path.read_text())
@@ -209,8 +211,10 @@ class LiveDataAgent:
         raw=json.loads(document.read_text())
         r=dict(envelope['receipt'],document=raw)
         if (digest(raw)!=pin or r.get('document_sha256')!=pin or digest(r)!=envelope['original_sha256']
-            or r.get('provider')!='EUROLEAGUE_LIVE' or r.get('source_url')!=expected_url
-            or not allowed(r['provider'],expected_url) or not expected_url.endswith('/people' if registration else '/stats')
+            or r.get('provider')!=provider or r.get('source_url')!=expected_url
+            or not allowed(provider,expected_url)
+            or not (('/summary?event=' in expected_url) if provider=='ESPN' and not registration else
+                    expected_url.endswith('/people' if registration else '/stats'))
             or r.get('status')!='DOCUMENT_RECEIVED' or r.get('http_status')!=200
             or r.get('transport_fallback')
             or any(type(r.get(k)) is not int for k in ('observed_at_utc','ingested_at_utc'))
@@ -218,6 +222,13 @@ class LiveDataAgent:
             or cutoff-r['observed_at_utc']>(3600 if registration else 7*86400)):
             raise ValueError('AGENT_HISTORY_RECEIPT_REFUSED')
         return r
+
+    def archived_nba_summary(self,url,cutoff):
+        if not allowed('ESPN',url) or '/summary?event=' not in url:return None
+        with self.admission_lock:entry=self.nba_history_index.get(url)
+        if entry is None:return None
+        try:return self._historical_receipt(entry[1],url,cutoff,provider='ESPN')
+        except ERRORS:return None
 
     def archived_euro_boxes(self,catalog,target,cutoff):
         """Historical completed-game evidence, NOT current availability.
@@ -528,7 +539,9 @@ class LiveDataAgent:
         lines.append('Piyasa: '+str(r.get('market','NOT_STARTED')))
         with self.admission_lock:
             nba_hits,nba_fallbacks,eu_hits,eu_index=self.handoff_hits,self.handoff_fallbacks,self.euro_handoff_hits,len(self.euro_history_index)
-        lines.append(f'Tahmin veri aktarımı (NBA geçmişi, toplam): {nba_hits} | mevcut kaynağa dönüş {nba_fallbacks}')
+            nba_index=len(self.nba_history_index)
+        lines.append(f'Tahmin veri aktarımı (NBA canlı önbellek, toplam): {nba_hits} | mevcut kaynağa dönüş {nba_fallbacks}')
+        lines.append(f'NBA geçmiş maç arşiv indeksi: {nba_index} | kullanılan arşiv adedi her tahminde ayrı gösterilir.')
         lines.append(f'Avrupa arşivlenmiş box aktarımı (toplam): {eu_hits} | indeks {eu_index}')
         lines.append('Avrupa güncel dakika/oyuncu etkisi ve piyasa ödeme kuralı henüz modele bağlı değil.')
         lines.append('Gözlenen veri ≠ eksiksiz veri. Canlı skor faydası ölçülmedi.')

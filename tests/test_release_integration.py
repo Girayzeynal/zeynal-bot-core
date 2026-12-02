@@ -279,3 +279,33 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         before=source.call_count
         with patch('time.time',return_value=NOW+241):s.fetch('ESPN','https://example.invalid/39')
         self.assertEqual(source.call_count,before+1)
+
+
+def test_nba_history_archive_reuse_requires_fresh_schedule_and_matching_result():
+    from verified_history import nba_history
+    from copy import deepcopy
+    from unittest.mock import patch
+    src=nba_fetcher()
+    with patch('time.time',return_value=NOW):
+        expected,pins=nba_history(src,'1',2026,NOW)
+        saved={}
+        for call in src.call_args_list:
+            provider,url=call.args
+            if '/summary?event=' in url:
+                r=src(provider,url);r['observed_at_utc']=NOW-3600;r['ingested_at_utc']=NOW-3600
+                saved[url]=r
+        good=deepcopy(saved)
+        # Corrupt one summary's native score while maintaining the document hash.
+        key=next(iter(saved))
+        bad=saved[key]
+        bad['document']['header']['competitions'][0]['competitors'][0]['score']='999'
+        bad['document_sha256']=digest(bad['document'])
+        src.reset_mock();used=[]
+        actual,fresh=nba_history(src,'1',2026,NOW,historical_loader=lambda u,at:saved.get(u),
+            historical_sink=lambda r,b:used.append(r))
+        assert actual==expected
+        assert len(used)==len(good)-1
+        assert len(fresh)==2
+        assert all(r['observed_at_utc']==NOW-3600 for r in used)
+        assert any('/schedule?' in x.args[1] for x in src.call_args_list)
+        assert [x.args[1] for x in src.call_args_list if '/summary?event=' in x.args[1]]==[key]

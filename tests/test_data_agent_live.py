@@ -104,3 +104,19 @@ def test_storage_cap_does_not_admit_unsaved_receipt_or_stop_live_fetch(tmp_path,
     a.forecast_transport('ESPN',url)
     assert len(calls)==2 and a.handoff_hits==0
     assert len(list(a.raw.glob('*.json')))==1
+
+
+def test_nba_archive_index_preserves_old_summary_clock(tmp_path):
+    import time
+    from core.team_identity import digest
+    stamp=int(time.time())-3600
+    url='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=401000123'
+    doc={'header':{'id':'401000123'}}
+    r=dict(provider='ESPN',source_url=url,status='DOCUMENT_RECEIVED',http_status=200,
+           document=doc,document_sha256=digest(doc),observed_at_utc=stamp,ingested_at_utc=stamp)
+    a=LiveDataAgent(tmp_path/'agent')
+    a._save(a.raw,'source',r)
+    b=LiveDataAgent(a.root);b._index_archive()
+    assert b.archived_nba_summary(url,stamp+3600)==r
+    assert b.archived_nba_summary(url,stamp-1) is None
+    assert b.archived_nba_summary(url,stamp+8*86400) is None
