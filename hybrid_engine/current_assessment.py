@@ -897,7 +897,8 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
     # No changes to role weights here: flag implausible extrapolation using
     # the same six admitted team boxes; avoid a new model identity mid-release.
     from hybrid_engine.player_minutes import historical_minutes
-    minute_audit={}
+    from hybrid_engine.p0_rotation_capacity import bounded_minutes
+    minute_audit={};capacity_scenarios={};player_labels={}
     for side in ('home','away'):
         tid=t[side+'_team_id']
         recent=sorted((b for b in boxes if tid in (b['home_team_id'],b['away_team_id'])),
@@ -907,6 +908,16 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
             for row in b['players']:
                 if row['team_id']==tid:
                     pid=row['player_id'];maxima[pid]=max(maxima.get(pid,0.),historical_minutes(row))
+        base=player['historical_expected_minutes'][side]
+        excluded=set(player['confirmed_absences'][side]) | (set(base)&set(player['conditional_official_only_out_player_ids']))
+        capacity_scenarios[side]=dict(S1=bounded_minutes(base,maxima),
+            S2=bounded_minutes(base,maxima,excluded))
+        # Names from the same pinned native roster, not a separate lookup.
+        d,parsed=directories[tid]
+        player_labels[side]={a['id']:a['displayName'] for a in parsed['athletes']
+            if a['id'] in d['players']}
+        if set(player_labels[side])!=set(d['players']):
+            raise ValueError('P0_DISPLAY_DIRECTORY_NAME_BINDING')
         minute_audit[side]=[
             dict(player_id=pid,historical_max=maxima.get(pid),conditional_minutes=v,
                  reason='FULL_GAME_MINUTES' if v>=48-1e-8 else 'ABOVE_OBSERVED_SIX_GAME_MAX')
@@ -927,7 +938,8 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
         p0_market=dict(status=market_status,rows=market_rows,accepted_quote_count=len(accepted),
             quote_evidence=accepted,scope='REGULATION_ONLY',settlement_verified=False,
             sample_sha256=bands['sample_sha256'],scenario=paired['primary'],calibration_status='NOT_CALIBRATED'),
-        rotation_extrapolation_audit=minute_audit,
+        rotation_extrapolation_audit=minute_audit,rotation_capacity_research=capacity_scenarios,
+        directory_player_labels=player_labels,
         historical_minutes=player['historical_expected_minutes'],
         conditional_minutes=player['conditional_expected_minutes'],confirmed_absences=player['confirmed_absences'],
         official_only_out=player['conditional_official_only_out_player_ids'],
