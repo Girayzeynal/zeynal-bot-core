@@ -711,7 +711,7 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
         return paths
     # Replay exact raw directory sources, not just the witness player list.
     directories={}
-    from hybrid_engine.current_roster import roster_ids,bind_summary
+    from hybrid_engine.current_roster import roster_ids,bind_summary,nba_rows,espn_rows
     for tid,d in review['directory_witnesses'].items():
         if d.get('complete') is not True or d.get('http_status')!=200 or not 0<=cutoff-d['observed_at_utc']<=300:
             raise Abstain('P0_DIRECTORY_INCOMPLETE_OR_STALE')
@@ -799,6 +799,23 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
             raise ValueError('P0_DIRECTORY_REPLAY_MISMATCH')
         rosters[side]=dict(team_id=tid,season=d['season'],players=d['players'],
             observed_at_utc=d['observed_at_utc'],source_sha256=d['body_sha256'])
+    # Rebind the source summary and the already archived PDF extraction to
+    # the native fixture and directory. No provider calls or fresh parser run.
+    source_url='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event='+target['provider_fixture_ids'][0]
+    refs=[v for v in review['sources'] if v.get('url')==source_url]
+    if len(refs)!=1:raise ValueError('P0_TARGET_SUMMARY_SOURCE_BINDING')
+    meta=refs[0];doc=read(roster/('source-'+digest(meta)+'.json'),17*1024*1024)
+    native_bytes=bytes.fromhex(doc.pop('body_hex'))
+    if doc!=meta or hashlib.sha256(native_bytes).hexdigest()!=meta['body_sha256']:
+        raise ValueError('P0_TARGET_SUMMARY_RAW_PIN')
+    native=json.loads(native_bytes);teams=bind_summary(native,ctx,review['observed_at_utc'])
+    official_rows,rejected=nba_rows(extraction,teams,{tid:d[0]['name_to_id'] for tid,d in directories.items()},ctx,
+        review['official_report']['report_timestamp_utc'])
+    if rejected or official_rows!=[v for v in review['records'] if v['source']=='NBA_OFFICIAL_PDF']:
+        raise ValueError('P0_PDF_FIXTURE_ROW_REPLAY_MISMATCH')
+    espn,_=espn_rows(native,teams,review['observed_at_utc'])
+    if espn!=[v for v in review['records'] if v['source']=='ESPN']:
+        raise ValueError('P0_ESPN_STATUS_ROW_REPLAY_MISMATCH')
     if live:
         if not isinstance(original,dict) or original.get('fixture_id')!=target['canonical_id'] or original.get('league')!='NBA':
             raise Abstain('P0_IMMUTABLE_ORIGINAL_REQUIRED')
@@ -834,6 +851,7 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
         pdf_sha256=pdf_pin,extraction_sha256=review['official_extraction_receipt_sha256'],
         original_snapshot_sha256=digest(original) if original is not None else None,
         historical_box_count=len(boxes),historical_box_sha256=inputs['box_pins'],
+        historical_team_coverage={s:sum(t[s+'_team_id'] in (b['home_team_id'],b['away_team_id']) for b in boxes) for s in ('home','away')},
         directory_player_counts={s:len(rosters[s]['players']) for s in ('home','away')},
         unseen_current_roster_players={s:scenarios['teams'][s]['unseen_current_roster_players'] for s in ('home','away')},
         paired=paired,historical_minutes=player['historical_expected_minutes'],
@@ -858,12 +876,30 @@ def nba_p0_offline_main():
     import argparse,json
     p=argparse.ArgumentParser(description='Read-only P0 wave-two archived evidence replay')
     p.add_argument('--root',required=True);p.add_argument('--review-sha',required=True,action='append')
+    p.add_argument('--expect-boxes',type=int);p.add_argument('--summary',action='store_true')
     a=p.parse_args();results=[]
     for sha in a.review_sha:
-        try:results.append(nba_p0_archive_assessment(a.root,sha))
+        try:
+            result=nba_p0_archive_assessment(a.root,sha)
+            if a.expect_boxes is not None and result['payload']['historical_box_count']!=a.expect_boxes:
+                raise ValueError('P0_EXPECTED_ARCHIVE_BOX_COUNT_MISMATCH')
+            if a.summary:
+                v=result['payload'];paired=v['paired']
+                summary={k:v[k] for k in ('status','fixture_id','source_cutoff_utc','computed_at_utc',
+                    'historical_box_count','historical_team_coverage','directory_player_counts',
+                    'source_review_sha256','pdf_sha256','extraction_sha256','model_digest',
+                    'confirmed_absences','official_only_out','unseen_current_roster_players',
+                    'forecast_created','production_changed','api_requests')}
+                summary.update(primary=paired['primary'],s2_conditional=paired['s2_conditional'],gate=paired['gate'],
+                    scenario_scores=paired['scenarios'],
+                    S1_minutes={k:sum(x.values()) for k,x in v['historical_minutes'].items()},
+                    S2_minutes={k:sum(x.values()) for k,x in v['conditional_minutes'].items()},
+                    S2_out_minutes={k:{pid:v['conditional_minutes'][k].get(pid) for pid in ids} for k,ids in v['confirmed_absences'].items()})
+                result=dict(payload=v,sha256=result['sha256'],summary=summary)
+            results.append(result)
         except (ValueError,KeyError,TypeError,OSError,RuntimeError,np.linalg.LinAlgError) as exc:
             results.append(dict(status='BLOCKED',review_sha256=sha,reason=str(exc),production_changed=False))
-    print(json.dumps(results,indent=2,allow_nan=False))
+    print(json.dumps([dict(r['summary'],diagnostic_sha256=r['sha256']) if a.summary and 'summary' in r else r for r in results],indent=2,allow_nan=False))
     return 0 if all('payload' in r for r in results) else 2
 
 
