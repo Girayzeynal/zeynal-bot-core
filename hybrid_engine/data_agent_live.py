@@ -53,6 +53,7 @@ class LiveDataAgent:
         self.transport=ControlledTransport(self._native,max_age=240,reuse_seconds=239)
         self.team_refresh={};self.calls=0;self.counts=Counter();self.bytes=0;self.files=0
         self.status={'status':'NOT_STARTED'}
+        self.storage_limited=False;self.unstored=0;self.handoff_fallbacks=0
         self.last_roster={};self.roster_reviewer=None
         self.cycle_started=None
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
@@ -94,7 +95,7 @@ class LiveDataAgent:
                 count+=1;size+=p.stat().st_size
                 if size>=DISK_CAP or count>=MAX_FILES:break
         self.bytes=size;self.files=count
-        if size>=DISK_CAP or count>=MAX_FILES:raise ValueError('AGENT_STORAGE_CAP_REACHED')
+        self.storage_limited=size>=DISK_CAP or count>=MAX_FILES
 
     def _save(self,folder,kind,value):
         import json
@@ -102,21 +103,24 @@ class LiveDataAgent:
         # original clocks and envelope hash. Reconstruction requires the body pin.
         if kind=='source' and 'document' in value:
             body=value['document'];pin=digest(body)
-            self._save(folder,'document',body)
+            if self._save(folder,'document',body) is None:return None
             value=dict(format='AGENT_SOURCE_ENVELOPE_V1',original_sha256=digest(value),
                 document_sha256=pin,receipt={k:v for k,v in value.items() if k!='document'})
         elif kind=='catalog' and 'raw' in value.get('payload',{}):
             body=value['payload']['raw'];pin=digest(body)
-            self._save(folder,'document',body)
+            if self._save(folder,'document',body) is None:return None
             value=dict(format='AGENT_CATALOG_ENVELOPE_V1',original_sha256=digest(value),
                 raw_sha256=pin,catalog_sha256=value['sha256'],
                 payload={k:v for k,v in value['payload'].items() if k!='raw'})
         path=folder/(kind+'-'+digest(value)+'.json')
-        size=len((json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode())
+        body=(json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode()
+        size=len(body)
         if path.exists():
-            publish_json(path,value)
+            if path.is_symlink() or path.read_bytes()!=body:raise ValueError('BOX_ARCHIVE_CONTENT_CONFLICT')
             return path
-        if self.bytes+size>DISK_CAP or self.files>=MAX_FILES:raise ValueError('AGENT_STORAGE_CAP_REACHED')
+        if self.bytes+size>DISK_CAP or self.files>=MAX_FILES:
+            self.storage_limited=True;self.unstored+=1
+            return None
         publish_json(path,value);self.bytes+=size;self.files+=1
         return path
 
@@ -129,11 +133,14 @@ class LiveDataAgent:
             # ControlledTransport validates provider, URL, content digest and
             # unchanged source clocks; persist the exact observed JSON envelope.
             path=self._save(self.raw,'source',r)
-            if provider=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people')):
-                self._remember_euro(url,r['ingested_at_utc'],path)
-            with self.admission_lock:
-                self.admitted[(provider,url)]=(r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc'])
-                while len(self.admitted)>64:self.admitted.pop(next(iter(self.admitted)))
+            if path is None:
+                self.counts['RECEIPT_NOT_PERSISTED_STORAGE_LIMIT']+=1
+            else:
+                if provider=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people')):
+                    self._remember_euro(url,r['ingested_at_utc'],path)
+                with self.admission_lock:
+                    self.admitted[(provider,url)]=(r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc'])
+                    while len(self.admitted)>64:self.admitted.pop(next(iter(self.admitted)))
         self._progress(provider,'RESPONSE_OBSERVED')
         return r
 
@@ -152,6 +159,7 @@ class LiveDataAgent:
                     and not cached.get('transport_fallback')):
                     self.handoff_hits+=1
                     return cached
+                self.handoff_fallbacks+=1
         return self.fetcher(provider,url)
 
     def result_transport(self,provider,url):
@@ -348,7 +356,7 @@ class LiveDataAgent:
         return cat
 
     def step(self):
-        self.calls=0;self.counts=Counter()
+        self.calls=0;self.counts=Counter();self.unstored=0
         now=int(self.clock());local=datetime.fromtimestamp(now,IST)
         self.cycle_started=now
         self.status=dict(status='LIVE_SHADOW_RUNNING',observed_at_utc=now,progress_at_utc=now,
@@ -361,7 +369,7 @@ class LiveDataAgent:
             self._disk();self._index_archive()
         except ERRORS as exc:
             self.status=dict(result,status='STORAGE_OR_PATH_BLOCKED',error=type(exc).__name__);return
-        targets={};teams={};euro_targets=[];euro_rows={};espn_quote_count=0
+        targets={};teams={};euro_targets=[];euro_rows={};espn_quote_count=0;espn_quote_stored=0
         # Three partitions cover today/tomorrow TSİ while retaining yesterday's US slate.
         for day in (local.date()-timedelta(days=1),local.date(),local.date()+timedelta(days=1)):
             url='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates='+day.strftime('%Y%m%d')+'&limit=1000'
@@ -376,8 +384,9 @@ class LiveDataAgent:
                         receipt=self.transport._cached(('ESPN',url),int(time.time()))
                     if receipt:
                         quotes=observe_espn(receipt,now_utc=int(time.time()))['quotes']
-                        for q in quotes:self._save(self.raw,'market-observation',q)
                         espn_quote_count+=len(quotes)
+                        if quotes and self._save(self.raw,'market-observation',dict(format='AGENT_MARKET_BATCH_V1',source_document_sha256=receipt['document_sha256'],quotes=quotes)) is not None:
+                            espn_quote_stored+=len(quotes)
                 except ERRORS:pass
                 events={e['id']:e for e in raw['events']}
                 for g in cat['payload']['fixtures']:
@@ -469,23 +478,25 @@ class LiveDataAgent:
                 return r
             try:
                 games,pins=nba_history(get,team,year,now,result_sink=catalogs.append)
-                accepted=0;rejected=0
+                accepted=0;rejected=0;stored=0
                 from hybrid_engine.boxes import url_for
                 for c in catalogs:self._save(self.raw,'catalog',c)
                 for versions in historical_rows([(c,c['sha256']) for c in catalogs]):
                     row=versions[-1]
                     try:
                         box=normalize_box(row,receipts[url_for(row)])
-                        self._save(self.raw,'box',box)
+                        if self._save(self.raw,'box',box) is not None:stored+=1
                         accepted+=1
                     except ERRORS:rejected+=1
-                result['history']=dict(team_id=team,games=len(games),boxes=accepted,box_rejected=rejected,status='OBSERVED')
+                result['history']=dict(team_id=team,games=len(games),boxes=accepted,box_rejected=rejected,box_artifacts_stored=stored,status='OBSERVED')
             except ERRORS as exc:
                 result['history']=dict(team_id=team,status='PARTIAL_OR_UNAVAILABLE',error=type(exc).__name__)
         result['native_requests']=self.calls;result['source_status']=dict(self.counts)
         result['stored_bytes']=self.bytes;result['stored_files']=self.files
+        result['storage_status']='CAP_REACHED_COLLECTION_CONTINUES' if self.storage_limited else 'WITHIN_CAP'
+        result['storage_refusals']=self.unstored
         if result['roster'] is None:result['roster']='NO_ELIGIBLE_WINDOW_OR_STORAGE_RESERVE'
-        result['market']=dict(status='ESPN_OBSERVATIONS_ONLY_PAID_QUERIES_DISABLED',quotes=espn_quote_count)
+        result['market']=dict(status='ESPN_OBSERVATIONS_ONLY_PAID_QUERIES_DISABLED',quotes=espn_quote_count,stored_quotes=espn_quote_stored)
         with self.admission_lock:
             result['forecast_handoff_hits']=self.handoff_hits
             result['euro_handoff_hits']=self.euro_handoff_hits
@@ -511,11 +522,14 @@ class LiveDataAgent:
         lines.append(f"Son döngü native sorgu: {r.get('native_requests',0)} | üst sınır {PER_CYCLE}")
         lines.extend(k+': '+str(v) for k,v in sorted(r.get('source_status',{}).items()))
         lines.append(f"Kanıt alanı: {r.get('stored_files',0)} dosya / {r.get('stored_bytes',0)} bayt")
+        lines.append('Depolama: '+str(r.get('storage_status','NOT_YET_REPORTED'))+' | yeni yazım reddi '+str(r.get('storage_refusals',0)))
         lines.append('NBA sakatlık: '+str(r.get('roster','NOT_STARTED')))
         lines.append('Avrupa görev: '+str(r.get('europe','NOT_YET_REPORTED' if r['status'] in ('NOT_STARTED','LIVE_SHADOW_RUNNING') else 'NO_ELIGIBLE_TASK')))
         lines.append('Piyasa: '+str(r.get('market','NOT_STARTED')))
-        lines.append('Tahmin veri aktarımı (NBA geçmişi, toplam): '+str(r.get('forecast_handoff_hits',0)))
-        lines.append('Avrupa arşivlenmiş box aktarımı (toplam): '+str(r.get('euro_handoff_hits',0))+' | indeks '+str(r.get('euro_history_indexed',0)))
+        with self.admission_lock:
+            nba_hits,nba_fallbacks,eu_hits,eu_index=self.handoff_hits,self.handoff_fallbacks,self.euro_handoff_hits,len(self.euro_history_index)
+        lines.append(f'Tahmin veri aktarımı (NBA geçmişi, toplam): {nba_hits} | mevcut kaynağa dönüş {nba_fallbacks}')
+        lines.append(f'Avrupa arşivlenmiş box aktarımı (toplam): {eu_hits} | indeks {eu_index}')
         lines.append('Avrupa güncel dakika/oyuncu etkisi ve piyasa ödeme kuralı henüz modele bağlı değil.')
         lines.append('Gözlenen veri ≠ eksiksiz veri. Canlı skor faydası ölçülmedi.')
         return lines

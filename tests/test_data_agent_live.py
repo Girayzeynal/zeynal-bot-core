@@ -82,3 +82,25 @@ def test_live_status_is_running_before_native_response(tmp_path):
     assert seen[0]['native_requests']==1
     assert seen[0]['current_stage']=='REQUEST_IN_PROGRESS'
     assert a.status['status']=='LIVE_SHADOW_NO_SOURCE'
+
+
+def test_storage_cap_does_not_admit_unsaved_receipt_or_stop_live_fetch(tmp_path,monkeypatch):
+    import time
+    from core.team_identity import digest
+    import hybrid_engine.data_agent_live as mod
+    stamp=int(time.time());calls=[]
+    def native(provider,url):
+        calls.append(url);doc={'a':1}
+        return dict(provider=provider,source_url=url,status='DOCUMENT_RECEIVED',http_status=200,document=doc,
+                    document_sha256=digest(doc),observed_at_utc=stamp,ingested_at_utc=stamp)
+    a=LiveDataAgent(tmp_path/'agent',fetcher=native)
+    monkeypatch.setattr(mod,'MAX_FILES',1)
+    url='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=401000123'
+    r=a.fetch('ESPN',url)
+    assert r['status']=='DOCUMENT_RECEIVED' and a.storage_limited
+    assert ('ESPN',url) not in a.admitted and a.counts['RECEIPT_NOT_PERSISTED_STORAGE_LIMIT']==1
+    a._disk()
+    assert a.storage_limited
+    a.forecast_transport('ESPN',url)
+    assert len(calls)==2 and a.handoff_hits==0
+    assert len(list(a.raw.glob('*.json')))==1

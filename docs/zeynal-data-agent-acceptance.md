@@ -46,3 +46,7 @@ Resmî EL/EC sezon kaydı + son tamamlanan maç stats/box, robots-gated tek habe
 ## Mevcut işçilerin tamamlanması
 
 Sonuç işçisi NBA yanında EL/EC için bekleyen maçların sezon kataloğunu işler. Bir lig/sezon için bir sorgu; ajanın geçerli önbelleği varsa tekrar sorgu yok. Mevcut kalibrasyon işçisi dondurulmuş Avrupa oyuncu adayını gerçek normal süre sonuçlarıyla takım/toplam/çeyrek MAE ve RMSE üzerinden karşılaştırır. Otomatik terfi veya olasılık kalibrasyonu iddiası yok. Arşiv denetiminde üç lig için aynı salt okunur yükleyici ve DB/WAL değişiklik kontrolü; eski kayıtlar korunur. Geçerli Avrupa box tekrar istenmez; CI aynı benchmark'ı ikinci kez çalıştırmaz. Canlı işletim ve piyasa/katılım kapsamı ayrı kabul gerektirir.
+
+## Depolama sınırı ve tahmin kanıtı
+
+Mevcut 256 MiB/4096 dosya sınırı korunur. Canlı gözlem alanı dolarsa ağ ve kaynak denetimi sürer; yeni kalıcı kanıt yazımı reddedilir, kaydedilmeyen zarf NBA önbellek aktarımına/Avrupa indeksine kabul edilmez. Bu durum ayrı gösterilir; eski kanıtlar otomatik silinmez. ESPN piyasa gözlemleri kaynak başına bir dosyada gruplanır; var olan aynı dosyayı yeniden yazma kaldırıldı. Kalıcı uzun dönem saklama alanının büyütülmesi ayrı işletim kararıdır. İzole V5 yeni tahminlerin ham JSON kaynak referanslarını kendi assets dizininde saklar; model girdi ve yayın kontrol saatleri ayrı kayıtlanır. Bu dizin ajan shadow deposundan bağımsızdır; eski tahminler değiştirilmez.
