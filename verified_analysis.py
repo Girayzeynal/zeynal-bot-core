@@ -419,10 +419,10 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 if euro_participation is not None:
                     try:
                         replayed=replay_euro_participation(euro_participation,euro_participation_context,target,euro_registration,cutoff)
-                        replay_status='RAW_RECEIPTS_REPLAY_MATCHED'
+                        replay_status='RAW_RECEIPTS_REPLAY_MATCHED' if replayed.get('archive_receipt_pins') else 'NO_FRESH_RAW_RECEIPTS'
                     except (ValueError,KeyError,TypeError,OSError,AttributeError,OverflowError):
                         replay_status='PARTICIPATION_RAW_REPLAY_REFUSED'
-                out_opt_in=euro_official_out_enabled is True and replayed is not None
+                out_opt_in=euro_official_out_enabled is True and bool(replayed and replayed.get('archive_receipt_pins'))
                 candidate_player=candidate(cut,euro_registration,replayed,
                     allow_official_out=out_opt_in,require_verified_reports=True)
                 candidate_player['participation_replay_status']=replay_status
