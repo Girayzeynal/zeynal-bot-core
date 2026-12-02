@@ -401,6 +401,8 @@ def review_diagnostics(review):
         official_pdf_sha256=review.get('official_pdf_sha256'),official_rows_sha256=review.get('official_rows_sha256'),
         official_pdf_http_status=review.get('official_pdf_http_status'),
         directory_witnesses=review.get('directory_witnesses',{}),
+        official_extraction_receipt_sha256=review.get('official_extraction_receipt_sha256'),
+        official_worker_row_schema_verified=review.get('official_worker_row_schema_verified'),
         official_target_identity_unmatched=review.get('official_target_identity_unmatched'),
         official_target_team_rows=review.get('official_target_team_rows'),
         official_fixture_rejected_rows=review.get('official_fixture_rejected_rows'),
@@ -523,7 +525,8 @@ class CurrentRosterReview:
         if prior and 0 <= now-prior['observed_at_utc'] < TTL:
             return prior
         if now < self.cooldowns.get(url, 0):
-            self.last_source_failure=self.failure_codes.get(url)
+            self.last_source_failure=dict(self.failure_codes.get(url) or {},status='ROSTER_SOURCE_COOLDOWN',
+                actual_http_attempted=False,next_attempt_utc=self.cooldowns[url])
             raise ValueError('ROSTER_SOURCE_COOLDOWN')
         r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock)
         if not isinstance(r,dict):r=dict(status='SOURCE_UNAVAILABLE')
@@ -705,11 +708,16 @@ class CurrentRosterReview:
                     base['official_pdf_sha256']=pdf['body_sha256']
                     base['official_pdf_http_status']=pdf.get('http_status')
                     base['official_rows_sha256']=extraction.get('rows_sha256')
+                    base['official_worker_row_schema_verified']=extraction.get('worker_row_schema_verified')
+                    base['official_worker_report_completeness_verified']=False
                     if extraction.get('rows'):
                         if (extraction.get('source_pdf_sha256') != pdf['body_sha256'] or
                                 extraction.get('rows_sha256') != digest(extraction['rows']) or
                                 len(extraction['rows']) > 500):
                             raise ValueError('ROSTER_EXTRACTION_PIN')
+                        extraction_pin=digest(extraction)
+                        publish_json(self.directory/('pdf-extraction-'+extraction_pin+'.json'),extraction)
+                        base['official_extraction_receipt_sha256']=extraction_pin
                         directories = {}; base['directory_witnesses']={}
                         stage='PLAYER_IDENTITIES'
                         for team in teams.values():
@@ -732,6 +740,12 @@ class CurrentRosterReview:
                         base['official_target_identity_unmatched']=sum(r.get('identity_status')!='EXACT_ESPN_ROSTER_MATCH' for r in official)
                         base['official_target_team_rows']={t['id']:sum(r['team_id']==t['id'] for r in official) for t in teams.values()}
                         base['espn_directory_unmatched']=sum(directories.get(r['team_id'],{}).get(player_key(r['player_name']))!=r['player_id'] for r in rows)
+                        # Preserve the original source player ID as evidence but
+                        # never feed a contradicted ID into the rotation path.
+                        for r in rows:
+                            if r['team_id'] in directories and directories[r['team_id']].get(player_key(r['player_name']))!=r['player_id']:
+                                r['source_player_id']=r['player_id'];r['player_id']=None
+                                r['identity_status']='PLAYER_ID_NOT_VERIFIED'
                         base['official_target_status_conflicts']=[]
                         for tid,pid in sorted({(r['team_id'],r['player_id']) for r in official if r['player_id']}):
                             grouped=[r for r in base['records'] if r['team_id']==tid and r['player_id']==pid]
