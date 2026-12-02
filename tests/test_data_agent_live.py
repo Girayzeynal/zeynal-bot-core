@@ -430,6 +430,7 @@ def test_euro_real_box_rotation_acceptance(euro_live_acceptance):
                            observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc']) for r in receipts],
         status=ep.get('status'),reason=ep.get('reason'),history_games=ep.get('history_games'),
         registered_minute_coverage=ep.get('registered_minute_coverage'),training_sha256=ep.get('training_sha256'),
+        history_fixture_ids=ep.get('history_fixture_ids'),training_box_pins=ep.get('training_box_pins'),
         historical_expected_minutes=ep.get('historical_expected_minutes'),expected_minutes=ep.get('expected_minutes'),
         paired_score_models=ep.get('paired_score_models'),paired_qmc_scores=ep.get('paired_qmc_scores'),
         official_out_status=ep.get('official_out_status'),participation_changes_primary=ep.get('participation_changes_primary'),
@@ -438,7 +439,18 @@ def test_euro_real_box_rotation_acceptance(euro_live_acceptance):
     assert ep.get('active_for_primary_score') is True,'REAL_BOX_MODEL_NOT_ACTIVE'
     assert ep.get('calibration_status')=='NOT_CALIBRATED'
     assert ep.get('paired_same_seed') is True and ep.get('training_sha256')
+    receipt_by_url={r['source_url']:r for r in receipts}
+    observed_box_pins={}
+    for row in order.values():
+        r=receipt_by_url.get(url_for(row))
+        if r is not None:
+            box=normalize_box(row,r)
+            if box['regulation_eligible']:observed_box_pins[row['fixture_id']]=box['source_digest']
+    assert len(ep['training_box_pins'])==ep['training_games']
+    assert all(observed_box_pins.get(x['fixture_id'])==x['source_sha256'] for x in ep['training_box_pins'])
     for side in ('home','away'):
+        assert len(ep['history_fixture_ids'][side])==ep['history_games'][side]
+        assert set(ep['history_fixture_ids'][side])<=set(observed_box_pins)
         assert ep['history_games'][side]>=6,'REAL_HISTORY_LESS_THAN_SIX'
         assert ep['registered_minute_coverage'][side]>=.85
         for rotations in (ep['historical_expected_minutes'],ep['expected_minutes']):
