@@ -51,19 +51,39 @@ def bias_review(rows,target,cutoff,model_digest):
         except (KeyError,TypeError,ValueError):continue
     # Never pool two strategy versions even if an erroneous digest is reused.
     if len({r['model_version'] for r,_,_ in clean})>1:clean=[]
-    raw_errors=[];adjusted_errors=[]
+    raw_errors=[];adjusted_errors=[];shape_errors=[]
+    def zero_sum(shift):
+        # Preserve each team's regulation total, not merely the combined total.
+        return shift-shift.mean(axis=0,keepdims=True)
     for r,p,a in clean:
         prior=[pp-aa for h,pp,aa in clean if h['label_available_utc']<r['prediction_generated_at_utc']]
         if not prior:continue
-        corrected=p-np.sum(prior,axis=0)/(len(prior)+4.)
+        shift=-np.sum(prior,axis=0)/(len(prior)+4.)
+        corrected=p+shift
+        shaped=p+zero_sum(shift)
         if np.any(corrected<0):corrected=p
-        raw_errors.append(p-a);adjusted_errors.append(corrected-a)
-    raw,adj=score_stats(raw_errors),score_stats(adjusted_errors)
+        if np.any(shaped<0):shaped=p
+        raw_errors.append(p-a);adjusted_errors.append(corrected-a);shape_errors.append(shaped-a)
+    raw,adj,shape=map(score_stats,(raw_errors,adjusted_errors,shape_errors))
     n=len(clean);paired=len(raw_errors)
     candidate=-np.sum([p-a for _,p,a in clean],axis=0)/(n+4.) if n else np.zeros((4,2))
     passed=bool(paired>=MIN_PAIRED and all(adj[k][m]<=raw[k][m]+1e-9 for k in ('team','total','quarters') for m in ('mae','rmse')) and adj['total']['mae']<raw['total']['mae']-1e-9 and adj['team']['mae']<raw['team']['mae']-1e-9)
-    info=dict(status='BIAS_GUARD_PASSED_UNCALIBRATED' if passed else 'BIAS_HELD_SHADOW_ONLY',n=n,weight=n/(n+4.),paired=paired,minimum_paired=MIN_PAIRED,baseline=raw,candidate=adj,candidate_shift=candidate.tolist(),applied=False,guard_passed=passed,automatic_model_promotion=False,probability_calibrated=False)
-    return candidate if passed else np.zeros((4,2)),info
+    shape_candidate=zero_sum(candidate)
+    # Independently validate period allocation. Full-game accuracy must stay
+    # unchanged; it need not improve when the correction only redistributes.
+    shape_passed=bool(paired>=MIN_PAIRED
+        and shape['quarters']['mae']<raw['quarters']['mae']-1e-9
+        and shape['quarters']['rmse']<raw['quarters']['rmse']-1e-9
+        and all(abs(shape[k][m]-raw[k][m])<=1e-9 for k in ('team','total') for m in ('mae','rmse','bias')))
+    # Avoid double correction: choose full correction if admitted, else shape only.
+    mode='FULL_BIAS' if passed else 'PERIOD_SHAPE_ONLY' if shape_passed else 'NONE'
+    status='BIAS_GUARD_PASSED_UNCALIBRATED' if passed else 'PERIOD_SHAPE_GUARD_PASSED_UNCALIBRATED' if shape_passed else 'BIAS_HELD_SHADOW_ONLY'
+    selected=candidate if passed else shape_candidate if shape_passed else np.zeros((4,2))
+    info=dict(status=status,n=n,weight=n/(n+4.),paired=paired,minimum_paired=MIN_PAIRED,baseline=raw,candidate=adj,candidate_shift=candidate.tolist(),applied=False,guard_passed=passed or shape_passed,
+        correction_mode=mode,full_bias_guard_passed=passed,period_shape_guard_passed=shape_passed,
+        period_shape_candidate=shape,period_shape_shift=shape_candidate.tolist(),selected_shift=selected.tolist(),
+        automatic_model_promotion=False,probability_calibrated=False)
+    return selected,info
 
 
 def review(report,now):
@@ -124,7 +144,10 @@ def render(result):
         for g in r['cohorts']:
             b=g['bias'];w=g['winner'];lines.append(f"{g['model_version']} {g['model_digest'][:12]} | n={g['n']} | {b['status']} | eşleşmiş deney {b['paired']}")
             lines.append(f"Takım MAE/RMSE {g['team']['mae']:.2f}/{g['team']['rmse']:.2f} | Toplam MAE/RMSE {g['total']['mae']:.2f}/{g['total']['rmse']:.2f}")
-            if b['baseline']:lines.append(f"Ham → aday toplam MAE {b['baseline']['total']['mae']:.2f} → {b['candidate']['total']['mae']:.2f} (geriye dönük)")
+            if b['baseline']:
+                lines.append(f"Ham → aday toplam MAE {b['baseline']['total']['mae']:.2f} → {b['candidate']['total']['mae']:.2f} (geriye dönük)")
+                shape=b['period_shape_candidate']
+                lines.append(f"Çeyrek dağılımı MAE {b['baseline']['quarters']['mae']:.2f} → {shape['quarters']['mae']:.2f} | Toplam korunur | Mod {b['correction_mode']}")
             if w:lines.append(f"3 sınıf Brier {w['brier']:.4f} | Log loss {w['log_loss']:.4f} | n={w['n']}")
             for p in g['probability_trial']['cohorts']:lines.append(f"Sıcaklık deneyi Brier {p['baseline_brier']:.4f} → {p['candidate_brier']:.4f} | önceki etiketli n={p['with_prior']}")
             lines.append('Periyot toplam MAE: '+' | '.join(f"{k} {v['mae']:.2f}" for k,v in {**g['periods'],**g['halves']}.items()))

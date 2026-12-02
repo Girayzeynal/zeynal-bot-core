@@ -49,6 +49,32 @@ class P3Tests(TestCase):
         np.testing.assert_allclose(shift,-2.)
         self.assertLess(info['candidate']['total']['mae'],info['baseline']['total']['mae'])
 
+    def test_period_only_bias_does_not_require_full_total_improvement(self):
+        quarters=[[25.,25.],[25.,25.],[31.,29.],[19.,21.]]
+        rows=[row(i,offset=0,predicted_quarters=quarters,uncorrected_quarters=quarters) for i in range(4)]
+        correction,info=bias_review(rows,TARGET,NOW,MODEL)
+        self.assertFalse(info['full_bias_guard_passed'])
+        self.assertTrue(info['period_shape_guard_passed'])
+        self.assertTrue(info['guard_passed'])
+        self.assertEqual(info['correction_mode'],'PERIOD_SHAPE_ONLY')
+        np.testing.assert_allclose(correction.sum(axis=0),[0.,0.],atol=1e-9)
+        np.testing.assert_allclose(correction,[[0,0],[0,0],[-3,-2],[3,2]])
+        self.assertLess(info['period_shape_candidate']['quarters']['mae'],info['baseline']['quarters']['mae'])
+        self.assertEqual(info['period_shape_candidate']['total']['mae'],0.)
+        self.assertFalse(info['probability_calibrated'])
+
+    def test_period_shape_cannot_use_same_batch_or_other_digest(self):
+        quarters=[[25.,25.],[25.,25.],[31.,29.],[19.,21.]]
+        rows=[row(i,offset=0,predicted_quarters=quarters,uncorrected_quarters=quarters,
+                  label_available_utc=NOW-1) for i in range(4)]
+        rows.extend(row(i+5,offset=0,model_digest='b'*64,predicted_quarters=quarters,
+                        uncorrected_quarters=quarters) for i in range(4))
+        correction,info=bias_review(rows,TARGET,NOW,MODEL)
+        self.assertEqual(info['n'],4)
+        self.assertEqual(info['paired'],0)
+        self.assertEqual(info['correction_mode'],'NONE')
+        np.testing.assert_allclose(correction,0.)
+
     def test_alternating_residuals_hold(self):
         shift,info=bias_review([row(i,offset=4*(-1)**i) for i in range(6)],TARGET,NOW,MODEL)
         self.assertFalse(info['guard_passed']);np.testing.assert_allclose(shift,0.)
