@@ -96,12 +96,61 @@ def render_timeline(text,times):
     return value
 
 
+
+def nba_p0_delivery_binding(report, state, parts, now):
+    """Do not claim delivery until the API acknowledges the bound message."""
+    import hashlib,re
+    from hybrid_engine.accuracy_delivery import release_sha
+    from hybrid_engine.production_mobile_ui import nba_p0_assessment_page
+    from hybrid_engine.data import local_path
+    from verified_analysis import MODEL_DIGEST
+    w=report.get('nba_p0_current_assessment')
+    if w is None:return None
+    p=w['payload'];snapshot=report['snapshot']
+    if (digest(p)!=w['sha256'] or p['original_snapshot_sha256']!=digest(snapshot) or
+            p['fixture_id']!=snapshot['fixture_id'] or p['model_digest']!=MODEL_DIGEST or
+            p['release_sha']!=release_sha() or not re.fullmatch('[0-9a-f]{40}',str(p['release_sha'])) or
+            not p['source_cutoff_utc']<=p['computed_at_utc']<=now<
+                min(p['paired']['source_valid_until_utc'],p['fixture_start_utc']-900)):
+        raise ValueError('P0_DELIVERY_CANDIDATE_BINDING_OR_CLOCK')
+    folder=local_path(state['nba_p0_archive_root'])/'roster'
+    path=local_path(report['nba_p0_assessment_path'])
+    if path.name!='nba-p0-assessment-'+w['sha256']+'.json' or not path.is_file() or path.stat().st_size>1024*1024 or json.loads(path.read_text())!=w:
+        raise ValueError('P0_DELIVERY_DURABLE_ASSESSMENT_PIN')
+    for key in ('pdf_sha256','extraction_sha256','source_review_sha256'):
+        if not re.fullmatch('[0-9a-f]{64}',str(p[key])):raise ValueError('P0_DELIVERY_SOURCE_PIN')
+    pdf=folder/('pdf-'+p['pdf_sha256']+'.pdf')
+    if pdf.is_symlink() or not pdf.is_file() or not 8<=pdf.stat().st_size<=8*1024*1024 or hashlib.sha256(pdf.read_bytes()).hexdigest()!=p['pdf_sha256']:
+        raise ValueError('P0_DELIVERY_PDF_PIN')
+    ext=folder/('pdf-extraction-'+p['extraction_sha256']+'.json')
+    if ext.is_symlink() or not ext.is_file() or ext.stat().st_size>512*1024:
+        raise ValueError('P0_DELIVERY_EXTRACTION_FILE')
+    e=json.loads(ext.read_text())
+    if digest(e)!=p['extraction_sha256'] or e['source_pdf_sha256']!=p['pdf_sha256']:
+        raise ValueError('P0_DELIVERY_EXTRACTION_PIN')
+    rp=folder/('review-'+p['source_review_sha256']+'.json')
+    if rp.is_symlink() or not rp.is_file() or rp.stat().st_size>1024*1024:raise ValueError('P0_DELIVERY_REVIEW_FILE')
+    review=json.loads(rp.read_text())
+    if review['sha256']!=p['source_review_sha256'] or digest(review['payload'])!=review['sha256']:
+        raise ValueError('P0_DELIVERY_REVIEW_PIN')
+    page=nba_p0_assessment_page(w)
+    indices=[i for i,v in enumerate(parts) if v==page]
+    if len(indices)!=1:raise ValueError('P0_DELIVERY_RENDER_BINDING')
+    return dict(candidate_sha256=w['sha256'],original_snapshot_sha256=digest(snapshot),
+        original_model_digest=snapshot['model_digest'],model_digest=p['model_digest'],
+        release_sha=p['release_sha'],pdf_sha256=p['pdf_sha256'],extraction_sha256=p['extraction_sha256'],
+        source_review_sha256=p['source_review_sha256'],candidate_part_index=indices[0],
+        primary=p['paired']['primary'],s2_conditional=p['paired']['s2_conditional'],
+        source_valid_until_utc=p['paired']['source_valid_until_utc'],
+        fixture_start_utc=p['fixture_start_utc'])
+
 async def reply_analysis(update,context,report,service):
     now=int(time.time())
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
     parts=list(report.get('html_parts') or [report['html']])
+    p0=await asyncio.to_thread(nba_p0_delivery_binding,report,context.application.bot_data,parts,now)
     # The mobile candidate already identifies its own clock. The delivery
     # journal below still binds the immutable original and Telegram response.
     if not report.get('compact_candidate_summary'):
@@ -109,6 +158,7 @@ async def reply_analysis(update,context,report,service):
     journal=context.application.bot_data.get('delivery_journal')
     key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='ANALYZE')) if journal else None
     acceptance=None
+    if p0 and not journal:raise ValueError('P0_DELIVERY_JOURNAL_REQUIRED')
     if journal:
         from hybrid_engine.accuracy_delivery import release_sha
         tokens=(getattr(update.message,'text',None) or '').split()
@@ -123,7 +173,11 @@ async def reply_analysis(update,context,report,service):
         part_key=key+':part:'+str(i) if journal else None
         request_pin=digest(getattr(update.message,'text',''))
         prior=await asyncio.to_thread(journal.get,part_key+':result') if journal else None
+        if p0 and int(time.time())>=min(p0['source_valid_until_utc'],p0['fixture_start_utc']-900):
+            raise ValueError('P0_DELIVERY_EXPIRED_BEFORE_SEND')
         if prior:
+            if p0 and (prior.get('nba_p0_binding')!=p0 or prior.get('message_sha256')!=digest(text)):
+                raise ValueError('P0_DELIVERY_REPLAY_CONFLICT')
             if prior.get('request_sha256')!=request_pin:raise ValueError('DELIVERY_UPDATE_ID_CONFLICT')
             if prior['status']!='TELEGRAM_ACCEPTED':raise ValueError('PRIOR_DELIVERY_UNCONFIRMED_NEW_USER_COMMAND_REQUIRED')
             from types import SimpleNamespace
@@ -132,6 +186,7 @@ async def reply_analysis(update,context,report,service):
         event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
             part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
         if acceptance:event['release_acceptance']=acceptance
+        if p0:event['nba_p0_binding']=p0
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
         try:sent=await update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
             reply_markup=report.get('reply_markup') if i==0 else None)
