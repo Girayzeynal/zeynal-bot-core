@@ -56,6 +56,20 @@ class P1IntegrationTests(TestCase):
         self.assertAlmostEqual(r['minutes_total']['home'],240.)
         self.assertTrue(r['active_for_primary_score'])
         self.assertIsNone(r['availability_probability'])
+    def test_status_prior_changes_minutes_and_score_once(self):
+        self.inputs['review']['records']=[dict(team_id='H',player_id='1',status='Questionable',source='NBA_OFFICIAL_PDF')]
+        before=self.compute()
+        prior=dict(probability=.511,fit_n=1103,fit_played=564)
+        with patch('hybrid_engine.availability_status_prior.status_prior',return_value=prior):
+            result=self.compute()
+        self.assertEqual(result['rotation_input_kind'],'HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR')
+        self.assertAlmostEqual(result['minutes_total']['home'],240.)
+        self.assertLess(result['expected_minutes']['home']['1'],before['expected_minutes']['home']['1'])
+        self.assertNotEqual(result['player_delta'],before['player_delta'])
+        self.assertAlmostEqual(result['conditional_sensitivity'][0]['probability'],.489)
+        self.assertIsNone(result['availability_probability'])
+        self.assertFalse(result['lineup_verified'])
+
     def test_stale_or_missing_history_abstains(self):
         self.inputs['valid_until_utc']=1000
         with self.assertRaises(Abstain):self.compute()
@@ -78,3 +92,28 @@ class P1IntegrationTests(TestCase):
             p,_=project_live_scores(*args,rotation_inputs={},player_directory='/synthetic')
         archive.assert_called_once();self.assertEqual(p['components']['native_rotation_fit_reason'],'NATIVE_FAIL')
         self.assertEqual(p['components']['player']['rotation_input_kind'],'ARCHIVED_MINUTE_PRIOR')
+
+
+class HistoricalAvailabilityPriorTests(TestCase):
+    def test_exact_official_report_and_held_out_counts(self):
+        from datetime import datetime, timezone
+        from hybrid_engine.availability_status_prior import status_prior,COUNTS
+        stamp=int(datetime(2026,12,1,23,0,tzinfo=timezone.utc).timestamp())
+        url='https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-12-01_06_00PM.pdf'
+        review=dict(official_pdf_clock_verified=True,official_stage='FIXTURE_ROWS',
+            official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED',
+            official_report=dict(report_timestamp_utc=stamp,source_url=url),
+            sources=[dict(url=url,body_sha256='a'*64,observed_at_utc=stamp+10)])
+        row=dict(source='NBA_OFFICIAL_PDF',status='Questionable',identity_status='EXACT_ESPN_ROSTER_MATCH',
+            status_updated_at_utc=stamp,note='Injury/Illness - Left Knee')
+        prior=status_prior(review,[row],stamp+60)
+        self.assertAlmostEqual(prior['probability'],564.5/1104)
+        self.assertFalse(prior['calibrated_for_target'])
+        self.assertEqual(sum(c[0] for c in COUNTS.values()),1700)
+        self.assertEqual(sum(c[2] for c in COUNTS.values()),716)
+        self.assertIsNone(status_prior(review,[row],stamp+1801))
+        self.assertIsNone(status_prior(review,[dict(row,identity_status='PLAYER_ID_NOT_VERIFIED')],stamp+60))
+        self.assertIsNone(status_prior(review,[dict(row,note='G League - Two-Way')],stamp+60))
+        self.assertIsNone(status_prior(review,[row,dict(source='ESPN',status='Out')],stamp+60))
+        self.assertIsNone(status_prior(dict(review,sources=[]),[row],stamp+60))
+        self.assertIsNone(status_prior(review,[dict(row,source='ESPN')],stamp+60))

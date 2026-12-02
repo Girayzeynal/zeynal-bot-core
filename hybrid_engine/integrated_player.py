@@ -179,8 +179,9 @@ def rotation_score_delta(cut,cohort,inputs):
     base=[rotations[s]['baseline_hypothetical_minutes'] for s in sides]
     control,control_pace,control_rating=predict(base,control=True)
     baseline,baseline_pace,baseline_rating=predict(base)
-    confirmed=[];uncertain=[];official_only=[]
+    confirmed=[];uncertain=[];official_only=[];priors=[{},{}]
     from hybrid_engine.player_minutes import _official_only_diagnostic_permission
+    from hybrid_engine.availability_status_prior import status_prior
     for i,s in enumerate(sides):
         grouped={}
         for row in review['records']:
@@ -200,11 +201,32 @@ def rotation_score_delta(cut,cohort,inputs):
                 out.add(pid);official_only.append(pid)
             elif not all(r['status']=='Available' for r in rows):
                 uncertain.append((i,pid))
+                prior=status_prior(review,rows,cut.cutoff_utc)
+                if prior is not None:
+                    # Estimate minutes conditional on playing from recent
+                    # observed appearances on this team, not from DNP zeros.
+                    team=cut.target[s+'_team_id'];active=[]
+                    for game in sorted(games,key=lambda g:g.get('fixture_start_utc',0),reverse=True):
+                        for side in sides:
+                            if game[side+'_team_id']==team:
+                                minutes=game['minutes'][side].get(pid,0)
+                                if minutes>0:active.append(minutes)
+                    if active:
+                        priors[i][pid]=dict(prior,minutes_when_playing=float(np.mean(active[:6])))
         confirmed.append(out)
-    def redistributed(i,excluded):
-        values=base[i];return dict(zip(values,capped_rotation([0. if p in excluded else v for p,v in values.items()])))
-    current=[redistributed(i,confirmed[i]) for i in range(2)]
-    if inputs['minutes'] is not None and not official_only:
+    # Expected-minute plug-in, not a mixture of joint availability scenarios.
+    # A player's absent state is still sampled only as a sensitivity below.
+    def redistributed(i,excluded,weighted=False):
+        values=base[i]
+        def weight(pid,v):
+            if pid in excluded:return 0.
+            if weighted and pid in priors[i]:
+                item=priors[i][pid];return item['probability']*item['minutes_when_playing']
+            return v
+        return dict(zip(values,capped_rotation([weight(pid,v) for pid,v in values.items()])))
+    current=[redistributed(i,confirmed[i],weighted=True) for i in range(2)]
+    prior_applied=any(priors)
+    if inputs['minutes'] is not None and not official_only and not prior_applied:
         packet=validate_minutes(inputs['minutes'],asof_utc=cut.cutoff_utc,fixture=cut.target)
         current=[{p['player_id']:p['expected_minutes'] for p in packet[s]} for s in sides]
     if any(current[i].get(p,0)>1e-8 for i in range(2) for p in confirmed[i]):
@@ -218,10 +240,11 @@ def rotation_score_delta(cut,cohort,inputs):
     for i,p in uncertain:
         hypothetical=list(current)
         try:
-            hypothetical[i]=redistributed(i,confirmed[i]|{p})
+            hypothetical[i]=redistributed(i,confirmed[i]|{p},weighted=True)
             candidate,_,_=predict(hypothetical)
             sensitivity.append(dict(player_id=p,side=sides[i],assumption='OUT_IF_NOT_AVAILABLE',
-                score_delta_from_selected=(candidate-adjusted).tolist(),probability=None))
+                score_delta_from_selected=(candidate-adjusted).tolist(),
+                probability=1-priors[i][p]['probability'] if p in priors[i] else None))
         except (ValueError,KeyError,TypeError):continue
     return dict(status='FITTED_ROTATION_DELTA_FROM_OBSERVED_PAST_BOXES',active_for_primary_score=True,
         training_games=len(games),training_sha256=digest(games),minutes_total={s:sum(current[i].values()) for i,s in enumerate(sides)},
@@ -231,7 +254,10 @@ def rotation_score_delta(cut,cohort,inputs):
         pace_score_delta=by_side(pace_delta),rating_score_delta=by_side(rating_delta),
         pace_control=control_pace,pace_historical=baseline_pace,pace_selected=selected_pace,
         rating_control=by_side(control_rating),rating_historical=by_side(baseline_rating),rating_selected=by_side(selected_rating),
-        rotation_input_kind='VALIDATED_MINUTE_PRIOR' if inputs['minutes'] is not None and not official_only else 'CONDITIONAL_HISTORICAL_ANCHOR',
+        rotation_input_kind=('HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR' if prior_applied else
+            'VALIDATED_MINUTE_PRIOR' if inputs['minutes'] is not None and not official_only else 'CONDITIONAL_HISTORICAL_ANCHOR'),
+        availability_priors={s:priors[i] for i,s in enumerate(sides)},
+        expected_minutes={s:current[i] for i,s in enumerate(sides)},
         official_only_out_player_ids=sorted(official_only),
         represented_minutes={s:sum(v for pid,v in current[i].items() if pid in players) for i,s in enumerate(sides)},
         neutral_prior_player_ids={s:sorted(pid for pid,v in current[i].items() if v>0 and pid not in players) for i,s in enumerate(sides)},

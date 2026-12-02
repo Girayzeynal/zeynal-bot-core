@@ -155,7 +155,10 @@ def score_cards(snapshot,created):
             lines.append(f"Oyuncu eğitim kapsamı: {n(m['home'])}/240 · {n(m['away'])}/240 dk; kalan nötr önsel.")
         if player.get('official_only_out_player_ids'):
             lines.append('Resmî Out bildirimi rotasyona uygulandı; ikinci kaynak teyidi yok.')
-        if player.get('rotation_input_kind')=='CONDITIONAL_HISTORICAL_ANCHOR' or player.get('unresolved_player_ids'):
+        if player.get('rotation_input_kind')=='HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR':
+            count=sum(len(x) for x in player.get('availability_priors',{}).values())
+            lines.append(f'Katılım: {count} oyuncuda tarihsel statü önseli; güncel teyit değil.')
+        if player.get('rotation_input_kind') in ('CONDITIONAL_HISTORICAL_ANCHOR','HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR') or player.get('unresolved_player_ids'):
             lines.append('Kadro/dakika koşullu; katılım teyidi yok.')
         else:lines.append('Dakika tahmini; kadro teyidi değil.')
     else:lines.append('Oyuncu etkisi uygulanmadı.')
