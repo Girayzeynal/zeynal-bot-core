@@ -309,7 +309,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
     result=dict(response)
     if candidate is None:
         note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:160])
-        summary=old_summary+'\n\n'+note
+        summary=old_summary+'\n\n'+note+'\n'+clock
         if len(summary.encode('utf-16-le'))//2>3500:
             summary=('🏀 <b>'+html.escape(original['home']['official_name'])+' – '+
                 html.escape(original['away']['official_name'])+'</b>\n'+note+'\n'+clock+
@@ -358,7 +358,9 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         # Do not insert a page into that array or rewrite any price/score.
         pages('archive',archive+extra('<b>İLK V1 / AYRI GÜNCEL P0 BAĞI</b>\n'+archive_note+
             '\nGüncel P0 hesap: '+computed+'\nAday SHA: '+candidate['sha256']+
-            '\nS0/S1/S2: Model / Kaynak düğmesinde. İlk tahmin değişmedi.'))
+            '\nS0/S1/S2 (ayrı P0 toplamı): '+' / '.join(n(paired['scenarios'][k]['qmc']['total']) for k in ('S0','S1','S2'))+
+            '\nSeçili: '+primary+' · S2 '+('koşullu' if paired['s2_conditional'] else 'kabul edilmiş')+
+            '\nAyrıntılar Model / Kaynak düğmesinde. İlk tahmin değişmedi.'))
         # Reopen the exact immutable review for display-only player labels.
         rp=Path(state['nba_p0_archive_root'])/'roster'/('review-'+p['source_review_sha256']+'.json')
         if rp.is_symlink() or not rp.is_file() or rp.stat().st_size>1024*1024:
@@ -373,6 +375,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         roster=['🏥 <b>P0 KADRO / SAKATLIK — AYRI SENARYO</b>',
             clock,'Güncel hesap: '+computed,'Kaynak kesiti: '+source,
             'S0 takım · S1 tarihsel rotasyon · S2 koşullu güncel rotasyon',
+            'QMC toplamları S0/S1/S2: '+' / '.join(n(paired['scenarios'][k]['qmc']['total']) for k in ('S0','S1','S2')),
             'Seçili: '+primary+' · S2 '+('koşullu' if paired['s2_conditional'] else 'kabul edilmiş'),
             'İki kaynakta OUT eşleşmesi, bağımsız katılım kabulü değildir.',
             'Açık kapılar: '+html.escape(', '.join(paired['gate']['reasons']) or 'Yok')]
@@ -392,10 +395,18 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                     (' · '+statuses if statuses else '')+(' · '+', '.join(notes) if notes else ''))
         # Separate stored section survives optional roster observation refreshes.
         pages('p0_roster',extra('\n'.join(roster)))
-        entry['p0_candidate_valid_until_utc']=valid
+        entry['p0_candidate_valid_until_utc']=min(valid,p['fixture_start_utc']-900)
+        entry['p0_candidate_source_cutoff_utc']=p['source_cutoff_utc']
         entry['p0_candidate_page_sha256']=digest(canonical)
         entry['p0_candidate_sha256']=candidate['sha256']
         result['nba_p0_current_assessment']=candidate
+        # Runtime diagnostics must identify the displayed P0 card, not the
+        # underlying V3 reference. This is presentation metadata only.
+        result['presented_model']=dict(role='P0_CURRENT_ASSESSMENT',version=p['model_version'],
+            projection_sha256=candidate['sha256'],generated_at_utc=p['computed_at_utc'],
+            valid_until_utc=entry['p0_candidate_valid_until_utc'],score_inputs=dict(
+                player_minutes='HISTORICAL_ROTATION' if primary=='S1' else 'CONDITIONAL_ROTATION',
+                injuries='HELD_CONDITIONAL' if paired['s2_conditional'] else 'ACCEPTED'))
         result['p0_mobile_card']=True
     if len(summary.encode('utf-16-le'))//2>3500:raise ValueError('P0_MOBILE_SUMMARY_BUDGET')
     entry['summary']=summary
