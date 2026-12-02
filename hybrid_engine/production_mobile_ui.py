@@ -177,8 +177,13 @@ def score_cards(snapshot,created):
         lines.append(f"200 dk/takım · {eu['training_games']} geçmiş maç · katılım teyitsiz, ana tahmin değişmedi.")
     elif eu:lines.append('Avrupa oyuncu adayı: '+html.escape(str(eu.get('reason','VERİ YETERSİZ'))))
     participation=player.get('participation') or {}
+    if c.get('europe_primary_rotation_policy'):
+        lines.append('Birincil rotasyon: '+('geçmiş dakika referansı; haberle değişmedi.' if c['europe_primary_rotation_policy']=='HISTORICAL_MINUTE_REFERENCE' else 'Avrupa oyuncu etkisi uygulanamadı; mevcut takım modeli.'))
+        lines.append('Katılım veri yolu: '+html.escape(str(c.get('europe_participation_status','UNKNOWN'))))
     if participation:
         lines.append('Katılım bildirimi: '+html.escape(str(participation.get('status','UNKNOWN')))+' | '+str(len(participation.get('source_rows',[])))+' kaynak satırı; kesin kadro değil.')
+        for source in participation.get('source_status',[])[:5]:
+            lines.append(html.escape(str(source.get('source'))+': '+str(source.get('status'))+' | eşleşen '+str(source.get('matched_rows',0))))
         for case in player.get('participation_scenarios',[])[:6]:
             name=html.escape(str(case.get('player_name') or case['player_id']))
             if case['status']=='CONDITIONAL_ONLY':

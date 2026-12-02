@@ -301,6 +301,33 @@ class LiveDataAgent:
             except ERRORS:continue
         return bind_participation(ctx,registration,observations,cutoff)
 
+    def collect_euro_participation(self,ctx):
+        """One actual public-source attempt within the existing cycle budget.
+        The opt-in live acceptance test uses this same path.
+        """
+        from hybrid_engine.europe_injury_public_sources import participation_sources,participation_priority,probe,request
+        now=int(self.clock())
+        if now>=ctx['fixture_start_utc']:return dict(status='POST_TIPOFF_NO_NEW_NEWS')
+        specs=[x for x in participation_sources(ctx) if now-self.news_attempts.get(x['url'],0)>=1800]
+        if not specs:return dict(status='NO_ELIGIBLE_SOURCE_COOLDOWN')
+        if self.calls+2>PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
+        spec=min(specs,key=lambda x:(self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
+        self.news_attempts[spec['url']]=now
+        def budgeted(url,**kw):
+            if self.calls>=PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
+            self.calls+=1
+            self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
+            return request(url,**kw)
+        try:
+            news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True)
+        except ERRORS as exc:
+            news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_ADAPTER_ERROR',error=type(exc).__name__)
+        news['observed_at_utc']=int(self.clock());news['ingested_at_utc']=int(self.clock())
+        path=self._save(self.raw,'news-candidate',news)
+        return dict(source=spec['name'],status=news['status'] if path else 'SOURCE_RECEIPT_NOT_PERSISTED',
+            http_status=news.get('http_status'),candidates=news.get('candidate_count',0),
+            stored=path is not None,player_status_verified=False)
+
     def _euro_task(self,g,rows,year,now):
         from hybrid_engine.europe_native_roster_source import endpoint,parse_native
         from hybrid_engine.boxes import url_for
@@ -352,26 +379,10 @@ class LiveDataAgent:
                 box=normalize_box(row,receipt)
                 self._save(self.raw,'box',box);report['boxes']+=1
             except ERRORS:report['box_rejected']+=1
-        # A single robots-gated public index per task, no paid or inferred status.
         try:
-            from hybrid_engine.europe_injury_public_sources import participation_sources,participation_priority,probe,request
             ctx=dict(league=league,fixture_id=g['canonical_id'],fixture_start_utc=g['start_ts_utc'],
                 home=dict(official_name=g['names']['home']),away=dict(official_name=g['names']['away']))
-            specs=[x for x in participation_sources(ctx) if now-self.news_attempts.get(x['url'],0)>=1800]
-            if specs and self.calls+2<=PER_CYCLE:
-                spec=min(specs,key=lambda x:(self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
-                self.news_attempts[spec['url']]=now
-                def budgeted(url,**kw):
-                    if self.calls>=PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
-                    self.calls+=1
-                    self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
-                    return request(url,**kw)
-                news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True)
-                # Actual observation completion, not the cycle-start clock.
-                news['observed_at_utc']=int(self.clock());news['ingested_at_utc']=int(self.clock())
-                self._save(self.raw,'news-candidate',news)
-                report['news']=dict(source=spec['name'],status=news['status'],candidates=news.get('candidate_count',0),
-                                    player_status_verified=False)
+            report['news']=self.collect_euro_participation(ctx)
         except ERRORS as exc:report['news']=dict(status='UNAVAILABLE',error=type(exc).__name__)
         return report
 

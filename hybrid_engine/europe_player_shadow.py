@@ -143,7 +143,9 @@ def candidate(cut,registration,participation=None):
             or participation.get('asof_utc')!=now or participation.get('actual_participation_verified') is not False
             or participation.get('availability_probability') is not None
             or participation.get('model_input')!='CONDITIONAL_SENSITIVITY_ONLY'
-            or not isinstance(participation.get('players'),list)):
+            or not isinstance(participation.get('players'),list)
+            or not isinstance(participation.get('source_rows'),list)
+            or not isinstance(participation.get('status'),str)):
             participation=dict(status='EURO_PARTICIPATION_CONTEXT_REFUSED',source_rows=[],players=[],
                 actual_participation_verified=False,availability_probability=None,model_input='CONDITIONAL_SENSITIVITY_ONLY')
         for item in participation.get('players',[]):
@@ -154,10 +156,32 @@ def candidate(cut,registration,participation=None):
             if not isinstance(evidence,str) or len(evidence)!=64 or any(c not in '0123456789abcdef' for c in evidence):continue
             if (side not in SIDES or item.get('team_id')!=target[side+'_team_id']
                 or pid not in directories[side] or item.get('availability_probability') is not None
-                or item.get('actual_participation_verified') is not False or not item.get('reported_absence_candidate')):continue
+                or item.get('actual_participation_verified') is not False or item.get('reported_absence_candidate') is not True):continue
+            # A hash-looking string is not evidence. Require the linked rows,
+            # their exact fixture/clock identity and the same resolved status.
+            reports=[r for r in participation['source_rows'] if isinstance(r,dict) and
+                r.get('side')==side and r.get('player_id')==pid]
+            try:
+                if not reports or any(
+                    str(r.get('league','')).upper()!=str(target['league']).upper()
+                    or any(r.get(k)!=target[k] for k in ('fixture_id','season','fixture_start_utc','home_team_id','away_team_id'))
+                    or r.get('team_id')!=target[side+'_team_id']
+                    or r.get('actual_participation_verified') is not False
+                    or r.get('availability_probability') is not None
+                    or r.get('reported_status') not in ('OUT','QUESTIONABLE','CLEARED')
+                    or type(r.get('priority')) is not int or not isinstance(r.get('source'),str)
+                    or any(type(r.get(k)) is not int for k in ('observed_at_utc','ingested_at_utc'))
+                    or not 0<r['observed_at_utc']<=r['ingested_at_utc']<=now
+                    or now-r['observed_at_utc']>1800 for r in reports):continue
+                reports.sort(key=lambda r:(r['priority'],-r['ingested_at_utc'],r['source']))
+                statuses={r['reported_status'] for r in reports}
+                if (digest(reports)!=evidence or not statuses & {'OUT','QUESTIONABLE'}
+                    or item['resolved_status']!=('CONFLICT' if len(statuses)>1 else reports[0]['reported_status'])):continue
+            except (ValueError,KeyError,TypeError,OverflowError):continue
             case=dict(side=side,player_id=pid,player_name=item.get('player_name'),reported_status=item['resolved_status'],
                       evidence_sha256=item['evidence_sha256'],assumption='PLAYER_ABSENT_HYPOTHESIS',
-                      availability_probability=None,primary_changed=False)
+                      availability_probability=None,primary_changed=False,
+                      active_for_primary_score=False,rotation_policy='ABSENT_HYPOTHESIS_ONLY')
             original=rotations[side]
             if pid not in original:
                 cases.append(dict(case,status='NO_POSITIVE_HISTORICAL_MINUTES'));continue
@@ -171,7 +195,9 @@ def candidate(cut,registration,participation=None):
                     score_delta_from_selected=dict(zip(SIDES,map(float,score-player)))))
             except (Abstain,ValueError,np.linalg.LinAlgError):
                 cases.append(dict(case,status='INSUFFICIENT_KNOWN_REPLACEMENT_ROTATION'))
-    return dict(participation=participation,participation_scenarios=cases,status='EURO_CONDITIONAL_PLAYER_SHADOW_NOT_CALIBRATED',active_for_primary_score=False,
+    return dict(participation=participation,participation_scenarios=cases,
+        primary_rotation_policy='HISTORICAL_MINUTE_REFERENCE',secondary_rotation_policy='ABSENT_HYPOTHESIS_ONLY',
+        participation_changes_primary=False,status='EURO_CONDITIONAL_PLAYER_SHADOW_NOT_CALIBRATED',active_for_primary_score=False,
         duration_minutes=DURATION,minutes_total={s:sum(rotations[s].values()) for s in SIDES},
         expected_minutes=rotations,registered_minute_coverage=coverage,
         unknown_current_minutes_player_ids=unknown,history_games=history_counts,training_games=len(games),

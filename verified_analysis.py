@@ -688,6 +688,7 @@ class VerifiedAnalyzeService:
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError):
                     market_status={'PROVIDER_BRIDGE':'INITIALIZATION_OR_COLLECTION_UNAVAILABLE'}
             cutoff=int(time.time())
+            participation_status='NOT_APPLICABLE' if code=='NBA' else 'REGISTRATION_OR_AGENT_UNAVAILABLE'
             if code!='NBA' and self.euro_participation_archive is not None and euro_kwargs.get('euro_registration'):
                 try:
                     pc=dict(target,league=code,home=report['home'],away=report['away'])
@@ -697,7 +698,9 @@ class VerifiedAnalyzeService:
                         if type(native_round) is int and 1<=native_round<=99:pc['native_round']=native_round
                     packet=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],cutoff)
                     euro_kwargs['euro_participation']=packet
-                except (ValueError,KeyError,TypeError,OSError,RuntimeError):pass
+                    participation_status=packet.get('status','SOURCE_PACKET_STATUS_MISSING') if isinstance(packet,dict) else 'SOURCE_PACKET_MISSING_OR_INVALID'
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError,OverflowError):
+                    participation_status='AGENT_PARTICIPATION_READ_FAILED'
             if code=='NBA':
                 from hybrid_engine.observed_markets import observe_espn
                 n_before=len(quotes)
@@ -740,7 +743,13 @@ class VerifiedAnalyzeService:
                 # Historical final boxes are not current-fixture source pins.
                 # Keep their original acquisition clocks separate; no refresh.
                 prediction['components']['agent_europe_box_sources']=euro_archive_pins
-            if code!='NBA':prediction['components']['europe_registration_status']=registration_status
+            if code!='NBA':
+                prediction['components']['europe_registration_status']=registration_status
+                admitted=(prediction['components'].get('player') or {}).get('participation')
+                prediction['components']['europe_participation_status']=(admitted or {}).get('status',participation_status)
+                prediction['components']['europe_primary_rotation_policy']=(
+                    'HISTORICAL_MINUTE_REFERENCE' if (prediction['components'].get('europe_player_shadow') or {}).get('active_for_primary_score')
+                    else 'TEAM_MODEL_WITHOUT_EURO_PLAYER_ROTATION')
             prediction['market_sources']=market_status
             prediction['market_evidence']=market_evidence
             # Preserve admitted quote payloads inside the immutable snapshot; no mutable lookup on replay.

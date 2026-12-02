@@ -207,7 +207,9 @@ def request(url,*,mime="text/html",limit=MAX_BYTES):
                     return dict(status="RECEIVED_PARTIAL",body=b"".join(parts),
                                 truncated=True)
                 parts.append(buf)
-        return dict(status="RECEIVED",body=b"".join(parts))
+        return dict(status="RECEIVED",body=b"".join(parts),http_status=200)
+    except requests.Timeout:
+        return dict(status="SOURCE_TIMEOUT")
     except requests.RequestException:
         return dict(status="SOURCE_UNREACHABLE")
 
@@ -369,6 +371,7 @@ def probe(spec,*,requester=request,now=None,read_article=False,capture_participa
     if capture_participation and not partial:
         import base64
         captured["participation_body_b64"]=base64.b64encode(body).decode("ascii")
+        captured["http_status"]=response.get("http_status")
     return dict(result,**captured,status=("SOURCE_INDEX_PARTIAL_CANDIDATES_ONLY" if partial
                                 else "SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY"),
                 incomplete_html=partial,captured_bytes=len(body),index_byte_limit=limit,
@@ -580,40 +583,59 @@ def bind_participation(ctx,registration,observations,cutoff):
                 source_rows=[],players=[],source_status=[],actual_participation_verified=False,
                 availability_probability=None,model_input="CONDITIONAL_SENSITIVITY_ONLY")
     if not 0<cutoff<ctx["fixture_start_utc"]:raise ValueError("PARTICIPATION_AFTER_TIPOFF")
-    if (not registration or registration.get("fixture_id")!=ctx["fixture_id"] or registration.get("season")!=ctx["season"]
+    if (not isinstance(registration,dict) or registration.get("fixture_id")!=ctx["fixture_id"] or registration.get("season")!=ctx["season"]
         or str(registration.get("league","")).upper()!=league):
         return dict(result,status="NO_MATCHED_REGISTRATION")
     lookup={};names={}
     for side in ("home","away"):
-        reg=registration["teams"][side];team=ctx[side+"_team_id"]
+        reg=registration["teams"].get(side) if isinstance(registration.get("teams"),dict) else None
+        team=ctx[side+"_team_id"]
         club=_official_team_key(league,ctx[side]["official_name"])
-        if reg["team_id"]!=team or not 0<reg["observed_at_utc"]<=reg["ingested_at_utc"]<=cutoff or cutoff-reg["observed_at_utc"]>3600:
+        if (not isinstance(reg,dict) or reg.get("team_id")!=team
+            or any(type(reg.get(k)) is not int for k in ("observed_at_utc","ingested_at_utc"))
+            or not 0<reg["observed_at_utc"]<=reg["ingested_at_utc"]<=cutoff or cutoff-reg["observed_at_utc"]>3600
+            or not isinstance(reg.get("players"),list)
+            or any(not isinstance(pid,str) or not pid for pid in reg["players"])
+            or len(set(reg["players"]))!=len(reg["players"])
+            or not isinstance(reg.get("player_names"),dict)):
             return dict(result,status="REGISTRATION_IDENTITY_OR_CLOCK_REFUSED")
         for pid in reg["players"]:
-            name=reg.get("player_names",{}).get(pid)
+            name=reg["player_names"].get(pid)
             names[(side,pid)]=name
             key=player_key(name)
             if key and club:lookup.setdefault((club,key),[]).append((side,pid))
     newest={}
-    for obs in observations:
+    for obs in observations if isinstance(observations,(tuple,list)) else ():
+        if not isinstance(obs,dict) or not isinstance(obs.get("url"),str):continue
         spec=specs.get(obs.get("url"));stamp=obs.get("observed_at_utc");ingested=obs.get("ingested_at_utc")
         if (not spec or obs.get("source")!=spec["name"] or obs.get("kind")!=spec["kind"]
             or type(stamp) is not int or type(ingested) is not int
             or not 0<stamp<=ingested<=cutoff or cutoff-stamp>PARTICIPATION_MAX_AGE):continue
         if obs["url"] not in newest or ingested>newest[obs["url"]]["ingested_at_utc"]:newest[obs["url"]]=obs
     grouped={}
-    for url,obs in sorted(newest.items()):
-        spec=specs[url];stamp=obs["observed_at_utc"];ingested=obs["ingested_at_utc"]
-        result["source_status"].append(dict(source=spec["name"],status=obs.get("status"),observed_at_utc=stamp))
+    for url,spec in sorted(specs.items()):
+        obs=newest.get(url)
+        if obs is None:
+            result["source_status"].append(dict(source=spec["name"],status="NO_FRESH_RECEIPT",observed_at_utc=None,matched_rows=0))
+            continue
+        stamp=obs["observed_at_utc"];ingested=obs["ingested_at_utc"]
+        source_state=dict(source=spec["name"],status=obs.get("status","SOURCE_RECEIPT_INVALID"),
+            observed_at_utc=stamp,http_status=obs.get("http_status"),matched_rows=0)
+        result["source_status"].append(source_state)
         if obs.get("status")!="SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY" or obs.get("incomplete_html"):continue
+        if obs.get("http_status") not in (None,200):
+            source_state["status"]="SOURCE_HTTP_CONFLICT";continue
         try:
             body=base64.b64decode(obs["participation_body_b64"],validate=True)
-            if not 0<len(body)<=MAX_INDEX_BYTES or hashlib.sha256(body).hexdigest()!=obs["document_sha256"]:continue
+            if not 0<len(body)<=MAX_INDEX_BYTES or hashlib.sha256(body).hexdigest()!=obs["document_sha256"]:
+                source_state["status"]="SOURCE_BODY_HASH_REFUSED";continue
             candidates,_=_page_candidates(body,url)
             meta=parse_metadata(body,observed_at_utc=stamp)
             published=meta["published_utc"] if meta["publication_time_status"]=="PRECISE_PAGE_PUBLICATION_TIME" else None
-            if meta["publication_time_status"]=="PUBLICATION_AFTER_OBSERVATION":continue
-        except (KeyError,TypeError,ValueError,OverflowError):continue
+            if meta["publication_time_status"]=="PUBLICATION_AFTER_OBSERVATION" or (published is not None and stamp-published>48*3600):
+                source_state["status"]="SOURCE_PUBLICATION_CLOCK_REFUSED";continue
+        except (KeyError,TypeError,ValueError,OverflowError):
+            source_state["status"]="SOURCE_BODY_OR_SCHEMA_REFUSED";continue
         for c in candidates:
             status=PARTICIPATION_STATUSES.get(c.get("source_reported_status"))
             club=_official_team_key(league,c.get("team_text"))
@@ -634,6 +656,7 @@ def bind_participation(ctx,registration,observations,cutoff):
                      observed_at_utc=stamp,ingested_at_utc=ingested,source_scope=scope,reported_status=status,
                      actual_participation_verified=False,availability_probability=None)
             result["source_rows"].append(row);grouped.setdefault((side,pid),[]).append(row)
+            source_state["matched_rows"]+=1
     for (side,pid),name in sorted(names.items()):
         reports=sorted(grouped.get((side,pid),[]),key=lambda x:(x["priority"],-x["ingested_at_utc"],x["source"]))
         statuses={x["reported_status"] for x in reports}
@@ -641,5 +664,7 @@ def bind_participation(ctx,registration,observations,cutoff):
         result["players"].append(dict(side=side,team_id=ctx[side+"_team_id"],player_id=pid,player_name=name,
             resolved_status=resolved,preferred_source=reports[0]["source"] if reports else None,
             evidence_sha256=digest(reports),reported_absence_candidate=bool(statuses & {"OUT","QUESTIONABLE"}),
+            primary_rotation_policy="HISTORICAL_MINUTE_REFERENCE",
+            secondary_rotation_policy="ABSENT_HYPOTHESIS_ONLY" if statuses & {"OUT","QUESTIONABLE"} else "NONE",
             actual_participation_verified=False,availability_probability=None))
     return dict(result,status="REPORTS_BOUND_CONDITIONAL_ONLY" if result["source_rows"] else "NO_ADMITTED_REPORTS")
