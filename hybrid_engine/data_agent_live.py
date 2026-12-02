@@ -57,6 +57,7 @@ class LiveDataAgent:
         self.last_roster={};self.roster_reviewer=None
         self.cycle_started=None
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
+        self.news_next={};self.news_host_next={};self.news_backoff_loaded=False
         self.admitted={};self.admission_lock=threading.Lock();self.handoff_hits=0
         self.last_euro=0;self.last_nba=0
         self.euro_history_index={};self.nba_history_index={};self.history_index_ready=False;self.euro_handoff_hits=0
@@ -301,6 +302,23 @@ class LiveDataAgent:
             except ERRORS:continue
         return bind_participation(ctx,registration,observations,cutoff)
 
+    def _restore_news_backoff(self):
+        """Recover persisted rate-limit/refusal deadlines after a process restart."""
+        if self.news_backoff_loaded:return
+        self.news_backoff_loaded=True
+        for i,path in enumerate(self.raw.glob('news-candidate-*.json')):
+            if i>=MAX_FILES:break
+            try:
+                if path.is_symlink() or path.stat().st_size>2*1024*1024:continue
+                x=json.loads(path.read_text())
+                if path.name!='news-candidate-'+digest(x)+'.json':continue
+                url=x['url'];host=urlsplit(url).hostname
+                for mapping,key,field in ((self.news_next,url,'next_attempt_utc'),
+                        (self.news_host_next,host,'host_retry_after_utc'),(self.news_attempts,url,'observed_at_utc')):
+                    stamp=x.get(field)
+                    if type(stamp) is int and stamp>0:mapping[key]=max(mapping.get(key,0),stamp)
+            except ERRORS:continue
+
     def collect_euro_participation(self,ctx):
         """One actual public-source attempt within the existing cycle budget.
         The opt-in live acceptance test uses this same path.
@@ -308,25 +326,54 @@ class LiveDataAgent:
         from hybrid_engine.europe_injury_public_sources import participation_sources,participation_priority,probe,request
         now=int(self.clock())
         if now>=ctx['fixture_start_utc']:return dict(status='POST_TIPOFF_NO_NEW_NEWS')
-        specs=[x for x in participation_sources(ctx) if now-self.news_attempts.get(x['url'],0)>=1800]
+        self._restore_news_backoff()
+        specs=[x for x in participation_sources(ctx) if now>=self.news_next.get(x['url'],0)
+               and now>=self.news_host_next.get(urlsplit(x['url']).hostname,0)]
         if not specs:return dict(status='NO_ELIGIBLE_SOURCE_COOLDOWN')
         if self.calls+2>PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
         spec=min(specs,key=lambda x:(self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
         self.news_attempts[spec['url']]=now
+        self.news_next[spec['url']]=now+300
+        failures=[]
         def budgeted(url,**kw):
             if self.calls>=PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
             self.calls+=1
             self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
-            return request(url,**kw)
+            answer=request(url,**kw)
+            if answer.get('http_status') in (401,403,429):failures.append(answer)
+            return answer
         try:
-            news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True)
+            news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True,
+                       participation_context=ctx)
         except ERRORS as exc:
             news=dict(source=spec['name'],url=spec['url'],kind=spec['kind'],status='SOURCE_ADAPTER_ERROR',error=type(exc).__name__)
         news['observed_at_utc']=int(self.clock());news['ingested_at_utc']=int(self.clock())
+        finished=news['observed_at_utc'];host=urlsplit(spec['url']).hostname
+        # 900s success overlaps the unchanged 1800s evidence age.
+        # 300s transient retry; never retry a denied host by switching its URL.
+        delay=900 if news.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY' else 300
+        if news.get('status') in ('SOURCE_ROBOTS_DISALLOW','SOURCE_ROBOTS_INVALID'):
+            delay=21600
+        for failure in failures:
+            code=failure['http_status']
+            hold=1800 if code==429 else 21600
+            retry=failure.get('retry_after')
+            try:
+                if isinstance(retry,str) and retry.strip().isdigit():hold=max(hold,int(retry.strip()))
+                elif retry:
+                    from email.utils import parsedate_to_datetime
+                    dt=parsedate_to_datetime(retry)
+                    if dt.tzinfo is not None:hold=max(hold,int(dt.timestamp())-finished)
+            except (TypeError,ValueError,OverflowError):pass
+            self.news_host_next[host]=max(self.news_host_next.get(host,0),finished+hold)
+        self.news_next[spec['url']]=max(finished+delay,self.news_host_next.get(host,0))
+        news['next_attempt_utc']=self.news_next[spec['url']]
+        news['host_retry_after_utc']=self.news_host_next.get(host,0)
         path=self._save(self.raw,'news-candidate',news)
         return dict(source=spec['name'],status=news['status'] if path else 'SOURCE_RECEIPT_NOT_PERSISTED',
             http_status=news.get('http_status'),candidates=news.get('candidate_count',0),
-            stored=path is not None,player_status_verified=False)
+            stored=path is not None,player_status_verified=False,next_attempt_utc=news['next_attempt_utc'],
+            host_retry_after_utc=news['host_retry_after_utc'])
 
     def _euro_task(self,g,rows,year,now):
         from hybrid_engine.europe_native_roster_source import endpoint,parse_native
@@ -380,7 +427,8 @@ class LiveDataAgent:
                 self._save(self.raw,'box',box);report['boxes']+=1
             except ERRORS:report['box_rejected']+=1
         try:
-            ctx=dict(league=league,fixture_id=g['canonical_id'],fixture_start_utc=g['start_ts_utc'],
+            ctx=dict(league=league,season=season,fixture_id=g['canonical_id'],fixture_start_utc=g['start_ts_utc'],
+                home_team_id=g['home_team_id'],away_team_id=g['away_team_id'],native_round=g.get('native_round'),
                 home=dict(official_name=g['names']['home']),away=dict(official_name=g['names']['away']))
             report['news']=self.collect_euro_participation(ctx)
         except ERRORS as exc:report['news']=dict(status='UNAVAILABLE',error=type(exc).__name__)
@@ -459,7 +507,7 @@ class LiveDataAgent:
                         if g['completed'] or not now+300<g['start_ts_utc']<=now+36*3600:continue
                         x=native[g['provider_fixture_ids'][0]]
                         names={side:x[k]['club'].get('name',g[side+'_team_id']) for side,k in (('home','local'),('away','road'))}
-                        upcoming_rows.append(dict(g,names=names))
+                        upcoming_rows.append(dict(g,names=names,native_round=x.get('round')))
                     history_rows=[v[-1] for v in historical_rows([(c,c['sha256'])])]
                     self.euro_cache[(code,year)]=(stamp,fixtures,upcoming_rows,history_rows)
                     state='CATALOG_OBSERVED'
@@ -476,7 +524,7 @@ class LiveDataAgent:
         roster_targets=[g for g in targets.values()
             if 900<g['start_ts_utc']-now<=5400
             and now-self.last_roster.get(g['canonical_id'],0)>=900]
-        eu_eligible=[g for g in euro_targets if now-self.euro_tasks.get(g['canonical_id'],0)>=1800]
+        eu_eligible=[g for g in euro_targets if now-self.euro_tasks.get(g['canonical_id'],0)>=900]
         # Alternate eligible league tasks; prioritize near-tip NBA injuries.
         if eu_eligible and (not roster_targets or now-self.last_euro>=900) and (not eligible or self.last_euro<=self.last_nba):
             g=min(eu_eligible,key=lambda x:(self.euro_tasks.get(x['canonical_id'],0),x['start_ts_utc'],x['canonical_id']))
