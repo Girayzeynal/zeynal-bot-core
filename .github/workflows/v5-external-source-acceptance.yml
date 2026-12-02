@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - ci/v5-external-source-acceptance-20261202
+      - feat/euro-p0-evidence-integrity-20261202
   workflow_dispatch:
     inputs:
       fixture_day:
@@ -29,6 +30,7 @@ env:
   MKL_NUM_THREADS: "1"
 jobs:
   code:
+    if: github.ref_name == 'ci/v5-external-source-acceptance-20261202'
     name: New resilience tests (no old synthetic replay)
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -55,6 +57,7 @@ jobs:
           path: ci-evidence/
           retention-days: 14
   native:
+    if: github.ref_name == 'ci/v5-external-source-acceptance-20261202'
     name: Native APIs, NBA PDF, public market endpoint, auth metadata
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -82,6 +85,7 @@ jobs:
           path: ci-evidence/
           retention-days: 14
   participation:
+    if: github.ref_name == 'ci/v5-external-source-acceptance-20261202'
     name: Actual fixture participation source gate
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -111,6 +115,7 @@ jobs:
           path: ci-evidence/
           retention-days: 14
   clubs:
+    if: github.ref_name == 'ci/v5-external-source-acceptance-20261202'
     name: All 82 official club news entry points
     runs-on: ubuntu-latest
     timeout-minutes: 22
@@ -146,7 +151,7 @@ jobs:
   acceptance:
     name: Overall access gate (fail closed)
     needs: [code, native, participation, clubs]
-    if: always()
+    if: always() && github.ref_name == 'ci/v5-external-source-acceptance-20261202'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -160,3 +165,41 @@ jobs:
           printf 'Code=%s Native=%s Participation=%s Clubs=%s\n' "$CODE" "$NATIVE" "$PARTICIPATION" "$CLUBS" | tee -a "$GITHUB_STEP_SUMMARY"
           echo 'No deployment, no actual player participation claim, no paid market coverage claim.' >> "$GITHUB_STEP_SUMMARY"
           test "$CODE" = success && test "$NATIVE" = success && test "$PARTICIPATION" = success && test "$CLUBS" = success
+
+  native-box-rotation:
+    name: Actual native box S0/S1 only — NOT full source or deployment acceptance
+    if: github.ref_name == 'feat/euro-p0-evidence-integrity-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install -r requirements.txt pytest pytest-asyncio
+      - name: Compile new integration and run one new native-only actual-data test
+        env:
+          ZEYNAL_LIVE_BOX_ROTATION: "1"
+          ZEYNAL_LIVE_REQUIRE_OUT: "0"
+          ZEYNAL_LIVE_ACCEPTANCE_ROOT: ${{ runner.temp }}/euro-native-acceptance
+          ZEYNAL_LIVE_FIXTURE_DAY: ${{ inputs.fixture_day || '2026-12-03' }}
+          ZEYNAL_LIVE_HOME: ${{ inputs.home || 'Anadolu Efes Istanbul' }}
+          ZEYNAL_LIVE_AWAY: ${{ inputs.away || 'Valencia Basket' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          echo 'Native-only: no editorial HTTP, no old replay, no production deployment.'
+          python -m py_compile hybrid_engine/europe_injury_public_sources.py hybrid_engine/data_agent_live.py hybrid_engine/europe_player_shadow.py verified_analysis.py tests/test_data_agent_live.py
+          python -m pytest -v -s --tb=short tests/test_data_agent_live.py::test_euro_real_box_rotation_acceptance --junitxml=ci-evidence/native-box.xml 2>&1 | tee ci-evidence/native-box.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-box-rotation-evidence
+          path: |
+            ci-evidence/
+            ${{ runner.temp }}/euro-native-acceptance/receipts/
+          retention-days: 14
