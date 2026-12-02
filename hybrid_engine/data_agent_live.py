@@ -62,6 +62,7 @@ class LiveDataAgent:
         self.status={'status':'NOT_STARTED'}
         self.storage_limited=False;self.unstored=0;self.handoff_fallbacks=0
         self.last_roster={};self.roster_reviewer=None
+        self.nba_p0_strict=False;self.nba_p0_native_next=0;self.nba_p0_native_backoff_loaded=False
         self.cycle_started=None
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
         self.news_next={};self.news_host_next={};self.news_backoff_loaded=False
@@ -78,8 +79,31 @@ class LiveDataAgent:
             current_provider=provider or self.status.get('current_provider'),
             current_stage=stage or self.status.get('current_stage'))
 
+    def _nba_p0_native_block(self):
+        # Share ESPN host refusals between isolated history and roster phases.
+        # Only the explicit acceptance CLI uses this additional persisted gate.
+        from hybrid_engine.current_roster import roster_source_backoff
+        now=int(self.clock())
+        if not self.nba_p0_native_backoff_loaded:
+            for i,p in enumerate(self.raw.glob('nba-p0-native-failure-*.json')):
+                if i>=MAX_FILES or p.is_symlink() or p.stat().st_size>8192:
+                    raise ValueError('NBA_P0_NATIVE_BACKOFF_ARCHIVE_REFUSED')
+                row=json.loads(p.read_text())
+                if (p.stem!='nba-p0-native-failure-'+digest(row)
+                    or row.get('format')!='NBA_P0_NATIVE_FAILURE_V1' or not allowed('ESPN',row['url'])
+                    or row.get('http_status') not in (401,403,429)
+                    or any(type(row.get(k)) is not int for k in ('observed_at_utc','next_attempt_utc'))
+                    or not 0<row['observed_at_utc']<=now or row['next_attempt_utc']<row['observed_at_utc']):
+                    raise ValueError('NBA_P0_NATIVE_BACKOFF_ARCHIVE_REFUSED')
+                self.nba_p0_native_next=max(self.nba_p0_native_next,row['next_attempt_utc'])
+            self.nba_p0_native_backoff_loaded=True
+        other=roster_source_backoff(self.root/'roster',now).get('site.api.espn.com',{})
+        return max(self.nba_p0_native_next,other.get('next_attempt_utc',0))
+
     def _roster_get(self,url,*,deadline):
         from hybrid_engine.current_roster import native_get
+        if self.nba_p0_strict and urlsplit(url).hostname=='site.api.espn.com' and int(self.clock())<self._nba_p0_native_block():
+            return dict(status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=self._nba_p0_native_block())
         if self.calls>=PER_CYCLE:
             return dict(status='AGENT_CYCLE_BUDGET')
         self.calls+=1
@@ -91,9 +115,27 @@ class LiveDataAgent:
 
     def _native(self,provider,url):
         if self.calls>=PER_CYCLE:return dict(provider=provider,source_url=url,status='AGENT_CYCLE_BUDGET')
+        guarded=self.nba_p0_strict and provider=='ESPN'
+        if guarded:
+            until=self._nba_p0_native_block()
+            if int(self.clock())<until:return dict(provider=provider,source_url=url,status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until)
+            if self.storage_limited or self.bytes+8192>DISK_CAP or self.files>=MAX_FILES:
+                return dict(provider=provider,source_url=url,status='NBA_P0_STORAGE_RESERVE_NO_REQUEST')
         self.calls+=1
         self._progress(provider,'REQUEST_IN_PROGRESS')
-        return self.fetcher(provider,url)
+        result=self.fetcher(provider,url)
+        if guarded and result.get('http_status') in (401,403,429):
+            from hybrid_engine.provider_access import retry_delay
+            observed=int(self.clock());http=result['http_status']
+            delay=max(1800 if http==429 else 21600,
+                retry_delay(result.get('retry_after_seconds'),now=observed,maximum=10**10))
+            row=dict(format='NBA_P0_NATIVE_FAILURE_V1',url=url,http_status=http,
+                observed_at_utc=observed,next_attempt_utc=observed+delay)
+            self.nba_p0_native_next=row['next_attempt_utc']
+            if self._save(self.raw,'nba-p0-native-failure',row) is None:
+                raise ValueError('NBA_P0_NATIVE_FAILURE_NOT_DURABLE')
+            result=dict(result,next_attempt_utc=row['next_attempt_utc'])
+        return result
 
     def _disk(self):
         size=0;count=0
@@ -962,7 +1004,7 @@ def nba_p0_main():
     args=p.parse_args()
     pairs=[tuple(x.split('|')) for x in args.match]
     if any(len(x)!=2 or not all(y.strip() for y in x) for x in pairs):p.error('exact home|away required')
-    agent=LiveDataAgent(Path(args.root).expanduser())
+    agent=LiveDataAgent(Path(args.root).expanduser());agent.nba_p0_strict=True
     fd=os.open(agent.root/'.nba-p0-cycle.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     result=dict(status='BLOCKED',phase=args.phase,forecast_created=False,production_changed=False)
     try:
