@@ -648,7 +648,7 @@ def install_display(state,assessments):
     state['verified_analysis_service']=Display()
 
 
-def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False, release_sha=None, output=None):
+def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False, release_sha=None, output=None, quotes=(), price_status='NO_NATIVE_PRICE_RECEIPTS'):
     """Read actual wave-one receipts; offline replay never creates a forecast.
 
     Live isolated publication is a separate immutable current assessment,
@@ -833,8 +833,21 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
         box_pins=sorted(digest(b) for b in boxes))
     t=dict(league='NBA',season=review['season'],fixture_id=target['canonical_id'],
         fixture_start_utc=target['start_ts_utc'],home_team_id=target['home_team_id'],away_team_id=target['away_team_id'])
+    # Only live, independently re-admitted native prices from this fixture,
+    # available at the actual cutoff. No synthetic lines or borrowed V3 mass.
+    accepted=[]
+    if live:
+        for wq in quotes:
+            q=wq['payload']
+            if (digest(q)!=wq['sha256'] or q.get('source_provider')!='THE_ODDS_API'
+                    or q.get('publisher_price_time_verified') is not True
+                    or q.get('settlement_scope')!='UNKNOWN'
+                    or any(q.get(k)!=t[k] for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id'))
+                    or not 0<q['published_at_utc']<=q['observed_at_utc']<=q['ingested_at_utc']<=cutoff
+                    or cutoff-q['published_at_utc']>300):continue
+            accepted.append(wq)
     prediction,_=project_live_scores([i[0] for i in items],t['home_team_id'],t['away_team_id'],
-        [i[1] for i in items],t,cutoff,box_receipts=[i[2] for i in items],rotation_inputs=inputs)
+        [i[1] for i in items],t,cutoff,quotes=accepted,box_receipts=[i[2] for i in items],rotation_inputs=inputs)
     paired=prediction['components'].get('nba_p0_scenarios')
     if not paired:raise Abstain('P0_PAIRED_SCENARIO_UNAVAILABLE:'+str(prediction['components'].get('player_reason')))
     player=prediction['components']['player']
@@ -844,6 +857,61 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
                 raise ValueError('P0_ROTATION_CONSERVATION')
         if any(player['conditional_expected_minutes'][side].get(pid,0)!=0 for pid in player['confirmed_absences'][side]):
             raise ValueError('P0_OUT_NOT_ZERO')
+    # The selected scenario's QMC paths already produced these distributions
+    # inside the unchanged score engine. Persist them rather than simulate
+    # again or borrow a V3 interval. Clock, seed and selected score must agree.
+    import math
+    qmc=prediction.get('qmc') or {}
+    winner=prediction.get('winner')
+    bands=prediction.get('intervals') or {}
+    selected=paired['scenarios'][paired['primary']]['qmc']
+    if (qmc.get('seed')!=paired['scenarios'][paired['primary']]['seed']
+            or any(abs(prediction[k]-selected[k])>1e-8 for k in ('home','away','total'))
+            or not isinstance(winner,(list,tuple)) or len(winner)!=3
+            or any(type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=1 for v in winner)
+            or abs(sum(winner)-1)>1e-6
+            or bands.get('status')!='RAW_MODEL_QUANTILES_NOT_CALIBRATED'
+            or bands.get('scope')!='REGULATION_ONLY'
+            or bands.get('scenarios')!=qmc.get('simulations')
+            or not re.fullmatch('[0-9a-f]{64}',str(bands.get('sample_sha256')))):
+        raise Abstain('P0_PRIMARY_DISTRIBUTION_BINDING_UNVERIFIED')
+    rows=prediction.get('market') or []
+    native_by_pin={q['sha256']:q['payload'] for q in accepted}
+    market_rows=[]
+    for row in rows:
+        quote=native_by_pin.get(row.get('quote_sha256'))
+        if quote is None or row.get('probability_scope')!='REGULATION_ONLY' or row.get('conditional_only') is not True:
+            continue
+        probs=row.get('probabilities')
+        if not isinstance(probs,dict) or set(probs)!={'under','push','over'} or any(
+                type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=1 for v in probs.values()
+                ) or abs(sum(probs.values())-1)>1e-6:
+            continue
+        expiry=min(quote['published_at_utc']+300,quote['observed_at_utc']+300,
+                   review['valid_until_utc'],t['fixture_start_utc']-900)
+        if expiry<=cutoff:continue
+        market_rows.append(dict(row,published_at_utc=quote['published_at_utc'],valid_until_utc=expiry,
+            observation_sha256=quote['observation_sha256'],native_quote_evidence_sha256=quote['native_quote_evidence_sha256']))
+    market_status=('P0_RAW_REGULATION_PRICE_COMPARISON' if market_rows else
+        'NO_FRESH_MATCHING_P0_PRICE' if accepted else price_status)
+    # No changes to role weights here: flag implausible extrapolation using
+    # the same six admitted team boxes; avoid a new model identity mid-release.
+    from hybrid_engine.player_minutes import historical_minutes
+    minute_audit={}
+    for side in ('home','away'):
+        tid=t[side+'_team_id']
+        recent=sorted((b for b in boxes if tid in (b['home_team_id'],b['away_team_id'])),
+                      key=lambda b:(b['fixture_start_utc'],b['fixture_id']))[-6:]
+        maxima={}
+        for b in recent:
+            for row in b['players']:
+                if row['team_id']==tid:
+                    pid=row['player_id'];maxima[pid]=max(maxima.get(pid,0.),historical_minutes(row))
+        minute_audit[side]=[
+            dict(player_id=pid,historical_max=maxima.get(pid),conditional_minutes=v,
+                 reason='FULL_GAME_MINUTES' if v>=48-1e-8 else 'ABOVE_OBSERVED_SIX_GAME_MAX')
+            for pid,v in player['conditional_expected_minutes'][side].items()
+            if v>0 and (v>=48-1e-8 or (pid in maxima and v>maxima[pid]+1e-8))]
     result=dict(format='NBA_P0_CURRENT_ASSESSMENT_V1',status='OFFLINE_ARCHIVE_REPLAY_NOT_LIVE',
         fixture_id=t['fixture_id'],fixture_start_utc=t['fixture_start_utc'],season=t['season'],
         source_cutoff_utc=cutoff,computed_at_utc=int(time.time()),source_review_sha256=review_sha256,
@@ -854,7 +922,13 @@ def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False,
         historical_team_coverage={s:sum(t[s+'_team_id'] in (b['home_team_id'],b['away_team_id']) for b in boxes) for s in ('home','away')},
         directory_player_counts={s:len(rosters[s]['players']) for s in ('home','away')},
         unseen_current_roster_players={s:scenarios['teams'][s]['unseen_current_roster_players'] for s in ('home','away')},
-        paired=paired,historical_minutes=player['historical_expected_minutes'],
+        paired=paired,primary_distribution=dict(scenario=paired['primary'],seed=qmc['seed'],
+            winner=list(winner),intervals=bands,scope='REGULATION_ONLY',calibration_status='NOT_CALIBRATED'),
+        p0_market=dict(status=market_status,rows=market_rows,accepted_quote_count=len(accepted),
+            quote_evidence=accepted,scope='REGULATION_ONLY',settlement_verified=False,
+            sample_sha256=bands['sample_sha256'],scenario=paired['primary'],calibration_status='NOT_CALIBRATED'),
+        rotation_extrapolation_audit=minute_audit,
+        historical_minutes=player['historical_expected_minutes'],
         conditional_minutes=player['conditional_expected_minutes'],confirmed_absences=player['confirmed_absences'],
         official_only_out=player['conditional_official_only_out_player_ids'],
         eligible_for_original_forecast_metrics=False,forecast_created=False,production_changed=False,
