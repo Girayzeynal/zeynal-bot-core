@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 from core.league_identity import normalize_name
 from core.team_identity import digest
@@ -130,7 +131,7 @@ def native_get(url, *, deadline):
             if response.status_code != 200:
                 retry = response.headers.get('Retry-After', '')
                 result=dict(url=url, status='SOURCE_HTTP_ERROR', http_status=response.status_code,
-                            retry_after=retry_delay(retry,now=int(time.time())))
+                            retry_after=retry_delay(retry,now=int(time.time()),maximum=10**10))
                 if (response.status_code in (301,308) and url.startswith('https://official.nba.com/')
                         and response.headers.get('Location')==NBA_COM_INJURY_INDEX):
                     result['canonical_index_redirect_url']=NBA_COM_INJURY_INDEX
@@ -144,8 +145,67 @@ def native_get(url, *, deadline):
         return dict(url=url, status='SOURCE_UNAVAILABLE')
     completed = int(time.time())
     body = bytes(chunks)
-    return dict(url=url, status='RECEIVED', started_at_utc=began, observed_at_utc=completed,
+    return dict(url=url, status='RECEIVED', http_status=200, started_at_utc=began, observed_at_utc=completed,
                 body_sha256=hashlib.sha256(body).hexdigest(), body=body)
+
+
+def roster_source_backoff(directory,now):
+    """Immutable failure receipts; clocks survive restart, corruption fails closed."""
+    root=local_path(directory)
+    active={}
+    for i,path in enumerate(root.glob('nba-source-failure-*.json')):
+        if i>=4096 or path.is_symlink() or path.stat().st_size>8192:
+            raise ValueError('NBA_BACKOFF_ARCHIVE_REFUSED')
+        value=json.loads(path.read_text())
+        if (path.stem!='nba-source-failure-'+digest(value)
+            or value.get('format')!='NBA_SOURCE_FAILURE_V1'
+            or not allowed_url(value['url'])
+            or value['scope'] not in ('URL','HOST')
+            or any(type(value.get(k)) is not int for k in ('observed_at_utc','next_attempt_utc'))
+            or not 0<value['observed_at_utc']<=now<10**12
+            or value['next_attempt_utc']<value['observed_at_utc']):
+            raise ValueError('NBA_BACKOFF_ARCHIVE_REFUSED')
+        key=value['url'] if value['scope']=='URL' else urlsplit(value['url']).hostname
+        if now<value['next_attempt_utc'] and (key not in active or value['next_attempt_utc']>active[key]['next_attempt_utc']):
+            active[key]=value
+    return active
+
+
+def persistent_roster_request(directory,getter,url,*,deadline,clock=time.time):
+    """One request under an archive-local lock. No reset, no URL probing."""
+    import fcntl
+    if not allowed_url(url):raise ValueError('ROSTER_SOURCE_URL_REFUSED')
+    root=local_path(directory);root.mkdir(parents=True,exist_ok=True)
+    fd=os.open(root/'.nba-source-access.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'r+') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return dict(status='ROSTER_SOURCE_BUSY_NO_REQUEST')
+        now=int(clock());active=roster_source_backoff(root,now)
+        blocked=[active[k] for k in (url,urlsplit(url).hostname) if k in active]
+        if blocked:
+            row=max(blocked,key=lambda x:x['next_attempt_utc'])
+            return dict(status='ROSTER_SOURCE_COOLDOWN',http_status=row.get('http_status'),
+                next_attempt_utc=row['next_attempt_utc'],prior_failure_url=row['url'],
+                canonical_index_redirect_url=row.get('canonical_index_redirect_url'),actual_http_attempted=False)
+        if time.monotonic()>=deadline:return dict(status='ROSTER_REQUEST_BUDGET_NO_REQUEST')
+        try:result=getter(url,deadline=deadline)
+        except (TimeoutError,subprocess.TimeoutExpired):
+            result=dict(status='SOURCE_TIMEOUT')
+        if not isinstance(result,dict):result=dict(status='SOURCE_UNAVAILABLE')
+        if result.get('status') in ('SOURCE_HTTP_ERROR','SOURCE_UNAVAILABLE','SOURCE_TIMEOUT'):
+            observed=int(clock());http=result.get('http_status')
+            floor=21600 if http in (401,403) else 1800 if http==429 else 300
+            # Keep redirects URL-scoped; distinct first-party publication paths
+            # already allowed by the existing review policy remain distinct.
+            delay=max(floor,retry_delay(result.get('retry_after'),now=observed,maximum=10**10))
+            row=dict(format='NBA_SOURCE_FAILURE_V1',url=url,scope='HOST' if http in (401,403,429) else 'URL',
+                status=result['status'],http_status=http,observed_at_utc=observed,
+                next_attempt_utc=observed+delay)
+            if result.get('canonical_index_redirect_url')==NBA_COM_INJURY_INDEX:
+                row['canonical_index_redirect_url']=NBA_COM_INJURY_INDEX
+            publish_json(root/('nba-source-failure-'+digest(row)+'.json'),row)
+            result=dict(result,next_attempt_utc=row['next_attempt_utc'],actual_http_attempted=True)
+        return result
 
 
 class Links(HTMLParser):
@@ -337,6 +397,15 @@ def review_diagnostics(review):
             missing.append(dict(item,sources=sorted(item['sources']),missing_sources=sorted(absent)))
     return dict(official_stage=review.get('official_stage'),official_code=review.get('official_code'),
         official_http_status=review.get('official_http_status'),
+        official_source_failure=review.get('official_source_failure'),
+        official_pdf_sha256=review.get('official_pdf_sha256'),official_rows_sha256=review.get('official_rows_sha256'),
+        official_pdf_http_status=review.get('official_pdf_http_status'),
+        directory_witnesses=review.get('directory_witnesses',{}),
+        official_target_identity_unmatched=review.get('official_target_identity_unmatched'),
+        official_target_team_rows=review.get('official_target_team_rows'),
+        official_fixture_rejected_rows=review.get('official_fixture_rejected_rows'),
+        espn_directory_unmatched=review.get('espn_directory_unmatched'),
+        official_target_status_conflicts=review.get('official_target_status_conflicts'),
         official_extraction_status=review.get('official_extraction_status'),
         official_parsed_rows=review.get('official_parsed_rows'),
         official_fixture_rows=review.get('official_fixture_rows'),
@@ -411,6 +480,7 @@ class CurrentRosterReview:
         self.report_archive=None if report_archive is None else local_path(report_archive)
         self.bounded_public_pdf_fallback=bool(bounded_public_pdf_fallback)
         self.failure_codes={}
+        self.backoff_directory=self.report_archive if self.report_archive is not None else self.directory
 
     def _public_pdf_after_two_403s(self,deadline):
         """Public CDN fallback, not an index or proof of being the latest report.
@@ -455,19 +525,21 @@ class CurrentRosterReview:
         if now < self.cooldowns.get(url, 0):
             self.last_source_failure=self.failure_codes.get(url)
             raise ValueError('ROSTER_SOURCE_COOLDOWN')
-        r = self.getter(url, deadline=deadline)
+        r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock)
         if not isinstance(r,dict):r=dict(status='SOURCE_UNAVAILABLE')
         if r.get('status') != 'RECEIVED':
-            self.cooldowns[url] = now+max(30,retry_delay(r.get('retry_after'),now=now))
+            self.cooldowns[url] = max(now+max(30,retry_delay(r.get('retry_after'),now=now)),r.get('next_attempt_utc',0))
             status=r.get('http_status')
-            self.last_source_failure=dict(url=url,http_status=status if type(status) is int and 100<=status<=599 else None)
+            self.last_source_failure=dict(url=url,http_status=status if type(status) is int and 100<=status<=599 else None,
+                status=r.get('status'),next_attempt_utc=r.get('next_attempt_utc'),
+                actual_http_attempted=r.get('actual_http_attempted'),prior_failure_url=r.get('prior_failure_url'))
             if (url.startswith('https://official.nba.com/') and status in (301,308)
                     and r.get('canonical_index_redirect_url')==NBA_COM_INJURY_INDEX):
                 self.last_source_failure['canonical_index_redirect_url']=NBA_COM_INJURY_INDEX
             self.failure_codes[url]=deepcopy(self.last_source_failure)
             raise ValueError('ROSTER_SOURCE_UNAVAILABLE')
         now = int(self.clock()); body = r['body']
-        if (r['url'] != url or type(body) is not bytes or len(body) > MAX_BYTES or
+        if (r['url'] != url or r.get('http_status',200)!=200 or type(body) is not bytes or len(body) > MAX_BYTES or
                 hashlib.sha256(body).hexdigest() != r['body_sha256'] or
                 type(r['started_at_utc']) is not int or type(r['observed_at_utc']) is not int or
                 not 0 < r['started_at_utc'] <= r['observed_at_utc'] <= now or now-r['observed_at_utc'] > TTL):
@@ -607,7 +679,7 @@ class CurrentRosterReview:
                         with os.fdopen(fd, 'wb') as stream: stream.write(pdf['body']); stream.flush(); os.fsync(stream.fileno())
                     stage='PDF_EXTRACTION'
                     extraction = self.extractor(path, deadline=deadline)
-                    if explicit or preloaded_pdf is not None or extraction.get('report_titles'):
+                    if explicit or preloaded_pdf is not None or extraction.get('report_titles') or (pdf.get('http_status')==200 and extraction.get('rows')):
                         from hybrid_engine.official_report_link import assert_report_title,reference
                         if explicit or preloaded_pdf is not None:
                             reference(ref['source_url'],int(self.clock()))
@@ -630,29 +702,48 @@ class CurrentRosterReview:
                         official_parser_version=extraction.get('parser_version'),
                         official_note_scope='ROW_FRAGMENTS_NOT_FULL_MEDICAL_REASONS' if
                             any(row.get('reason_fragment') for row in extraction.get('rows',[])) else 'SOURCE_TABLE_CELLS')
+                    base['official_pdf_sha256']=pdf['body_sha256']
+                    base['official_pdf_http_status']=pdf.get('http_status')
+                    base['official_rows_sha256']=extraction.get('rows_sha256')
                     if extraction.get('rows'):
                         if (extraction.get('source_pdf_sha256') != pdf['body_sha256'] or
                                 extraction.get('rows_sha256') != digest(extraction['rows']) or
                                 len(extraction['rows']) > 500):
                             raise ValueError('ROSTER_EXTRACTION_PIN')
-                        directories = {}
+                        directories = {}; base['directory_witnesses']={}
                         stage='PLAYER_IDENTITIES'
                         for team in teams.values():
                             try:
                                 dr = self._get(PREFIX+'teams/'+team['id']+'/roster?season='+context['season'][-4:], deadline)
-                                directories[team['id']] = roster_ids(json.loads(dr['body']), team, context['season'])
+                                raw=json.loads(dr['body'])
+                                directories[team['id']] = roster_ids(raw, team, context['season'])
+                                ids=directories[team['id']]
+                                base['directory_witnesses'][team['id']]=dict(team_id=team['id'],season=context['season'],
+                                    players=sorted(ids.values()),name_to_id=ids,source_url=dr['url'],
+                                    body_sha256=dr['body_sha256'],observed_at_utc=dr['observed_at_utc'],
+                                    http_status=dr.get('http_status'),complete=8<=len(ids)<=30 and len(ids)==len(raw['athletes']) and len(set(ids.values()))==len(ids))
                                 base['sources'].append({k: v for k, v in dr.items() if k != 'body'})
                             except (ValueError, KeyError, TypeError, OSError):
                                 base['warnings'].append('PLAYER_DIRECTORY_UNVERIFIED')
                         stage='FIXTURE_ROWS'
                         official, rejected = nba_rows(extraction, teams, directories, context, ref['report_timestamp_utc'])
                         base['records'].extend(official); base['rejected_rows'] += rejected
+                        base['official_fixture_rejected_rows']=rejected
+                        base['official_target_identity_unmatched']=sum(r.get('identity_status')!='EXACT_ESPN_ROSTER_MATCH' for r in official)
+                        base['official_target_team_rows']={t['id']:sum(r['team_id']==t['id'] for r in official) for t in teams.values()}
+                        base['espn_directory_unmatched']=sum(directories.get(r['team_id'],{}).get(player_key(r['player_name']))!=r['player_id'] for r in rows)
+                        base['official_target_status_conflicts']=[]
+                        for tid,pid in sorted({(r['team_id'],r['player_id']) for r in official if r['player_id']}):
+                            grouped=[r for r in base['records'] if r['team_id']==tid and r['player_id']==pid]
+                            if status_relationship(grouped)=='CONFLICTING_STATUS_DESIGNATIONS':
+                                base['official_target_status_conflicts'].append(dict(team_id=tid,player_id=pid))
                         base.update(official_stage=stage,official_fixture_rows=len(official),
                             official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' if official else 'NO_MATCHING_OFFICIAL_ROWS')
             except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
                     base['official_http_status']=self.last_source_failure['http_status']
+                    base['official_source_failure']=deepcopy(self.last_source_failure)
                 base['warnings'].append('OFFICIAL_REPORT_UNAVAILABLE_OR_UNVERIFIED')
             now = int(self.clock()); base['observed_at_utc'] = now
             base['valid_until_utc'] = min([context['fixture_start_utc'], now+TTL]+
