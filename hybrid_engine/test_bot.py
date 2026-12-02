@@ -1455,7 +1455,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             fixed=entry['section_pages']['p0_roster']
             additional=entry['section_pages'].get('roster',[])
             entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
-            entry['section_pages']['roster']=[*fixed,*additional]
+            entry['section_pages']['roster']=[*fixed,*(['<b>AYRI KADRO GÖZLEMİ — P0 ROTASYON GİRDİSİ DEĞİL</b>'] if additional else []),*additional]
             entry['sections']['roster']='\n\n'.join(entry['section_pages']['roster'])
         elif section=='roster' and page==0 and entry.get('roster_auto_ready') and (
                 int(time.time())<entry.get('roster_valid_until_utc',0)):
@@ -1508,11 +1508,20 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         reply_markup=keyboard(token,include_archive='archive' in entry.get('sections',{})))
                     return
         try:
-            body,page_count=page_view(entry,section,page,now=int(time.time()))
+            view_entry=entry
+            if entry.get('p0_candidate_sha256') and section in ('summary','period'):
+                # Do not apply the independent V3 freshness clock to P0.
+                view_entry=dict(entry,current_assessment_panels=True,
+                    current_assessment_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+            if (section=='roster' and entry.get('p0_candidate_sha256') and
+                    page<len(entry.get('section_pages',{}).get('p0_roster',[]))):
+                view_entry=dict(entry,roster_review_at_utc=entry['p0_candidate_source_cutoff_utc'],
+                    roster_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+            body,page_count=page_view(view_entry,section,page,now=int(time.time()))
         except ValueError:
             if not answered:await query.answer('Sayfa bulunamadı. Bölümü yeniden açın.',show_alert=True)
             return
-        if entry.get('p0_candidate_sha256') and section in ('summary','period','audit','roster'):
+        if entry.get('p0_candidate_sha256') and section=='audit':
             if int(time.time())>=min(entry.get('p0_candidate_valid_until_utc',0),entry['tipoff_utc']-900):
                 body='⚠️ P0 adayının kaynak süresi doldu; aşağıdaki değerler arşivdir.\n\n'+body
         if section=='market' and page==0 and entry.get('nba_market_refresh_note'):
