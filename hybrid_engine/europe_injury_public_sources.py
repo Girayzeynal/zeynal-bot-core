@@ -370,10 +370,11 @@ def _article_links_for_fixture(body,spec,ctx):
             if not any(_contains_words(key,n) for n in names):continue
             if spec["name"]=="euroleague_anadolu_efes_istanbul" and not re.fullmatch(r"/(?:(?:tr|en)/)?(?:news|haberler|haber)/[^/]{5,200}/?",parsed.path):continue
             if spec["name"]=="euroleague_valencia_basket" and not re.fullmatch(r"/(?:(?:es|en|va|ca)/)?(?:(?:news|noticias)/)?[a-zA-Z0-9-]{12,180}/?",parsed.path):continue
-        elif (not any(x in key for x in ("injury report","injury update","sakatlik raporu"))
-              or type(ctx.get("native_round")) is not int
-              or not re.search(rf"\bround\s+{ctx['native_round']}\b",key)):
-            continue
+        elif not (spec["name"]=="BASKETNEWS" and parsed.path=="/news-212393-euroleague-injury-report-updated.html"):
+            if (not any(x in key for x in ("injury report","injury update","sakatlik raporu"))
+                or type(ctx.get("native_round")) is not int
+                or not re.search(rf"\bround\s+{ctx['native_round']}\b",key)):
+                continue
         if not _article_matches_index_competition(spec["url"],url):continue
         score=sum(term in key for term in ("injur","sakat","lesion","baja","preview","previa","mac oncesi","round","jornada","kadro"))
         if side and any(_contains_words(label,n) for n in names):score+=2
@@ -719,7 +720,11 @@ def parse_participation_metadata(body,*,observed_at_utc,source_url):
         else:dates[kind].add(at)
     published_keys={"article:published_time","datepublished","article:published","pubdate","publishdate","dc.date.issued"}
     modified_keys={"article:modified_time","datemodified","last-modified","dc.date.modified"}
-    for tag in soup.find_all(["meta","time"]):
+    tags=list(soup.head.find_all("meta")) if soup.head else []
+    # Time elements on a list/index may belong to unrelated articles.
+    articles=soup.find_all("article")
+    if len(articles)==1:tags.extend(articles[0].find_all("time"))
+    for tag in tags:
         key=str(tag.get("property") or tag.get("name") or tag.get("itemprop") or "").casefold()
         if key in published_keys:add("published",tag.get("content") or tag.get("datetime"))
         if key in modified_keys:add("modified",tag.get("content") or tag.get("datetime"))
@@ -792,8 +797,8 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
     if main is None:
         reject("ARTICLE_MAIN_CONTENT_MISSING");return []
     text=" ".join(main.get_text(" ",strip=True).split())[:24000]
-    heading=" ".join(t.get_text(" ",strip=True) for t in main.find_all(["h1","h2"],limit=5))
-    if not heading and soup.title:heading=soup.title.get_text(" ",strip=True)
+    heading=" ".join(t.get_text(" ",strip=True) for t in main.find_all("h1",limit=1))
+    if soup.title:heading+=" "+soup.title.get_text(" ",strip=True)
     norm=_word_text(text);opp=_opponent_names(ctx,side)
     rounds={int(x) for x in re.findall(r"\b(?:round|jornada|hafta)\s+([1-9][0-9]?)\b",norm)}
     rounds.update(int(x) for x in re.findall(r"\b([1-9][0-9]?)\s+(?:inci\s+)?hafta\b",norm))
@@ -804,10 +809,11 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
     heading_match=any(_contains_words(heading,n) for n in opp)
     # A headline spanning another named opponent is not a single-match scope.
     from hybrid_engine.official_all_82_club_batch import load_all_82
+    registry=load_all_82()
     own=_official_team_key(ctx["league"],ctx[side]["official_name"])
     other=_official_team_key(ctx["league"],ctx["away" if side=="home" else "home"]["official_name"])
     other_heading=any(c["league"]==ctx["league"] and c["club_key"] not in (own,other)
-        and _contains_words(heading,c["official_team_name"]) for c in load_all_82())
+        and _contains_words(heading,c["official_team_name"]) for c in registry)
     if other_heading:
         reject("ARTICLE_FIXTURE_SCOPE_MISMATCH");return []
     found=[]
@@ -822,6 +828,9 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
         key=_word_text(sentence)
         # Other fixture mentions cannot inherit this headline's scope.
         if re.search(r"\b(?:previous game|last game|next game|last week|gecen mac|onceki mac|sonraki mac|proximo partido|partido anterior)\b",key):continue
+        if any(c["league"]==ctx["league"] and c["club_key"] not in (own,other) and
+               _contains_words(sentence,c["official_team_name"]) for c in registry):
+            reject("ARTICLE_FIXTURE_SCOPE_MISMATCH");continue
         present=[(pid,name) for (s,pid),name in names.items() if s==side and isinstance(name,str) and _contains_words(sentence,name)]
         if len(present)!=1:
             if len(present)>1:reject("ARTICLE_PLAYER_ID_AMBIGUOUS")
@@ -832,9 +841,10 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
         if re.search(r"\b(?:not ruled out|not confirmed|no confirmation|no esta descartado|kesin degil|not yet cleared)\b",key):
             reject("ARTICLE_STATUS_AMBIGUOUS");continue
         uncertain=bool(re.search(r"\b(?:if|could|may|might|unless|doubtful|questionable|uncertain|podria|duda|belirsiz|supheli|ihtimal|ihtimali)\b",key))
-        out=bool(re.search(rf"\b{n}\s+(?:will not play|will miss|is ruled out|is out for|no jugara|no podra jugar|sera baja|forma giyemeyecek|oynamayacak|forma giyemiyor)\b",key))
-        question=bool(re.search(rf"\b{n}\s+(?:is doubtful|is questionable|is uncertain|is a game time decision|may return|could return|could play|may play|podria volver|podria regresar|es duda|es seria duda|oynamasi supheli|oynayabilir|kadroya donebilir|forma giyebilir)\b",key))
-        cleared=bool(re.search(rf"\b{n}\s+(?:is cleared to play|is available for this game|will be available|esta disponible para este partido|forma giyebilecek|bu macta oynayabilecek)\b",key))
+        out=bool(re.search(rf"\b{n}\s+(?:will not play|will miss (?:the |this )?(?:game|match|clash|fixture)|is ruled out|is out for (?:the |this )?(?:game|match|clash|fixture)|no jugara|no podra jugar|sera baja|forma giyemeyecek|oynamayacak)\b",key))
+        question=bool(re.search(rf"\b{n}\s+(?:is doubtful|is questionable|is uncertain|is a game time decision|may return|could return|could play|may play|podria volver|podria regresar|es duda|es seria duda|oynamasi supheli|oynayabilir|kadroya donebilir|forma giyebilir)\b",key)
+            or re.search(rf"\b(?:could welcome back|may welcome back|could recover|podria recuperar|podria contar con|kadroya donebilecek)\s+{n}\b",key))
+        cleared=bool(re.search(rf"\b{n}\s+(?:is cleared to play|is available for this game|will be available for (?:this|the) (?:game|match|fixture)|esta disponible para este partido|forma giyebilecek|bu macta oynayabilecek)\b",key))
         if out and not uncertain and not (question or cleared):state="OUT_TEXT_CANDIDATE"
         elif question and not (out or cleared):state="QUESTIONABLE_SITE_REPORTED"
         elif cleared and not uncertain and not out:state="CLEARED_SITE_REPORTED"
@@ -888,7 +898,6 @@ def bind_participation(ctx,registration,observations,cutoff):
     import base64
     from core.team_identity import digest
     from hybrid_engine.europe_injury_advisory import name_key as player_key
-    from hybrid_engine.official_club_sources import parse_metadata
     league=ctx["league"];specs={x["url"]:x for x in participation_sources(ctx)}
     identity={k:ctx[k] for k in ("league","season","fixture_id","fixture_start_utc","home_team_id","away_team_id")}
     result=dict(identity,format="EURO_PLAYER_FIXTURE_PARTICIPATION_V1",asof_utc=cutoff,
@@ -953,7 +962,7 @@ def bind_participation(ctx,registration,observations,cutoff):
             meta=parse_participation_metadata(body,observed_at_utc=stamp,source_url=url)
             published=meta["published_utc"] if meta["publication_time_status"]=="PRECISE_PAGE_PUBLICATION_TIME" else None
             if meta["publication_time_status"] in ("ARTICLE_PUBLICATION_CLOCK_REFUSED","ARTICLE_EVIDENCE_EXPIRED","ARTICLE_PUBLICATION_CONFLICT"):
-                source_state["status"]="SOURCE_PUBLICATION_CLOCK_REFUSED";continue
+                source_state["status"]="SOURCE_PUBLICATION_CLOCK_REFUSED";candidates=[]
         except (KeyError,TypeError,ValueError,OverflowError):
             source_state["status"]="SOURCE_BODY_OR_SCHEMA_REFUSED";continue
         for c in candidates:
