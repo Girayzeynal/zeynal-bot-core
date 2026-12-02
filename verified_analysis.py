@@ -883,8 +883,11 @@ class VerifiedAnalyzeService:
                 checked_at=int(time.time())
                 if checked_at>=(final_out.get('official_out_joint') or {}).get('valid_until_utc',0):
                     raise ValueError('EURO_OUT_EXPIRED_AT_COMMIT_NO_NEW_FORECAST')
-                latest=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],checked_at)
-                latest=replay_euro_participation(latest,pc,target,euro_kwargs['euro_registration'],checked_at)
+                try:
+                    latest=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],checked_at)
+                    latest=replay_euro_participation(latest,pc,target,euro_kwargs['euro_registration'],checked_at)
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError,OverflowError) as exc:
+                    raise ValueError('EURO_OUT_COMMIT_REPLAY_REFUSED_NO_NEW_FORECAST') from exc
                 if not euro_out_evidence_unchanged(final_out,latest) or int(time.time())>=final_out['official_out_joint']['valid_until_utc']:
                     raise ValueError('EURO_OUT_CHANGED_AT_COMMIT_NO_NEW_FORECAST')
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
