@@ -413,6 +413,7 @@ def probe(spec,*,requester=request,now=None,read_article=False,capture_participa
     # RFC 9309: robots 404/410 means policy unavailable by absence, not
     # a blanket prohibition. 401/403/429/5xx remain fail-closed.
     robots_absent=(policy.get("http_status") in (404,410))
+    result["observed_at_utc"]=policy.get("observed_at_utc",timestamp)
     if not robots_absent:
         if policy.get("status")!="RECEIVED" or not isinstance(policy.get("body"),bytes):
             return dict(result,status="SOURCE_ROBOTS_UNAVAILABLE",
@@ -441,11 +442,11 @@ def probe(spec,*,requester=request,now=None,read_article=False,capture_participa
                 and (len(wider["body"])>len(prefix) or
                      (wider["status"]=="RECEIVED" and len(wider["body"])==len(prefix)))):
             response=wider;limit=MAX_INDEX_BYTES
+    result["observed_at_utc"]=response.get("observed_at_utc",timestamp)
     if response.get("status") not in ("RECEIVED","RECEIVED_PARTIAL"):
         return dict(result,status=response.get("status","SOURCE_UNREACHABLE"),
                     http_status=response.get("http_status"),retry_after=response.get("retry_after"))
     partial=response.get("status")=="RECEIVED_PARTIAL"
-    result["observed_at_utc"]=response.get("observed_at_utc",timestamp)
     body=response.get("body")
     if type(body) is not bytes or len(body)>limit:
         return dict(result,status="SOURCE_BODY_INVALID")
