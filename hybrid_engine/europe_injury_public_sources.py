@@ -885,12 +885,20 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None,*,di
     else:
         # Generic pages must have a single article containing the headline;
         # an arbitrary first article (e.g. related news) is insufficient.
-        articles=[tag for tag in soup.find_all("article") if tag.find("h1")]
-        mains=[tag for tag in soup.find_all("main") if tag.find("h1")]
-        candidates=articles or mains
+        articles=soup.find_all("article")
+        mains=soup.find_all("main")
+        candidates=[tag for tag in articles if tag.find("h1")] or [tag for tag in mains if tag.find("h1")]
+        if not candidates:
+            # A genuinely single article with a document title was already
+            # supported; do not break unrelated publishers or fixtures.
+            candidates=articles if len(articles)==1 else mains if not articles and len(mains)==1 else []
         if len(candidates)!=1:
             reject("ARTICLE_MAIN_CONTENT_MISSING");return []
-        main=candidates[0];selected_heading=main.find("h1").get_text(" ",strip=True)
+        main=candidates[0]
+        title_tag=main.find("h1") or soup.title
+        if title_tag is None:
+            reject("ARTICLE_MAIN_CONTENT_IDENTITY_REFUSED");return []
+        selected_heading=title_tag.get_text(" ",strip=True)
     text=" ".join(main.get_text(" ",strip=True).split())[:24000]
     heading=selected_heading
     if soup.title:heading+=" "+soup.title.get_text(" ",strip=True)
