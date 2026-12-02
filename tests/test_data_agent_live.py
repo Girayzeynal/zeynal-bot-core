@@ -351,13 +351,36 @@ def test_euro_participation_live_acceptance(euro_live_acceptance):
     assert required<={s['name'] for s in specs},'LIVE_REQUIRED_SOURCE_MISSING'
     reports=[]
     # All attempts, including robots and nested reads, share one 16-call
-    # budget; mandatory sources first. Never reset calls inside this loop.
+    # budget; official sources first, then mandatory editorial sources.
+    # Never reset calls inside this loop.
     for _ in specs:
         report=agent.collect_euro_participation(ctx,required_first=required)
         reports.append(report)
         if not report.get('source'):break
     packet=agent.archived_euro_participation(ctx,reg,int(time.time()))
+    schedule=agent.euro_participation_schedule(ctx,required_first=required)
+    observed={r['source']:r for r in reports if r.get('source')}
+    deferred={r['source']:r for r in schedule if r['source'] not in observed}
+    source_gates={}
+    for name in sorted(required):
+        r=observed.get(name)
+        if r is None:
+            row=deferred.get(name,dict(status='SOURCE_NOT_SCHEDULED'))
+            source_gates[name]=dict(passed=False,actual_http_attempted=False,
+                status=row['status'],next_attempt_utc=row.get('next_attempt_utc'),
+                host_retry_after_utc=row.get('host_retry_after_utc'))
+        else:
+            ok=(r.get('stored') is True and r.get('http_status')==200
+                and r.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY')
+            source_gates[name]=dict(passed=ok,actual_http_attempted=r.get('actual_request_count',0)>0,
+                status=r['status'],http_status=r.get('http_status'),next_attempt_utc=r.get('next_attempt_utc'))
+    bound={r['source'] for r in packet['source_rows']}
+    editorial_binding={'BASKETNEWS','BASKETBALL_SPHERE'}<=bound
+    official_binding='OFFICIAL_LEAGUE' in bound or any(s['name'] in bound for s in specs if s['kind']=='OFFICIAL_CLUB_INDEX')
+    precise_official=packet['official_report_verified_count']>0
     print(json.dumps(dict(fixture=target,attempts=reports,source_status=packet['source_status'],
+        deferred_sources=list(deferred.values()),mandatory_source_gates=source_gates,
+        editorial_binding=editorial_binding,official_binding=official_binding,precise_official=precise_official,
         bound_rows=len(packet['source_rows']),official_report_verified_count=packet['official_report_verified_count'],
         publisher_backoff=agent.news_host_next),ensure_ascii=False,indent=2))
     assert packet['actual_participation_verified'] is False and packet['availability_probability'] is None
@@ -365,14 +388,57 @@ def test_euro_participation_live_acceptance(euro_live_acceptance):
         assert row['fixture_id']==target['fixture_id']
         assert row['player_id'] in reg['teams'][row['side']]['players']
         assert row['actual_participation_verified'] is False and row['availability_probability'] is None
-    observed={r.get('source'):r for r in reports}
-    for name in sorted(required):
-        r=observed.get(name,{})
-        assert r.get('stored') is True and r.get('http_status')==200 and r.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY',f'LIVE_SOURCE_NOT_VERIFIED: {name}: {r}'
-    bound={r['source'] for r in packet['source_rows']}
-    assert {'BASKETNEWS','BASKETBALL_SPHERE'}<=bound,'LIVE_EDITORIAL_PLAYER_BINDING_NOT_VERIFIED'
-    assert 'OFFICIAL_LEAGUE' in bound or any(s['name'] in bound for s in specs if s['kind']=='OFFICIAL_CLUB_INDEX'),'LIVE_OFFICIAL_PLAYER_BINDING_NOT_VERIFIED'
-    assert packet['official_report_verified_count']>0,'LIVE_PRECISE_OFFICIAL_REPORT_NOT_VERIFIED'
+    failures=[f'LIVE_SOURCE_NOT_VERIFIED: {name}: {r}' for name,r in source_gates.items() if not r['passed']]
+    if not editorial_binding:failures.append('LIVE_EDITORIAL_PLAYER_BINDING_NOT_VERIFIED')
+    if not official_binding:failures.append('LIVE_OFFICIAL_PLAYER_BINDING_NOT_VERIFIED')
+    if not precise_official:failures.append('LIVE_PRECISE_OFFICIAL_REPORT_NOT_VERIFIED')
+    assert not failures,'; '.join(failures)
+
+
+def test_euro_official_budget_reservation(tmp_path,monkeypatch):
+    """New scheduling regression only, no native or publisher HTTP traffic."""
+    from hybrid_engine import europe_injury_public_sources as src
+    now=1796232552
+    ctx=dict(league='EUROLEAGUE',fixture_id='schedule-test',fixture_start_utc=now+86400,
+        home=dict(official_name='Anadolu Efes Istanbul'),away=dict(official_name='Valencia Basket'))
+    specs=src.participation_sources(ctx)
+    calls=[]
+    def fake_request(url,**kwargs):
+        calls.append(url)
+        if 'euroleaguebasketball.net' in url:
+            return dict(status='SOURCE_RATE_LIMITED',http_status=429,retry_after='3600')
+        if url.endswith('/robots.txt'):
+            return dict(status='RECEIVED',http_status=200,body=b'User-agent: *\nAllow: /')
+        return dict(status='RECEIVED',http_status=200,body=b'<html><body>Target fixture</body></html>')
+    def links(body,spec,context):
+        if spec['kind']=='OFFICIAL_CLUB_INDEX':
+            return [dict(url=spec['url'].rstrip('/')+'/test-article',title='Test article')]
+        return []
+    monkeypatch.setattr(src,'request',fake_request)
+    monkeypatch.setattr(src,'_article_links_for_fixture',links)
+    a=LiveDataAgent(tmp_path/'new-priority',clock=lambda:now)
+    a.calls=10
+    # Previous real-world 403 policy is represented only by a mock
+    # cooldown in this isolated unit test, never a live evidence receipt.
+    a.news_host_next['basketnews.com']=now+21600
+    required={'OFFICIAL_LEAGUE','BASKETNEWS','BASKETBALL_SPHERE'}
+    reports=[a.collect_euro_participation(ctx,required_first=required) for _ in range(3)]
+    assert reports[0]['source']=='OFFICIAL_LEAGUE'
+    assert reports[0]['host_retry_after_utc']==now+3600
+    assert {r['source'] for r in reports[1:]}=={s['name'] for s in specs if s['kind']=='OFFICIAL_CLUB_INDEX'}
+    assert all(r['actual_request_count']==2 and r['article_fetch_status']=='ARTICLE_DEFERRED_CYCLE_BUDGET' for r in reports[1:])
+    assert a.calls==15 and len(calls)==5
+    assert not any('basketnews.com' in url or 'basketballsphere.com' in url for url in calls)
+    schedule={r['source']:r for r in a.euro_participation_schedule(ctx,required_first=required)}
+    assert schedule['BASKETNEWS']['status']=='PUBLISHER_COOLDOWN_NO_REQUEST'
+    assert schedule['OFFICIAL_LEAGUE']['status']=='PUBLISHER_COOLDOWN_NO_REQUEST'
+    assert schedule['BASKETBALL_SPHERE']['status']=='AGENT_CYCLE_BUDGET'
+    assert not schedule['BASKETNEWS']['actual_http_attempted']
+    # The deferred child was not fabricated into the archived witness.
+    for obs in a._participation_receipts(ctx,now):
+        if obs['kind']=='OFFICIAL_CLUB_INDEX':
+            assert obs['participation_articles']==[]
+            assert obs['fixture_article_links']
 
 
 def test_euro_real_box_rotation_acceptance(euro_live_acceptance):
