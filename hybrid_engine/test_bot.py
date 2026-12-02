@@ -650,7 +650,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     p0_root=os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT')
     if nba_service is not None and not replay_only and p0_root:
         from hybrid_engine.current_assessment import nba_p0_archive_assessment
-        from hybrid_engine.production_mobile_ui import nba_p0_assessment_page
+        from hybrid_engine.production_mobile_ui import nba_p0_mobile_report
         from hybrid_engine.accuracy_delivery import release_sha
         p0_root=local_path(p0_root);p0_output=root/'nba-p0-current-assessments'
         p0_base=app.bot_data['verified_analysis_service']
@@ -684,20 +684,13 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     if not eligible:raise Abstain('P0_FRESH_ARCHIVE_REVIEW_REQUIRED')
                     return nba_p0_archive_assessment(p0_root,max(eligible)[1],original=stored,
                         live=True,release_sha=release_sha(),output=p0_output)
-                result=dict(response)
-                parts=list(response.get('html_parts') or [response['html']])
                 try:
                     candidate=await asyncio.to_thread(assess)
-                    page=nba_p0_assessment_page(candidate)
-                    result['nba_p0_current_assessment']=candidate
+                    result=nba_p0_mobile_report(response,app.bot_data,chat_id,candidate=candidate)
                     result['nba_p0_assessment_path']=str(p0_output/('nba-p0-assessment-'+candidate['sha256']+'.json'))
-                    parts.append(page)
+                    return result
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
-                    import html
-                    parts.append('NBA P0 güncel aday yayımlanmadı: '+html.escape(str(exc)[:240])+
-                        '\nİlk tahmin ve arşivi korundu.')
-                result.update(html=parts[0],html_parts=parts)
-                return result
+                    return nba_p0_mobile_report(response,app.bot_data,chat_id,blocked=str(exc))
         app.bot_data['verified_analysis_service']=P0CurrentDisplay()
         app.bot_data['nba_p0_archive_root']=str(p0_root)
 
@@ -1456,7 +1449,15 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     'Veri yokluğu tam kadro/NO EDGE anlamına gelmez. İlk tahmin korunuyor. Kod: EUROPE_SOURCE_REVIEW_UNAVAILABLE',
                     reply_markup=keyboard(token,include_iddaa=iddaa_available,include_archive='archive' in entry.get('sections',{})))
                 return
-        if section=='roster' and page==0 and entry.get('roster_auto_ready') and (
+        if section=='roster' and entry.get('section_pages',{}).get('p0_roster'):
+            # Display candidate-bound archived minutes first, not a newer
+            # optional observation that could overwrite the P0 evidence tab.
+            fixed=entry['section_pages']['p0_roster']
+            additional=entry['section_pages'].get('roster',[])
+            entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
+            entry['section_pages']['roster']=[*fixed,*additional]
+            entry['sections']['roster']='\n\n'.join(entry['section_pages']['roster'])
+        elif section=='roster' and page==0 and entry.get('roster_auto_ready') and (
                 int(time.time())<entry.get('roster_valid_until_utc',0)):
             # Already collected in the same /analyze request: no duplicate
             # fetch, no new Telegram message, one in-place paginated card.
@@ -1511,14 +1512,24 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         except ValueError:
             if not answered:await query.answer('Sayfa bulunamadı. Bölümü yeniden açın.',show_alert=True)
             return
+        if entry.get('p0_candidate_sha256') and section in ('summary','period','audit','roster'):
+            if int(time.time())>=min(entry.get('p0_candidate_valid_until_utc',0),entry['tipoff_utc']-900):
+                body='⚠️ P0 adayının kaynak süresi doldu; aşağıdaki değerler arşivdir.\n\n'+body
         if section=='market' and page==0 and entry.get('nba_market_refresh_note'):
             from html import escape
             body=escape(entry['nba_market_refresh_note'])+'\n\n'+body
         if not answered:await query.answer()
         try:
-            await query.edit_message_text(body,parse_mode='HTML',
+            sent=await query.edit_message_text(body,parse_mode='HTML',
                 disable_web_page_preview=True,reply_markup=keyboard(token,section=section,page=page,pages=page_count,include_iddaa=iddaa_available,
                     include_archive='archive' in entry.get('sections',{})))
+            if section=='audit' and page==0 and entry.get('p0_initial_delivery_key'):
+                from telegram_delivery import record_nba_p0_detail_delivery
+                try:
+                    await asyncio.to_thread(record_nba_p0_detail_delivery,journal,entry,token,body,sent,
+                        getattr(query.message,'message_id',None),getattr(update,'update_id',None))
+                except (ValueError,KeyError,TypeError,OSError,sqlite3.Error) as exc:
+                    logging.getLogger(__name__).warning('P0 detail delivery unconfirmed: %s',type(exc).__name__)
         except Exception as exc:
             if 'Message is not modified' not in str(exc):
                 raise
