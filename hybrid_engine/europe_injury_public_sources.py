@@ -520,7 +520,7 @@ def _capture_fixture_article(spec,link,requester,now):
 
 
 def probe(spec,*,requester=request,now=None,read_article=False,capture_participation=False,
-          participation_context=None,allow_wider=True,seen_articles=()):
+          participation_context=None,allow_wider=True,seen_articles=(),remaining_requests=None):
     """Robots must be readable and allow the index URL BEFORE fetching."""
     timestamp=int(time.time()) if now is None else int(now)
     name=spec.get("name");url=spec.get("url")
@@ -557,7 +557,8 @@ def probe(spec,*,requester=request,now=None,read_article=False,capture_participa
     # Never retry an access denial, 429, robots refusal or network timeout.
     limit=MAX_BYTES
     prefix=response.get("body")
-    if (allow_wider and response.get("status")=="RECEIVED_PARTIAL" and
+    if (allow_wider and (remaining_requests is None or remaining_requests()>=1)
+            and response.get("status")=="RECEIVED_PARTIAL" and
             type(prefix) is bytes and len(prefix)==MAX_BYTES):
         wider=requester(url,mime="text/html",limit=MAX_INDEX_BYTES)
         if (wider.get("status") in ("RECEIVED","RECEIVED_PARTIAL")
@@ -599,7 +600,14 @@ def probe(spec,*,requester=request,now=None,read_article=False,capture_participa
             # Refresh a previously seen article when every discovered link has
             # had a turn. One bounded article read per source attempt.
             selected=(pending or leads)[:1]
-            captured["participation_articles"]=[_capture_fixture_article(spec,lead,requester,timestamp) for lead in selected]
+            # A deferred link is not an observed article. Keep the index
+            # and discovery proof intact without manufacturing a child clock.
+            if selected and remaining_requests is not None and remaining_requests()<2:
+                captured["participation_articles"]=[]
+                captured["article_fetch_status"]="ARTICLE_DEFERRED_CYCLE_BUDGET"
+            else:
+                captured["participation_articles"]=[_capture_fixture_article(spec,lead,requester,timestamp) for lead in selected]
+                captured["article_fetch_status"]="ARTICLE_ATTEMPTED" if selected else "NO_TARGET_ARTICLE_LINK"
     return dict(result,**captured,status=("SOURCE_INDEX_PARTIAL_CANDIDATES_ONLY" if partial
                                 else "SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY"),
                 incomplete_html=partial,captured_bytes=len(body),index_byte_limit=limit,
