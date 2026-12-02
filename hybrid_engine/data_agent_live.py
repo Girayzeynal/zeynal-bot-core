@@ -344,7 +344,7 @@ class LiveDataAgent:
             except ERRORS as exc:raise ValueError('PARTICIPATION_BACKOFF_ARCHIVE_REFUSED') from exc
         self.news_backoff_loaded=True
 
-    def collect_euro_participation(self,ctx,*,prefer_official=False,call_limit=PER_CYCLE):
+    def collect_euro_participation(self,ctx,*,prefer_official=False,call_limit=PER_CYCLE,required_first=()):
         """One actual public-source attempt within the existing cycle budget.
         The opt-in live acceptance test uses this same path.
         """
@@ -352,7 +352,8 @@ class LiveDataAgent:
         now=int(self.clock())
         if now>=ctx['fixture_start_utc']:return dict(status='POST_TIPOFF_NO_NEW_NEWS')
         self._restore_news_backoff()
-        if self.storage_limited:return dict(status='PARTICIPATION_STORAGE_LIMIT_NO_REQUEST')
+        if self.storage_limited or self.bytes+2*1024*1024>DISK_CAP or self.files>=MAX_FILES:
+            return dict(status='PARTICIPATION_STORAGE_LIMIT_NO_REQUEST')
         limit=min(PER_CYCLE,call_limit)
         specs=[x for x in participation_sources(ctx) if now>=self.news_next.get(x['url'],0)
                and now>=self.news_host_next.get(publisher_key(x['url']),0)]
@@ -360,7 +361,8 @@ class LiveDataAgent:
         if self.calls+2>limit:return dict(status='AGENT_CYCLE_BUDGET')
         # Official sources first near tip, but oldest eligible source wins
         # within each tier and blocked publishers are never queried.
-        spec=min(specs,key=lambda x:((participation_priority(x)>0) if prefer_official else False,
+        required_first=frozenset(required_first)
+        spec=min(specs,key=lambda x:(x['name'] not in required_first,(participation_priority(x)>0) if prefer_official else False,
             self.news_attempts.get(x['url'],0),participation_priority(x),x['name']))
         seen_articles=set()
         for obs in self._participation_receipts(ctx,now):
@@ -378,7 +380,9 @@ class LiveDataAgent:
             self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
             answer=request(url,**kw)
             answer=dict(answer,observed_at_utc=int(self.clock()))
-            if answer.get('http_status') in (401,403,429):failures.append(answer)
+            if (answer.get('http_status') in (401,403,429) or
+                answer.get('status') in ('SOURCE_TIMEOUT','SOURCE_DEADLINE','SOURCE_UNREACHABLE')):
+                failures.append(answer)
             return answer
         try:
             news=probe(spec,requester=budgeted,now=now,read_article=False,capture_participation=True,
@@ -397,9 +401,10 @@ class LiveDataAgent:
         delay=900 if news.get('status')=='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY' else 300
         if news.get('status') in ('SOURCE_ROBOTS_DISALLOW','SOURCE_ROBOTS_INVALID'):
             delay=21600
+            self.news_host_next[host]=max(self.news_host_next.get(host,0),finished+delay)
         for failure in failures:
-            code=failure['http_status']
-            hold=1800 if code==429 else 21600
+            code=failure.get('http_status')
+            hold=1800 if code==429 else 21600 if code in (401,403) else 300
             retry=failure.get('retry_after')
             try:
                 if isinstance(retry,str) and retry.strip().isdigit():hold=max(hold,int(retry.strip()))
@@ -413,6 +418,8 @@ class LiveDataAgent:
         news['next_attempt_utc']=self.news_next[spec['url']]
         news['host_retry_after_utc']=self.news_host_next.get(host,0)
         path=self._save(self.raw,'news-candidate',news)
+        if path is None:
+            self.storage_limited=True
         return dict(source=spec['name'],status=news['status'] if path else 'SOURCE_RECEIPT_NOT_PERSISTED',
             http_status=news.get('http_status'),candidates=news.get('candidate_count',0),
             stored=path is not None,player_status_verified=False,next_attempt_utc=news['next_attempt_utc'],
@@ -483,7 +490,9 @@ class LiveDataAgent:
             try:
                 receipt=checked_fetch(self.fetch,'EUROLEAGUE_LIVE',url_for(row))
                 box=normalize_box(row,receipt)
-                self._save(self.raw,'box',box);report['boxes']+=1
+                if not box['regulation_eligible'] or self._save(self.raw,'box',box) is None:
+                    report['box_rejected']+=1
+                else:report['boxes']+=1
             except ERRORS:report['box_rejected']+=1
         return report
 
