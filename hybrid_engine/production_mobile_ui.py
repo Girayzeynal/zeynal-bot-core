@@ -258,7 +258,159 @@ def nba_p0_assessment_page(wrapper):
     if len(value.encode('utf-16-le'))//2>3500:raise ValueError('P0_ASSESSMENT_MESSAGE_BUDGET')
     return value
 
+
+def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
+    """Presentation only: one summary and immutable, paginated evidence tabs.
+
+    Keep the underlying V1/V3 cache data, market scope and clocks. P0 has no
+    bound price or interval payload; never borrow either from a different model.
+    """
+    import json,secrets,time
+    from pathlib import Path
+    from core.team_identity import digest
+    from hybrid_engine.telegram_premium_ui import cache_report,keyboard,compact_summary,detail_sections
+    original=response['snapshot']
+    cache=state['premium_reports']
+    prior=None
+    markup=response.get('reply_markup')
+    if markup:
+        try:
+            token=markup.inline_keyboard[0][0].callback_data.split(':')[1]
+            prior=cache.get(token)
+        except (AttributeError,IndexError,TypeError,ValueError):pass
+    if prior and prior.get('chat_id')!=chat_id:
+        raise ValueError('P0_MOBILE_CHAT_BINDING')
+    if prior is None:
+        summary=compact_summary(original,None,replayed=response.get('new_record') is False)
+        sections=detail_sections(response.get('html_parts') or [response['html']],
+            'Piyasa: bu kayda bağlı doğrulanmış barem yok.')
+        prior=dict(summary=summary,sections=sections,section_pages={
+            k:split_blocks(v.splitlines(),limit=3000) for k,v in sections.items()},
+            chat_id=chat_id,tipoff_utc=original['fixture_start_utc'],quote_valid_until_utc=None)
+    entry=dict(prior,sections=dict(prior['sections']),
+        section_pages={k:list(v) for k,v in prior['section_pages'].items()})
+    old_summary=entry['summary']
+    def pages(key,values):
+        values=list(values)
+        if not values or any(len(v.encode('utf-16-le'))//2>3500 for v in values):
+            raise ValueError('P0_MOBILE_PAGE_BUDGET')
+        entry['section_pages'][key]=values
+        entry['sections'][key]='\n\n'.join(values)
+    def existing(key):
+        return entry['section_pages'].get(key) or split_blocks(entry['sections'].get(key,'Veri yok.').splitlines(),limit=3000)
+    def extra(text):
+        return split_blocks(text.splitlines(),limit=3000)
+    clock='İlk V1 üretim: '+tsi(original['prediction_generated_at_utc'])
+    archive_note=clock+'\nİlk kayıt SHA: '+digest(original)+'\nİlk model SHA: '+original['model_digest']
+    if 'archive' not in entry['sections']:
+        pages('archive',extra('<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV</b>\n'+old_summary)+
+            [v for k in ('period','ranges','market') for v in existing(k)])
+    archive=list(existing('archive'))
+    result=dict(response)
+    if candidate is None:
+        note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:160])
+        summary=old_summary+'\n\n'+note
+        if len(summary.encode('utf-16-le'))//2>3500:
+            summary=('🏀 <b>'+html.escape(original['home']['official_name'])+' – '+
+                html.escape(original['away']['official_name'])+'</b>\n'+note+'\n'+clock+
+                '\nMevcut ayrı model özeti: Model / Kaynak düğmesinde.')
+        pages('audit',extra('<b>P0 GÜNCEL ADAY DURUMU</b>\n'+note+'\n'+clock)+
+            extra(old_summary)+existing('audit'))
+        pages('archive',archive+extra(archive_note+'\nGüncel P0 adayı yayımlanmadı.'))
+    else:
+        p=candidate['payload'];paired=p['paired']
+        canonical=nba_p0_assessment_page(candidate)
+        if p['original_snapshot_sha256']!=digest(original):
+            raise ValueError('P0_MOBILE_ORIGINAL_BINDING')
+        computed=tsi(p['computed_at_utc']);source=tsi(p['source_cutoff_utc'])
+        valid=paired['source_valid_until_utc']
+        if int(time.time())>=min(valid,p['fixture_start_utc']-900):
+            raise ValueError('P0_MOBILE_CANDIDATE_EXPIRED')
+        primary=paired['primary'];q=paired['scenarios'][primary]['qmc']
+        lines=['🏀 <b>'+html.escape(original['home']['official_name'])+' – '+
+            html.escape(original['away']['official_name'])+'</b>',
+            'NBA · '+tsi(original['fixture_start_utc'])+' · Normal süre',
+            '<b>GÜNCEL AYRI P0 ADAYI</b> · '+primary,
+            'Ev '+n(q['home'])+' · Dep. '+n(q['away'])+' · <b>Toplam '+n(q['total'])+'</b>',
+            'Ev farkı '+n(q['home']-q['away'],True),
+            'S0 / S1 / S2 toplam: '+' / '.join(n(paired['scenarios'][k]['qmc']['total']) for k in ('S0','S1','S2')),
+            'S2: '+('KOŞULLU — seçili skora alınmadı' if paired['s2_conditional'] else 'kabul kapıları geçti'),
+            clock,'Güncel P0 hesap: '+computed,'Kaynak kesiti: '+source,
+            'P0 fiyat ve aralık eşleşmesi yok; güven endeksi yok.',
+            'Ayrı V1/V3 baremleri: Piyasa düğmesinde.']
+        # Preserve already-bound single/multiple line headline wording, but
+        # explicitly identify its separate model, never attach it to P0.
+        if '📈 <b>Piyasa gözlemi</b>' in old_summary:
+            snippet=old_summary.split('📈 <b>Piyasa gözlemi</b>',1)[1].split('\n\n',1)[0]
+            lines.append('📈 <b>Ayrı önceki model / tekil barem</b>'+snippet)
+        elif 'Birden fazla maç toplamı baremi' in old_summary:
+            lines.append('📈 Ayrı önceki model: birden fazla maç toplamı baremi; tümü Piyasa sekmesinde.')
+        if '📊 <b>Periyot / piyasa · normal süre</b>' in old_summary:
+            snippet=old_summary.split('📊 <b>Periyot / piyasa · normal süre</b>',1)[1].split('\n\n',1)[0]
+            if len(snippet.encode('utf-16-le'))//2<=1000:
+                lines.append('📊 <b>Ayrı önceki model / periyot baremleri</b>'+snippet)
+        lines.append('Aday SHA: '+candidate['sha256'])
+        summary='\n'.join(lines)
+        pages('audit',[canonical]+extra('<b>AYRI V1/V3 MODEL VE KAYNAK ÖZETİ</b>\n'+old_summary)+existing('audit'))
+        pages('period',extra(nba_p0_scenario_text(paired))+['<b>AYRI ÖNCEKİ MODEL — P0 DEĞİL</b>']+existing('period'))
+        pages('ranges',['<b>P0 ARALIKLARI</b>\nBu adayın kayıtlı paketinde aralık dağılımı yok. Aşağıdaki aralıklar ayrı önceki modele aittir; P0 olarak kullanılamaz.']+existing('ranges'))
+        # Market pages retain their original expiry array and provider binding.
+        # Do not insert a page into that array or rewrite any price/score.
+        pages('archive',archive+extra('<b>İLK V1 / AYRI GÜNCEL P0 BAĞI</b>\n'+archive_note+
+            '\nGüncel P0 hesap: '+computed+'\nAday SHA: '+candidate['sha256']+
+            '\nS0/S1/S2: Model / Kaynak düğmesinde. İlk tahmin değişmedi.'))
+        # Reopen the exact immutable review for display-only player labels.
+        rp=Path(state['nba_p0_archive_root'])/'roster'/('review-'+p['source_review_sha256']+'.json')
+        if rp.is_symlink() or not rp.is_file() or rp.stat().st_size>1024*1024:
+            raise ValueError('P0_MOBILE_REVIEW_FILE')
+        review=json.loads(rp.read_text())
+        if review['sha256']!=p['source_review_sha256'] or digest(review['payload'])!=review['sha256'] or review['payload']['fixture_id']!=p['fixture_id']:
+            raise ValueError('P0_MOBILE_REVIEW_PIN')
+        observations={}
+        for row in review['payload']['records']:
+            if row.get('player_id'):
+                observations.setdefault(row['player_id'],[]).append(row)
+        roster=['🏥 <b>P0 KADRO / SAKATLIK — AYRI SENARYO</b>',
+            clock,'Güncel hesap: '+computed,'Kaynak kesiti: '+source,
+            'S0 takım · S1 tarihsel rotasyon · S2 koşullu güncel rotasyon',
+            'Seçili: '+primary+' · S2 '+('koşullu' if paired['s2_conditional'] else 'kabul edilmiş'),
+            'İki kaynakta OUT eşleşmesi, bağımsız katılım kabulü değildir.',
+            'Açık kapılar: '+html.escape(', '.join(paired['gate']['reasons']) or 'Yok')]
+        for side in ('home','away'):
+            hist=p['historical_minutes'][side];cur=p['conditional_minutes'][side]
+            roster.append('\n<b>'+html.escape(original[side]['official_name'])+'</b> · S1 '+n(sum(hist.values()))+
+                ' → S2 '+n(sum(cur.values()))+' dk')
+            for pid in sorted(set(hist)|set(cur)):
+                rr=observations.get(pid,[])
+                label=html.escape(rr[0]['player_name'] if rr else pid)
+                statuses=' / '.join(html.escape(str(v['source'])+': '+str(v['status'])) for v in rr)
+                notes=[]
+                if pid in p['confirmed_absences'][side]:notes.append('iki kaynak OUT')
+                if pid in p['official_only_out']:notes.append('yalnız resmî OUT — koşullu')
+                if pid in p['unseen_current_roster_players'][side]:notes.append('tarihsel rol gözlenmedi')
+                roster.append(label+' ['+html.escape(pid)+']: '+n(hist.get(pid,0))+' → '+n(cur.get(pid,0))+' dk'+
+                    (' · '+statuses if statuses else '')+(' · '+', '.join(notes) if notes else ''))
+        # Separate stored section survives optional roster observation refreshes.
+        pages('p0_roster',extra('\n'.join(roster)))
+        entry['p0_candidate_valid_until_utc']=valid
+        entry['p0_candidate_page_sha256']=digest(canonical)
+        entry['p0_candidate_sha256']=candidate['sha256']
+        result['nba_p0_current_assessment']=candidate
+        result['p0_mobile_card']=True
+    if len(summary.encode('utf-16-le'))//2>3500:raise ValueError('P0_MOBILE_SUMMARY_BUDGET')
+    entry['summary']=summary
+    token=secrets.token_hex(6)
+    cache_report(cache,token,entry)
+    result.update(html=summary,html_parts=[summary],reply_markup=keyboard(token,include_archive=True),
+        compact_candidate_summary=True,p0_mobile_card=True,p0_mobile_token=token)
+    return result
+
+
 def compact_report(report):
+    if report.get('p0_mobile_card'):
+        if not report.get('reply_markup') or report.get('html_parts')!=[report.get('html')]:
+            raise ValueError('P0_MOBILE_CARD_BINDING')
+        return report
     p=report.get('snapshot') or {}
     if (report.get('status')!='ANALYSIS_OK' or
         not str(p.get('model_version','')).endswith('_V5') or
