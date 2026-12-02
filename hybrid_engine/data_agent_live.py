@@ -57,6 +57,7 @@ class LiveDataAgent:
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
         self.admitted={};self.admission_lock=threading.Lock();self.handoff_hits=0
         self.last_euro=0;self.last_nba=0
+        self.euro_history_index={};self.history_index_ready=False;self.euro_handoff_hits=0
 
     def _roster_get(self,url,*,deadline):
         from hybrid_engine.current_roster import native_get
@@ -101,9 +102,10 @@ class LiveDataAgent:
         size=len((json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode())
         if path.exists():
             publish_json(path,value)
-            return
+            return path
         if self.bytes+size>DISK_CAP or self.files>=MAX_FILES:raise ValueError('AGENT_STORAGE_CAP_REACHED')
         publish_json(path,value);self.bytes+=size;self.files+=1
+        return path
 
     def fetch(self,provider,url):
         if not allowed(provider,url):raise ValueError('AGENT_SOURCE_NOT_ALLOWLISTED')
@@ -113,7 +115,9 @@ class LiveDataAgent:
         if code=='DOCUMENT_RECEIVED':
             # ControlledTransport validates provider, URL, content digest and
             # unchanged source clocks; persist the exact observed JSON envelope.
-            self._save(self.raw,'source',r)
+            path=self._save(self.raw,'source',r)
+            if provider=='EUROLEAGUE_LIVE' and url.endswith('/stats'):
+                self._remember_euro(url,r['ingested_at_utc'],path)
             with self.admission_lock:
                 self.admitted[(provider,url)]=(r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc'])
                 while len(self.admitted)>64:self.admitted.pop(next(iter(self.admitted)))
@@ -135,6 +139,91 @@ class LiveDataAgent:
                     self.handoff_hits+=1
                     return cached
         return self.fetcher(provider,url)
+
+    def _remember_euro(self,url,stamp,path):
+        with self.admission_lock:
+            old=self.euro_history_index.get(url)
+            if old is None or (stamp,path.name)>(old[0],old[1].name):
+                self.euro_history_index[url]=(stamp,path)
+
+    def _index_archive(self):
+        # No live fetch or arbitrary file path supplied by an external source.
+        # Only compact, immutable agent envelopes are indexed; validate body
+        # and envelope hashes again on every handoff.
+        if self.history_index_ready:return
+        for index,path in enumerate(self.raw.glob('source-*.json')):
+            if index>=MAX_FILES:break
+            try:
+                if path.is_symlink() or path.stat().st_size>32768:continue
+                envelope=json.loads(path.read_text())
+                if path.name!='source-'+digest(envelope)+'.json':continue
+                r=envelope['receipt'];url=r['source_url'];stamp=r['ingested_at_utc']
+                if (envelope['format']=='AGENT_SOURCE_ENVELOPE_V1' and r['provider']=='EUROLEAGUE_LIVE'
+                    and allowed(r['provider'],url) and url.endswith('/stats') and type(stamp) is int):
+                    self._remember_euro(url,stamp,path)
+            except ERRORS:continue
+        self.history_index_ready=True
+
+    def _historical_receipt(self,path,expected_url,cutoff):
+        if path.parent!=self.raw or path.is_symlink() or path.stat().st_size>32768:
+            raise ValueError('AGENT_HISTORY_ENVELOPE_PATH')
+        envelope=json.loads(path.read_text())
+        if (envelope.get('format')!='AGENT_SOURCE_ENVELOPE_V1'
+            or path.name!='source-'+digest(envelope)+'.json'):
+            raise ValueError('AGENT_HISTORY_ENVELOPE_PIN')
+        pin=envelope['document_sha256']
+        if not isinstance(pin,str) or not re.fullmatch(r'[0-9a-f]{64}',pin):
+            raise ValueError('AGENT_HISTORY_DOCUMENT_PIN')
+        document=self.raw/('document-'+pin+'.json')
+        if document.is_symlink() or document.stat().st_size>8*1024*1024:
+            raise ValueError('AGENT_HISTORY_DOCUMENT_PATH')
+        raw=json.loads(document.read_text())
+        r=dict(envelope['receipt'],document=raw)
+        if (digest(raw)!=pin or r.get('document_sha256')!=pin or digest(r)!=envelope['original_sha256']
+            or r.get('provider')!='EUROLEAGUE_LIVE' or r.get('source_url')!=expected_url
+            or not allowed(r['provider'],expected_url) or not expected_url.endswith('/stats')
+            or r.get('status')!='DOCUMENT_RECEIVED' or r.get('http_status')!=200
+            or r.get('transport_fallback')
+            or any(type(r.get(k)) is not int for k in ('observed_at_utc','ingested_at_utc'))
+            or not 0<r['observed_at_utc']<=r['ingested_at_utc']<=cutoff
+            or cutoff-r['observed_at_utc']>7*86400):
+            raise ValueError('AGENT_HISTORY_RECEIPT_REFUSED')
+        return r
+
+    def archived_euro_boxes(self,catalog,target,cutoff):
+        """Historical completed-game evidence, NOT current availability.
+        Strict target/league/season, acquisition time, official box and score
+        binding. No network or rewrites. At most 20 recent team games.
+        """
+        from hybrid_engine.boxes import url_for
+        from season_archive_inventory import validate_catalog
+        validate_catalog(catalog,trusted_sha256=catalog['sha256'])
+        if target['league'] not in ('EuroLeague','EuroCup'):
+            return []
+        rows=[v[-1] for v in historical_rows([(catalog,catalog['sha256'])])]
+        rows=[r for r in rows if r['league']==target['league'] and r['season']==target['season']
+              and r['fixture_id']!=target['fixture_id'] and r['fixture_start_utc']<cutoff
+              and r['ingested_at_utc']<=cutoff and r['periods'] is not None]
+        selected={}
+        for side in ('home','away'):
+            team=target[side+'_team_id']
+            for row in sorted((r for r in rows if team in (r['home_team_id'],r['away_team_id'])),
+                              key=lambda r:r['fixture_start_utc'],reverse=True)[:10]:
+                if all(len(row['periods'][k])==4 for k in ('home','away')):
+                    selected[row['fixture_id']]=row
+        with self.admission_lock:index=dict(self.euro_history_index)
+        receipts=[]
+        for row in selected.values():
+            try:
+                url=url_for(row)
+                if url not in index:continue
+                r=self._historical_receipt(index[url][1],url,cutoff)
+                if not row['fixture_start_utc']<r['observed_at_utc']:continue
+                box=normalize_box(row,r)
+                if box['regulation_eligible']:receipts.append(r)
+            except ERRORS:continue
+        with self.admission_lock:self.euro_handoff_hits+=len(receipts)
+        return receipts
 
     def _euro_task(self,g,rows,year,now):
         from hybrid_engine.europe_native_roster_source import endpoint,parse_native
@@ -210,7 +299,8 @@ class LiveDataAgent:
         year=local.year if local.month>=7 else local.year-1
         result=dict(status='LIVE_SHADOW_PARTIAL',observed_at_utc=now,leagues={},history=None,
             roster=None,paid_requests=0,production_changed=False)
-        try:self._disk()
+        try:
+            self._disk();self._index_archive()
         except ERRORS as exc:
             self.status=dict(result,status='STORAGE_OR_PATH_BLOCKED',error=type(exc).__name__);return
         targets={};teams={};euro_targets=[];euro_rows={};espn_quote_count=0
@@ -338,7 +428,10 @@ class LiveDataAgent:
         result['stored_bytes']=self.bytes;result['stored_files']=self.files
         if result['roster'] is None:result['roster']='NO_ELIGIBLE_WINDOW_OR_STORAGE_RESERVE'
         result['market']=dict(status='ESPN_OBSERVATIONS_ONLY_PAID_QUERIES_DISABLED',quotes=espn_quote_count)
-        with self.admission_lock:result['forecast_handoff_hits']=self.handoff_hits
+        with self.admission_lock:
+            result['forecast_handoff_hits']=self.handoff_hits
+            result['euro_handoff_hits']=self.euro_handoff_hits
+            result['euro_history_indexed']=len(self.euro_history_index)
         result['completed_at_utc']=int(self.clock())
         result['status']='LIVE_SHADOW_OBSERVED' if any('CATALOG_OBSERVED' in v for v in result['leagues'].values()) else 'LIVE_SHADOW_NO_SOURCE'
         self.status=result
@@ -359,7 +452,8 @@ class LiveDataAgent:
         lines.append('Avrupa görev: '+str(r.get('europe','NO_ELIGIBLE_TASK')))
         lines.append('Piyasa: '+str(r.get('market','NOT_STARTED')))
         lines.append('Tahmin veri aktarımı (NBA geçmişi, toplam): '+str(r.get('forecast_handoff_hits',0)))
-        lines.append('Avrupa dakika/oyuncu etkisi ve piyasa ödeme kuralı henüz modele bağlı değil.')
+        lines.append('Avrupa arşivlenmiş box aktarımı (toplam): '+str(r.get('euro_handoff_hits',0))+' | indeks '+str(r.get('euro_history_indexed',0)))
+        lines.append('Avrupa güncel dakika/oyuncu etkisi ve piyasa ödeme kuralı henüz modele bağlı değil.')
         lines.append('Gözlenen veri ≠ eksiksiz veri. Canlı skor faydası ölçülmedi.')
         return lines
 

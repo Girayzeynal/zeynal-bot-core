@@ -34,3 +34,26 @@ def test_forecast_handoff_only_admitted_fresh_history(tmp_path):
     fixture='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261202&limit=1000'
     a.fetch('ESPN',fixture);a.forecast_transport('ESPN',fixture)
     assert len(calls)==3 and a.handoff_hits==1
+
+
+def test_euro_history_envelope_reopens_without_clock_rewrite(tmp_path):
+    import time
+    import pytest
+    from core.team_identity import digest
+    stamp=int(time.time())-600
+    url='https://api-live.euroleague.net/v2/competitions/E/seasons/E2026/games/12/stats'
+    doc={'example':'historical not live'}
+    r=dict(provider='EUROLEAGUE_LIVE',source_url=url,status='DOCUMENT_RECEIVED',
+           http_status=200,document=doc,document_sha256=digest(doc),
+           observed_at_utc=stamp,ingested_at_utc=stamp)
+    a=LiveDataAgent(tmp_path/'agent')
+    path=a._save(a.raw,'source',r)
+    restored=LiveDataAgent(a.root)
+    restored._index_archive()
+    assert restored.euro_history_index[url][1]==path
+    assert restored._historical_receipt(path,url,stamp+1)==r
+    with pytest.raises(ValueError):
+        restored._historical_receipt(path,url,stamp-1)
+    (a.raw/('document-'+digest(doc)+'.json')).write_text('{"changed":true}')
+    with pytest.raises(ValueError):
+        restored._historical_receipt(path,url,stamp+1)

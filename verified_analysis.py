@@ -319,6 +319,7 @@ class VerifiedAnalyzeService:
     def __init__(self,ledger,fetcher=fetch_document,*,release_sha='UNKNOWN',ledger_factory=None,configuration_error=None,roster_reviewer=None,market_collector=None):
         self.ledger=ledger;self.transport=fetcher;self.release_sha=release_sha;self.cache={}
         self.calibration_archives=()
+        self.euro_box_archive=None
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
@@ -379,7 +380,7 @@ class VerifiedAnalyzeService:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
                 return analysis_response(old,False)
             market_receipts=[deepcopy(v) for (provider,url),v in list(self.cache.items()) if provider=='ESPN' and '/scoreboard?' in url]
-            catalogs=[];box_receipts={}
+            catalogs=[];box_receipts={};euro_archive_pins=[];euro_archive_status='NOT_APPLICABLE'
             def history_fetch(provider,url):
                 receipt=self.fetch(provider,url)
                 if receipt.get('status')=='DOCUMENT_RECEIVED' and '/summary?event=' in url:
@@ -410,6 +411,19 @@ class VerifiedAnalyzeService:
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 catalogs.append(cat)
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
+                euro_archive_status='AGENT_HISTORY_NOT_CONFIGURED'
+                if self.euro_box_archive is not None:
+                    try:
+                        at=int(time.time())
+                        box_target=dict(league=g['league'],season=report['season_id'],fixture_id=g['canonical_id'],
+                            fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
+                        receipts=await asyncio.to_thread(self.euro_box_archive,cat,box_target,at)
+                        box_receipts.update({r['source_url']:r for r in receipts})
+                        euro_archive_pins=[dict(receipt_sha256=digest(r),source={k:v for k,v in r.items() if k!='document'})
+                                           for r in receipts]
+                        euro_archive_status='HISTORICAL_BOX_EVIDENCE_ADMITTED' if receipts else 'NO_MATCHED_HISTORICAL_BOX_EVIDENCE'
+                    except (ValueError,KeyError,TypeError,OSError,RuntimeError):
+                        euro_archive_status='AGENT_HISTORY_UNAVAILABLE'
             rotation_inputs=None;rotation_reason=None
             if code=='NBA' and box_receipts and self.native_roster_enabled:
                 try:
@@ -466,6 +480,11 @@ class VerifiedAnalyzeService:
                 prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                     report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),None,historical_records,None)
                 prediction['components']['native_rotation_reason']='ROSTER_INPUT_EXPIRED_BEFORE_PUBLICATION'
+            if code!='NBA':
+                prediction['components']['agent_europe_box_status']=euro_archive_status
+                # Historical final boxes are not current-fixture source pins.
+                # Keep their original acquisition clocks separate; no refresh.
+                prediction['components']['agent_europe_box_sources']=euro_archive_pins
             prediction['market_sources']=market_status
             prediction['market_evidence']=market_evidence
             # Preserve admitted quote payloads inside the immutable snapshot; no mutable lookup on replay.

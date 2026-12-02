@@ -70,6 +70,7 @@ async def build(root):
     # Reuse only admitted NBA history receipts; service retains its own
     # final authoritative fixture recheck and its native roster/market flags.
     service.transport=state['live_data_agent'].forecast_transport
+    service.euro_box_archive=state['live_data_agent'].archived_euro_boxes
     app.add_handler(CommandHandler('agent',agent_command))
     app.add_error_handler(error)
     return app,config

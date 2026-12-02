@@ -34,3 +34,7 @@ NBA sakatlık adaptörü: 15–90 dakika penceresinde bir maç/döngü; takım g
 ## Avrupa ve güvenli aktarım
 
 Resmî EL/EC sezon kaydı + son tamamlanan maç stats/box, robots-gated tek haber indeksi gözlemi, aynı döngü bütçesi. Haber adayları ve sezon kaydı maç katılımı değildir. ESPN gözlenen baremler mevcut belgeden, ek ücretli sorgu yok. İzole V5 yalnız hash/saat kontrollü, en çok 90 saniyelik NBA geçmiş kaynak zarfını yeniden kullanabilir; aksi halde mevcut native fetch. Fikstür son kontrolü her zaman mevcut yol, ajan önbelleğinden gelmez. Avrupa model girdisi, gerçek piyasa kapsamı ve kaynak erişimi ayrıca doğrulanmalıdır.
+
+## Avrupa tempo/model aktarımı
+
+İzole V5, ajanın kaydettiği tamamlanmış EL/EC maçlarına ait JSON box belgelerini ağ sorgusu olmadan yeniden doğrular. Aynı lig/sezon, son 10 maç/takım, normal süre, yerel hash, kaynak saati, maç ve skor eşleşmesi. 7 günlük alım yaşı sınırı, en çok 20 eşleşen geçmiş maç. Eski kaynak saati korunur; güncel fikstür/oyuncu durumu olarak sunulmaz. Mevcut hierarchical_pace_scores yeterli box verisi varsa devreye girer, yoksa mevcut skor modeli devam eder. Güncel oyuncu dakikası tahmini ve bağımsız piyasa kapsamı henüz tamamlanmamıştır. Model kaynak özeti değiştiğinden MODEL_DIGEST değişir; eski kayıtlar silinmez.
