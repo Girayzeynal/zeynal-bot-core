@@ -63,6 +63,9 @@ async def build(root):
     app.add_handler(CommandHandler('test',runtime_command))
     app.add_handler(CommandHandler('results',results_command))
     app.add_handler(CommandHandler('features',features_command))
+    from hybrid_engine.data_agent import DataAgent,command as agent_command
+    state['data_agent']=DataAgent((ledger.path,*state['calibration_archives']))
+    app.add_handler(CommandHandler('agent',agent_command))
     app.add_error_handler(error)
     return app,config
 
@@ -96,7 +99,8 @@ async def run():
         started=True
         await app.updater.start_polling(bootstrap_retries=0,drop_pending_updates=False)
         polling=True
-        tasks=[asyncio.create_task(calibration(app)),asyncio.create_task(results(app))]
+        from hybrid_engine.data_agent import run as data_agent
+        tasks=[asyncio.create_task(calibration(app)),asyncio.create_task(results(app)),asyncio.create_task(data_agent(app))]
         print('V5_ISOLATED_POLLING_STARTED',os.environ['ZEYNAL_RELEASE_SHA'],flush=True)
         await asyncio.Event().wait()
     finally:
