@@ -200,6 +200,28 @@ async def reply_analysis(update,context,report,service):
                 status='TELEGRAM_ACCEPTED' if stamp is not None else 'SERVER_DATE_UNAVAILABLE',
                 telegram_sent_at_utc=stamp,telegram_reply_at_utc=stamp,telegram_ack_at_utc=int(time.time()),
                 telegram_message_id=getattr(sent,'message_id',None)))
+    if p0:
+        # Confirm all parts and specifically the scenario page. An HTTP ACK
+        # without a real message ID/time cannot close the isolated gate.
+        records=[]
+        for i,text in enumerate(parts):
+            rr=await asyncio.to_thread(journal.get,key+':part:'+str(i)+':result')
+            if (not rr or rr.get('status')!='TELEGRAM_ACCEPTED' or
+                    rr.get('nba_p0_binding')!=p0 or rr.get('message_sha256')!=digest(text) or
+                    type(rr.get('telegram_message_id')) is not int or rr['telegram_message_id']<=0 or
+                    type(rr.get('telegram_sent_at_utc')) is not int or
+                    type(rr.get('telegram_ack_at_utc')) is not int or
+                    not rr['attempted_at_utc']<=rr['telegram_ack_at_utc'] or
+                    not 0<rr['telegram_sent_at_utc']<=rr['telegram_ack_at_utc']<
+                        min(p0['source_valid_until_utc'],p0['fixture_start_utc']-900)):
+                raise ValueError('P0_TELEGRAM_ALL_PARTS_ACK_UNCONFIRMED')
+            records.append(dict(part_index=i,message_id=rr['telegram_message_id'],
+                message_sha256=rr['message_sha256'],telegram_sent_at_utc=rr['telegram_sent_at_utc'],
+                telegram_ack_at_utc=rr['telegram_ack_at_utc']))
+        await asyncio.to_thread(journal.append,key+':nba-p0-acceptance',
+            dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
+                binding=p0,parts=records,completed_at_utc=max(x['telegram_ack_at_utc'] for x in records),
+                live_production_acceptance=False))
     if acceptance:
         context.application.bot_data.setdefault('last_analysis_delivery_updates',{})[acceptance['league']]=(
             update.update_id,len(parts))
