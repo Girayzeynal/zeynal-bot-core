@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 from core.team_identity import digest
+from core.league_identity import resolve_league
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 
 PERIODS=('FULL','1H','2H','1Q','2Q','3Q','4Q')
@@ -23,7 +24,7 @@ def wrap(target, source, book, kind, period, line, prices, observed, ingested, e
 
 def iddaa_quotes(record,ctx,target,now):
     from hybrid_engine.iddaa_bulletin import matching
-    if (record.get('platform')!='İddaa' or record.get('league')!=target['league'] or
+    if (record.get('platform')!='İddaa' or record.get('league')!=resolve_league(target['league']).code or
         record.get('fixture_id')!=target['fixture_id'] or len(record.get('events',[]))!=1):
         raise ValueError('IDDAA_FIXTURE_BINDING')
     e=record['events'][0];stamp=record['observed_at_utc']
@@ -44,9 +45,11 @@ def odds_quotes(observation,target,now):
     p=observation['payload']
     if digest(p)!=observation['sha256']:raise ValueError('ODDS_OBSERVATION_PIN')
     validate(p)
+    from hybrid_engine.market_observations import fixture_identity
     f=p['fixture'];s=p['source']
-    if (s['provider_id']!='THE_ODDS_API' or s['method']!='NATIVE_RETRIEVAL' or f!=dict(
-        **{k:target[k] for k in ('league','season','fixture_id','home_team_id','away_team_id')},tipoff_utc=target['fixture_start_utc'])):
+    expected=fixture_identity(dict(**{k:target[k] for k in ('league','season','fixture_id','home_team_id','away_team_id')},
+                                   tipoff_utc=target['fixture_start_utc']))
+    if (s['provider_id']!='THE_ODDS_API' or s['method']!='NATIVE_RETRIEVAL' or f!=expected):
         raise ValueError('ODDS_FIXTURE_BINDING')
     observed=s['captured_at_utc'];published=s['published_at_utc'];available=p['available_at_utc']
     if type(published) is not int or not 0<published<=observed<=available<=now or now-published>300:
@@ -73,10 +76,17 @@ class ProductionMarkets:
 
     def collect(self,ctx,target):
         quotes=[];status={};evidence={}
+        # Model/catalog identity uses EuroLeague/EuroCup; native price
+        # adapters require the canonical ledger code. Only normalize at
+        # this boundary; quote payloads retain exact model target identity.
+        code=resolve_league(target['league']).code
+        if resolve_league(ctx['league']).code!=code:
+            return [],{'ALL':'MARKET_CONTEXT_LEAGUE_CONFLICT'},{}
+        ctx=dict(ctx,league=code)
         deadline=target['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
         if int(time.time())>=deadline-25:return [],{'ALL':'PREMATCH_MARKET_WINDOW_TOO_SHORT'},{}
         try:
-            record=self.bulletin.review(target['league'],ctx,return_observation=True)
+            record=self.bulletin.review(code,ctx,return_observation=True)
             if isinstance(record,dict):
                 found=iddaa_quotes(record,ctx,target,int(time.time()));quotes.extend(found)
                 raw=len(record['events'][0].get('raw_markets',[]))
@@ -97,9 +107,15 @@ class ProductionMarkets:
             evidence['PROVIDER_BRIDGE']=report['source_pin']
             for provider,r in saved['providers'].items():
                 status[provider]=r.get('status','UNAVAILABLE')
+                accepted=0;rejected=0
                 for o in r.get('observations',[]):
-                    try:quotes.extend(odds_quotes(o,target,int(time.time())))
-                    except (ValueError,TypeError,KeyError):continue
+                    try:
+                        new=odds_quotes(o,target,int(time.time()));quotes.extend(new);accepted+=len(new)
+                    except (ValueError,TypeError,KeyError):rejected+=1
+                if r.get('observations'):
+                    status[provider+'_ADMISSION']=f'{accepted} kabul edilen barem / {rejected} reddedilen gözlem'
+                if r.get('error_codes'):
+                    status[provider+'_REASON']=' / '.join(str(x)[:80] for x in r['error_codes'][:5])
             # API-Basketball has no publisher clock: admit only documented, complete
             # reference offers, never call them current prices or settlement evidence.
             backup=saved['providers'].get('API_BASKETBALL',{}).get('backup_prices',{})

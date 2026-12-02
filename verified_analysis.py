@@ -601,6 +601,21 @@ class VerifiedAnalyzeService:
                     ctx=dict(target,home=report['home'],away=report['away'],model_version=MODEL_VERSION,
                         model_digest=MODEL_DIGEST,prediction_generated_at_utc=int(time.time()),input_clocks=list(inputs),
                         context_kind='PREFORECAST_MARKET_REQUEST')
+                    if code!='NBA':
+                        # Reuse the same fresh official season participant
+                        # receipts already requested during fixture preflight.
+                        from providers.season_participants import participant_urls,parse_participants
+                        docs={}
+                        try:
+                            for name,url in participant_urls(code,year).items():
+                                r=await asyncio.to_thread(checked_fetch,self.fetch,'EUROLEAGUE_LIVE',url)
+                                docs[name]=r
+                            current=parse_participants(code,year,docs)
+                            by_id={p['provider_id'] for p in current['payload']['participants']}
+                            if {target['home_team_id'],target['away_team_id']}<=by_id:
+                                ctx['european_team_catalog']=dict(documents=docs,sha256=digest(docs))
+                        except (ValueError,KeyError,TypeError,OSError,RuntimeError):
+                            pass
                     quotes,market_status,market_evidence=await asyncio.to_thread(self.market_collector.collect,ctx,target)
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError):
                     market_status={'PROVIDER_BRIDGE':'INITIALIZATION_OR_COLLECTION_UNAVAILABLE'}

@@ -100,3 +100,26 @@ class ProductionMarketRouteTests(IsolatedAsyncioTestCase):
             self.assertIn('SYNTHETIC_BOOK','\n'.join(result['html_parts']))
             again=await s.analyze('NBA','2026-11-11','SH','Synthetic Bears')
             self.assertEqual(result['snapshot'],again['snapshot']);collector.collect.assert_called_once()
+
+
+def test_europe_market_boundary_keeps_model_identity_and_routes_both_leagues():
+    from hybrid_engine.production_markets import ProductionMarkets,compare_quotes
+    from hybrid_engine.production_mobile_ui import market_summary
+    from unittest.mock import Mock,patch
+    for native,code in [('EuroLeague','EUROLEAGUE'),('EuroCup','EUROCUP')]:
+        target=dict(target_for(SNAPSHOT),league=native)
+        ctx=dict(SNAPSHOT,league=native)
+        c=ProductionMarkets.__new__(ProductionMarkets);c.bulletin=Mock();c.bridge=Mock()
+        c.bulletin.review.return_value=dict(platform='İddaa',league=code,fixture_id=target['fixture_id'],observed_at_utc=NOW-1,
+            events=[dict(home=ctx['home']['official_name'],away=ctx['away']['official_name'],start=target['fixture_start_utc'],
+                normalized_markets=[dict(market='TOTAL',period='1H',line=85.5,prices=dict(over=1.9,under=1.9),include_overtime=False,native_market_id=1)])])
+        c.bridge.collect.return_value={'status':'FIXTURE_TEST'}
+        with patch('time.time',return_value=NOW):
+            q,status,evidence=c.collect(ctx,target)
+        assert c.bulletin.review.call_args.args[0]==code
+        assert c.bridge.collect.call_args.args[0]['league']==code
+        assert len(q)==1 and q[0]['payload']['league']==native
+        assert ctx['league']==native
+        forecast=gaussian_forecast([85,82],[10,10],[[21,20]]*4,method='RQMC_HALTON')
+        assert len(compare_quotes(q,target,forecast,NOW))==1
+        assert 'FIXTURE_TEST' in '\n'.join(market_summary([],status))

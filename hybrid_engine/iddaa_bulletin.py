@@ -298,6 +298,12 @@ def matching(event, ctx):
             from hybrid_engine.current_roster import team_key
             if team_key(NBA_CITIES.get(name, name)) == team_key(official):
                 continue
+        elif ctx.get('european_team_catalog') is not None:
+            from hybrid_engine.europe_provider_identity import side_for
+            from core.team_identity import IdentityRefusal
+            try:
+                if side_for(name,ctx)==side:continue
+            except (ValueError,KeyError,TypeError,IdentityRefusal):pass
         return False
     return True
 

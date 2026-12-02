@@ -82,11 +82,13 @@ def reference(rows):
         str(r.get('bookmaker','')),r['line'],str(r.get('quote_sha256',''))))
 
 
-def market_summary(rows):
+def market_summary(rows,status=None):
     if not rows:
+        reasons=['Kaynak durumu: '+html.escape(str(k)+': '+str(v)[:200]) for k,v in sorted((status or {}).items())]
         return ['📊 <b>ÖZET — MODEL / BAREM / HAM YÖN</b>\n'
                 'Maç, iki yarı ve dört çeyrekte karşılaştırılabilir piyasa baremi yok.\n'
-                'Ham yön ve piyasa güven endeksi hesaplanmadı.']
+                'Ham yön ve piyasa güven endeksi hesaplanmadı.'
+                + ('\n'+'\n'.join(reasons) if reasons else '')]
     indexed=groups(rows)
     blocks=['📊 <b>ÖZET — MODEL / BAREM / HAM YÖN</b>\n'
         f'{len(rows)} gözlemlenmiş barem · tüm farklı baremler ve kapsamlar\n'
@@ -199,7 +201,7 @@ def compact_report(report):
         not all(k in p for k in ('prediction','home','away','fixture_start_utc','league'))):
         return report
     parts=score_cards(p,report.get('new_record') is True)
-    parts.extend(split_blocks(market_summary(p['prediction'].get('market') or []),limit=3200))
+    parts.extend(split_blocks(market_summary(p['prediction'].get('market') or [],p['prediction'].get('market_sources')),limit=3200))
     return dict(report,html=parts[0],html_parts=parts,
                 compact_candidate_summary=True,presentation_version=UI_VERSION)
 
