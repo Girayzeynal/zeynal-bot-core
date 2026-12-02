@@ -38,7 +38,8 @@ def euro_rotation(weights):
     # capped_rotation is a dimensionless proportional allocation when all
     # duration/cap units scale together. 240/48 -> 200/40, exactly five players.
     values=np.asarray(capped_rotation(weights),dtype=float)*(DURATION/48)
-    if not np.isfinite(values).all() or abs(values.sum()-TEAM_MINUTES)>1e-7 or np.any(values>DURATION+1e-8):
+    if (not np.isfinite(values).all() or abs(values.sum()-TEAM_MINUTES)>1e-7
+        or np.any(values<0) or np.any(values>DURATION+1e-8) or np.count_nonzero(values>0)<6):
         raise ValueError('EURO_ROTATION_CONSERVATION')
     return values.tolist()
 
@@ -82,7 +83,7 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False,req
             pace=pace,ratings=[100*x['points']/pace for x in stats],source_sha256=b['source_digest'])
     games=sorted(games.values(),key=lambda g:(g['fixture_start_utc'],g['fixture_id']))
     if not games:raise Abstain('EURO_NO_COMPLETE_PAST_PLAYER_BOXES')
-    rotations={};coverage={};unknown={};history_counts={}
+    rotations={};coverage={};unknown={};history_counts={};history_fixture_ids={}
     for side in SIDES:
         team=target[side+'_team_id']
         recent=[g for g in games if team in (g['home_team_id'],g['away_team_id'])][-MIN_HISTORY:]
@@ -99,10 +100,13 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False,req
         coverage[side]=retained
         unknown[side]=sorted(directories[side]-set(ids))
         history_counts[side]=len(recent)
+        history_fixture_ids[side]=[g['fixture_id'] for g in recent]
     teams=sorted({g[s+'_team_id'] for g in games for s in SIDES})
     counts=Counter(p for g in games for r in g['minutes'].values() for p,m in r.items() if m>0)
     players=sorted(sorted(counts,key=lambda p:(-counts[p],p))[:240])
     ix={t:i for i,t in enumerate(teams)};pix={p:i for i,p in enumerate(players)}
+    if any(not set(rotations[s])<=set(pix) for s in SIDES):
+        raise Abstain('EURO_HISTORICAL_ROTATION_PLAYER_NOT_IN_FIT')
     n,m=len(teams),len(players);width=1+2*n
     def vector(h,a,own,other,home):
         x=np.zeros(width+2*m);x[0]=int(home);x[1+ix[h]]=1;x[1+n+ix[a]]=1
@@ -237,6 +241,7 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False,req
                 if len(ids)<6 or not (set(ids)|official_out[side])<=set(pix):
                     raise Abstain('EURO_OUT_REPLACEMENT_UNSUPPORTED_BY_FIT')
                 alternate[side]=dict(zip(ids,euro_rotation([rotations[side][pid] for pid in ids])))
+                alternate[side].update({pid:0. for pid in sorted(official_out[side])})
             for side in SIDES:
                 if len([m for m in alternate[side].values() if m>0])<6 or any(not 0<=m<=DURATION+1e-8 for m in alternate[side].values()) or abs(sum(alternate[side].values())-TEAM_MINUTES)>1e-7:
                     raise Abstain('EURO_OUT_ROTATION_CONSERVATION')
@@ -270,7 +275,8 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False,req
         participation_changes_primary=applied,status='EURO_CONDITIONAL_PLAYER_SHADOW_NOT_CALIBRATED',active_for_primary_score=False,
         duration_minutes=DURATION,minutes_total={s:sum(rotations[s].values()) for s in SIDES},
         expected_minutes=rotations,registered_minute_coverage=coverage,
-        unknown_current_minutes_player_ids=unknown,history_games=history_counts,training_games=len(games),
+        unknown_current_minutes_player_ids=unknown,history_games=history_counts,history_fixture_ids=history_fixture_ids,
+        training_games=len(games),training_box_pins=[dict(fixture_id=g['fixture_id'],source_sha256=g['source_sha256']) for g in games],
         training_sha256=digest(games),registration=registration,
         team_control=dict(zip(SIDES,map(float,control))),player_model=dict(zip(SIDES,map(float,player))),
         player_delta=dict(zip(SIDES,map(float,player-control))),
