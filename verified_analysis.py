@@ -32,7 +32,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/causal_probability_trial.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/europe_injury_public_sources.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/causal_probability_trial.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/europe_injury_public_sources.py','hybrid_engine/data_agent_live.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -272,7 +272,54 @@ def adaptive_period_bias(records,target,cutoff,model_digest):
     return bias_review(records,target,cutoff,model_digest)
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None,euro_participation=None,euro_official_out_enabled=False):
+def replay_euro_participation(packet,ctx,target,registration,cutoff):
+    """Re-derive semantic rows and receipt hashes from archived raw bytes.
+    A flag or hash-shaped string alone never authorizes the primary model.
+    The raw receipts remain in the agent archive; only pins/rows reach the ledger.
+    """
+    from hybrid_engine.europe_injury_public_sources import bind_participation
+    if not isinstance(packet,dict) or not isinstance(ctx,dict) or not registration:
+        raise ValueError('EURO_PARTICIPATION_WITNESS_MISSING')
+    if (str(ctx.get('league','')).upper()!=str(target.get('league','')).upper()
+        or any(ctx.get(k)!=target[k] for k in ('season','fixture_id','fixture_start_utc','home_team_id','away_team_id'))
+        or not 0<cutoff<target['fixture_start_utc']):
+        raise ValueError('EURO_PARTICIPATION_CONTEXT_REFUSED')
+    raw=packet.get('raw_receipts')
+    pins=packet.get('archive_receipt_pins')
+    if not isinstance(raw,list) or not isinstance(pins,list) or any(not isinstance(r,dict) for r in raw):
+        raise ValueError('EURO_PARTICIPATION_WITNESS_MISSING')
+    if sorted({digest(r) for r in raw})!=pins:
+        raise ValueError('EURO_PARTICIPATION_RECEIPT_SHA_MISMATCH')
+    rebuilt=bind_participation(ctx,registration,raw,cutoff)
+    claimed={k:v for k,v in packet.items() if k!='raw_receipts'}
+    if digest(rebuilt)!=digest(claimed):
+        raise ValueError('EURO_PARTICIPATION_REPLAY_MISMATCH')
+    return rebuilt
+
+
+def euro_out_evidence_unchanged(applied,latest):
+    """All admitted OUT reports must still match, not merely be unexpired."""
+    if not isinstance(latest,dict):return False
+    joint=applied.get('official_out_joint') or {}
+    if not joint.get('evidence'):return False
+    players={(p.get('side'),p.get('player_id')):p for p in latest.get('players',[]) if isinstance(p,dict)}
+    for evidence in joint['evidence']:
+        item=players.get((evidence['side'],evidence['player_id']))
+        if (not item or item.get('resolved_status')!='OUT' or item.get('official_report_verified') is not True
+            or item.get('official_match_out_candidate') is not True
+            or item.get('evidence_sha256')!=evidence['evidence_sha256']):
+            return False
+    # A newly admitted absence of another player also invalidates the old
+    # joint rotation. Recompute only on a new cut, not this frozen forecast.
+    old_ids={(e['side'],e['player_id']) for e in joint['evidence']}
+    old_candidates={(p['side'],p['player_id']) for p in (applied.get('participation') or {}).get('players',[])
+        if p.get('resolved_status')=='OUT' and p.get('official_report_verified') is True and p.get('official_match_out_candidate') is True}
+    new_candidates={(p['side'],p['player_id']) for p in players.values()
+        if p.get('resolved_status')=='OUT' and p.get('official_report_verified') is True and p.get('official_match_out_candidate') is True}
+    return old_ids<=new_candidates and new_candidates==old_candidates
+
+
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None,euro_participation=None,euro_official_out_enabled=False,euro_participation_context=None):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -368,11 +415,18 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
             try:
                 from hybrid_engine.europe_player_shadow import candidate
-                out_opt_in=euro_official_out_enabled is True
-                candidate_player=(candidate(cut,euro_registration,euro_participation,allow_official_out=True)
-                    if euro_participation is not None and out_opt_in else
-                    candidate(cut,euro_registration,euro_participation) if euro_participation is not None else
-                    candidate(cut,euro_registration))
+                replayed=None;replay_status='NO_PARTICIPATION_WITNESS'
+                if euro_participation is not None:
+                    try:
+                        replayed=replay_euro_participation(euro_participation,euro_participation_context,target,euro_registration,cutoff)
+                        replay_status='RAW_RECEIPTS_REPLAY_MATCHED'
+                    except (ValueError,KeyError,TypeError,OSError,AttributeError,OverflowError):
+                        replay_status='PARTICIPATION_RAW_REPLAY_REFUSED'
+                out_opt_in=euro_official_out_enabled is True and replayed is not None
+                candidate_player=candidate(cut,euro_registration,replayed,
+                    allow_official_out=out_opt_in,require_verified_reports=True)
+                candidate_player['participation_replay_status']=replay_status
+                candidate_player['participation_archive_pins']=replayed.get('archive_receipt_pins',[]) if replayed else []
                 delta=np.asarray([candidate_player['player_delta'][k] for k in ('home','away')],dtype=float)
                 adjusted=means+means/means.sum(axis=0)*delta
                 if not np.isfinite(adjusted).all() or np.any(adjusted<0):raise ValueError('EURO_PLAYER_ADJUSTED_SCORE_INVALID')
@@ -448,12 +502,24 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 selected_score={k:prediction[k] for k in ('home','away','total')},
                 selected_quarters=deepcopy(prediction['quarters']),
                 paired_same_seed=True,automatic_production_promotion=False)
+            ep=components['europe_player_shadow']
+            s0=ep['control_score'];s1=ep['selected_score'];s2=None
+            if control.metadata.get('seed')!=qmc.metadata.get('seed'):
+                raise ValueError('EURO_QMC_CONTROL_SEED_MISMATCH')
             if injury_reference_means is not None:
                 _,injury_reference=joint_period_paths(injury_reference_means,history,posterior=qref)
+                if injury_reference.metadata.get('seed')!=qmc.metadata.get('seed'):
+                    raise ValueError('EURO_QMC_INJURY_SEED_MISMATCH')
                 ir=injury_reference.summary()
                 before=dict(home=ir['home'],away=ir['away'],total=ir['home']+ir['away'])
-                components['europe_player_shadow']['injury_reference_score']=before
-                components['europe_player_shadow']['injury_qmc_delta']={k:prediction[k]-before[k] for k in before}
+                s1=before;s2=ep['selected_score']
+                ep['injury_reference_score']=before
+                ep['injury_qmc_delta']={k:prediction[k]-before[k] for k in before}
+            ep['paired_qmc_scores']=dict(S0_team_control=s0,S1_historical_rotation=s1,S2_official_out_rotation=s2,
+                delta_historical={k:s1[k]-s0[k] for k in s0},
+                delta_injury={k:s2[k]-s1[k] for k in s0} if s2 is not None else None,
+                delta_total={k:s2[k]-s0[k] for k in s0} if s2 is not None else None,
+                seed=qmc.metadata.get('seed'))
         try:
             prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff,full_scores)
         except (ValueError,KeyError,TypeError):
@@ -719,6 +785,7 @@ class VerifiedAnalyzeService:
                         if type(native_round) is int and 1<=native_round<=99:pc['native_round']=native_round
                     packet=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],cutoff)
                     euro_kwargs['euro_participation']=packet
+                    euro_kwargs['euro_participation_context']=pc
                     euro_kwargs['euro_official_out_enabled']=os.getenv('ZEYNAL_EURO_OFFICIAL_OUT_PRIMARY')=='1'
                     participation_status=packet.get('status','SOURCE_PACKET_STATUS_MISSING') if isinstance(packet,dict) else 'SOURCE_PACKET_MISSING_OR_INVALID'
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError,OverflowError):
@@ -761,14 +828,26 @@ class VerifiedAnalyzeService:
                 applied_out=prediction['components'].get('europe_player_shadow') or {}
                 if applied_out.get('participation_changes_primary'):
                     deadline=(applied_out.get('official_out_joint') or {}).get('valid_until_utc')
-                    if type(deadline) is not int or int(time.time())>=deadline:
+                    held=None
+                    checked_at=int(time.time())
+                    if type(deadline) is not int or checked_at>=deadline:
+                        held='OUT_HELD_EXPIRED_BEFORE_PUBLICATION'
+                    else:
+                        try:
+                            latest=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],checked_at)
+                            latest=replay_euro_participation(latest,pc,target,euro_kwargs['euro_registration'],checked_at)
+                            if not euro_out_evidence_unchanged(applied_out,latest):
+                                held='OUT_HELD_CHANGED_OR_CONFLICTING_EVIDENCE'
+                        except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError,OverflowError):
+                            held='OUT_HELD_PUBLICATION_REPLAY_UNAVAILABLE'
+                    if held:
                         euro_kwargs['euro_official_out_enabled']=False
                         prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                             report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),
                             os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs,**euro_kwargs)
-                        prediction['components']['europe_official_out_publication_status']='OUT_HELD_EXPIRED_BEFORE_PUBLICATION'
+                        prediction['components']['europe_official_out_publication_status']=held
                     else:
-                        prediction['components']['europe_official_out_publication_status']='OUT_EVIDENCE_FRESH_AT_PUBLICATION_RECHECK'
+                        prediction['components']['europe_official_out_publication_status']='OUT_EVIDENCE_FRESH_AND_UNCHANGED_AT_PUBLICATION_RECHECK'
             if code=='NBA':
                 prediction['components']['agent_nba_archived_summary_count']=len(nba_archive_receipts)
                 prediction['components']['agent_nba_archived_summary_sources']=[dict(receipt_sha256=digest(r),source={k:x for k,x in r.items() if k!='document'}) for r in nba_archive_receipts.values()]
@@ -796,6 +875,18 @@ class VerifiedAnalyzeService:
             if any(not 0<r['observed_at_utc']<=r['ingested_at_utc']<=cutoff for r in historic):
                 raise ValueError('HISTORICAL_SOURCE_AFTER_MODEL_CUTOFF')
             source_assets,historical_assets,matched=await asyncio.to_thread(self._source_evidence,pins,historic)
+            # Guard the last publication boundary as well. If evidence changes
+            # after the fallback/recheck above, refuse rather than archive a
+            # stale OUT-adjusted score. Never mutate a previously frozen record.
+            final_out=prediction['components'].get('europe_player_shadow') or {}
+            if final_out.get('participation_changes_primary'):
+                checked_at=int(time.time())
+                if checked_at>=(final_out.get('official_out_joint') or {}).get('valid_until_utc',0):
+                    raise ValueError('EURO_OUT_EXPIRED_AT_COMMIT_NO_NEW_FORECAST')
+                latest=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],checked_at)
+                latest=replay_euro_participation(latest,pc,target,euro_kwargs['euro_registration'],checked_at)
+                if not euro_out_evidence_unchanged(final_out,latest) or int(time.time())>=final_out['official_out_joint']['valid_until_utc']:
+                    raise ValueError('EURO_OUT_CHANGED_AT_COMMIT_NO_NEW_FORECAST')
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
                 league=code,season=report['season_id'],fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],scope='REGULATION_ONLY',
@@ -808,6 +899,9 @@ class VerifiedAnalyzeService:
                 source_assets=source_assets,historical_source_assets=historical_assets,
                 source_evidence=dict(status='COMPLETE_PIN_COVERAGE' if matched==len(pins) and pins else 'PARTIAL_OR_UNAVAILABLE',
                     matched_pins=matched,total_pins=len(pins),historical_receipts=len(historic),historical_assets=len(historical_assets)),
+                euro_participation_evidence=dict(status=final_out.get('participation_replay_status','NOT_APPLICABLE_OR_UNAVAILABLE'),
+                    receipt_sha256=final_out.get('participation_archive_pins',[]),
+                    evidence_location='LIVE_AGENT_RAW_ARCHIVE_NOT_NATIVE_SOURCE_ASSET'),
                 missing_data=prediction['missing_data'],calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return analysis_response(saved,created)
@@ -899,12 +993,25 @@ def analysis_response(snapshot,created):
         lines=['<b>AVRUPA | RESMİ OUT ROTASYON KANITI</b>',
                html.escape(str(eu['official_out_status'])),
                'Ana skora katılım etkisi: '+('UYGULANDI (kalibre edilmedi)' if eu.get('participation_changes_primary') else 'UYGULANMADI')]
+        lines.append('Ham belge yeniden doğrulama: '+html.escape(str(eu.get('participation_replay_status','YOK'))))
+        packet=eu.get('participation') or {}
+        lines.append('Resmî maç öncesi bildirim adedi: '+str(packet.get('official_report_verified_count',0)))
         if joint:
             for evidence in joint['evidence']:
-                lines.append(html.escape(str(evidence.get('player_name') or evidence['player_id']))+
-                    ' | '+html.escape(str(evidence['side']))+' | 0 dk varsayımı | '+html.escape(evidence['evidence_sha256'][:16]))
+                side=evidence['side'];pid=evidence['player_id']
+                old=(eu.get('historical_expected_minutes') or {}).get(side,{}).get(pid)
+                lines.append(html.escape(str(evidence.get('player_name') or pid))+
+                    ' | ID '+html.escape(pid)+' | '+html.escape(side)+' | '+(f'{old:.2f} → 0 dk' if isinstance(old,(float,int)) else '0 dk varsayımı')+' | '+html.escape(evidence['evidence_sha256'][:16]))
+                for row in evidence.get('source_rows',[]):
+                    pub=datetime.fromtimestamp(row['source_published_at_utc'],IST)
+                    obs=datetime.fromtimestamp(row['observed_at_utc'],IST)
+                    lines.append('Kaynak: '+html.escape(str(row['source_url']))+' | '+pub.strftime('%d.%m.%Y %H:%M:%S')+' TSİ | Gözlem '+obs.strftime('%H:%M:%S')+' TSİ | SHA '+html.escape(row['source_document_sha256'][:16]))
             delta=joint['score_delta']
             lines.append('Öğrenilmiş model farkı (ev/deplasman): '+f"{delta['home']:+.2f} / {delta['away']:+.2f}")
+        paired=eu.get('paired_qmc_scores') or {}
+        for key in ('S0_team_control','S1_historical_rotation','S2_official_out_rotation'):
+            row=paired.get(key)
+            if row:lines.append(key.split('_')[0]+' QMC: '+f"{row['home']:.2f} / {row['away']:.2f} / {row['total']:.2f}")
         before=eu.get('injury_reference_score');after=eu.get('selected_score')
         if before and after:
             lines.append('OUT öncesi QMC (ev/deplasman/toplam): '+f"{before['home']:.2f} / {before['away']:.2f} / {before['total']:.2f}")
