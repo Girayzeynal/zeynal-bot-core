@@ -266,7 +266,10 @@ def decision_keyboard(token,*,section=None,page=0,pages=1):
     for i,row in enumerate(rows):
         rows[i]=[InlineKeyboardButton('📈 Piyasa (3)' if b.callback_data=='zui:'+token+':market' else b.text,
                     callback_data=b.callback_data.replace('zui:','zdec:',1)) for b in row]
-    rows.append([InlineKeyboardButton('🔄 Yenile',callback_data='zdec:'+token+':refresh')])
+    # Same eight actions, compact final row; callback IDs are unchanged.
+    rows[-2:]=[[InlineKeyboardButton('🗃 V1 Arşiv',callback_data='zdec:'+token+':archive'),
+        InlineKeyboardButton('🏠 Özet',callback_data='zdec:'+token+':summary'),
+        InlineKeyboardButton('🔄 Yenile',callback_data='zdec:'+token+':refresh')]]
     return InlineKeyboardMarkup(rows)
 
 
@@ -302,76 +305,110 @@ def decision_market_rows(entry,now):
         equal=next((x for x in raw.splitlines() if x.startswith(('Normal süre eşitliği:','Baremle eşit skor:'))),'')
         odds=next((x.removeprefix('Oranlar: ') for x in raw.splitlines() if x.startswith('Oranlar: ')),'')
         scope='Kural eşleşmiş' if 'Kuralı eşleşmiş ham ödeme' in raw else 'Ödeme teyitsiz'
+        direction=next((x.split(': ',1)[1] for x in raw.splitlines()
+            if x.startswith(('🎯 MODEL YÖNÜ: ','🎯 ARŞİV MODEL YÖNÜ: '))), '')
+        mass=next((x.removeprefix('Model olasılığı: ') for x in raw.splitlines()
+            if x.startswith('Model olasılığı: ')), '')
+        observed=next((x.removeprefix('Fiyata erişim: ') for x in raw.splitlines()
+            if x.startswith('Fiyata erişim: ')), '')
         rows.append(dict(period=period,kind=kind,line=l,mean=m,delta=delta,platform=platform[1],
+                         direction=direction,mass=mass,observed=observed,
                          probability=probability.removeprefix('Ham normal süre: '),equal=equal,odds=odds,
-                         expiry=expiries[i],fresh=now<expiries[i],scope=scope))
+                         expiry=expiries[i],fresh=now<min(expiries[i],entry['tipoff_utc']) and not entry.get('restored_archive_session'),scope=scope))
     return rows
 
 
+def decision_short_market(row,*,with_period=True):
+    parts={'Maçın tamamı':'MS','İlk yarı':'İY','İkinci yarı':'2Y',
+           **{str(i)+'. çeyrek':str(i)+'Ç' for i in range(1,5)}}
+    kinds={'Toplam sayı':'Toplam','Ev sahibi takım toplamı':'Ev TT',
+           'Deplasman takım toplamı':'Dep TT','Ev sahibi handikabı':'Ev Hcp','Maç sonucu':'Sonuç'}
+    label=(parts.get(row['period'],row['period'])+' ' if with_period else '')+kinds.get(row['kind'],row['kind'])
+    value=n(row['mean'])
+    if row['line'] is not None:
+        value+=' / '+n(row['line'])+' (Δ '+n(row['delta'],True)+')'
+    direction=row.get('direction','')
+    mass=row.get('mass','')
+    # Use the existing model direction; no new probability or selection rule.
+    detail=(direction+' '+mass) if direction and mass.startswith('%') else row['probability']
+    if row['equal']:detail+=' · '+row['equal'].replace('Normal süre eşitliği: ','Eşit ').replace('Baremle eşit skor: ','İade/Eşit ')
+    return '• <b>'+html.escape(label)+'</b> '+html.escape(value+' · '+row['platform'].split(' · ')[0])+(
+        ' · '+html.escape(detail) if detail else '')
+
+
+def decision_unique_market(rows):
+    result={}
+    for r in rows:result.setdefault((r['period'],r['kind'],r['line'],r['mean']),r)
+    return list(result.values())
+
+
+def decision_top_market(rows):
+    # Largest absolute numerical displacement, one row per period/market.
+    result={}
+    for r in sorted((r for r in rows if r['delta'] is not None),key=lambda r:-abs(r['delta'])):
+        result.setdefault((r['period'],r['kind']),r)
+    return list(result.values())[:3]
+
+
 def decision_three_market_pages(entry,now):
-    """Three bounded decision views. Full original rows remain in Model / Kaynak."""
+    """Three bounded mobile views; all source records stay in the original cache."""
     rows=decision_market_rows(entry,now)
     current=[r for r in rows if r['fresh']]
-    chosen=current or rows
-    fresh=bool(current)
-    status=('Güncel kaynak gözlemi' if fresh else 'Arşiv / geçerli güncel fiyat yok')
-    note='48 dk ham model · Ödeme/kalibrasyon: Model / Kaynak.'
-    def fmt(r):
-        line='' if r['line'] is None else ' '+n(r['line'])
-        delta='' if r['delta'] is None else ' | Δ '+n(r['delta'],True)
-        return html.escape(r['kind']+line+' | Model '+n(r['mean'])+delta+
-            ' · '+r['platform'].split(' · ')[0]+' · '+r['scope']+
-            (' · '+r['probability'] if r['probability'] else '')+
-            (' · '+r['odds'] if r['odds'] else ''))
-    def unique(items):
-        result={}
-        for r in items:
-            key=(r['period'],r['kind'],r['line'],r['mean'])
-            result.setdefault(key,r)
-        return list(result.values())
+    chosen=decision_unique_market(current or rows)
+    status='Güncel fiyat gözlemi' if current else 'Arşiv fiyatı · güncel değil'
+    note='48 dk ham frekans · Ödeme/kalibrasyon: Model / Kaynak.'
+    a=['📈 <b>Piyasa — Ana Baremler (1/3)</b>','V3 · '+status]
+    if chosen and chosen[0]['observed']:a.append('Fiyat erişimi: '+html.escape(chosen[0]['observed'])+' (ilk gösterilen satır)')
+    top=decision_top_market(chosen)
+    if top:a+=['','<b>⚡ En büyük sayısal farklar (Δ)</b>']+[decision_short_market(r) for r in top]
+    a+=['','<b>Maçın tamamı / takım toplamları</b>']
     main=[r for r in chosen if r['period']=='Maçın tamamı']
-    main_unique=unique(main)
-    top=sorted([r for r in main_unique if r['delta'] is not None],key=lambda r:-abs(r['delta']))[:4]
-    a=['📈 <b>1/3 — ANA BAREMLER / Δ</b>','Ayrı V3 fiyat/model kaydı · '+status,note,
-       'Δ sayısal farktır; güven, avantaj veya bahis önerisi değildir.']
-    if top:a+=['','<b>En büyük mutlak farklar (ana baremler)</b>']+[fmt(r) for r in top]
-    for kind in ('Toplam sayı','Ev sahibi takım toplamı','Deplasman takım toplamı','Ev sahibi handikabı','Maç sonucu'):
-        group=[r for r in main_unique if r['kind']==kind]
+    for kind in ('Toplam sayı','Ev sahibi handikabı','Ev sahibi takım toplamı','Deplasman takım toplamı','Maç sonucu'):
+        group=[r for r in main if r['kind']==kind]
         if not group:continue
-        if len(group)>1:
-            bounds=sorted(r['line'] for r in group if r['line'] is not None)
-            a.append(html.escape(kind+': '+str(len(group))+' farklı çizgi'+
-                (' ('+n(bounds[0])+'–'+n(bounds[-1])+')' if bounds else '')))
-        # Compact representative lines, not a recommendation/ranking.
-        a.extend(fmt(r) for r in group[:2])
-    if not main:a.append('Eşleşmiş ana barem bulunamadı.')
-    a.append('Δ, gösterilen yuvarlak model değerinden hesaplanır. '+str(len(rows))+' kaynak satırının ayrıntısı Model / Kaynak bölümünde.')
-    b=['🇹🇷 <b>2/3 — İDDAA PROGRAMI</b>',note]
+        for row in group[:2]:
+            a.append(decision_short_market(row))
+            if row['odds']:a.append('   Oran: '+html.escape(row['odds']))
+        if len(group)>2:a.append('   +'+str(len(group)-2)+' farklı barem · Model / Kaynak')
+    if not main:a.append('Bu V3 kaydına bağlı ana barem yok.')
+    a+=['',note,'Δ yuvarlak skor farkıdır; avantaj veya güven puanı değildir.']
+    b=['🇹🇷 <b>İddaa Programı (2/3)</b>',note]
     iddaa=entry.get('section_pages',{}).get('iddaa',[])
     if iddaa:
         valid=entry.get('iddaa_bulletin_expires_at_utc',0)
-        b.append('Güncel okuma' if type(valid) is int and now<valid else 'Arşiv bülteni; fiyat güncel değildir.')
-        seen=set()
+        fresh=type(valid) is int and now<min(valid,entry['tipoff_utc']) and not entry.get('restored_archive_session')
+        b.append('Güncel okuma' if fresh else 'Arşiv bülteni · güncel değil')
+        # Keep the market row and its own probability lines together.
+        blocks=[];block=None;seen=set()
         for raw in iddaa:
             for line in decision_plain(raw).splitlines():
-                if not line or line in seen:continue
-                if (' · #' in line or line.startswith(('Son okuma','Normal süre · Model','Uzatma dahil · Model','Ham simülasyon:','Ham senaryo:'))):
-                    seen.add(line);b.append(html.escape(line))
-    else:b.append('Bu maçın bülteni henüz okunmadı. Yenile veya bu sayfayı yeniden aç.')
-    c=['📊 <b>3/3 — PERİYOT PİYASA</b>','Ayrı V3 fiyat/model kaydı · '+status,note]
-    for period in ('1. çeyrek','2. çeyrek','İlk yarı','3. çeyrek','4. çeyrek','İkinci yarı'):
-        group=unique([r for r in chosen if r['period']==period])
-        c.append('<b>'+period+'</b>')
-        if not group:c.append('Doğrulanmış eşleşme yok.')
+                if line.startswith('Son okuma') and line not in seen:
+                    b.append(html.escape(line));seen.add(line)
+                elif ' · #' in line:
+                    block=[line];blocks.append(block)
+                elif block is not None and line.startswith(('Normal süre · Model','Uzatma dahil · Model','İlk yarı · Normal süre','Ham simülasyon:','Ham senaryo:')):
+                    block.append(line)
+        for title,predicate in (('Normal süre / kapsamı teyitsiz',lambda x:'Uzt. Dahil' not in x),
+                                ('Uzatma dahil — referans',lambda x:'Uzt. Dahil' in x)):
+            selected=[v for v in blocks if predicate(v[0])]
+            if not selected:continue
+            b+=['','<b>'+title+'</b>']
+            for v in selected:
+                b.append('• '+html.escape(' | '.join(v)))
+    else:b.append('Bülten kaydı yok; mevcut kaynak okuması bekleniyor.')
+    c=['📊 <b>Periyot Piyasa (3/3)</b>','V3 · '+status]
+    for period in ('1. çeyrek','2. çeyrek','3. çeyrek','4. çeyrek','İlk yarı','İkinci yarı'):
+        group=[r for r in chosen if r['period']==period]
+        if not group:c.append('• '+period+': bağlı barem yok.');continue
         for kind in dict.fromkeys(r['kind'] for r in group):
             g=[r for r in group if r['kind']==kind]
-            c.extend(fmt(r) for r in g[:2])
-            if len(g)>2:c.append('+'+str(len(g)-2)+' alternatif · Model / Kaynak')
+            c.append(decision_short_market(g[0])+((' · +'+str(len(g)-1)+' alternatif') if len(g)>1 else ''))
+    c+=['',note]
     def bounded(lines):
         out=[]
         for line in lines:
-            if len(('\n'.join(out+[line])).encode('utf-16-le'))//2>3150:
-                out.append('Diğer satırlar Model / Kaynak sekmesinde.')
+            if len(('\n'.join(out+[line])).encode('utf-16-le'))//2>3400:
+                out.append('Diğer kaynak satırları bu kısa görünümde gösterilmedi.')
                 break
             out.append(line)
         return '\n'.join(out)
@@ -387,73 +424,141 @@ def decision_roster_header(entry,now):
 
 def decision_roster_summary(entry,now):
     import re
-    from datetime import datetime
-    today=datetime.fromtimestamp(now,IST).strftime('%d.%m.%Y')
     full='\n'.join(entry.get('section_pages',{}).get('roster',[]))
-    lines=decision_plain(full).splitlines();players=[];person=None
-    for line in lines:
+    players=[];person=None;last=None
+    status_map={'Oynamayacak':'OUT','Gün gün izleniyor':'Day-to-Day',
+        'Oynaması belirsiz':'Questionable','Oynaması zor':'Doubtful','Cezalı':'Suspended'}
+    for line in decision_plain(full).splitlines():
         if re.match(r'^.+? · .+$',line) and not line.startswith(('•','Kaynak','Kontrol','NBA','NOT_','Durum','İlk','Ham','Normal','Bu ')):
-            person=line
-        if person and line.startswith('• ') and any(x in line for x in ('Oynamayacak','Gün gün izleniyor','Oynaması belirsiz','Oynaması zor','Cezalı')):
-            players.append([person,line,None])
-        if players and line.startswith('Kaynak durum zamanı: '):
-            players[-1][2]=line.removeprefix('Kaynak durum zamanı: ')
+            person=line;last=None
+        if person and line.startswith('• ') and any(x in line for x in status_map):
+            last=[person,line.removeprefix('• '),None,''];players.append(last)
+        if last is not None and line.startswith('Kaynak durum zamanı: '):
+            last[2]=line.removeprefix('Kaynak durum zamanı: ')
+        if last is not None and line.startswith('Kaynak notu: '):
+            last[3]=line.removeprefix('Kaynak notu: ')
     if entry.get('decision_roster_records'):
-        from hybrid_engine.current_roster import STATUS
         players=[]
         for row in entry['decision_roster_records']:
             if row.get('status') not in ('Out','Day-To-Day','Questionable','Doubtful','Suspended'):continue
             stamp=row.get('status_updated_at_utc')
             players.append([str(row['team_name'])+' · '+str(row['player_name']),
-                '• '+str(row['source'])+' · '+STATUS[row['status']],tsi(stamp) if type(stamp) is int else None])
-    recent=[x for x in players if x[2] and x[2].startswith(today)]
-    older=[x for x in players if x not in recent]
-    result=[decision_roster_header(entry,now),'<b>Bugün tarihli kaynak durumları (TSİ)</b>']
-    for x in sorted(recent,key=lambda x:('Oynamayacak' not in x[1],x[0]))[:18]:
-        result.append(html.escape(x[0]+' · '+x[1].removeprefix('• ')+' · '+x[2]))
-    if len(recent)>18:result.append('+'+str(len(recent)-18)+' güncel kaynak satırı; sonraki sayfalarda.')
-    if not recent:result.append('Bugün tarihli ayrıştırılmış oyuncu gözlemi yok.')
-    result.append('<b>Eski / saat belirsiz gözlemler</b> · '+str(len(older))+' kaynak satırı')
-    for x in older[:12]:result.append(html.escape(x[0]+' · '+x[1].split(' · ')[-1]))
-    if len(older)>12:result.append('Diğerleri sonraki sayfalarda.')
-    result.append('Ayrıntılar sonraki sayfalarda; eski kayıt kesin OUT değildir.')
-    return '\n'.join(result)
+                str(row['source'])+' · '+str(row['status']),tsi(stamp) if type(stamp) is int and stamp>0 else None,
+                str(row.get('note') or '')])
+    def recent(row):
+        try:
+            stamp=datetime.strptime(row[2],'%d.%m.%Y %H:%M:%S TSİ').replace(tzinfo=IST).timestamp()
+            return 0<=now-stamp<=86400
+        except (ValueError,TypeError):return False
+    latest=[x for x in players if recent(x)]
+    older=[x for x in players if not recent(x)]
+    result=[decision_roster_header(entry,now)]
+    for line in decision_plain(full).splitlines():
+        if line.startswith(('ESPN gözlemleri:','Resmî PDF durumu:','Gerçek dakika paketi:','Kontrol:')):
+            result.append(html.escape(line))
+    result+=['','<b>🔴 Son 24 saat — kaynak durumları</b>']
+    for x in sorted(latest,key=lambda x:('Oynamayacak' not in x[1] and 'Out' not in x[1],x[0]))[:16]:
+        team,_,name=x[0].partition(' · ')
+        status=x[1]
+        for a,b in status_map.items():status=status.replace(a,b)
+        result.append('• <b>'+html.escape(name or team)+'</b> — '+html.escape(status+' · '+(x[2] or 'zaman yok')+(' · '+x[3][:80] if x[3] else '')))
+    if len(latest)>16:result.append('+'+str(len(latest)-16)+' kaynak satırı; sonraki sayfalarda.')
+    if not latest:result.append('Son 24 saat tarihli ayrıştırılmış kayıt yok.')
+    result+=['','<b>📁 Önceki / saati belirsiz kayıtlar</b>']
+    grouped=defaultdict(list)
+    for x in older:
+        team,_,name=x[0].partition(' · ')
+        grouped[team].append((name or team)+' ('+((x[2] or 'tarih yok')[:10])+')')
+    for team,values in grouped.items():
+        result.append(html.escape(team+' ('+str(len(values))+'): '+', '.join(values[:12])+(' …' if len(values)>12 else '')))
+    if not older:result.append('Eski kaynak satırı yok.')
+    result.append('Kaynak kayıtları kesin katılım değildir; ayrıntılar sonraki sayfalarda.')
+    value='\n'.join(result)
+    if len(value.encode('utf-16-le'))//2>3500:
+        return decision_roster_header(entry,now)+'\nAyrıntılı kaynak kayıtları sonraki sayfalarda.'
+    return value
 
 
 def decision_compact_summary(summary,entry,original,candidate,blocked):
     import re,time
-    from core.team_identity import digest
-    summary=summary.split('\n📊 <b>Periyot / piyasa · normal süre</b>',1)[0] if candidate is None else summary
-    if candidate is None:
-        # The original summary's first block is V3 or explicitly labeled V1.
-        summary=re.sub(r'\nP0 güncel aday:.*','',summary)
-        summary=summary.split('\n📊 <b>Ayrı önceki model / periyot baremleri</b>',1)[0]
-        summary+='\n\n<b>S0 → S1 → S2</b>\nP0 katmanları henüz yayımlanmadı.\n'+html.escape(str(blocked or 'Kaynak bekleniyor')[:180])
-        summary+='\nİlk V1 üretim: '+tsi(original['prediction_generated_at_utc'])
-        # Winner frequencies from exact bound V3 price pages, if available.
-        winners=[r for r in decision_market_rows(entry,int(time.time()))
-            if r['period']=='Maçın tamamı' and r['kind']=='Maç sonucu' and r['fresh']]
-        if winners:
-            r=winners[0]
-            summary+='\n48 dk ham frekans: '+html.escape(r['probability']+' · '+(r['equal'] or 'Eşitlik satırı yok'))
-        elif 'İLK KAYITLI' in summary and 'Kayıtlı V3' not in summary:
-            w=original.get('prediction',{}).get('winner')
-            if isinstance(w,list) and len(w)==3 and all(type(x) in (float,int) and 0<=x<=1 for x in w) and abs(sum(w)-1)<1e-6:
-                summary+='\n48 dk V1: Ev '+percent(w[0])+' · Eşit '+percent(w[1])+' · Dep '+percent(w[2])
-            else:summary+='\n48 dk olasılık: bağlı kayıt yok.'
-        else:summary+='\n48 dk olasılık: bu kartta bağlı kayıt yok.'
-        score=re.search(r'Ev ([\d,]+)\s+·\s+Deplasman ([\d,]+)',decision_plain(summary))
-        if score:
-            h,a=(float(x.replace(',','.')) for x in score.groups())
-            summary+='\nEv farkı ≈ '+n(h-a,True)+' · Teorik ev Hcp ≈ '+n(a-h,True)+' (yuvarlak skor)'
+    now=int(time.time())
+    raw=decision_plain(summary)
+    score=re.search(r'Ev ([\d,]+)\s+·\s+Deplasman ([\d,]+)',raw)
+    total=re.search(r'Beklenen toplam\s+([\d,]+)',raw)
+    band=re.search(r'Orta %50 aralık\s+([^\n]+)',raw)
+    model=re.search(r'(?m)^Kayıtlı V3 · (.+)$',raw)
+    rows=[r for r in decision_market_rows(entry,now) if r['fresh']]
+    header=['🏀 <b>'+html.escape(original['home']['official_name']+' – '+original['away']['official_name'])+'</b>',
+        'NBA · '+tsi(original['fixture_start_utc'])+' · Normal süre (48 dk)','']
+    if candidate is not None:
+        p=candidate['payload'];paired=p['paired'];q=paired['scenarios'][paired['primary']]['qmc']
+        scores=[paired['scenarios'][k]['qmc']['total'] for k in ('S0','S1','S2')]
+        lines=header+['Ev <b>'+n(q['home'])+'</b>  ·  Dep <b>'+n(q['away'])+'</b>',
+            'Beklenen toplam <b>'+n(q['total'])+'</b> · %50 bant kayıtlı değil',
+            'Ev farkı '+n(q['home']-q['away'],True)+' (teorik Ev Hcp '+n(q['away']-q['home'],True)+')',
+            '48 dk olasılık: bu P0 paketinde yok.','',
+            '<b>🧬 Model katmanları — P0</b>',
+            'S0 '+n(scores[0])+' · S1 '+n(scores[1])+' (Δ '+n(scores[1]-scores[0],True)+')',
+            'S2 '+n(scores[2])+' (Δ '+n(scores[2]-scores[1],True)+') · '+('KOŞULLU' if paired['s2_conditional'] else 'KABUL'),
+            'Seçili: '+paired['primary']+' · P0 barem eşleşmesi yok.',
+            'Güncel hesap: '+tsi(p['computed_at_utc']),'Kaynak kesiti: '+tsi(p['source_cutoff_utc'])]
+        title='📈 Ayrı V3 fiyat farkları — P0 değil'
+    elif score and total and band and model:
+        h,a=(float(x.replace(',','.')) for x in score.groups())
+        lines=header+['Ev <b>'+score[1]+'</b>  ·  Dep <b>'+score[2]+'</b>',
+            'Beklenen toplam <b>'+total[1]+'</b> (%50: '+html.escape(band[1])+')',
+            'Ev farkı ≈ '+n(h-a,True)+' (teorik Ev Hcp '+n(a-h,True)+')']
+        winner=next((r for r in rows if r['period']=='Maçın tamamı' and r['kind']=='Maç sonucu'),None)
+        lines.append('48 dk: '+html.escape(winner['probability']+' · '+winner['equal']) if winner else '48 dk olasılık: geçerli bağlı kayıt yok.')
+        lead=original['fixture_start_utc']-now
+        window='AÇIK — kaynak kabulü gerekli' if 900<lead<=5400 else 'BEKLEMEDE' if lead>5400 else 'KAPALI'
+        lines+=['','<b>🧬 Model katmanları</b>','V3 takım modeli '+total[1]+' · Oyuncu etkisi yok.',
+            'S0/S1: canlı P0 adayı yayımlanmadı.',
+            'S2: '+window+' · '+datetime.fromtimestamp(original['fixture_start_utc']-5400,IST).strftime('%H:%M')+'–'+
+                datetime.fromtimestamp(original['fixture_start_utc']-900,IST).strftime('%H:%M')+' TSİ',
+            'Neden: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:160]),
+            'V3 kayıt: '+html.escape(model[1])]
+        title='📈 Öne çıkan V3 sayısal farkları'
     else:
-        paired=candidate['payload']['paired']
-        summary=summary.split('\n📊 <b>Ayrı önceki model / periyot baremleri</b>',1)[0]
-        if 'Aday SHA:' not in summary:summary+='\nAday SHA: '+candidate['sha256']
-        summary+='\n48 dk olasılık / %50 bant: P0 paketinde kayıtlı değil.'
-        q=paired['scenarios'][paired['primary']]['qmc']
-        summary+='\nTeorik ev Hcp '+n(q['away']-q['home'],True)
-    return summary+'\nPiyasa: 3 bölüm · Kalibrasyon yok.'
+        # No relabelling of a V1 or fallback score as V3/S1.
+        return summary.split('\n📊 <b>Periyot / piyasa · normal süre</b>',1)[0]+'\nP0 yayımlanmadı: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:160])
+    if 'Model eğitim kesiti 6 saatten eski' in raw:lines.append('⚠️ Model eğitim kesiti 6 saatten eski.')
+    lines+=['','<b>'+title+'</b>']
+    top=decision_top_market(rows)
+    lines.extend(decision_short_market(r) for r in top)
+    if not top:lines.append('Geçerli bağlı fiyat yok; arşiv Piyasa sekmesinde.')
+    lines+=['','V1 ilk: '+tsi(original['prediction_generated_at_utc']),
+            '⚠️ Kalibrasyon yok · Ödeme kapsamı: Model / Kaynak.']
+    return '\n'.join(lines)
+
+
+def decision_compact_v3_panels(entry,now):
+    """Only condense complete existing same-clock V3 panels, never fill gaps."""
+    import re
+    sections=entry.get('section_pages',{})
+    period=decision_plain('\n'.join(sections.get('period',[])))
+    ranges=decision_plain('\n'.join(sections.get('ranges',[])))
+    clock=re.findall(r'(?m)^Kayıtlı V3 · (.+)$',period+'\n'+ranges)
+    if not clock or len(set(clock))!=1 or 'İLK V1' in period+ranges:return {}
+    labels=('1. çeyrek','2. çeyrek','3. çeyrek','4. çeyrek','İlk yarı','İkinci yarı')
+    pl=['📊 <b>Periyotlar — V3</b>','Ev – Dep · Toplam / barem']
+    rows=[r for r in decision_market_rows(entry,now) if r['fresh'] and r['kind']=='Toplam sayı']
+    for label in labels:
+        score=re.search(r'(?m)^'+re.escape(label)+r'\s+([\d,]+)\s+–\s+([\d,]+)\s+·\s+([\d,]+)$',period)
+        if not score:return {}
+        group=decision_unique_market([r for r in rows if r['period']==label])
+        suffix=''
+        if len(group)==1:suffix=' · '+n(group[0]['line'])+' '+group[0]['direction']+' '+group[0]['mass']
+        elif len(group)>1:suffix=' · Barem '+n(min(r['line'] for r in group))+'–'+n(max(r['line'] for r in group))
+        pl.append('• <b>'+label+'</b> '+html.escape(score[1]+' – '+score[2]+' · '+score[3]+suffix))
+    rl=['🎯 <b>Sayı aralıkları — V3</b>','Medyan · %50 / %80 / %90']
+    for label in ('Maç toplamı','Ev sahibi','Deplasman','Ev farkı',*labels):
+        row=re.search(r'(?m)^'+re.escape(label)+r' · Medyan ([^\n]+)\nOrta %50\s+([^\n]+)\n%80\s+(.+?)\s+·\s+%90\s+([^\n]+)$',ranges)
+        if not row:return {}
+        rl.append('• <b>'+label+'</b> '+html.escape(' · '.join(row.groups())))
+    warning='Kayıtlı V3 · '+html.escape(clock[0])+'\nHam simülasyon · Kalibrasyon yok.'
+    if 'Model eğitim kesiti 6 saatten eski' in period+ranges:warning+='\n⚠️ Model eğitim kesiti 6 saatten eski.'
+    return {'period':'\n'.join(pl+['',warning]),'ranges':'\n'.join(rl+['',warning])}
 
 
 def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
@@ -639,8 +744,21 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
     policy=['<b>ORTAK PİYASA / ÖDEME UYARILARI</b>',
         '48 dk ham frekanslar kalibre değildir; uzatma/ödeme yalnız eşleşen sözleşmede geçerlidir.',
         *notes]
-    pages('audit',head+extra('\n'.join(policy))+extra('\n'.join(cleaned))+
+    # Short first audit view, followed by all original trace pages. P0's
+    # canonical first page remains byte-identical for delivery binding.
+    overview=['🛡 <b>Model / Kaynak — denetim özeti</b>',
+        '48 dk ham model · NOT_CALIBRATED · Güven endeksi yok.',
+        'Uzatma/ödeme yalnız doğrulanmış sözleşmeye bağlanabilir.',
+        'V1 ilk tahmini ile ayrı V3/P0 hesapları birbirine karıştırılmaz.']
+    prefixes=('Aday model:', 'Aday kayıt SHA:', 'Skor üretimi:', 'Model eğitim kesiti:',
+              'The Odds API:', 'API-Basketball:', 'Kota (sağlayıcı yanıtı):','Saat bağı:')
+    for line in cleaned:
+        if decision_plain(line).startswith(prefixes) and line not in overview:overview.append(line)
+    pages('audit',head+extra('\n'.join(overview))+extra('\n'.join(policy))+extra('\n'.join(cleaned))+
         (extra('<b>BAĞLI FİYAT SATIRLARI — TAM KAYNAK İZİ</b>\n'+'\n\n'.join(trace)) if trace else []))
+    if candidate is None:
+        for key,value in decision_compact_v3_panels(entry,int(time.time())).items():
+            pages(key,[value])
     summary=decision_compact_summary(summary,entry,original,candidate,blocked)
     if len(summary.encode('utf-16-le'))//2>3500:raise ValueError('P0_MOBILE_SUMMARY_BUDGET')
     entry['decision_card']=True
