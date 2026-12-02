@@ -37,6 +37,7 @@ async def build(root):
     # Read the existing isolated research archive as separate historical evidence.
     # No writes, coefficient transfer, or deletion of the previous ledger.
     state['calibration_archives']=(Path.home()/'zeynal-test-isolated'/'data'/'live-nba'/'nba-hybrid.sqlite',)
+    service.calibration_archives=state['calibration_archives']
     state.pop('hybrid_nba_service', None)
     install(state)
 

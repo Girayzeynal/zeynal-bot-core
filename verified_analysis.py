@@ -31,7 +31,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -265,7 +265,8 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 components['player_reason']=str(exc) if isinstance(exc,Abstain) else 'PLAYER_WITNESS_OR_FIT_UNAVAILABLE'
         else:components['player_reason']='PLAYER_INPUT_DIRECTORY_NOT_CONFIGURED'
         components['uncorrected_quarters']=means.tolist()
-        correction,cal=adaptive_period_bias(historical_records,target,cutoff,MODEL_DIGEST)
+        from hybrid_engine.adaptive_learning import learn
+        correction,cal=learn(historical_records,target,cutoff,MODEL_DIGEST)
         components['adaptive_bias']=cal
         if cal['guard_passed'] and np.all(means+correction>=0):
             means+=correction;missing.remove('adaptive_bias');cal['applied']=True
@@ -317,6 +318,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
 class VerifiedAnalyzeService:
     def __init__(self,ledger,fetcher=fetch_document,*,release_sha='UNKNOWN',ledger_factory=None,configuration_error=None,roster_reviewer=None,market_collector=None):
         self.ledger=ledger;self.transport=fetcher;self.release_sha=release_sha;self.cache={}
+        self.calibration_archives=()
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
@@ -446,7 +448,8 @@ class VerifiedAnalyzeService:
             historical_records=[]
             try:
                 from hybrid_engine.runtime_reports import RuntimeLedgerReports
-                historical_records=(await asyncio.to_thread(RuntimeLedgerReports(self.ledger.path).read,code,fit=MODEL_DIGEST,archived_by=cutoff,settled_only=True,summarize=False)).get('forecasts',[])
+                from hybrid_engine.adaptive_learning import read_memory
+                historical_records=await asyncio.to_thread(read_memory,self.ledger.path,self.calibration_archives,code,cutoff)
             except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):pass
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                 report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs)

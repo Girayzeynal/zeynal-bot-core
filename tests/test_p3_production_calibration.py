@@ -142,3 +142,44 @@ class TelegramHistoricalCalibrationTests(IsolatedAsyncioTestCase):
             self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(),before)
             self.assertFalse(current.exists())
             self.assertTrue(all(len(v.args[0].encode('utf-16-le'))//2<=3200 for v in reply.await_args_list))
+
+
+class AdaptiveMemoryTests(TestCase):
+    def rows(self,n,**extra):
+        from hybrid_engine.adaptive_learning import V5
+        return [row(i,model_version=V5,**extra) for i in range(n)]
+    def test_causal_policy_promotes_consistent_error(self):
+        from hybrid_engine.adaptive_learning import learn
+        shift,info=learn(self.rows(12),TARGET,NOW,MODEL)
+        self.assertTrue(info['guard_passed'])
+        self.assertGreaterEqual(info['paired'],3)
+        self.assertTrue(np.all(shift<=0))
+        self.assertTrue(np.any(shift<0))
+        self.assertFalse(info['probability_calibrated'])
+    def test_same_batch_never_promotes(self):
+        from hybrid_engine.adaptive_learning import learn
+        shift,info=learn(self.rows(8,label_available_utc=NOW-1),TARGET,NOW,MODEL)
+        self.assertFalse(info['guard_passed'])
+        self.assertEqual(info['candidate_pairs'],0)
+        np.testing.assert_array_equal(shift,0)
+    def test_transfer_is_shape_only_and_no_foreign_league_or_unapproved_release(self):
+        from hybrid_engine.adaptive_learning import learn,V1,V5,candidates
+        source=row(0,model_version=V1,model_digest='b'*64,memory_origin='DONOR')
+        current=self.rows(4)
+        foreign=row(6,model_version=V1,model_digest='b'*64,memory_origin='DONOR',league='EUROLEAGUE')
+        unknown=row(7,model_version=V5,model_digest='c'*64,release_sha='unknown')
+        extra=row(8,model_version=V1,model_digest='b'*64,memory_origin='DONOR')
+        shift,info=learn(current+[source,foreign,unknown,extra],TARGET,NOW,MODEL)
+        self.assertEqual(info['n'],4);self.assertEqual(info['donor_n'],1)
+        self.assertFalse(info['guard_passed'])
+        p=np.asarray([[25,25],[25,25],[31,29],[19,21]],dtype=float)
+        opts=candidates([],[(extra,p,np.full((4,2),25.))])
+        np.testing.assert_allclose(opts['SHAPE_TRANSFER'].sum(axis=0),0,atol=1e-9)
+    def test_known_predecessor_admitted_unknown_not_and_target_excluded(self):
+        from hybrid_engine.adaptive_learning import learn,COMPATIBLE_RELEASES,V5
+        good=row(0,model_version=V5,model_digest='b'*64,release_sha=sorted(COMPATIBLE_RELEASES)[0])
+        bad=row(1,model_version=V5,model_digest='b'*64,release_sha='unapproved')
+        _,info=learn([good,bad],TARGET,NOW,MODEL)
+        self.assertEqual(info['compatible_predecessor_n'],1)
+        _,info=learn([good,bad],dict(TARGET,fixture_id=good['fixture_id']),NOW,MODEL)
+        self.assertEqual(info['n'],0)

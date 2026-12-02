@@ -154,6 +154,7 @@ class RuntimeLedgerReports(LedgerReports):
                 snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=quarters,
                 winner=p['prediction'].get('winner'), intervals=p.get('intervals'), predicted_halves=halves,
                 uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
+                release_sha=p.get('release_sha'),
                 prediction_generated_at_utc=generated, parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),
                 first_archived_at_utc=completed, home=p['home'].get('official_name',p['home']['provider_id']),
                 away=p['away'].get('official_name',p['away']['provider_id']))
