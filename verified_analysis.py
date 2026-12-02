@@ -368,7 +368,11 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
             try:
                 from hybrid_engine.europe_player_shadow import candidate
-                candidate_player=(candidate(cut,euro_registration,euro_participation) if euro_participation is not None else candidate(cut,euro_registration))
+                out_opt_in=os.getenv('ZEYNAL_EURO_OFFICIAL_OUT_PRIMARY')=='1'
+                candidate_player=(candidate(cut,euro_registration,euro_participation,allow_official_out=True)
+                    if euro_participation is not None and out_opt_in else
+                    candidate(cut,euro_registration,euro_participation) if euro_participation is not None else
+                    candidate(cut,euro_registration))
                 delta=np.asarray([candidate_player['player_delta'][k] for k in ('home','away')],dtype=float)
                 adjusted=means+means/means.sum(axis=0)*delta
                 if not np.isfinite(adjusted).all() or np.any(adjusted<0):raise ValueError('EURO_PLAYER_ADJUSTED_SCORE_INVALID')
@@ -379,7 +383,8 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                     prediction=dict(euro_player['player_model']),
                     primary_before=dict(zip(('home','away'),map(float,control_means.sum(axis=0)))),
                     primary_after=dict(zip(('home','away'),map(float,means.sum(axis=0)))))
-                components['player_effect']='APPLIED_CONDITIONAL_EURO_PAIRED_DELTA'
+                components['player_effect']=('APPLIED_OFFICIAL_OUT_JOINT_EURO_PAIRED_DELTA'
+                    if euro_player.get('participation_changes_primary') else 'APPLIED_CONDITIONAL_EURO_PAIRED_DELTA')
                 missing=[x for x in missing if x not in ('player_impact','rotation')]
                 missing.append('unconditional_player_minutes')
             except (Abstain,ValueError,KeyError,TypeError,ZeroDivisionError,np.linalg.LinAlgError) as exc:
@@ -748,7 +753,8 @@ class VerifiedAnalyzeService:
                 admitted=(prediction['components'].get('player') or {}).get('participation')
                 prediction['components']['europe_participation_status']=(admitted or {}).get('status',participation_status)
                 prediction['components']['europe_primary_rotation_policy']=(
-                    'HISTORICAL_MINUTE_REFERENCE' if (prediction['components'].get('europe_player_shadow') or {}).get('active_for_primary_score')
+                    (prediction['components']['europe_player_shadow'].get('primary_rotation_policy','HISTORICAL_MINUTE_REFERENCE'))
+                    if (prediction['components'].get('europe_player_shadow') or {}).get('active_for_primary_score')
                     else 'TEAM_MODEL_WITHOUT_EURO_PLAYER_ROTATION')
             prediction['market_sources']=market_status
             prediction['market_evidence']=market_evidence
@@ -858,6 +864,20 @@ def analysis_response(snapshot,created):
     from hybrid_engine.production_markets import render_pages
     from hybrid_engine.elite_render import split_blocks
     score=render_analysis(snapshot)
+    eu=(snapshot.get('prediction',{}).get('components',{}).get('europe_player_shadow') or {})
+    if eu.get('official_out_status'):
+        joint=eu.get('official_out_joint')
+        lines=['<b>AVRUPA | RESMİ OUT ROTASYON KANITI</b>',
+               html.escape(str(eu['official_out_status'])),
+               'Ana skora katılım etkisi: '+('UYGULANDI (kalibre edilmedi)' if eu.get('participation_changes_primary') else 'UYGULANMADI')]
+        if joint:
+            for evidence in joint['evidence']:
+                lines.append(html.escape(str(evidence.get('player_name') or evidence['player_id']))+
+                    ' | '+html.escape(str(evidence['side']))+' | 0 dk varsayımı | '+html.escape(evidence['evidence_sha256'][:16]))
+            delta=joint['score_delta']
+            lines.append('Öğrenilmiş model farkı (ev/deplasman): '+f"{delta['home']:+.2f} / {delta['away']:+.2f}")
+        lines.append('Gerçek maç katılımı doğrulanmadı; katılım olasılığı üretilmedi.')
+        score+='\n\n'+'\n'.join(lines)
     parts=[score] if len(score.encode('utf-16-le'))//2<=3200 else split_blocks(score.splitlines(),limit=3200)
     if snapshot['prediction'].get('market') or snapshot['prediction'].get('market_sources'):
         parts.extend(render_pages(snapshot['prediction'],generated_at=snapshot.get('prediction_generated_at_utc')))
