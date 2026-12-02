@@ -322,3 +322,131 @@ def test_euro_participation_live_acceptance(tmp_path):
     bound={r['source'] for r in packet['source_rows']}
     assert {'BASKETNEWS','BASKETBALL_SPHERE'}<=bound,'LIVE_EDITORIAL_PLAYER_BINDING_NOT_VERIFIED'
     assert 'OFFICIAL_LEAGUE' in bound or any(s['name'] in bound for s in specs if s['kind']=='OFFICIAL_CLUB_INDEX'),'LIVE_OFFICIAL_PLAYER_BINDING_NOT_VERIFIED'
+
+
+def test_euro_resilience_retry_after_survives_restart(tmp_path,monkeypatch):
+    import time
+    from hybrid_engine import europe_injury_public_sources as src
+    now=int(time.time());calls=[]
+    ctx=dict(league='EUROLEAGUE',fixture_id='target',fixture_start_utc=now+10000,
+        home=dict(official_name='Anadolu Efes Istanbul'),away=dict(official_name='Valencia Basket'))
+    def requester(url,**kwargs):
+        calls.append(url)
+        if 'euroleaguebasketball.net' in url:
+            return dict(status='SOURCE_RATE_LIMITED',http_status=429,retry_after='7200')
+        if url.endswith('/robots.txt'):
+            return dict(status='RECEIVED',body=b'User-agent: *\nAllow: /',http_status=200)
+        return dict(status='RECEIVED',body=b'<html><body>No reports</body></html>',http_status=200)
+    monkeypatch.setattr(src,'request',requester)
+    a=LiveDataAgent(tmp_path/'backoff',clock=lambda:now)
+    first=a.collect_euro_participation(ctx)
+    assert first['source']=='OFFICIAL_LEAGUE' and first['http_status']==429
+    assert first['host_retry_after_utc']==now+7200
+    assert first['next_attempt_utc']==now+7200
+    assert len(calls)==1 and calls[0].endswith('/robots.txt')
+    b=LiveDataAgent(a.root,clock=lambda:now+301)
+    next_report=b.collect_euro_participation(ctx)
+    assert next_report['source']!='OFFICIAL_LEAGUE'
+    assert not any('euroleaguebasketball.net' in u for u in calls[1:])
+    assert next_report['next_attempt_utc']==now+301+900
+
+
+def test_euro_resilience_card_and_match_article_binding():
+    import base64,hashlib,time
+    from datetime import datetime,timezone
+    from hybrid_engine import europe_injury_public_sources as src
+    now=int(time.time())
+    ctx=dict(league='EUROLEAGUE',season='2026/2027',fixture_id='new-test',
+        fixture_start_utc=now+3600,home_team_id='IST',away_team_id='PAM',
+        home=dict(official_name='Anadolu Efes Istanbul'),away=dict(official_name='Valencia Basket'),native_round=15)
+    reg=dict(league='EuroLeague',season=ctx['season'],fixture_id=ctx['fixture_id'],teams={
+        'home':dict(team_id='IST',players=['P1'],player_names={'P1':'Bruno Fernando'},observed_at_utc=now-2,ingested_at_utc=now-1),
+        'away':dict(team_id='PAM',players=['P2'],player_names={'P2':'Nate Reuvers'},observed_at_utc=now-2,ingested_at_utc=now-1)})
+    specs={x['name']:x for x in src.participation_sources(ctx)}
+    def receipt(spec,raw):
+        return dict(source=spec['name'],kind=spec['kind'],url=spec['url'],status='SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY',
+            http_status=200,observed_at_utc=now-2,ingested_at_utc=now-1,incomplete_html=False,
+            document_sha256=hashlib.sha256(raw).hexdigest(),participation_body_b64=base64.b64encode(raw).decode())
+    cards=b'<div><span>EUROLEAGUE</span><span>Oynamayacak</span><span>BF</span><span>Bruno Fernando</span><span>Anadolu Efes</span><span>SAKATLIK / BILGI</span></div>'
+    b=receipt(specs['BASKETLOGY'],cards)
+    packet=src.bind_participation(ctx,reg,[b],now)
+    assert len(packet['source_rows'])==1 and packet['source_rows'][0]['player_id']=='P1'
+    assert not packet['players'][0]['official_match_out_candidate']
+    spec=specs['euroleague_anadolu_efes_istanbul']
+    from urllib.parse import urlsplit
+    root='https://'+urlsplit(spec['url']).hostname
+    url=root+'/tr/news/test-round-15-valencia'
+    raw=f'<a href="{url}">Valencia Basket Round 15</a>'.encode()
+    index=receipt(spec,raw)
+    pub=datetime.fromtimestamp(now-60,timezone.utc).isoformat()
+    article=f'<html><head><meta property="article:published_time" content="{pub}"></head><body><article><h1>Round 15 preview</h1><p>Bruno Fernando will not play against Valencia Basket.</p></article></body></html>'.encode()
+    nested=receipt(dict(spec,url=url),article)
+    index.update(article_fixture_id=ctx['fixture_id'],participation_articles=[nested])
+    result=src.bind_participation(ctx,reg,[b,index],now)
+    assert any(r['source_scope']=='OFFICIAL_CLUB_MATCH_OUT_REPORTED' for r in result['source_rows'])
+    assert next(p for p in result['players'] if p['player_id']=='P1')['official_match_out_candidate']
+    # Copied reports or stale/incorrect fixture scope cannot activate a primary.
+    index['article_fixture_id']='wrong'
+    refused=src.bind_participation(ctx,reg,[b,index],now)
+    assert not any(p['official_match_out_candidate'] for p in refused['players'])
+
+
+def test_euro_resilience_joint_official_out_opt_in():
+    from types import SimpleNamespace
+    from copy import deepcopy
+    import numpy as np
+    from core.team_identity import digest
+    from hybrid_engine.boxes import checked_stats
+    from hybrid_engine.europe_player_shadow import candidate
+    from tests.test_hybrid_models import synthetic_cohort
+    rows=[v[0] for v in synthetic_cohort(8)]
+    now=rows[-1]['fixture_start_utc']+86400
+    target=dict(league='EuroLeague',season='SYNTHETIC',fixture_id='target',
+        home_team_id='A',away_team_id='B',fixture_start_utc=now+3600)
+    for i,row in enumerate(rows):
+        row['league']='EuroLeague';box=row['box'];box['players']=[]
+        for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id'):box[k]=row[k]
+        box['source_digest']=digest(box['source'])
+        for side,stats in box['teams'].items():
+            box['teams'][side]=checked_stats(stats);points=stats['points']
+            row['periods'][side]=[points//4]*3+[points-3*(points//4)]
+            team=row[side+'_team_id']
+            for j,m in enumerate([35+i%3,32-i%3,30,28,25,20,17,13]):
+                box['players'].append(dict(side=side,team_id=team,player_id=team+str(j),
+                    seconds_played=m*60,data_kind='POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP'))
+    registration=dict(league=target['league'],season=target['season'],fixture_id=target['fixture_id'],
+        scope='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY',
+        teams={s:dict(team_id=target[s+'_team_id'],players=[target[s+'_team_id']+str(j) for j in range(8)],
+            observed_at_utc=now-2,ingested_at_utc=now-1) for s in ('home','away')})
+    cut=SimpleNamespace(target=target,cutoff_utc=now,history=rows)
+    packet=dict(target,asof_utc=now,native_round=15,actual_participation_verified=False,availability_probability=None,
+        model_input='CONDITIONAL_SENSITIVITY_ONLY',status='REPORTS_BOUND_CONDITIONAL_ONLY',source_rows=[],players=[])
+    for pid in ('A0','A1'):
+        row=dict(target,side='home',team_id='A',player_id=pid,source='OFFICIAL_LEAGUE',priority=0,
+            source_kind='OFFICIAL_LEAGUE',source_http_status=200,
+            source_url='https://www.euroleaguebasketball.net/en/euroleague/injury-report/',
+            source_round=15,source_scope='ROUND_REPORT_MATCHED_NOT_LINEUP',source_published_at_utc=now-60,
+            source_document_sha256='b'*64,reported_status='OUT',observed_at_utc=now-2,ingested_at_utc=now-1,
+            actual_participation_verified=False,availability_probability=None)
+        packet['source_rows'].append(row)
+        packet['players'].append(dict(side='home',team_id='A',player_id=pid,player_name=pid,
+            resolved_status='OUT',reported_absence_candidate=True,official_match_out_candidate=True,
+            actual_participation_verified=False,availability_probability=None,evidence_sha256=digest([row])))
+    baseline=candidate(cut,registration)
+    shadow=candidate(cut,registration,packet)
+    assert shadow['official_out_status']=='OFFICIAL_OUT_JOINT_SHADOW_READY'
+    assert not shadow['participation_changes_primary'] and shadow['player_model']==baseline['player_model']
+    selected=candidate(cut,registration,packet,allow_official_out=True)
+    assert selected['participation_changes_primary']
+    assert selected['official_out_joint']['excluded_player_ids']['home']==['A0','A1']
+    assert not {'A0','A1'} & set(selected['expected_minutes']['home'])
+    assert all(abs(sum(x.values())-200)<1e-7 and max(x.values())<=40+1e-8 for x in selected['expected_minutes'].values())
+    for side in ('home','away'):
+        assert np.isclose(selected['player_delta'][side],
+            selected['player_model'][side]-selected['team_control'][side])
+    assert selected['official_out_joint']['valid_until_utc']==now-2+1800
+    tampered=deepcopy(packet)
+    tampered['source_rows'][0]['source_http_status']=403
+    tampered['players'][0]['evidence_sha256']=digest([tampered['source_rows'][0]])
+    held=candidate(cut,registration,tampered,allow_official_out=True)
+    assert 'A0' in held['expected_minutes']['home']
