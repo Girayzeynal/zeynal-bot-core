@@ -183,15 +183,19 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False):
             # appearance. Only exact official, timely, unanimous OUT can be selected.
             if (statuses=={'OUT'} and item.get('official_match_out_candidate') is True
                 and type(participation.get('native_round')) is int):
-                eligible=[r for r in reports if r.get('priority')==0
+                eligible=[r for r in reports if r.get('priority')==0 and r.get('source_http_status')==200
                     and r.get('source_round')==participation['native_round']
                     and type(r.get('source_published_at_utc')) is int
                     and 0<=r['observed_at_utc']-r['source_published_at_utc']<=48*3600
                     and isinstance(r.get('source_document_sha256'),str)
                     and len(r['source_document_sha256'])==64
                     and all(c in '0123456789abcdef' for c in r['source_document_sha256'])
-                    and ((r['source']=='OFFICIAL_LEAGUE' and r.get('source_scope')=='ROUND_REPORT_MATCHED_NOT_LINEUP')
-                         or (r['source'].startswith('euro') and r.get('source_scope')=='OFFICIAL_CLUB_MATCH_OUT_REPORTED'))]
+                    and ((r['source']=='OFFICIAL_LEAGUE' and r.get('source_kind')=='OFFICIAL_LEAGUE'
+                          and r.get('source_url')=='https://www.euroleaguebasketball.net/en/euroleague/injury-report/'
+                          and r.get('source_scope')=='ROUND_REPORT_MATCHED_NOT_LINEUP')
+                         or (r['source'].startswith(('euroleague_','eurocup_')) and r.get('source_kind')=='OFFICIAL_CLUB_INDEX'
+                             and isinstance(r.get('source_url'),str) and r['source_url'].startswith('https://')
+                             and r.get('source_scope')=='OFFICIAL_CLUB_MATCH_OUT_REPORTED'))]
                 if eligible and pid in rotations[side]:
                     official_out[side].add(pid)
                     official_evidence.append(dict(side=side,player_id=pid,player_name=item.get('player_name'),
@@ -226,7 +230,9 @@ def candidate(cut,registration,participation=None,*,allow_official_out=False):
             selected=predict_pair(fitted,vector(h,a,rr,qq,True),vector(a,h,qq,rr,False))
             joint=dict(expected_minutes=alternate,score=dict(zip(SIDES,map(float,selected))),
                 score_delta=dict(zip(SIDES,map(float,selected-historical_player))),
-                excluded_player_ids={s:sorted(official_out[s]) for s in SIDES},evidence=official_evidence)
+                excluded_player_ids={s:sorted(official_out[s]) for s in SIDES},evidence=official_evidence,
+                valid_until_utc=min([r['observed_at_utc']+1800 for e in official_evidence for r in e['source_rows']]
+                    +[registration['teams'][s]['observed_at_utc']+3600 for s in SIDES]))
             out_status='OFFICIAL_OUT_JOINT_SHADOW_READY'
             if allow_official_out is True:
                 rotations=alternate;player=selected;applied=True
