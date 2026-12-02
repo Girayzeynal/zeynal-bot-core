@@ -645,6 +645,62 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             from hybrid_engine.rotation_premium import install as install_rotation_premium
             install_rotation_premium(app.bot_data,root/'player-shadow',nba_service.ledger.path,
                                      bridge=provider_bridge,spawn=app.create_task)
+    # Explicit isolated opt-in, installed outside V1/V3/premium wrappers.
+    # Preserve the existing first forecast service and ledger unchanged.
+    p0_root=os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT')
+    if nba_service is not None and not replay_only and p0_root:
+        from hybrid_engine.current_assessment import nba_p0_archive_assessment
+        from hybrid_engine.production_mobile_ui import nba_p0_assessment_page
+        from hybrid_engine.accuracy_delivery import release_sha
+        p0_root=local_path(p0_root);p0_output=root/'nba-p0-current-assessments'
+        p0_base=app.bot_data['verified_analysis_service']
+        class P0CurrentDisplay:
+            ledger=getattr(p0_base,'ledger',None)
+            base=p0_base
+            async def analyze(self,league,*args):
+                response=await p0_base.analyze(league,*args)
+                original=response.get('snapshot')
+                if league.upper()!='NBA' or response.get('status')!='ANALYSIS_OK' or not original:
+                    return response
+                def assess():
+                    from hybrid_engine.data import Abstain
+                    now=int(time.time())
+                    if not 900<original['fixture_start_utc']-now<=5400:
+                        raise Abstain('P0_LIVE_90_TO_15_MINUTE_WINDOW_REQUIRED')
+                    stored=nba_service.ledger.get('NBA',original['fixture_id'],original['model_digest'])
+                    if stored is None or digest(stored)!=digest(original):
+                        raise Abstain('P0_ORIGINAL_LEDGER_BINDING')
+                    paths=sorted((p0_root/'roster').glob('review-*.json'))
+                    if len(paths)>4096:raise ValueError('P0_REVIEW_SCAN_BUDGET')
+                    eligible=[]
+                    for path in paths:
+                        if path.is_symlink() or path.stat().st_size>1024*1024:continue
+                        w=json.loads(path.read_text());p=w['payload']
+                        if p.get('fixture_id')!=original['fixture_id']:continue
+                        if digest(p)!=w['sha256'] or path.stem!='review-'+w['sha256']:
+                            raise ValueError('P0_REVIEW_PIN')
+                        if p.get('observed_at_utc',0)<=now<p.get('valid_until_utc',0):
+                            eligible.append((p['observed_at_utc'],w['sha256']))
+                    if not eligible:raise Abstain('P0_FRESH_ARCHIVE_REVIEW_REQUIRED')
+                    return nba_p0_archive_assessment(p0_root,max(eligible)[1],original=stored,
+                        live=True,release_sha=release_sha(),output=p0_output)
+                result=dict(response)
+                parts=list(response.get('html_parts') or [response['html']])
+                try:
+                    candidate=await asyncio.to_thread(assess)
+                    page=nba_p0_assessment_page(candidate)
+                    result['nba_p0_current_assessment']=candidate
+                    result['nba_p0_assessment_path']=str(p0_output/('nba-p0-assessment-'+candidate['sha256']+'.json'))
+                    parts.append(page)
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
+                    import html
+                    parts.append('NBA P0 güncel aday yayımlanmadı: '+html.escape(str(exc)[:240])+
+                        '\nİlk tahmin ve arşivi korundu.')
+                result.update(html=parts[0],html_parts=parts)
+                return result
+        app.bot_data['verified_analysis_service']=P0CurrentDisplay()
+        app.bot_data['nba_p0_archive_root']=str(p0_root)
+
     async def journal_write(key,event):
         request=app.bot.request
         if isinstance(request,AuditedRequest):return await request.append_journal(journal,key,event)
