@@ -3,7 +3,6 @@ on:
   push:
     branches:
       - ci/v5-external-source-acceptance-20261202
-      - feat/euro-p0-evidence-integrity-20261202
   workflow_dispatch:
     inputs:
       fixture_day:
