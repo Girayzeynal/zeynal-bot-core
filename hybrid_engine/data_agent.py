@@ -7,7 +7,6 @@ A source receipt hash is not proof of medical truth or independent confirmation.
 import asyncio
 from collections import Counter
 from pathlib import Path
-import math
 import sqlite3
 import time
 
@@ -29,15 +28,7 @@ GAP='MISSING_OR_UNVERIFIED'
 OBS='ARCHIVED_OBSERVATION'
 BAD='INVALID'
 # Observation is deliberately weaker than completeness or independent verification.
-TASKS=(
-    ('Fikstür ve sezon kimliği','ARCHIVE_IDENTITY'),
-    ('Takım/oyuncu istatistikleri ve tempo','ARCHIVE_COVERAGE'),
-    ('Resmî sakatlık, kadro, dakika, rotasyon','ARCHIVE_COVERAGE'),
-    ('Piyasa, ödeme kuralı ve uzatma','ARCHIVE_COVERAGE'),
-    ('Gerçek sonuç ve hata hafızası','ARCHIVE_COVERAGE'),
-    ('Alternatif kaynaklar, kota, erişim ve ortak önbellek','LIVE_STAGE_NOT_ENABLED'),
-    ('Aynı maçlarda A/B skor etkisi','PAIRED_REPLAY_NOT_ENABLED'),
-)
+
 
 
 def clock_ok(observed,ingested,cutoff):
@@ -124,8 +115,19 @@ class DataAgent:
         self.queue=[];self.index=0;self.started=0;self.finished=None
         self.totals=Counter();self.source_counts=Counter();self.archive_health=[]
         self.by_archive={};self.failures=Counter();self.unique=set();self.settled=set()
+        self.archive_stamp=None
+
+    def fingerprint(self):
+        entries=[]
+        for path in self.paths:
+            for f in (path,Path(str(path)+'-wal')):
+                try:
+                    st=f.stat();entries.append((st.st_ino,st.st_size,st.st_mtime_ns))
+                except FileNotFoundError:entries.append(None)
+        return tuple(entries)
 
     def prepare(self,now):
+        self.archive_stamp=self.fingerprint()
         self.queue=[];self.index=0;self.started=now;self.finished=None
         self.totals=Counter();self.source_counts=Counter();self.archive_health=[]
         self.by_archive={};self.failures=Counter();self.unique=set();self.settled=set()
@@ -147,21 +149,14 @@ class DataAgent:
         self.queue.sort(key=lambda x:(x[0],x[2]['league'],x[2]['fixture_start_utc'],x[2]['model_digest']))
 
     def step(self,now):
-        if not self.started or (self.finished is not None and now-self.finished>=REVIEW_SECONDS):
+        if not self.started or (self.finished is not None and now-self.finished>=REVIEW_SECONDS and (self.failures or self.fingerprint()!=self.archive_stamp)):
             self.prepare(now)
         if self.finished is not None:return
         for index,path,row in self.queue[self.index:self.index+BATCH]:
             bucket=self.by_archive.setdefault((index,row['league']),Counter())
             try:
-                if row['league']!='NBA':
-                    # Native result/identity reader is used; raw Europe loader
-                    # is not yet implemented. Do not silently count as complete.
-                    flags=dict.fromkeys(FIELDS,UNKNOWN)
-                    flags['results']=OBS if row.get('actual') is not None else GAP
-                    result=dict(fields=flags,source_audit={})
-                else:
-                    snap=load_snapshot(path,row['fixture_id'],verified_row=row)
-                    result=inspect_snapshot(row,snap,Assets(path.parent/'assets'))
+                snap=load_snapshot(path,row['fixture_id'],verified_row=row)
+                result=inspect_snapshot(row,snap,Assets(path.parent/'assets'))
                 for key,value in result['fields'].items():
                     self.totals[(row['league'],key,value)]+=1
                     bucket[(key,value)]+=1
@@ -192,7 +187,7 @@ class DataAgent:
         lines.append(f"Ham kaynak referansı {s['expected']} | hash+saat eşleşen {s['matched']} | eksik {s['missing']} | hatalı {s['invalid']} | geç {s['late']}")
         lines.append(f"Girdi pin eşleşmesi {s['pin_matches']}/{s['pin_count']} | kayıt denetim hatası {sum(self.failures.values())}")
         lines.append('Gözlem ≠ bağımsız kaynak onayı. Tamamlanan tarama ≠ eksiksiz veri.')
-        lines.append('Canlı kaynak toplama, gerçek kota ve A/B skor etkisi henüz doğrulanmadı.')
+        lines.append('Arşiv değişmediyse ve hata yoksa tarama tekrarlanmaz. Canlı kaynak durumu ayrı gösterilir.')
         return lines
 
 

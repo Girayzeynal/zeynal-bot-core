@@ -69,7 +69,9 @@ def collect(service, *, fetcher=fetch_document):
 async def run(app):
     while True:
         try:
-            result=await asyncio.to_thread(collect,app.bot_data.get('verified_analysis_service'))
+            agent=app.bot_data.get('live_data_agent')
+            fetcher=agent.result_transport if agent is not None else fetch_document
+            result=await asyncio.to_thread(collect,app.bot_data.get('verified_analysis_service'),fetcher=fetcher)
         except asyncio.CancelledError:raise
         except Exception as exc:
             result=dict(status='FAILED',error_type=type(exc).__name__)

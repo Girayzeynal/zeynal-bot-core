@@ -32,14 +32,14 @@ def load_snapshot(ledger,fixture_id,*,verified_row=None):
         row=rows[0]
     else:
         row=verified_row
-        if row['league']!='NBA' or row['fixture_id']!=fixture_id:raise ValueError('SNAPSHOT_REPORT_IDENTITY')
+        if row['league'] not in ('NBA','EUROLEAGUE','EUROCUP') or row['fixture_id']!=fixture_id:raise ValueError('SNAPSHOT_REPORT_IDENTITY')
     def read():
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=BUSY_SECONDS)) as db:
             db.execute('PRAGMA query_only=ON')
             item=db.execute('SELECT s.payload,s.sha256,r.snapshot_sha256 FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest) WHERE s.league=? AND s.fixture_id=? AND s.model_digest=?',
-                ('NBA',row['fixture_id'],row['model_digest'])).fetchone()
+                (row['league'],row['fixture_id'],row['model_digest'])).fetchone()
         if item is None or item[1]!=row['snapshot_sha256'] or item[2]!=item[1]:raise ValueError('SNAPSHOT_REPORT_PIN')
-        return LiveAnalysisLedger._decode(item[0],item[1],expected=('NBA',row['fixture_id'],row['model_digest']))
+        return LiveAnalysisLedger._decode(item[0],item[1],expected=(row['league'],row['fixture_id'],row['model_digest']))
     return retry_read(read)
 
 

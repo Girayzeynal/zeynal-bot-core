@@ -42,3 +42,7 @@ Resmî EL/EC sezon kaydı + son tamamlanan maç stats/box, robots-gated tek habe
 ## Avrupa oyuncu dakika/etki adayı
 
 40 dakika / takım başına 200 dakika, en az 6 son geçerli normal süre box her takım için, 1 saatlik resmî sezon dizini, %85 korunmuş tarihsel dakika kapsamı (mühendislik başlangıç eşiği). Kalan oyuncuların güncel dakikası bilinmiyor; aday tarihsel koşullu dağılımdır, kesin kadro/sağlık değildir. Aynı eğitim maçlarında takım kontrolü ve oyunculu ridge pace/rating karşılaştırılır; fark ilk tahminin ayrı shadow skoruna bir kez yansır. Asıl skor, olasılık ve piyasa karşılaştırması değişmez. Gerçek ileriye dönük performans ve maç katılımı teyidi olmadan otomatik ana modele terfi yoktur.
+
+## Mevcut işçilerin tamamlanması
+
+Sonuç işçisi NBA yanında EL/EC için bekleyen maçların sezon kataloğunu işler. Bir lig/sezon için bir sorgu; ajanın geçerli önbelleği varsa tekrar sorgu yok. Mevcut kalibrasyon işçisi dondurulmuş Avrupa oyuncu adayını gerçek normal süre sonuçlarıyla takım/toplam/çeyrek MAE ve RMSE üzerinden karşılaştırır. Otomatik terfi veya olasılık kalibrasyonu iddiası yok. Arşiv denetiminde üç lig için aynı salt okunur yükleyici ve DB/WAL değişiklik kontrolü; eski kayıtlar korunur. Geçerli Avrupa box tekrar istenmez; CI aynı benchmark'ı ikinci kez çalıştırmaz. Canlı işletim ve piyasa/katılım kapsamı ayrı kabul gerektirir.

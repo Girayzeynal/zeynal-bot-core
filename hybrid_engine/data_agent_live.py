@@ -51,7 +51,7 @@ class LiveDataAgent:
         if self.raw.resolve()!=self.raw:raise ValueError('AGENT_SHADOW_SYMLINK')
         self.clock=clock;self.fetcher=fetcher
         self.transport=ControlledTransport(self._native,max_age=240,reuse_seconds=239)
-        self.last={};self.team_refresh={};self.calls=0;self.counts=Counter();self.bytes=0;self.files=0
+        self.team_refresh={};self.calls=0;self.counts=Counter();self.bytes=0;self.files=0
         self.status={'status':'NOT_STARTED'}
         self.last_roster={};self.roster_reviewer=None
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
@@ -138,6 +138,13 @@ class LiveDataAgent:
                     and not cached.get('transport_fallback')):
                     self.handoff_hits+=1
                     return cached
+        return self.fetcher(provider,url)
+
+    def result_transport(self,provider,url):
+        now=int(time.time())
+        if allowed(provider,url):
+            with self.transport.lock:cached=self.transport._cached((provider,url),now)
+            if cached and not cached.get('transport_fallback'):return cached
         return self.fetcher(provider,url)
 
     def _remember_euro(self,url,stamp,path):
@@ -272,14 +279,25 @@ class LiveDataAgent:
         for side in ('home','away'):
             club=g[side+'_team_id']
             recent=sorted((r for r in rows if club in (r['home_team_id'],r['away_team_id'])
-                           and r['fixture_start_utc']<now and r.get('periods') is not None),
+                           and r['fixture_start_utc']<now and r.get('periods') is not None
+                           and all(len(r['periods'][s])==4 for s in ('home','away'))),
                           key=lambda r:r['fixture_start_utc'],reverse=True)[:10]
             candidates.append(recent)
         merged={}
         for pair in zip(candidates[0]+[None]*10,candidates[1]+[None]*10):
             for row in pair:
                 if row is not None:merged.setdefault(row['fixture_id'],row)
-        for row in [r for r in merged.values() if now-self.euro_box_attempts.get(r['fixture_id'],0)>=3600][:3]:
+        pending=[]
+        with self.admission_lock:index=dict(self.euro_history_index)
+        for row in merged.values():
+            try:
+                url=url_for(row)
+                if url in index:
+                    old=self._historical_receipt(index[url][1],url,now)
+                    if row['fixture_start_utc']<old['observed_at_utc'] and normalize_box(row,old)['regulation_eligible']:continue
+            except ERRORS:pass
+            if now-self.euro_box_attempts.get(row['fixture_id'],0)>=3600:pending.append(row)
+        for row in pending[:3]:
             self.euro_box_attempts[row['fixture_id']]=now
             try:
                 receipt=checked_fetch(self.fetch,'EUROLEAGUE_LIVE',url_for(row))
