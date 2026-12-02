@@ -155,3 +155,68 @@ def test_euro_participation_agent_exact_player_conflict_and_missing(tmp_path):
     assert not p1['actual_participation_verified']
     assert all(x['resolved_status']=='UNKNOWN' for x in packet['players'] if x['player_id']!='P1')
     assert agent.archived_euro_participation(ctx,reg,now+1801)['status']=='NO_ADMITTED_REPORTS'
+
+
+def test_euro_participation_rotation_condition_and_fail_closed_fallback():
+    """Synthetic arithmetic and fit integration, not live Efes/Valencia data."""
+    from types import SimpleNamespace
+    from copy import deepcopy
+    import numpy as np
+    from core.team_identity import digest
+    from hybrid_engine.boxes import checked_stats
+    from hybrid_engine.europe_player_shadow import candidate
+    from tests.test_hybrid_models import synthetic_cohort
+
+    rows=[v[0] for v in synthetic_cohort(8)]
+    now=rows[-1]['fixture_start_utc']+86400
+    target=dict(league='EuroLeague',season='SYNTHETIC',fixture_id='target',
+        home_team_id='A',away_team_id='B',fixture_start_utc=now+3600)
+    for i,row in enumerate(rows):
+        row['league']='EuroLeague'
+        box=row['box'];box['players']=[]
+        for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id'):
+            box[k]=row[k]
+        box['source_digest']=digest(box['source'])
+        for side,stats in box['teams'].items():
+            box['teams'][side]=checked_stats(stats)
+            points=stats['points']
+            row['periods'][side]=[points//4]*3+[points-3*(points//4)]
+            team=row[side+'_team_id']
+            # Eight historically observed players, exact 200 minutes.
+            weights=[35+i%3,32-i%3,30,28,25,20,17,13]
+            assert sum(weights)==200
+            for j,m in enumerate(weights):
+                box['players'].append(dict(side=side,team_id=team,player_id=team+str(j),
+                    seconds_played=m*60,data_kind='POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP'))
+    registration=dict(league=target['league'],season=target['season'],fixture_id=target['fixture_id'],
+        scope='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY',
+        teams={side:dict(team_id=target[side+'_team_id'],
+            players=[target[side+'_team_id']+str(j) for j in range(8)],
+            observed_at_utc=now-2,ingested_at_utc=now-1) for side in ('home','away')})
+    cut=SimpleNamespace(target=target,cutoff_utc=now,history=rows)
+    baseline=candidate(cut,registration)
+    packet=dict(target,asof_utc=now,actual_participation_verified=False,availability_probability=None,
+        model_input='CONDITIONAL_SENSITIVITY_ONLY',status='REPORTS_BOUND_CONDITIONAL_ONLY',
+        source_rows=[],players=[dict(side='home',team_id='A',player_id='A0',player_name='Synthetic Player',
+            resolved_status='CONFLICT',reported_absence_candidate=True,actual_participation_verified=False,
+            availability_probability=None,evidence_sha256='a'*64)])
+    result=candidate(cut,registration,packet)
+    assert result['expected_minutes']==baseline['expected_minutes']
+    assert result['player_model']==baseline['player_model']
+    case=result['participation_scenarios'][0]
+    assert case['status']=='CONDITIONAL_ONLY' and case['expected_minutes']['A0']==0
+    assert abs(sum(case['expected_minutes'].values())-200)<1e-7
+    assert max(case['expected_minutes'].values())<=40+1e-8
+    assert np.isfinite(list(case['score_delta_from_selected'].values())).all()
+    assert case['availability_probability'] is None and not case['primary_changed']
+    for bad in (dict(packet,fixture_id='wrong'),dict(packet,availability_probability=.5),
+                dict(packet,asof_utc=now+1),dict(packet,actual_participation_verified=True)):
+        fallback=candidate(cut,registration,bad)
+        assert fallback['participation']['status']=='EURO_PARTICIPATION_CONTEXT_REFUSED'
+        assert fallback['player_model']==baseline['player_model']
+        assert fallback['expected_minutes']==baseline['expected_minutes']
+        assert not fallback['participation_scenarios']
+    missing=candidate(cut,registration,dict(packet,players=[],status='NO_ADMITTED_REPORTS'))
+    assert not missing['participation_scenarios']
+    assert missing['player_model']==baseline['player_model']
+    assert missing['expected_minutes']==baseline['expected_minutes']

@@ -135,12 +135,23 @@ def candidate(cut,registration,participation=None):
     control=predict_pair(fit_pair(False),v,w);player=predict_pair(fitted,v,w)
     cases=[]
     if participation is not None:
-        if (str(participation.get('league','')).upper()!=str(target['league']).upper()
+        # Optional news cannot invalidate a valid historical rotation. Refuse
+        # the entire unbound packet and retain the same fitted primary score.
+        if (not isinstance(participation,dict)
+            or str(participation.get('league','')).upper()!=str(target['league']).upper()
             or any(participation.get(k)!=target[k] for k in ('fixture_id','season','fixture_start_utc','home_team_id','away_team_id'))
-            or participation.get('asof_utc')!=now or participation.get('actual_participation_verified') is not False):
-            raise ValueError('EURO_PARTICIPATION_CONTEXT')
+            or participation.get('asof_utc')!=now or participation.get('actual_participation_verified') is not False
+            or participation.get('availability_probability') is not None
+            or participation.get('model_input')!='CONDITIONAL_SENSITIVITY_ONLY'
+            or not isinstance(participation.get('players'),list)):
+            participation=dict(status='EURO_PARTICIPATION_CONTEXT_REFUSED',source_rows=[],players=[],
+                actual_participation_verified=False,availability_probability=None,model_input='CONDITIONAL_SENSITIVITY_ONLY')
         for item in participation.get('players',[]):
-            side=item['side'];pid=item['player_id']
+            if not isinstance(item,dict):continue
+            side=item.get('side');pid=item.get('player_id')
+            if not isinstance(pid,str) or item.get('resolved_status') not in ('OUT','QUESTIONABLE','CONFLICT'):continue
+            evidence=item.get('evidence_sha256')
+            if not isinstance(evidence,str) or len(evidence)!=64 or any(c not in '0123456789abcdef' for c in evidence):continue
             if (side not in SIDES or item.get('team_id')!=target[side+'_team_id']
                 or pid not in directories[side] or item.get('availability_probability') is not None
                 or item.get('actual_participation_verified') is not False or not item.get('reported_absence_candidate')):continue
