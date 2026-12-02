@@ -999,6 +999,17 @@ def analysis_response(snapshot,created):
         lines.append('Ham belge yeniden doğrulama: '+html.escape(str(eu.get('participation_replay_status','YOK'))))
         packet=eu.get('participation') or {}
         lines.append('Resmî maç öncesi bildirim adedi: '+str(packet.get('official_report_verified_count',0)))
+        held=packet.get('held_article_statements') or []
+        for statement in held:
+            if not isinstance(statement,dict):continue
+            lines.append('SADECE GÖZLEM • '+html.escape(str(statement.get('player_name')))+
+                ' | '+html.escape(str(statement.get('reported_status')))+
+                ' | yayın günü '+html.escape(str(statement.get('source_publication_date')))+
+                ' | kesin yayın saati yok • ANA SKORA ALINMADI')
+        for item in packet.get('players',[]):
+            if isinstance(item,dict) and item.get('primary_blocked_by_unverified_report') is True:
+                lines.append('Çelişki güvenlik kapısı: '+html.escape(str(item.get('player_name')))+
+                    ' | doğrulanmamış karşı bildirim • tarihsel rotasyon')
         if joint:
             for evidence in joint['evidence']:
                 side=evidence['side'];pid=evidence['player_id']
