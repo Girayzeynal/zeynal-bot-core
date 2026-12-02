@@ -215,6 +215,49 @@ def score_cards(snapshot,created):
     return ['\n'.join(lines),'\n'.join(periods)]
 
 
+
+def nba_p0_scenario_text(paired):
+    """One page, regulation-only, identical MC/QMC random law."""
+    lines=['<b>NBA | S0 / S1 / S2 — normal süre</b>',
+        'Seçili senaryo: '+html.escape(paired['primary']),
+        'S2: '+('KOŞULLU — ana skora alınmadı' if paired['s2_conditional'] else 'güvenlik kapıları kabul edildi'),
+        'Ortak seed: '+str(paired['scenarios']['S0']['seed']),
+        'Kalibrasyon: YOK. Ev / Dep. / toplam.']
+    for label in ('S0','S1','S2'):
+        row=paired['scenarios'][label];q=row['qmc'];m=row['mc']
+        lines.append(f"<b>{label} QMC</b>: {n(q['home'])} / {n(q['away'])} / {n(q['total'])}")
+        lines.append(f"MC: {n(m['home'])} / {n(m['away'])} / {n(m['total'])}")
+        for key,labels in [('quarters',('1Ç','2Ç','3Ç','4Ç')),('halves',('1Y','2Y'))]:
+            lines.append(' · '.join(f"{lab}: {n(q[key]['home'][i])}/{n(q[key]['away'][i])}/{n(q[key]['home'][i]+q[key]['away'][i])}" for i,lab in enumerate(labels)))
+    for key,label in [('delta_historical','S1−S0'),('delta_injury','S2−S1'),('delta_total','S2−S0')]:
+        d=paired[key];lines.append(label+': '+ ' / '.join(n(d[k],True) for k in ('home','away','total')))
+    if paired['gate']['reasons']:lines.append('Açık kapılar: '+html.escape(', '.join(paired['gate']['reasons'])))
+    return '\n'.join(lines)
+
+
+def nba_p0_assessment_page(wrapper):
+    from core.team_identity import digest
+    p=wrapper['payload']
+    if digest(p)!=wrapper['sha256'] or p['status']!='ISOLATED_CURRENT_ASSESSMENT_NOT_ORIGINAL_FORECAST':
+        raise ValueError('P0_ASSESSMENT_RENDER_PIN')
+    lines=['<b>AYRI GÜNCEL NBA ADAYI — ilk tahmin değişmedi</b>',
+        'Hesap zamanı: '+tsi(p['computed_at_utc']),
+        'Kaynak kesiti: '+tsi(p['source_cutoff_utc']),
+        nba_p0_scenario_text(p['paired']),
+        'Geçmiş benzersiz box: '+str(p['historical_box_count']),
+        'Dakikalar: S1 ve S2 takım başına 240; gözlenmemiş oyunculara dakika uydurulmadı.',
+        'İlk kayıt SHA: '+p['original_snapshot_sha256'],
+        'Aday kayıt SHA: '+wrapper['sha256'],
+        'Model SHA: '+p['model_digest'],
+        'PDF SHA: '+p['pdf_sha256'],
+        'Ayrıştırma SHA: '+p['extraction_sha256'],
+        'Kaynak inceleme SHA: '+p['source_review_sha256'],
+        'Sürüm SHA: '+p['release_sha'],
+        'İlk tahmin başarı istatistiğine dahil değildir.']
+    value='\n'.join(lines)
+    if len(value.encode('utf-16-le'))//2>3500:raise ValueError('P0_ASSESSMENT_MESSAGE_BUDGET')
+    return value
+
 def compact_report(report):
     p=report.get('snapshot') or {}
     if (report.get('status')!='ANALYSIS_OK' or
@@ -222,6 +265,14 @@ def compact_report(report):
         not all(k in p for k in ('prediction','home','away','fixture_start_utc','league'))):
         return report
     parts=score_cards(p,report.get('new_record') is True)
+    paired=(p['prediction'].get('components') or {}).get('nba_p0_scenarios')
+    if paired:
+        from core.team_identity import digest
+        parts.append(nba_p0_scenario_text(paired)+'\nKayıt SHA: '+digest(p)+
+            '\nModel SHA: '+p['model_digest']+'\nPDF SHA: '+str(paired['pdf_sha256'])+
+            '\nAyrıştırma SHA: '+str(paired['extraction_sha256']))
+    if report.get('nba_p0_current_assessment'):
+        parts.append(nba_p0_assessment_page(report['nba_p0_current_assessment']))
     parts.extend(split_blocks(market_summary(p['prediction'].get('market') or [],p['prediction'].get('market_sources')),limit=3200))
     return dict(report,html=parts[0],html_parts=parts,
                 compact_candidate_summary=True,presentation_version=UI_VERSION)
