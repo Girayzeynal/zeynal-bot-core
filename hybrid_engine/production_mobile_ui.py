@@ -799,7 +799,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                 ' → S2 '+n(sum(cur.values()))+' dk')
             for pid in sorted(set(hist)|set(cur)):
                 rr=observations.get(pid,[])
-                label=html.escape(rr[0]['player_name'] if rr else pid)
+                label=html.escape(decision_roster_name(p.get('directory_player_labels',{}).get(side,{}).get(pid) or (rr[0]['player_name'] if rr else pid)))
                 statuses=' / '.join(html.escape(str(v['source'])+': '+str(v['status'])) for v in rr)
                 notes=[]
                 if pid in p['confirmed_absences'][side]:notes.append('iki kaynak OUT')
@@ -814,11 +814,26 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                 roster.append('\n<b>'+html.escape(original[side]['official_name'])+' — koşullu dakika aşımı</b>')
                 for flag in flags:
                     pid=flag['player_id'];rr=observations.get(pid,[])
-                    label=decision_roster_name(rr[0]['player_name']) if rr else pid
+                    label=decision_roster_name(p.get('directory_player_labels',{}).get(side,{}).get(pid) or (rr[0]['player_name'] if rr else pid))
                     old=flag.get('historical_max')
                     roster.append(html.escape(label+': '+('gözlenen en yüksek '+n(old) if old is not None else 'geçmiş rol yok')+
                         ' → '+n(flag['conditional_minutes'])+' dk · '+flag['reason']))
                 roster.append('Aşım denetimi araştırma uyarısıdır; gerçek dakika veya S2 kabulü değildir.')
+        capacity=p.get('rotation_capacity_research') or {}
+        for side in ('home','away'):
+            if side not in capacity:continue
+            roster.append('\n<b>'+html.escape(original[side]['official_name'])+' — tarihsel tavanlı alternatif</b>')
+            for scenario in ('S1','S2'):
+                alternative=capacity[side][scenario]
+                roster.append(scenario+' · Gözlenen toplam kapasite '+n(alternative['capacity_minutes'])+' dk')
+                if alternative['minutes'] is None:
+                    roster.append('Yetersiz kapasite: '+n(alternative['missing_minutes'])+' dk · dağıtım yapılmadı.')
+                    continue
+                for pid,minute in sorted(alternative['minutes'].items(),key=lambda x:-x[1]):
+                    if minute<=0:continue
+                    name=p.get('directory_player_labels',{}).get(side,{}).get(pid,pid)
+                    roster.append(html.escape(decision_roster_name(name))+': '+n(minute)+' dk · geçmiş tavan '+n(alternative['caps'][pid]))
+            roster.append('Alternatif araştırma; seçili skor hesabına uygulanmadı.')
         # Separate stored section survives optional roster observation refreshes.
         pages('p0_roster',extra('\n'.join(roster)))
         entry['p0_candidate_valid_until_utc']=min(valid,p['fixture_start_utc']-900)
