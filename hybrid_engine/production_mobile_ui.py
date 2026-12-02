@@ -1,0 +1,225 @@
+"""Stable mobile presentation for archived V5 forecasts. No inference or source access."""
+import html
+from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from hybrid_engine.elite_render import split_blocks
+from hybrid_engine.production_markets import PERIODS, KINDS, PARTS
+from telegram_delivery import tsi
+
+UI_VERSION = 'V5_MOBILE_CARDS_V1'
+NAMES = dict(TOTAL='Toplam', HOME='Ev toplamı', AWAY='Dep. toplamı',
+             HOME_HANDICAP='Ev handikap', WINNER='Kazanan',
+             MARGIN='Ev farkı', WINNER_TOTAL='Sonuç + toplam')
+EXTRA = ('MARGIN','WINNER_TOTAL')
+IST = ZoneInfo('Europe/Istanbul')
+
+
+def n(value, signed=False):
+    return ('{:+.2f}' if signed else '{:.2f}').format(value).replace('.',',')
+
+
+def percent(value):
+    return f'%{100*value:.1f}'.replace('.',',')
+
+
+def scope(row):
+    return (row.get('probability_scope'), row.get('declared_scope'),
+            bool(row.get('conditional_only')), row.get('handicap_orientation_verified') is False)
+
+
+def scope_text(row):
+    if not row.get('probabilities'):return 'UZ kapsamı eşleşmedi' if row.get('declared_scope')=='INCLUDING_OVERTIME' else 'kapsam eşleşmedi'
+    label='UZ' if row.get('probability_scope')=='INCLUDING_OVERTIME' else 'NS'
+    if row.get('conditional_only'):label+='*'
+    if row.get('handicap_orientation_verified') is False:label+=' H?'
+    return label
+
+
+def book(row):
+    return html.escape(str(row.get('bookmaker','?'))[:48])
+
+
+def outcome(row):
+    p=row.get('probabilities')
+    if p is None:return 'Hesaplanamadı'
+    kind=row['market']
+    if kind=='WINNER_TOTAL':
+        return ' · '.join(html.escape(str(k))+' '+percent(v) for k,v in p.items())
+    low,high=('DEP','EV') if kind in ('WINNER','HOME_HANDICAP') else ('ALT','ÜST')
+    # A raw plurality below 50%, or an unverified spread sign, is not a clear majority.
+    if row.get('handicap_orientation_verified') is False:
+        return f'{low} {percent(p["under"])} / {high} {percent(p["over"])} (işaret teyitsiz)'
+    side='over' if p['over']>p['under'] else 'under'
+    if p['over']==p['under'] or p[side]<=.5 or p['push']>=p[side]:
+        return f'{low} {percent(p["under"])} / {high} {percent(p["over"])} (net yön yok)'
+    return (high if side=='over' else low)+' '+percent(p[side])
+
+
+def row_line(row):
+    kind=row['market']
+    signed=kind in ('HOME_HANDICAP','WINNER','MARGIN')
+    if kind=='WINNER':
+        numbers='Ev farkı '+(n(row['model'],True) if row.get('model') is not None else '—')
+    else:
+        numbers=(n(row['model'],signed) if row.get('model') is not None else '—')+' / '+n(row['line'],signed)
+    return numbers+' | '+outcome(row)
+
+
+def groups(rows):
+    result=defaultdict(list)
+    for row in rows:
+        if row.get('period') in PERIODS and row.get('market') in (*KINDS,*EXTRA):
+            result[(row['period'],row['market'],scope(row))].append(row)
+    return result
+
+
+def reference(rows):
+    # A reproducible display reference, never select by largest probability.
+    return min(rows,key=lambda r:(r.get('probabilities') is None,
+        -r.get('observed_at_utc',0),str(r.get('source_provider','')),
+        str(r.get('bookmaker','')),r['line'],str(r.get('quote_sha256',''))))
+
+
+def market_summary(rows):
+    indexed=groups(rows)
+    blocks=['📊 <b>ÖZET — MODEL / BAREM / HAM YÖN</b>\n'
+        f'{len(rows)} gözlemlenmiş barem · tüm farklı baremler ve kapsamlar\n'
+        'Aynı hesap/çizgideki platformlar birleştirildi; tüm kaynaklar /piyasadetay.']
+    for part in PERIODS:
+        lines=['<b>'+PARTS[part]+'</b>'];missing=[]
+        for kind in (*KINDS,*EXTRA):
+            matched=[v for (p,k,_),v in indexed.items() if (p,k)==(part,kind)]
+            if not matched:
+                if kind in KINDS:missing.append(NAMES[kind])
+                continue
+            for quotes in sorted(matched,key=lambda v:repr(scope(reference(v)))):
+                # Do not drop an alternative line, an unavailable scope, or a
+                # different probability distribution. Only identical calculations merge.
+                unique=defaultdict(list)
+                for row in quotes:
+                    key=(row['line'],row.get('model'),row.get('delta'),
+                         tuple(sorted((row.get('probabilities') or {}).items())))
+                    unique[key].append(row)
+                for same in sorted(unique.values(),key=lambda v:(reference(v)['line'],repr(reference(v).get('probabilities')))):
+                    row=reference(same)
+                    suffix=f' +{len(same)-1} gözlem' if len(same)>1 else ''
+                    lines.append(NAMES[kind]+': '+row_line(row)+' ['+scope_text(row)+']'
+                        +' · '+book(row)+suffix)
+        if missing:lines.append('Barem yok: '+', '.join(missing))
+        # Keep large alternate-line inventories readable and within Telegram's budget.
+        chunk=[lines[0]]
+        for line in lines[1:]:
+            if len(('\n'.join(chunk+[line])).encode('utf-16-le'))//2>2700:
+                blocks.append('\n'.join(chunk));chunk=[lines[0]+' (devam)']
+            chunk.append(line)
+        blocks.append('\n'.join(chunk))
+    blocks.append('NS: normal süre · UZ: uzatma dahil model · *: ödeme kapsamı teyitsiz · H?: handikap işareti teyitsiz.\n'
+                  'Ham olasılıklar; kalibre edilmiş güven endeksi yok.')
+    return blocks
+
+def score_cards(snapshot,created):
+    x=snapshot['prediction'];c=x.get('components') or {}
+    h=html.escape(snapshot['home']['official_name']);a=html.escape(snapshot['away']['official_name'])
+    start=datetime.fromtimestamp(snapshot['fixture_start_utc'],IST)
+    lines=[f'🏀 <b>{h} – {a}</b>',f"{html.escape(snapshot['league'])} · {start:%d.%m.%Y %H:%M} TSİ · Normal süre",'',
+           f"Ev {n(x['home'])}   ·   Dep. {n(x['away'])}",
+           f"<b>Beklenen toplam {n(x['total'])}</b>",
+           f"Ev farkı {n(x['margin'],True)} · Model ev handikabı {n(x['home_handicap'],True)}"]
+    band=(x.get('intervals') or {}).get('markets',{}).get('TOTAL')
+    if band and all(k in band for k in ('p25','p75','p05','p95')):
+        lines.extend([f"Orta %50: {n(band['p25'])}–{n(band['p75'])}",
+                      f"Model %90: {n(band['p05'])}–{n(band['p95'])}"])
+    q=x.get('qmc') or x.get('simulation')
+    if q:
+        lines.append('Normal süre: Ev '+percent(q['home_regulation_win_probability'])+
+            ' · Dep. '+percent(q['away_regulation_win_probability'])+
+            ' · Eşit '+percent(q['regulation_tie_probability']))
+    else:lines.append('Olasılık dağılımı yok.')
+    ot=x.get('overtime') or {}
+    if ot.get('status')=='EMPIRICAL_OT_NOT_CALIBRATED':
+        lines.append(f"Uzatma dahil: {n(ot['home'])} – {n(ot['away'])} | Ev {percent(ot['home_win_probability'])} · Dep. {percent(ot['away_win_probability'])}")
+    player=c.get('player') or {};pace=c.get('possession') or {}
+    if player.get('active_for_primary_score'):
+        d=player['player_delta']
+        lines.append(f"Oyuncu/rotasyon etkisi: {n(d['home'],True)} / {n(d['away'],True)}")
+        if player.get('rotation_input_kind')=='CONDITIONAL_HISTORICAL_ANCHOR' or player.get('unresolved_player_ids'):
+            lines.append('Kadro/dakika koşullu; katılım teyidi yok.')
+        else:lines.append('Dakika tahmini; kadro teyidi değil.')
+    else:lines.append('Oyuncu etkisi uygulanmadı.')
+    if pace.get('active_for_primary_score'):
+        value=player.get('pace_selected',pace['prediction']['metadata']['pace_mean'])
+        lines.append('Tempo: '+n(value)+' pozisyon')
+    else:lines.append('Tempo girdisi uygulanmadı.')
+    cal=c.get('adaptive_bias') or {}
+    lines.append('Hata düzeltmesi: '+('uygulandı' if cal.get('applied') else 'uygulanmadı'))
+    missing=set(x.get('missing_data') or snapshot.get('missing_data') or [])
+    warnings=[label for key,label in [('injuries','sakatlık'),('lineups','ilk beş'),('coach','koç etkisi'),('unconditional_player_minutes','kesin oyuncu dakikası')] if key in missing]
+    if warnings:lines.append('Eksik: '+', '.join(warnings))
+    lines.extend(['Güven endeksi: kalibrasyon yok.',
+                  ('İlk tahmin: ' if created else 'Arşivdeki ilk tahmin: ')+tsi(snapshot.get('prediction_generated_at_utc'))])
+    if not created:lines.append('Yeniden hesaplanmadı; fiyatlar ilk kayıttandır.')
+    lines.append('Teknik detay: /analizdetay')
+    periods=['📊 <b>Periyot tahminleri</b>','Ev – Dep. | Toplam | Ev farkı']
+    for key,labels in [('quarters',('1Ç','2Ç','3Ç','4Ç')),('halves',('İlk yarı','İkinci yarı'))]:
+        for i,label in enumerate(labels):
+            a,b=x[key]['home'][i],x[key]['away'][i]
+            periods.append(f'{label}: {n(a)} – {n(b)} | {n(a+b)} | {n(a-b,True)}')
+    return ['\n'.join(lines),'\n'.join(periods)]
+
+
+def compact_report(report):
+    p=report.get('snapshot') or {}
+    if (report.get('status')!='ANALYSIS_OK' or
+        not str(p.get('model_version','')).endswith('_V5') or
+        not all(k in p for k in ('prediction','home','away','fixture_start_utc','league'))):
+        return report
+    parts=score_cards(p,report.get('new_record') is True)
+    parts.extend(split_blocks(market_summary(p['prediction'].get('market') or []),limit=3200))
+    return dict(report,html=parts[0],html_parts=parts,
+                compact_candidate_summary=True,presentation_version=UI_VERSION)
+
+
+def market_details(snapshot):
+    rows=snapshot['prediction'].get('market') or []
+    blocks=['<b>Piyasa detayları — ilk tahmin arşivi</b>\n'+
+            f'{len(rows)} gözlem; güncel fiyat yenilemesi değildir.\n'+
+            'NS/UZ: normal süre/uzatma · *: ödeme kapsamı teyitsiz · H?: işaret teyitsiz.']
+    for row in sorted(rows,key=lambda r:(PERIODS.index(r['period']),r['market'],r['line'],r['bookmaker'],r.get('quote_sha256',''))):
+        prices=row.get('prices') or {}
+        labels=dict(over='ÜST',under='ALT',home='EV',away='DEP',draw='Eşit',
+                    home_under='EV+ALT',home_over='EV+ÜST',away_under='DEP+ALT',away_over='DEP+ÜST')
+        if row['market'] in ('HOME_HANDICAP','WINNER'):labels.update(over='EV',under='DEP')
+        price=' · '.join(html.escape(labels.get(k,str(k)))+' '+n(v) for k,v in prices.items())
+        prob=row.get('probabilities')
+        mass=''
+        if prob is not None and row['market']!='WINNER_TOTAL':
+            mass='\n'+' · '.join(labels[k]+' '+percent(prob[k]) for k in ('under','over'))+' · Eşit '+percent(prob['push'])
+        blocks.append('<b>'+PARTS[row['period']]+' · '+NAMES[row['market']]+'</b> · '+book(row)+
+                      ' / '+html.escape(str(row.get('source_provider','ESPN')))+
+                      '\n'+row_line(row)+' ['+scope_text(row)+']'+mass+('\nOran: '+price if price else '')+
+                      '\nGözlem: '+tsi(row.get('observed_at_utc')))
+    return split_blocks(blocks,limit=3200)
+
+
+def remember(context,report):
+    if report.get('presentation_version')==UI_VERSION and isinstance(getattr(context,'chat_data',None),dict):
+        context.chat_data['v5_last_displayed_snapshot']=report['snapshot']
+
+
+async def details(update,context):
+    p=(getattr(context,'chat_data',None) or {}).get('v5_last_displayed_snapshot')
+    if p is None:
+        await update.effective_message.reply_text('Bu oturumda gösterilmiş V5 analizi yok.')
+        return
+    command=(update.effective_message.text or '').split()[0].split('@')[0].lower()
+    if command=='/piyasadetay':
+        parts=market_details(p)
+    else:
+        from verified_analysis import render_analysis
+        lines=['<b>Teknik denetim — ilk tahmin arşivi</b>']+render_analysis(p).splitlines()
+        lines+=['Kaynak durumları:']+[html.escape(str(k)+': '+str(v)[:250]) for k,v in sorted((p['prediction'].get('market_sources') or {}).items())]
+        parts=split_blocks(lines,limit=3200)
+    for part in parts:
+        await update.effective_message.reply_text(part,parse_mode='HTML',disable_web_page_preview=True)

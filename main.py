@@ -133,7 +133,10 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 failure['code'],failure['stage'],failure.get('origin'))
             await update.message.reply_text(render(failure))
             return
+        from hybrid_engine.production_mobile_ui import compact_report, remember
+        report=compact_report(report)
         await reply_analysis(update,context,report,release_service)
+        remember(context,report)
         # One /analyze also triggers optional real source/player observation on
         # the isolated test bot. The immutable score is delivered FIRST.
         # Failures in the optional workflow cannot undo the forecast reply.
@@ -573,6 +576,9 @@ def build_app(*, candidate_builder=None) -> Application:
     app.add_handler(CommandHandler("compare", compare_command))
     from hybrid_engine.production_calibration import command as calibration_command
     app.add_handler(CommandHandler("calibration", calibration_command))
+    from hybrid_engine.production_mobile_ui import details as analysis_details
+    app.add_handler(CommandHandler("analizdetay", analysis_details))
+    app.add_handler(CommandHandler("piyasadetay", analysis_details))
     from hybrid_engine.runtime_identity import install as observe_analysis
     observe_analysis(app.bot_data)
     return app
