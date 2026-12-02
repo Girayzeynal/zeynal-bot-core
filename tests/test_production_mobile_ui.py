@@ -50,6 +50,13 @@ class MobileDisplayTests(TestCase):
         self.assertIn('Barem yok:',s)
         self.assertIn('Hesaplanamadı',s)
 
+    def test_empty_market_summary_is_one_clear_card(self):
+        blocks=market_summary([])
+        self.assertEqual(len(blocks),1)
+        self.assertIn('karşılaştırılabilir piyasa baremi yok',blocks[0])
+        self.assertNotIn('Barem yok:',blocks[0])
+        self.assertIn('hesaplanmadı',blocks[0])
+
     def test_large_summary_is_bounded_and_keeps_alternatives(self):
         row=next(r for r in self.rows if r['market']=='TOTAL')
         rows=[dict(row,line=1000+i,quote_sha256=str(i)) for i in range(120)]

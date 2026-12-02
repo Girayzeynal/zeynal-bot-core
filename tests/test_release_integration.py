@@ -228,8 +228,14 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         msg=SimpleNamespace(text='/analyze EUROLEAGUE 2026-11-11 Paris Basketball vs Fenerbahçe Beko',reply_text=reply)
         ctx=SimpleNamespace(application=SimpleNamespace(bot_data={'verified_analysis_service':s}))
         await app.analyze_command(SimpleNamespace(message=msg),ctx)
-        self.assertIn('MAÇ ÖNCESİ ANALİZ',reply.call_args.args[0]);self.assertEqual(reply.call_args.kwargs['parse_mode'],'HTML')
-        self.assertLess(len(reply.call_args.args[0]),4096)
+        # V5 delivers independent score, period and summary cards in order.
+        parts=reply.await_args_list
+        self.assertGreaterEqual(len(parts),3)
+        self.assertIn('MAÇ ÖNCESİ ANALİZ',parts[0].args[0])
+        self.assertIn('Periyot tahminleri',parts[1].args[0])
+        self.assertIn('ÖZET — MODEL / BAREM / HAM YÖN',parts[2].args[0])
+        self.assertTrue(all(p.kwargs['parse_mode']=='HTML' for p in parts))
+        self.assertTrue(all(len(p.args[0].encode('utf-16-le'))//2<=3200 for p in parts))
         from nba_command import nba_command
         loader=AsyncMock(return_value=[])
         ctx=SimpleNamespace(args=[],application=SimpleNamespace(bot_data={'nba_fixture_loader':loader}))

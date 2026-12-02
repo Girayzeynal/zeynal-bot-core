@@ -83,6 +83,10 @@ def reference(rows):
 
 
 def market_summary(rows):
+    if not rows:
+        return ['📊 <b>ÖZET — MODEL / BAREM / HAM YÖN</b>\n'
+                'Maç, iki yarı ve dört çeyrekte karşılaştırılabilir piyasa baremi yok.\n'
+                'Ham yön ve piyasa güven endeksi hesaplanmadı.']
     indexed=groups(rows)
     blocks=['📊 <b>ÖZET — MODEL / BAREM / HAM YÖN</b>\n'
         f'{len(rows)} gözlemlenmiş barem · tüm farklı baremler ve kapsamlar\n'
@@ -123,7 +127,7 @@ def score_cards(snapshot,created):
     x=snapshot['prediction'];c=x.get('components') or {}
     h=html.escape(snapshot['home']['official_name']);a=html.escape(snapshot['away']['official_name'])
     start=datetime.fromtimestamp(snapshot['fixture_start_utc'],IST)
-    lines=[f'🏀 <b>{h} – {a}</b>',f"{html.escape(snapshot['league'])} · {start:%d.%m.%Y %H:%M} TSİ · Normal süre",'',
+    lines=['🏀 <b>MAÇ ÖNCESİ ANALİZ</b>',f'<b>{h} – {a}</b>',f"{html.escape(snapshot['league'])} · {start:%d.%m.%Y %H:%M} TSİ · Normal süre",'',
            f"Ev {n(x['home'])}   ·   Dep. {n(x['away'])}",
            f"<b>Beklenen toplam {n(x['total'])}</b>",
            f"Ev farkı {n(x['margin'],True)} · Model ev handikabı {n(x['home_handicap'],True)}"]
