@@ -177,16 +177,27 @@ def european_player_review(reader,now):
         for row in first_rows(report['forecasts'],now):
             sh=row.get('europe_player_shadow') or {}
             try:
-                if sh.get('primary_unchanged') is not True or sh.get('active_for_primary_score') is not False:continue
-                q=sh['shadow_score'];a=np.asarray(row['actual'],dtype=float)
-                p=np.asarray(row['prediction'],dtype=float);s=np.asarray([q['home'],q['away']],dtype=float)
-                if not np.isfinite(np.r_[p,s,a]).all() or np.any(s<0) or abs(q['total']-s.sum())>1e-6:continue
-                if not np.allclose([sh['primary_score'][k] for k in ('home','away')],p,rtol=0,atol=1e-6):continue
-                sq=np.asarray([sh['shadow_quarters'][k] for k in ('home','away')],dtype=float).T
-                pq=np.asarray(row['predicted_quarters'],dtype=float)
+                a=np.asarray(row['actual'],dtype=float)
+                recorded=np.asarray(row['prediction'],dtype=float)
+                recorded_q=np.asarray(row['predicted_quarters'],dtype=float)
+                if sh.get('active_for_primary_score') is True and sh.get('paired_same_seed') is True:
+                    q=sh['selected_score'];control=sh['control_score']
+                    p=np.asarray([control['home'],control['away']],dtype=float)
+                    s=np.asarray([q['home'],q['away']],dtype=float)
+                    pq=np.asarray([sh['control_quarters'][k] for k in ('home','away')],dtype=float).T
+                    sq=np.asarray([sh['selected_quarters'][k] for k in ('home','away')],dtype=float).T
+                    if not np.allclose(recorded,s,rtol=0,atol=1e-6) or not np.allclose(recorded_q,sq,rtol=0,atol=1e-6):continue
+                    if abs(control['total']-p.sum())>1e-6:continue
+                elif sh.get('primary_unchanged') is True and sh.get('active_for_primary_score') is False:
+                    q=sh['shadow_score'];p=recorded;s=np.asarray([q['home'],q['away']],dtype=float)
+                    if not np.allclose([sh['primary_score'][k] for k in ('home','away')],p,rtol=0,atol=1e-6):continue
+                    sq=np.asarray([sh['shadow_quarters'][k] for k in ('home','away')],dtype=float).T
+                    pq=recorded_q
+                else:continue
+                if not np.isfinite(np.r_[p,s,a]).all() or np.any(s<0) or np.any(p<0) or abs(q['total']-s.sum())>1e-6:continue
                 aq=np.asarray([row['actual_periods'][k][:4] for k in ('home','away')],dtype=float).T
                 if any(x.shape!=(4,2) or not np.isfinite(x).all() for x in (sq,pq,aq)):continue
-                if np.any(sq<0) or not np.allclose(sq.sum(axis=0),s,atol=1e-6) or not np.array_equal(aq.sum(axis=0),a):continue
+                if np.any(sq<0) or np.any(pq<0) or not np.allclose(pq.sum(axis=0),p,atol=1e-6) or not np.allclose(sq.sum(axis=0),s,atol=1e-6) or not np.array_equal(aq.sum(axis=0),a):continue
                 groups[(row['season'],row['model_digest'])].append((row,p-a,s-a,pq-aq,sq-aq))
             except (ValueError,KeyError,TypeError):continue
         for (season,model),rows in sorted(groups.items()):

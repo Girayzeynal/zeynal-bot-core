@@ -191,6 +191,33 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         again=await s.analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertEqual(r['snapshot'],again['snapshot']);self.assertFalse(again['new_record'])
 
+    async def test_europe_conditional_player_delta_enters_joint_simulation_and_control(self):
+        from hybrid_engine.production_markets import wrap
+        from projection_integrity import assert_projection
+        collector=Mock()
+        collector.collect.side_effect=lambda ctx,target:([wrap(target,'SYNTHETIC','Fixture book','TOTAL','FULL',160.5,
+            dict(over=1.9,under=1.9),NOW-1,NOW,'a'*64)],{'SYNTHETIC':'OBSERVED'},{})
+        s=VerifiedAnalyzeService(self.ledger,fetcher(),market_collector=collector)
+        receipt=response('EUROLEAGUE_LIVE','https://example.test/box',{'not_a_real_box':True})
+        s.euro_box_archive=lambda *args:[receipt]
+        s.euro_registration_archive=lambda *args:{'synthetic':True}
+        candidate=dict(player_delta=dict(home=2.,away=-1.),player_model=dict(home=82.,away=79.),
+            rotation_input_kind='CONDITIONAL_REGISTERED_HISTORICAL_MINUTE_PRIOR',training_games=12,
+            lineup_verified=False,injury_status_verified=False)
+        with patch('hybrid_engine.europe_player_shadow.candidate',return_value=candidate):
+            r=await s.analyze('EUROLEAGUE','2026-11-11','Paris Basketball','Fenerbahçe Beko')
+        self.assertEqual(r['status'],'ANALYSIS_OK',r.get('html'))
+        p=r['snapshot']['prediction'];self.assertTrue(assert_projection(p))
+        sh=p['components']['europe_player_shadow']
+        self.assertTrue(sh['active_for_primary_score'])
+        self.assertAlmostEqual(p['home']-sh['control_score']['home'],2.,delta=.1)
+        self.assertAlmostEqual(p['away']-sh['control_score']['away'],-1.,delta=.1)
+        self.assertEqual(sh['selected_quarters'],p['quarters'])
+        self.assertIn('injuries',p['missing_data'])
+        self.assertIn('unconditional_player_minutes',p['missing_data'])
+        self.assertEqual(len(p['market']),1)
+        self.assertAlmostEqual(p['market'][0]['model'],p['total'])
+
     async def test_eurocup_native_route_uses_u_competition_only(self):
         fetch=fetcher('EUROCUP')
         r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('EUROCUP','2026-11-11','Partizan Belgrade','Baskonia')

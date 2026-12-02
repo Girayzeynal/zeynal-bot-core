@@ -1,6 +1,6 @@
 """European player-minute association candidate. Never a confirmed lineup.
 Only observed regulation boxes and pinned season registration; 40/200 rules.
-The candidate is recorded alongside the first forecast, not applied to it.
+The paired estimate can be applied once to V5 when its registration and box evidence is admitted. It is not verified availability or calibrated performance.
 """
 from collections import Counter,defaultdict
 import math

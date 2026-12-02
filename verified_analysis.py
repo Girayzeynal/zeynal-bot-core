@@ -360,12 +360,37 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
                 components['player_reason']=str(exc) if isinstance(exc,Abstain) else 'PLAYER_WITNESS_OR_FIT_UNAVAILABLE'
         else:components['player_reason']='PLAYER_INPUT_DIRECTORY_NOT_CONFIGURED'
+        # A season-registration/minute estimate is conditional, not a
+        # confirmed lineup. When the isolated agent provides its evidence,
+        # apply the paired player delta once BEFORE all score simulations.
+        # Retain the unadjusted control on exactly the same random law.
+        euro_player=None;control_means=None
+        if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
+            try:
+                from hybrid_engine.europe_player_shadow import candidate
+                candidate_player=candidate(cut,euro_registration)
+                delta=np.asarray([candidate_player['player_delta'][k] for k in ('home','away')],dtype=float)
+                adjusted=means+means/means.sum(axis=0)*delta
+                if not np.isfinite(adjusted).all() or np.any(adjusted<0):raise ValueError('EURO_PLAYER_ADJUSTED_SCORE_INVALID')
+                control_means=means.copy();means=adjusted
+                euro_player=candidate_player
+                components['player']=dict(euro_player,active_for_primary_score=True,
+                    status='EURO_CONDITIONAL_MINUTE_PRIOR_APPLIED_NOT_CALIBRATED',
+                    prediction=dict(euro_player['player_model']),
+                    primary_before=dict(zip(('home','away'),map(float,control_means.sum(axis=0)))),
+                    primary_after=dict(zip(('home','away'),map(float,means.sum(axis=0)))))
+                components['player_effect']='APPLIED_CONDITIONAL_EURO_PAIRED_DELTA'
+                missing=[x for x in missing if x not in ('player_impact','rotation')]
+                missing.append('unconditional_player_minutes')
+            except (Abstain,ValueError,KeyError,TypeError,ZeroDivisionError,np.linalg.LinAlgError) as exc:
+                components['europe_player_shadow']=dict(status='UNAVAILABLE',reason=str(exc) if isinstance(exc,Abstain) else 'EURO_PLAYER_INPUT_OR_FIT_INVALID',active_for_primary_score=False)
         components['uncorrected_quarters']=means.tolist()
         from hybrid_engine.adaptive_learning import learn
         correction,cal=learn(historical_records,target,cutoff,MODEL_DIGEST)
         components['adaptive_bias']=cal
-        if cal['guard_passed'] and np.all(means+correction>=0):
+        if cal['guard_passed'] and np.all(means+correction>=0) and (control_means is None or np.all(control_means+correction>=0)):
             means+=correction;missing.remove('adaptive_bias');cal['applied']=True
+            if control_means is not None:control_means+=correction
         elif cal['guard_passed']:
             cal['status']='BIAS_HELD_INVALID_TARGET_SCORE'
         mc,qmc=joint_period_paths(means,history,posterior=qref)
@@ -395,12 +420,17 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
             score_correlation=qmc.metadata['correlation_assumption'],
             mc_qmc_home_gap=abs(mp[0]-qp[0]))
-        if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
-            try:
-                from hybrid_engine.europe_player_shadow import candidate,attach
-                components['europe_player_shadow']=attach(prediction,candidate(cut,euro_registration))
-            except (Abstain,ValueError,KeyError,TypeError,ZeroDivisionError,np.linalg.LinAlgError) as exc:
-                components['europe_player_shadow']=dict(status='UNAVAILABLE',reason=str(exc) if isinstance(exc,Abstain) else 'EURO_PLAYER_INPUT_OR_FIT_INVALID',active_for_primary_score=False)
+        if euro_player is not None:
+            _,control=joint_period_paths(control_means,history,posterior=qref)
+            cs=control.summary()
+            components['europe_player_shadow']=dict(euro_player,
+                status='EURO_CONDITIONAL_PLAYER_SIMULATED_PRIMARY_NOT_CALIBRATED',
+                active_for_primary_score=True,primary_unchanged=False,
+                control_score=dict(home=cs['home'],away=cs['away'],total=cs['home']+cs['away']),
+                control_quarters={s:[q[i] for q in cs['quarters']] for i,s in enumerate(('home','away'))},
+                selected_score={k:prediction[k] for k in ('home','away','total')},
+                selected_quarters=deepcopy(prediction['quarters']),
+                paired_same_seed=True,automatic_production_promotion=False)
         try:
             prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff,full_scores)
         except (ValueError,KeyError,TypeError):
@@ -735,6 +765,8 @@ def render_analysis(p):
         if player.get('primary_after'):
             before,after=player['primary_before'],player['primary_after']
             lines.append(f"Ana skor (simülasyon öncesi): {before['home']:.2f} / {before['away']:.2f} → {after['home']:.2f} / {after['away']:.2f}")
+        if player.get('rotation_input_kind')=='CONDITIONAL_REGISTERED_HISTORICAL_MINUTE_PRIOR':
+            lines.append('Avrupa: 200 dk/takım, sezon kaydı ve geçmiş dakika önseli; katılım ve ilk beş teyitsiz. Ana simülasyon koşullu.')
         if player.get('rotation_input_kind')=='CONDITIONAL_HISTORICAL_ANCHOR':
             lines.append('KOŞULLU tarihsel rotasyon; belirsiz oyuncuların katılım olasılığı bilinmiyor.')
         if 'pace_selected' in player:

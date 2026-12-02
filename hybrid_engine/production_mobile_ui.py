@@ -164,18 +164,21 @@ def score_cards(snapshot,created):
         if player.get('rotation_input_kind')=='HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR':
             count=sum(len(x) for x in player.get('availability_priors',{}).values())
             lines.append(f'Katılım: {count} oyuncuda tarihsel statü önseli; güncel teyit değil.')
-        if player.get('rotation_input_kind') in ('CONDITIONAL_HISTORICAL_ANCHOR','HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR') or player.get('unresolved_player_ids'):
+        if player.get('rotation_input_kind') in ('CONDITIONAL_HISTORICAL_ANCHOR','HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR','CONDITIONAL_REGISTERED_HISTORICAL_MINUTE_PRIOR') or player.get('unresolved_player_ids'):
             lines.append('Kadro/dakika koşullu; katılım teyidi yok.')
         else:lines.append('Dakika tahmini; kadro teyidi değil.')
     else:lines.append('Oyuncu etkisi uygulanmadı.')
     eu=c.get('europe_player_shadow') or {}
-    if eu.get('shadow_score'):
+    if eu.get('active_for_primary_score') and eu.get('control_score'):
+        q=eu['control_score'];lines.append(f"Oyuncusuz eş kontrol: {n(q['home'])} – {n(q['away'])} | toplam {n(q['total'])}")
+        lines.append(f"200 dk/takım · {eu['training_games']} geçmiş maç · ana MC/RQMC koşullu oyuncu girdili; katılım teyitsiz.")
+    elif eu.get('shadow_score'):
         q=eu['shadow_score'];lines.append(f"Avrupa koşullu oyuncu adayı: {n(q['home'])} – {n(q['away'])} | toplam {n(q['total'])}")
         lines.append(f"200 dk/takım · {eu['training_games']} geçmiş maç · katılım teyitsiz, ana tahmin değişmedi.")
     elif eu:lines.append('Avrupa oyuncu adayı: '+html.escape(str(eu.get('reason','VERİ YETERSİZ'))))
     if pace.get('active_for_primary_score'):
         value=player.get('pace_selected',pace['prediction']['metadata']['pace_mean'])
-        lines.append('Tempo: '+n(value)+' pozisyon')
+        lines.append(('Takım tempo referansı: ' if eu.get('active_for_primary_score') else 'Tempo: ')+n(value)+' pozisyon')
     else:lines.append('Tempo girdisi uygulanmadı.')
     cal=c.get('adaptive_bias') or {}
     lines.append('Hata düzeltmesi: '+('uygulandı' if cal.get('applied') else 'uygulanmadı'))
