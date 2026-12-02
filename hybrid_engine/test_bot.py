@@ -221,8 +221,12 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     app.bot_data['market_observation_store']=market_store
     if nba_service is not None:
         from hybrid_engine.current_roster import CurrentRosterReview
+        # Share only the explicit, validated official link archive. Each review
+        # retains its own native source receipt, original binding and clocks.
+        shared_p0_root=os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT') if not replay_only else None
+        shared_reports=local_path(shared_p0_root)/'roster' if shared_p0_root else root/'official-reports'
         app.bot_data['current_roster_review']=roster_review or CurrentRosterReview(
-            root/'current-roster',report_archive=root/'official-reports',
+            root/'current-roster',report_archive=shared_reports,
             bounded_public_pdf_fallback=True)
         # /analyze launches the bounded optional data continuation by itself.
         # Production-only services have no such opt-in. This never edits a
@@ -682,8 +686,33 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         if p.get('observed_at_utc',0)<=now<p.get('valid_until_utc',0):
                             eligible.append((p['observed_at_utc'],w['sha256']))
                     if not eligible:raise Abstain('P0_FRESH_ARCHIVE_REVIEW_REQUIRED')
+                    # Re-admit the actual native price receipts; never reuse
+                    # V3 probabilities or reconstruct quotes from display text.
+                    quotes=[];price_status='NO_NATIVE_PRICE_RECEIPTS'
+                    pins=response.get('native_price_pins')
+                    if provider_bridge is not None and pins and len(pins)==2 and all(pins):
+                        try:
+                            from hybrid_engine.provider_bridge import odds_observations
+                            from hybrid_engine.current_market_review import admit_odds_batch
+                            discovery=provider_bridge.read_receipt(pins[0])
+                            detail=provider_bridge.read_receipt(pins[1])
+                            observations,_=odds_observations(detail,stored,discovery=discovery)
+                            batches=admit_odds_batch(observations,stored,discovery,detail)
+                            for batch in batches:
+                                for quote in batch:
+                                    native=quote.payload
+                                    if digest(native)!=quote.sha256:raise ValueError('P0_NATIVE_PRICE_PIN')
+                                    payload=dict(native,fixture_start_utc=native['tipoff_utc'],
+                                        source_provider='THE_ODDS_API',publisher_price_time_verified=True,
+                                        handicap_orientation_verified=True,settlement_scope='UNKNOWN',
+                                        native_quote_evidence_sha256=quote.sha256)
+                                    quotes.append(dict(payload=payload,sha256=digest(payload)))
+                            price_status='NATIVE_RECEIPTS_READMITTED' if quotes else 'NO_ADMITTED_NATIVE_LINES'
+                        except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError):
+                            quotes=[];price_status='P0_NATIVE_PRICE_READMISSION_FAILED'
                     return nba_p0_archive_assessment(p0_root,max(eligible)[1],original=stored,
-                        live=True,release_sha=release_sha(),output=p0_output)
+                        live=True,release_sha=release_sha(),output=p0_output,
+                        quotes=quotes,price_status=price_status)
                 try:
                     candidate=await asyncio.to_thread(assess)
                     result=nba_p0_mobile_report(response,app.bot_data,chat_id,candidate=candidate)
