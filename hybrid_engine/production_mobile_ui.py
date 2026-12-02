@@ -350,6 +350,33 @@ def decision_top_market(rows):
     return list(result.values())[:3]
 
 
+def p0_market_lines(entry,now,*,period=None):
+    rows=entry.get('p0_market_rows') or []
+    expiry=entry.get('p0_candidate_valid_until_utc',0)
+    fresh=[r for r in rows if now<min(expiry,r['valid_until_utc']) and not entry.get('restored_archive_session')]
+    chosen=fresh or rows
+    chosen=[r for r in chosen if (r['period']==period if period else r['period']!='FULL')]
+    labels={'TOTAL':'Toplam','HOME':'Ev TT','AWAY':'Dep TT','HOME_HANDICAP':'Ev Hcp','WINNER':'48 dk sonuç'}
+    parts={'FULL':'MS','1Q':'1Ç','2Q':'2Ç','3Q':'3Ç','4Q':'4Ç','1H':'İY','2H':'2Y'}
+    result=['<b>P0 '+html.escape(str(entry.get('p0_market_scenario','')))+' — '+('geçerli fiyat gözlemi' if fresh else 'arşiv / geçerli fiyat yok')+'</b>',
+        '48 dk ham olasılık · Ödeme teyitsiz · Güven endeksi yok.']
+    if not chosen:return result+['Bu kapsamda eşleşmiş P0 baremi yok.']
+    seen=set()
+    for r in chosen:
+        key=(r['period'],r['market'],r['line'])
+        if key in seen:continue
+        seen.add(key)
+        p=r['probabilities'];kind=r['market']
+        u,o=('DEP','EV') if kind in ('WINNER','HOME_HANDICAP') else ('ALT','ÜST')
+        line='' if kind=='WINNER' else ' · Barem '+n(r['line'],kind=='HOME_HANDICAP')
+        model='Model Hcp' if kind=='HOME_HANDICAP' else 'Model farkı' if kind=='WINNER' else 'Model'
+        result.append('• '+html.escape(parts.get(r['period'],r['period'])+' '+labels.get(kind,kind)+line+
+            ' · '+model+' '+n(r['model'],kind in ('WINNER','HOME_HANDICAP'))+
+            ' · '+u+' '+percent(p['under'])+' / '+o+' '+percent(p['over'])+
+            (' · Eşit '+percent(p['push']) if p['push'] else '')+' · '+r['bookmaker']))
+    return result
+
+
 def decision_three_market_pages(entry,now):
     """Three bounded mobile views; all source records stay in the original cache."""
     rows=decision_market_rows(entry,now)
@@ -412,6 +439,9 @@ def decision_three_market_pages(entry,now):
                 break
             out.append(line)
         return '\n'.join(out)
+    if entry.get('p0_market_scenario'):
+        a=p0_market_lines(entry,now,period='FULL')+['','<b>Ayrı V3 gözlemleri — P0 değil</b>']+a
+        c=p0_market_lines(entry,now)+['','<b>Ayrı V3 gözlemleri — P0 değil</b>']+c
     return [bounded(x) for x in (a,b,c)]
 
 
@@ -544,16 +574,24 @@ def decision_compact_summary(summary,entry,original,candidate,blocked):
     if candidate is not None:
         p=candidate['payload'];paired=p['paired'];q=paired['scenarios'][paired['primary']]['qmc']
         scores=[paired['scenarios'][k]['qmc']['total'] for k in ('S0','S1','S2')]
+        dist=p.get('primary_distribution') or {}
+        band=dist.get('intervals',{}).get('markets',{}).get('TOTAL')
+        mass=dist.get('winner')
+        band_text=' (%50: '+n(band['p25'])+'–'+n(band['p75'])+')' if band else ' · %50 bant kayıtlı değil'
+        win_text=('48 dk: EV '+percent(mass[0])+' · Eşit '+percent(mass[1])+' · DEP '+percent(mass[2])
+            if mass else '48 dk olasılık: bu P0 paketinde yok.')
         lines=header+['Ev <b>'+n(q['home'])+'</b>  ·  Dep <b>'+n(q['away'])+'</b>',
-            'Beklenen toplam <b>'+n(q['total'])+'</b> · %50 bant kayıtlı değil',
+            'Beklenen toplam <b>'+n(q['total'])+'</b>'+band_text,
             'Ev farkı '+n(q['home']-q['away'],True)+' (teorik Ev Hcp '+n(q['away']-q['home'],True)+')',
-            '48 dk olasılık: bu P0 paketinde yok.','',
+            win_text,'',
             '<b>🧬 Model katmanları — P0</b>',
             'S0 '+n(scores[0])+' · S1 '+n(scores[1])+' (Δ '+n(scores[1]-scores[0],True)+')',
             'S2 '+n(scores[2])+' (Δ '+n(scores[2]-scores[1],True)+') · '+('KOŞULLU' if paired['s2_conditional'] else 'KABUL'),
-            'Seçili: '+paired['primary']+' · P0 barem eşleşmesi yok.',
+            'Seçili: '+paired['primary']+' · P0 fiyat satırı: '+str(len(p.get('p0_market',{}).get('rows',[])))+'.',
             'Güncel hesap: '+tsi(p['computed_at_utc']),'Kaynak kesiti: '+tsi(p['source_cutoff_utc'])]
         title='📈 Ayrı V3 fiyat farkları — P0 değil'
+        if p.get('p0_market',{}).get('rows'):
+            lines+=['','P0 fiyat karşılaştırması Piyasa sekmesinde; ham normal süre, ödeme teyitsiz.']
     elif score and total and band and model:
         h,a=(float(x.replace(',','.')) for x in score.groups())
         lines=header+['Ev <b>'+score[1]+'</b>  ·  Dep <b>'+score[2]+'</b>',
@@ -706,7 +744,25 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         summary='\n'.join(lines)
         pages('audit',[canonical]+extra('<b>AYRI V1/V3 MODEL VE KAYNAK ÖZETİ</b>\n'+old_summary)+existing('audit'))
         pages('period',extra(nba_p0_scenario_text(paired))+['<b>AYRI ÖNCEKİ MODEL — P0 DEĞİL</b>']+existing('period'))
-        pages('ranges',['<b>P0 ARALIKLARI</b>\nBu adayın kayıtlı paketinde aralık dağılımı yok. Aşağıdaki aralıklar ayrı önceki modele aittir; P0 olarak kullanılamaz.']+existing('ranges'))
+        distribution=p.get('primary_distribution') or {}
+        if distribution and distribution.get('scenario')==primary:
+            bands=distribution['intervals']['markets']
+            names={'TOTAL':'Maç','HOME':'Ev','AWAY':'Dep','MARGIN':'Ev farkı',
+                '1Q':'1Ç','2Q':'2Ç','3Q':'3Ç','4Q':'4Ç','1H':'İY','2H':'2Y'}
+            values=['🎯 <b>P0 '+primary+' — Sayı aralıkları</b>',
+                'Medyan · %50 / %80 / %90 · Ham normal süre']
+            for key,name in names.items():
+                band=bands[key]
+                values.append('• '+name+' '+n(band['p50'])+' · '+ ' / '.join(
+                    n(band[lo])+'–'+n(band[hi]) for lo,hi in (('p25','p75'),('p10','p90'),('p05','p95'))))
+            values+=['Kalibrasyon ve gerçek kapsama doğrulanmadı.','QMC örnek SHA: '+distribution['intervals']['sample_sha256']]
+            pages('ranges',['\n'.join(values)])
+            market=p.get('p0_market') or {}
+            if market.get('sample_sha256')==distribution['intervals']['sample_sha256'] and market.get('scenario')==primary:
+                entry['p0_market_rows']=market.get('rows',[])
+                entry['p0_market_scenario']=primary
+        else:
+            pages('ranges',['<b>P0 ARALIKLARI</b>\nBu adayın kayıtlı paketinde aralık dağılımı yok. Aşağıdaki aralıklar ayrı önceki modele aittir; P0 olarak kullanılamaz.']+existing('ranges'))
         # Market pages retain their original expiry array and provider binding.
         # Do not insert a page into that array or rewrite any price/score.
         pages('archive',archive+extra('<b>İLK V1 / AYRI GÜNCEL P0 BAĞI</b>\n'+archive_note+
@@ -751,6 +807,18 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                 if pid in p['unseen_current_roster_players'][side]:notes.append('tarihsel rol gözlenmedi')
                 roster.append(label+' ['+html.escape(pid)+']: '+n(hist.get(pid,0))+' → '+n(cur.get(pid,0))+' dk'+
                     (' · '+statuses if statuses else '')+(' · '+', '.join(notes) if notes else ''))
+        audit_minutes=p.get('rotation_extrapolation_audit') or {}
+        for side in ('home','away'):
+            flags=audit_minutes.get(side,[])
+            if flags:
+                roster.append('\n<b>'+html.escape(original[side]['official_name'])+' — koşullu dakika aşımı</b>')
+                for flag in flags:
+                    pid=flag['player_id'];rr=observations.get(pid,[])
+                    label=decision_roster_name(rr[0]['player_name']) if rr else pid
+                    old=flag.get('historical_max')
+                    roster.append(html.escape(label+': '+('gözlenen en yüksek '+n(old) if old is not None else 'geçmiş rol yok')+
+                        ' → '+n(flag['conditional_minutes'])+' dk · '+flag['reason']))
+                roster.append('Aşım denetimi araştırma uyarısıdır; gerçek dakika veya S2 kabulü değildir.')
         # Separate stored section survives optional roster observation refreshes.
         pages('p0_roster',extra('\n'.join(roster)))
         entry['p0_candidate_valid_until_utc']=min(valid,p['fixture_start_utc']-900)
