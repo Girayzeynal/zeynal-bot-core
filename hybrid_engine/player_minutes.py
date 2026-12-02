@@ -64,7 +64,7 @@ def nba_participation_gate(review, now):
         reasons.append('FULL_REPORT_COMPLETENESS_UNVERIFIED')
     if not rows or any(r.get('independent_status_verified') is not True for r in rows):
         reasons.append('INDEPENDENT_STATUS_UNVERIFIED')
-    if any(r.get('source_clock_precision')=='MERIDIEM_NOT_STATED' for r in rows):
+    if not rows or any(r.get('source_clock_precision')!='EXPLICIT_24H_OR_MERIDIEM' for r in rows):
         reasons.append('FIXTURE_MERIDIEM_UNVERIFIED')
     if official.get('extraction_verified') is not True:
         reasons.append('OFFICIAL_REPORT_EXTRACTION_FLAG_UNVERIFIED')
@@ -85,7 +85,7 @@ def nba_participation_gate(review, now):
         full_report_completeness_verified=review.get('full_report_completeness_verified') is True,
         independent_status_verified=bool(rows) and all(r.get('independent_status_verified') is True for r in rows),
         extraction_verified=official.get('extraction_verified') is True,
-        meridiem_verified=bool(rows) and not any(r.get('source_clock_precision')=='MERIDIEM_NOT_STATED' for r in rows))
+        meridiem_verified=bool(rows) and all(r.get('source_clock_precision')=='EXPLICIT_24H_OR_MERIDIEM' for r in rows))
 
 
 def checked_scenario_minutes(base, excluded):
