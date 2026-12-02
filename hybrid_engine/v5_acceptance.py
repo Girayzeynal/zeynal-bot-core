@@ -67,6 +67,9 @@ async def build(root):
     from hybrid_engine.data_agent_live import LiveDataAgent
     state['data_agent']=DataAgent((ledger.path,*state['calibration_archives']))
     state['live_data_agent']=LiveDataAgent(root/'agent-live')
+    # Reuse only admitted NBA history receipts; service retains its own
+    # final authoritative fixture recheck and its native roster/market flags.
+    service.transport=state['live_data_agent'].forecast_transport
     app.add_handler(CommandHandler('agent',agent_command))
     app.add_error_handler(error)
     return app,config

@@ -16,3 +16,21 @@ def test_live_agent_bounded_native_failure_and_no_paid_access(tmp_path):
     assert all(allowed(p,u) for p,u in calls)
     assert not allowed('THE_ODDS_API','https://api.the-odds-api.com/v4/sports')
     assert not allowed('ESPN','https://site.api.espn.com.evil.test/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261202&limit=1000')
+
+
+def test_forecast_handoff_only_admitted_fresh_history(tmp_path):
+    import time
+    from core.team_identity import digest
+    stamp=int(time.time());calls=[]
+    def native(provider,url):
+        calls.append(url);doc={'a':1}
+        return dict(provider=provider,source_url=url,status='DOCUMENT_RECEIVED',http_status=200,document=doc,
+                    document_sha256=digest(doc),observed_at_utc=stamp,ingested_at_utc=stamp)
+    a=LiveDataAgent(tmp_path/'agent',fetcher=native)
+    url='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=401000123'
+    original=a.fetch('ESPN',url)
+    assert a.forecast_transport('ESPN',url)==original
+    assert len(calls)==1 and a.handoff_hits==1
+    fixture='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261202&limit=1000'
+    a.fetch('ESPN',fixture);a.forecast_transport('ESPN',fixture)
+    assert len(calls)==3 and a.handoff_hits==1
