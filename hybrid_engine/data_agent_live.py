@@ -553,6 +553,192 @@ class LiveDataAgent:
         self._save(self.raw,'catalog',cat)
         return cat
 
+    def nba_p0_history(self,team_ids,year,*,target_ids=()):
+        """Collect only missing, real regular-time player boxes; never fit.
+        Reuse admitted summary receipts with their original clocks. A rejected
+        box, overtime or an unsaved receipt cannot count toward the six.
+        """
+        from verified_analysis import _validated_summary
+        from hybrid_engine.rotation_efficiency import training_rows
+        from hybrid_engine.boxes import url_for
+        team_ids=tuple(dict.fromkeys(team_ids))
+        if not 1<=len(team_ids)<=4 or any(not re.fullmatch(r'[0-9]{1,8}',x) for x in team_ids):
+            raise ValueError('NBA_P0_TEAM_IDS_REQUIRED')
+        self._index_archive()
+        prefix='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/'
+        pending={};accepted={t:{} for t in team_ids};reports={}
+        for team in team_ids:
+            reports[team]=dict(accepted=0,fixture_ids=[],box_pins=[],rejected=[],status='WAITING')
+            try:
+                r=checked_fetch(self.fetch,'ESPN',prefix+f'teams/{team}/schedule?season={year+1}&seasontype=2')
+                if r.get('transport_fallback') or self._save(self.raw,'source',r) is None:
+                    raise ValueError('NBA_P0_SCHEDULE_NOT_DURABLE')
+                d=r['document']
+                if d['team']['id']!=team or d['season']['year']!=year+1 or d['season']['type']!=2:
+                    raise ValueError('NBA_HISTORY_TEAM_OR_SEASON_CONFLICT')
+                rows=[]
+                for e in d['events']:
+                    if e['season']['year']!=year+1 or e['seasonType']['type']!=2:
+                        raise ValueError('NBA_HISTORY_SEASON_CONFLICT')
+                    start=datetime.fromisoformat(e['date'].replace('Z','+00:00'))
+                    if start.tzinfo is None:raise ValueError('NBA_HISTORY_UTC_REQUIRED')
+                    if (e['competitions'][0]['status']['type'].get('completed') is True
+                        and start.timestamp()<int(self.clock())):
+                        rows.append(e)
+                rows=sorted(rows,key=lambda e:e['date'],reverse=True)
+                ids=[e['id'] for e in rows]
+                if len(ids)!=len(set(ids)):raise ValueError('NBA_P0_DUPLICATE_SCHEDULE_ID')
+                pending[team]=rows[:10]
+                reports[team]['schedule_document_sha256']=r['document_sha256']
+                reports[team]['status']='SCHEDULE_VERIFIED'
+            except ERRORS as exc:
+                reports[team]['status']='SCHEDULE_UNAVAILABLE'
+                reports[team]['reason']=str(exc)[:160]
+        # Round-robin across teams; no team can monopolize the 16-call cycle.
+        # Archived receipts do not consume network budget or refresh clocks.
+        for rank in range(10):
+            for team in team_ids:
+                rows=pending.get(team,[])
+                if rank>=len(rows) or len(accepted[team])>=6:continue
+                e=rows[rank];pid=e['id']
+                if not isinstance(pid,str) or not re.fullmatch(r'[0-9]+',pid):
+                    raise ValueError('NBA_HISTORY_ID_INVALID')
+                url=prefix+'summary?event='+pid
+                try:
+                    r=self.archived_nba_summary(url,int(self.clock()))
+                    if r is None:
+                        if self.calls>=PER_CYCLE or self.storage_limited:
+                            reports[team]['rejected'].append(dict(provider_fixture_id=pid,reason='BUDGET_OR_STORAGE_DEFERRED'))
+                            continue
+                        r=checked_fetch(self.fetch,'ESPN',url)
+                        if r.get('transport_fallback'):raise ValueError('NBA_P0_TRANSPORT_FALLBACK_REFUSED')
+                        r=self.archived_nba_summary(url,int(self.clock()))
+                        if r is None:raise ValueError('NBA_P0_SUMMARY_NOT_DURABLE')
+                    g,c=_validated_summary(r,e,team,year)
+                    if g['canonical_id'] in target_ids or g['start_ts_utc']>=r['observed_at_utc']:
+                        raise ValueError('NBA_P0_TARGET_OR_NONPOSTGAME_BOX')
+                    if self._save(self.raw,'catalog',c) is None:raise ValueError('NBA_P0_CATALOG_NOT_DURABLE')
+                    row=historical_rows([(c,c['sha256'])])[0][-1]
+                    box=normalize_box(row,r)
+                    if url_for(row)!=url:raise ValueError('NBA_P0_BOX_URL_MISMATCH')
+                    # Use the actual scoring trainer's existing admission gate,
+                    # including 240 +/- 3 minutes, 6 positive players, pace and
+                    # source/fixture agreement. No thresholds are invented.
+                    fitted,why=training_rows([[dict(row,box=box)]],int(self.clock()))
+                    if len(fitted)!=1:raise ValueError('NBA_P0_BOX_REJECTED:'+str(why))
+                    if self._save(self.raw,'box',box) is None:raise ValueError('NBA_P0_BOX_NOT_DURABLE')
+                    if any(x['fixture_start_utc']==g['start_ts_utc'] and fid!=g['canonical_id']
+                           for fid,x in accepted[team].items()):
+                        raise ValueError('NBA_P0_TEAM_START_CONFLICT')
+                    accepted[team][g['canonical_id']]=dict(fixture_id=g['canonical_id'],
+                        provider_fixture_id=pid,fixture_start_utc=g['start_ts_utc'],
+                        source_sha256=box['source_digest'],document_sha256=r['document_sha256'],
+                        receipt_sha256=digest(r),box_sha256=digest(box),catalog_sha256=c['sha256'])
+                except ERRORS as exc:
+                    reports[team]['rejected'].append(dict(provider_fixture_id=pid,reason=str(exc)[:160]))
+        now=int(self.clock())
+        for team,rows in accepted.items():
+            pins=sorted(rows.values(),key=lambda x:x['fixture_start_utc'])
+            reports[team].update(accepted=len(pins),fixture_ids=[x['fixture_id'] for x in pins],box_pins=pins,
+                history_ready=len(pins)>=6 and now-pins[-1]['fixture_start_utc']<=14*86400)
+            reports[team]['status']='SIX_REAL_REGULATION_BOXES_VERIFIED' if reports[team]['history_ready'] else 'HISTORY_INCOMPLETE'
+        return reports
+
+    def nba_p0_targets(self,day,pairs):
+        """Exact local-day fixture lookup; no hard-coded team IDs."""
+        from nba_command import utc_dates_for_turkey_day
+        from hybrid_engine.current_roster import team_key
+        local=datetime.fromisoformat(day);year=local.year if local.month>=7 else local.year-1
+        wanted={(team_key(h),team_key(a)) for h,a in pairs}
+        if not 1<=len(wanted)<=2 or len(wanted)!=len(pairs):raise ValueError('NBA_P0_EXACT_PAIR_REQUIRED')
+        found={}
+        for partition in utc_dates_for_turkey_day(day):
+            u='https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates='+partition.replace('-','')+'&limit=1000'
+            r=checked_fetch(self.fetch,'ESPN',u)
+            if r.get('transport_fallback') or self._save(self.raw,'source',r) is None:
+                raise ValueError('NBA_P0_FIXTURE_SOURCE_NOT_DURABLE')
+            c=archive_catalog(r['document'],provider='ESPN',season_start_year=year,
+                observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],regular_season_filter=True)
+            if self._save(self.raw,'catalog',c) is None:raise ValueError('NBA_P0_FIXTURE_CATALOG_NOT_DURABLE')
+            native={x['id']:x for x in r['document']['events']}
+            for g in c['payload']['fixtures']:
+                if datetime.fromtimestamp(g['start_ts_utc'],IST).date().isoformat()!=day:continue
+                event=native[g['provider_fixture_ids'][0]];comp=event['competitions'][0]
+                names={x['homeAway']:x['team']['displayName'] for x in comp['competitors']}
+                key=tuple(team_key(names[s]) for s in ('home','away'))
+                if key not in wanted:continue
+                if (g['completed'] or comp['status']['type']['name']!='STATUS_SCHEDULED'
+                    or int(self.clock())>=g['start_ts_utc']-300):
+                    raise ValueError('NBA_P0_PREMATCH_WINDOW_CLOSED')
+                entry=dict(g,names=names)
+                if key in found and found[key]!=entry:raise ValueError('NBA_P0_FIXTURE_CONFLICT')
+                found[key]=entry
+        if set(found)!=wanted:raise ValueError('NBA_P0_EXACT_FIXTURE_NOT_FOUND')
+        return year,list(found.values())
+
+    def nba_p0_rosters(self,targets,year):
+        from hybrid_engine.current_roster import CurrentRosterReview
+        if self.roster_reviewer is None:
+            self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
+                report_archive=self.root/'roster',bounded_public_pdf_fallback=False)
+        reports=[]
+        for g in targets:
+            now=int(self.clock())
+            if not 900<g['start_ts_utc']-now<=5400:
+                reports.append(dict(fixture_id=g['canonical_id'],status='OUTSIDE_NBA_ROSTER_90_TO_15_MINUTE_WINDOW'))
+                continue
+            if self.calls+2>PER_CYCLE or self.storage_limited or self.bytes>=DISK_CAP-100*1024*1024 or self.files>=MAX_FILES-32:
+                reports.append(dict(fixture_id=g['canonical_id'],status='BUDGET_OR_STORAGE_DEFERRED'))
+                continue
+            ctx=dict(league='NBA',season=f'{year}/{year+1}',fixture_id=g['canonical_id'],
+                provider_fixture_ids=g['provider_fixture_ids'],fixture_start_utc=g['start_ts_utc'],
+                prediction_generated_at_utc=None,source_probe=True,
+                home=dict(provider_id=g['home_team_id'],official_name=g['names']['home']),
+                away=dict(provider_id=g['away_team_id'],official_name=g['names']['away']))
+            ctx['original_snapshot_sha256']=digest(ctx)
+            review=self.roster_reviewer.review(ctx);self._disk()
+            now=int(self.clock());dirs=review.get('directory_witnesses',{})
+            ids={g['home_team_id'],g['away_team_id']}
+            report=review.get('official_report') or {};stamp=report.get('report_timestamp_utc')
+            review_pin=digest(review);review_path=self.roster_reviewer.directory/('review-'+review_pin+'.json')
+            durable=(review_path.is_file() and not review_path.is_symlink()
+                and json.loads(review_path.read_text())==dict(payload=review,sha256=review_pin))
+            pdf_pin=review.get('official_pdf_sha256')
+            pdf_path=self.roster_reviewer.directory/('pdf-'+str(pdf_pin)+'.pdf')
+            import hashlib
+            pdf_body_ok=(isinstance(pdf_pin,str) and re.fullmatch(r'[0-9a-f]{64}',pdf_pin)
+                and pdf_path.is_file() and not pdf_path.is_symlink()
+                and 8<=pdf_path.stat().st_size<=8*1024*1024
+                and hashlib.sha256(pdf_path.read_bytes()).hexdigest()==pdf_pin)
+            p01=bool(durable and pdf_body_ok and review.get('official_pdf_http_status')==200
+                and review.get('official_pdf_clock_verified') is True
+                and review.get('official_code')=='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED'
+                and isinstance(review.get('official_rows_sha256'),str)
+                and type(stamp) is int and 0<=now-stamp<=1800
+                and now<review.get('valid_until_utc',0))
+            directory_ok=set(dirs)==ids and all(v.get('complete') is True and v.get('http_status')==200
+                and 0<=now-v['observed_at_utc']<=300 for v in dirs.values())
+            if directory_ok:
+                directory_ok=not (set(dirs[g['home_team_id']]['players'])&set(dirs[g['away_team_id']]['players']))
+            team_rows=review.get('official_target_team_rows') or {}
+            # An empty/unsubmitted team is not an all-clear. The parser
+            # cannot establish full report completeness from row counts alone.
+            p02=bool(p01 and directory_ok and set(team_rows)==ids and all(team_rows[t]>0 for t in ids)
+                and review.get('official_target_identity_unmatched')==0
+                and review.get('official_fixture_rejected_rows')==0
+                and review.get('espn_directory_unmatched')==0)
+            reports.append(dict(fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
+                status=review['status'],p01_pdf_evidence=p01,p02_identity_evidence=p02,
+                full_report_completeness_verified=False,source_review_sha256=review_pin if durable else None,
+                official_report=report,official_pdf_sha256=pdf_pin,official_code=review.get('official_code'),
+                official_source_failure=review.get('official_source_failure'),official_rows_sha256=review.get('official_rows_sha256'),
+                valid_until_utc=review.get('valid_until_utc'),directory_witnesses=dirs,
+                target_team_rows=team_rows,identity_unmatched=review.get('official_target_identity_unmatched'),
+                target_rejected_rows=review.get('official_fixture_rejected_rows'),
+                status_conflicts=review.get('official_target_status_conflicts'),
+                records=review.get('records',[]),forecast_created=False))
+        return reports
+
     def step(self):
         self.calls=0;self.counts=Counter();self.unstored=0
         now=int(self.clock());local=datetime.fromtimestamp(now,IST)
@@ -651,7 +837,7 @@ class LiveDataAgent:
                 from hybrid_engine.current_roster import CurrentRosterReview
                 if self.roster_reviewer is None:
                     self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
-                        bounded_public_pdf_fallback=False)
+                        report_archive=self.root/'roster',bounded_public_pdf_fallback=False)
                 ctx=dict(league='NBA',season=f'{year}/{year+1}',fixture_id=g['canonical_id'],
                     provider_fixture_ids=g['provider_fixture_ids'],fixture_start_utc=g['start_ts_utc'],
                     prediction_generated_at_utc=None,source_probe=True,
@@ -669,24 +855,11 @@ class LiveDataAgent:
             team=min(eligible,key=lambda t:(self.team_refresh.get(t,0),teams[t],t))
             # One team per cycle; schedule plus ten summaries fit within the budget.
             self.team_refresh[team]=now;self.last_nba=now
-            receipts={};catalogs=[]
-            def get(provider,url):
-                r=self.fetch(provider,url)
-                if r.get('status')=='DOCUMENT_RECEIVED' and '/summary?event=' in url:receipts[url]=r
-                return r
             try:
-                games,pins=nba_history(get,team,year,now,result_sink=catalogs.append)
-                accepted=0;rejected=0;stored=0
-                from hybrid_engine.boxes import url_for
-                for c in catalogs:self._save(self.raw,'catalog',c)
-                for versions in historical_rows([(c,c['sha256']) for c in catalogs]):
-                    row=versions[-1]
-                    try:
-                        box=normalize_box(row,receipts[url_for(row)])
-                        if self._save(self.raw,'box',box) is not None:stored+=1
-                        accepted+=1
-                    except ERRORS:rejected+=1
-                result['history']=dict(team_id=team,games=len(games),boxes=accepted,box_rejected=rejected,box_artifacts_stored=stored,status='OBSERVED')
+                coverage=self.nba_p0_history((team,),year,target_ids=tuple(targets))[team]
+                result['history']=dict(team_id=team,games=coverage['accepted'],boxes=coverage['accepted'],
+                    box_rejected=len(coverage['rejected']),box_artifacts_stored=coverage['accepted'],**coverage)
+                if not coverage['history_ready']:self.team_refresh[team]=now-HISTORY_REFRESH+INTERVAL
             except ERRORS as exc:
                 result['history']=dict(team_id=team,status='PARTIAL_OR_UNAVAILABLE',error=type(exc).__name__)
         result['native_requests']=self.calls;result['source_status']=dict(self.counts)
@@ -742,3 +915,50 @@ async def run(app):
         except asyncio.CancelledError:raise
         except Exception as exc:agent.status=dict(agent.status,status='LIVE_SHADOW_ERROR',error=type(exc).__name__,completed_at_utc=int(agent.clock()))
         await asyncio.sleep(INTERVAL)
+
+
+def nba_p0_main():
+    """Explicit NBA-only data acceptance; never runs predictions or Europe."""
+    import argparse,fcntl,os
+    p=argparse.ArgumentParser(description=nba_p0_main.__doc__)
+    p.add_argument('--root',required=True)
+    p.add_argument('--day',required=True)
+    p.add_argument('--match',action='append',required=True,help='Home team|Away team')
+    p.add_argument('--phase',choices=('history','roster'),required=True)
+    args=p.parse_args()
+    pairs=[tuple(x.split('|')) for x in args.match]
+    if any(len(x)!=2 or not all(y.strip() for y in x) for x in pairs):p.error('exact home|away required')
+    agent=LiveDataAgent(Path(args.root).expanduser())
+    fd=os.open(agent.root/'.nba-p0-cycle.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    result=dict(status='BLOCKED',phase=args.phase,forecast_created=False,production_changed=False)
+    try:
+        with os.fdopen(fd,'r+') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            agent._disk();agent._index_archive()
+            now=int(time.time());last=lock.read().strip()
+            if last and (not last.isdigit() or not 0<int(last)<=now-INTERVAL):
+                raise ValueError('NBA_P0_CYCLE_COOLDOWN_OR_CLOCK_INVALID')
+            if agent.storage_limited:raise ValueError('NBA_P0_STORAGE_LIMIT')
+            lock.seek(0);lock.truncate();lock.write(str(now));lock.flush();os.fsync(lock.fileno())
+            year,targets=agent.nba_p0_targets(args.day,pairs)
+            result['fixtures']=targets
+            if args.phase=='history':
+                ids=[g[s+'_team_id'] for g in targets for s in ('home','away')]
+                coverage=agent.nba_p0_history(ids,year,target_ids=[g['canonical_id'] for g in targets])
+                result['teams']=coverage
+                result['status']='P03_HISTORY_EVIDENCE_READY' if all(x['history_ready'] for x in coverage.values()) else 'P03_HISTORY_INCOMPLETE'
+            else:
+                reports=agent.nba_p0_rosters(targets,year)
+                result['reports']=reports
+                result['status']='P01_P02_MATCHED_EVIDENCE_OBSERVED_COMPLETENESS_OPEN' if all(
+                    x.get('p01_pdf_evidence') and x.get('p02_identity_evidence') for x in reports) else 'P01_P02_EVIDENCE_INCOMPLETE'
+    except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError) as exc:
+        result['reason']=str(exc)[:200]
+    result['actual_cycle_requests']=agent.calls;result['request_limit']=PER_CYCLE
+    if agent.calls>PER_CYCLE:raise RuntimeError('NBA_P0_CYCLE_BUDGET_EXCEEDED')
+    print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
+    return 0 if result['status'] in ('P03_HISTORY_EVIDENCE_READY','P01_P02_MATCHED_EVIDENCE_OBSERVED_COMPLETENESS_OPEN') else 2
+
+
+if __name__=='__main__':
+    raise SystemExit(nba_p0_main())
