@@ -453,9 +453,15 @@ def decision_roster_summary(entry,now):
     latest=[x for x in players if recent(x)]
     older=[x for x in players if not recent(x)]
     result=[decision_roster_header(entry,now)]
-    for line in decision_plain(full).splitlines():
-        if line.startswith(('ESPN gözlemleri:','Resmî PDF durumu:','Gerçek dakika paketi:','Kontrol:')):
-            result.append(html.escape(line))
+    if entry.get('decision_roster_records'):
+        current=now<entry.get('p0_candidate_valid_until_utc',0) and not entry.get('restored_archive_session')
+        result.append('P0 kaynak paketi: '+('geçerli' if current else 'arşiv')+' · kesin katılım değil.')
+        result.append('Kaynak kesiti: '+tsi(entry.get('p0_candidate_source_cutoff_utc')))
+        result.append('S1/S2 dakika ayrıntısı sonraki sayfalarda.')
+    else:
+        for line in decision_plain(full).splitlines():
+            if line.startswith(('ESPN gözlemleri:','Resmî PDF durumu:','Gerçek dakika paketi:','Kontrol:')):
+                result.append(html.escape(line))
     result+=['','<b>🔴 Son 24 saat — kaynak durumları</b>']
     for x in sorted(latest,key=lambda x:('Oynamayacak' not in x[1] and 'Out' not in x[1],x[0]))[:16]:
         team,_,name=x[0].partition(' · ')
