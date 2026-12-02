@@ -339,6 +339,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
     components=dict(baseline={k:baseline[k] for k in ('home','away','total')},
         team_model='FAZ13_POINT_FALLBACK',player_effect='NOT_APPLIED',tempo_effect='NOT_APPLIED')
     prediction=baseline
+    nba_scenarios=None
     try:
         cohort=historical_rows([(c,c['sha256']) for c in catalogs])
         # Collect only records actually received before this prediction, not future labels.
@@ -383,14 +384,27 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                         player=rotation_score_delta(cut,cohort,rotation_inputs)
                     except (Abstain,ValueError,KeyError,TypeError,OSError,np.linalg.LinAlgError) as exc:
                         components['native_rotation_fit_reason']=str(exc) if isinstance(exc,Abstain) else 'NATIVE_ROTATION_FIT_INVALID'
-                        if not player_directory:raise
+                        raise
                 if player is None:
+                    if target['league']=='NBA':raise Abstain('LEGACY_ARCHIVED_MINUTES_NO_P0_SAFETY_GATE')
                     player=paired_player(cut,cohort,Path(player_directory))
                     player['rotation_input_kind']='ARCHIVED_MINUTE_PRIOR'
                 delta=np.asarray([player['player_delta'][k] for k in ('home','away')])
                 # The two models were fitted on identical historical exposures;
                 # apply their signed difference only once, not both forecasts.
                 before=means.copy()
+                if target['league']=='NBA':
+                    if not player.get('participation_gate'):raise Abstain('NBA_PARTICIPATION_GATE_REQUIRED')
+                    historic=np.asarray([player['historical_player_delta'][k] for k in ('home','away')])
+                    conditional=np.asarray([player['conditional_delta'][k] for k in ('home','away')])
+                    weights=before/before.sum(axis=0)
+                    candidates={'S0':before.copy(),'S1':before+weights*historic,'S2':before+weights*conditional}
+                    primary=player['primary_scenario']
+                    if any(not np.isfinite(v).all() or (v<0).any() for v in candidates.values()):
+                        raise Abstain('NBA_PAIRED_SCENARIO_INVALID')
+                    if not np.allclose(candidates[primary],before+weights*delta,rtol=0,atol=1e-8):
+                        raise ValueError('NBA_PAIRED_DELTA_DOUBLE_COUNT')
+                    nba_scenarios=candidates
                 means=means+means/means.sum(axis=0)*delta
                 if (means<0).any() or not np.isfinite(means).all():
                     means=before;raise ValueError('PLAYER_ADJUSTED_SCORE_INVALID')
@@ -456,10 +470,12 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         correction,cal=learn(historical_records,target,cutoff,MODEL_DIGEST)
         components['adaptive_bias']=cal
         if (cal['guard_passed'] and np.all(means+correction>=0) and (control_means is None or np.all(control_means+correction>=0))
-            and (injury_reference_means is None or np.all(injury_reference_means+correction>=0))):
+            and (injury_reference_means is None or np.all(injury_reference_means+correction>=0))
+            and (nba_scenarios is None or all(np.all(v+correction>=0) for v in nba_scenarios.values()))):
             means+=correction;missing.remove('adaptive_bias');cal['applied']=True
             if control_means is not None:control_means+=correction
             if injury_reference_means is not None:injury_reference_means+=correction
+            if nba_scenarios is not None:nba_scenarios={k:v+correction for k,v in nba_scenarios.items()}
         elif cal['guard_passed']:
             cal['status']='BIAS_HELD_INVALID_TARGET_SCORE'
         mc,qmc=joint_period_paths(means,history,posterior=qref)
@@ -491,6 +507,31 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
             score_correlation=qmc.metadata['correlation_assumption'],
             mc_qmc_home_gap=abs(mp[0]-qp[0]))
+        if nba_scenarios is not None:
+            pp=components['player']; primary=pp['primary_scenario']
+            scenarios={}
+            for label,location in nba_scenarios.items():
+                cm,cq=(mc,qmc) if label==primary else joint_period_paths(location,history,posterior=qref)
+                if cm.metadata['seed']!=mc.metadata['seed'] or cq.metadata['seed']!=qmc.metadata['seed']:
+                    raise ValueError('NBA_SCENARIO_SEED_MISMATCH')
+                def summary(f):
+                    z=f.summary()
+                    return dict(home=z['home'],away=z['away'],total=z['home']+z['away'],
+                        quarters={side:[v[i] for v in z['quarters']] for i,side in enumerate(('home','away'))},
+                        halves={side:[v[i] for v in z['halves']] for i,side in enumerate(('home','away'))})
+                scenarios[label]=dict(mc=summary(cm),qmc=summary(cq),
+                    score_location=location.tolist(),seed=cq.metadata['seed'])
+            s0,s1,s2=(scenarios[k]['qmc'] for k in ('S0','S1','S2'))
+            components['nba_p0_scenarios']=dict(scenarios=scenarios,primary=primary,
+                s2_conditional=not pp['participation_gate']['eligible'],gate=pp['participation_gate'],
+                delta_historical={k:s1[k]-s0[k] for k in ('home','away','total')},
+                delta_injury={k:s2[k]-s1[k] for k in ('home','away','total')},
+                delta_total={k:s2[k]-s0[k] for k in ('home','away','total')},
+                paired_same_seed=True,calibration_status='NOT_CALIBRATED',
+                pdf_sha256=pp['source_review'].get('official_pdf_sha256'),
+                extraction_sha256=pp['source_review'].get('official_extraction_receipt_sha256'),
+                source_review_sha256=pp['source_review_sha256'],training_sha256=pp['training_sha256'],
+                source_valid_until_utc=pp['source_valid_until_utc'])
         if euro_player is not None:
             _,control=joint_period_paths(control_means,history,posterior=qref)
             cs=control.summary()
@@ -890,6 +931,12 @@ class VerifiedAnalyzeService:
                     raise ValueError('EURO_OUT_COMMIT_REPLAY_REFUSED_NO_NEW_FORECAST') from exc
                 if not euro_out_evidence_unchanged(final_out,latest) or int(time.time())>=final_out['official_out_joint']['valid_until_utc']:
                     raise ValueError('EURO_OUT_CHANGED_AT_COMMIT_NO_NEW_FORECAST')
+            nba_gate=prediction['components'].get('nba_p0_scenarios') or {}
+            if nba_gate.get('primary')=='S2':
+                from hybrid_engine.player_minutes import nba_participation_gate
+                current=prediction['components']['player']['source_review']
+                if not nba_participation_gate(current,int(time.time()))['eligible']:
+                    raise ValueError('NBA_S2_EVIDENCE_EXPIRED_OR_UNVERIFIED_AT_COMMIT')
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
                 league=code,season=report['season_id'],fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],scope='REGULATION_ONLY',
