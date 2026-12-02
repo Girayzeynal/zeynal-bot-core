@@ -282,7 +282,7 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
 
 
 def test_nba_history_archive_reuse_requires_fresh_schedule_and_matching_result():
-    from verified_history import nba_history
+    from verified_analysis import nba_history_with_archive as nba_history
     from copy import deepcopy
     from unittest.mock import patch
     src=nba_fetcher()
