@@ -176,7 +176,10 @@ def rotation_score_delta(cut,cohort,inputs):
         return scores,pace,rating
     sides=('home','away')
     rotations=inputs['scenarios']['teams']
-    base=[rotations[s]['baseline_hypothetical_minutes'] for s in sides]
+    # Retain every directory ID. Unseen players get no allocated historical
+    # role (not a DNP inference); the missing support is explicitly reported.
+    base=[{pid:rotations[s]['baseline_hypothetical_minutes'].get(pid,0.)
+           for pid in inputs['rosters'][s]['players']} for s in sides]
     control,control_pace,control_rating=predict(base,control=True)
     baseline,baseline_pace,baseline_rating=predict(base)
     gate=nba_participation_gate(review,cut.cutoff_utc)
@@ -215,20 +218,9 @@ def rotation_score_delta(cut,cohort,inputs):
                     if active:
                         priors[i][pid]=dict(prior,minutes_when_playing=float(np.mean(active[:6])))
         confirmed.append(out)
-    # Expected-minute plug-in, not a mixture of joint availability scenarios.
-    # A player's absent state is still sampled only as a sensitivity below.
-    def redistributed(i,excluded,weighted=False):
-        values=base[i]
-        def weight(pid,v):
-            if pid in excluded:return 0.
-            if weighted and pid in priors[i]:
-                item=priors[i][pid];return item['probability']*item['minutes_when_playing']
-            return v
-        return dict(zip(values,capped_rotation([weight(pid,v) for pid,v in values.items()])))
     current=[checked_scenario_minutes(base[i],confirmed[i]) for i in range(2)]
     # S2 is an explicit OUT scenario. Uncertain players retain historical
     # roles; the existing learned priors remain disclosed, not applied twice.
-    prior_applied=False
     if inputs['minutes'] is not None and not official_only and not uncertain and gate['eligible']:
         packet=validate_minutes(inputs['minutes'],asof_utc=cut.cutoff_utc,fixture=cut.target)
         current=[{p['player_id']:p['expected_minutes'] for p in packet[s]} for s in sides]
@@ -240,6 +232,9 @@ def rotation_score_delta(cut,cohort,inputs):
     if official_only or uncertain:
         gate['eligible']=False
         gate['reasons'].append('UNRESOLVED_OR_SINGLE_SOURCE_PARTICIPATION')
+    if inputs['minutes'] is None:
+        gate['eligible']=False
+        gate['reasons'].append('VALIDATED_FULL_MINUTE_PACKET_UNAVAILABLE')
     selected=current if gate['eligible'] else base
     adjusted,selected_pace,selected_rating=predict(selected)
     delta=adjusted-control
@@ -250,11 +245,11 @@ def rotation_score_delta(cut,cohort,inputs):
     for i,p in uncertain:
         hypothetical=list(current)
         try:
-            hypothetical[i]=redistributed(i,confirmed[i]|{p},weighted=True)
+            hypothetical[i]=checked_scenario_minutes(base[i],confirmed[i]|{p})
             candidate,_,_=predict(hypothetical)
             sensitivity.append(dict(player_id=p,side=sides[i],assumption='OUT_IF_NOT_AVAILABLE',
                 score_delta_from_selected=(candidate-adjusted).tolist(),
-                probability=1-priors[i][p]['probability'] if p in priors[i] else None))
+                probability=None))
         except (ValueError,KeyError,TypeError):continue
     # Recompute after sensitivity loop (which uses its own candidate).
     candidate,candidate_pace,candidate_rating=predict(current)
