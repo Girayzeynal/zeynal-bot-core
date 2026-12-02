@@ -31,7 +31,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -176,7 +176,7 @@ def adaptive_period_bias(records,target,cutoff,model_digest):
     return bias_review(records,target,cutoff,model_digest)
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None):
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -299,6 +299,12 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             margin_sd=float(np.std(qmc.samples.sum(axis=1)[:,0]-qmc.samples.sum(axis=1)[:,1])),
             score_correlation=qmc.metadata['correlation_assumption'],
             mc_qmc_home_gap=abs(mp[0]-qp[0]))
+        if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
+            try:
+                from hybrid_engine.europe_player_shadow import candidate,attach
+                components['europe_player_shadow']=attach(prediction,candidate(cut,euro_registration))
+            except (Abstain,ValueError,KeyError,TypeError,ZeroDivisionError,np.linalg.LinAlgError) as exc:
+                components['europe_player_shadow']=dict(status='UNAVAILABLE',reason=str(exc) if isinstance(exc,Abstain) else 'EURO_PLAYER_INPUT_OR_FIT_INVALID',active_for_primary_score=False)
         try:
             prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff,full_scores)
         except (ValueError,KeyError,TypeError):
@@ -320,6 +326,7 @@ class VerifiedAnalyzeService:
         self.ledger=ledger;self.transport=fetcher;self.release_sha=release_sha;self.cache={}
         self.calibration_archives=()
         self.euro_box_archive=None
+        self.euro_registration_archive=None
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
@@ -459,6 +466,12 @@ class VerifiedAnalyzeService:
                     try: quotes.extend(q for q in observe_espn(receipt,now_utc=cutoff)['quotes'] if q['payload']['fixture_id']==target['fixture_id'])
                     except (ValueError,KeyError,TypeError): continue
                 market_status['ESPN']='OBSERVED' if len(quotes)>n_before else 'NO_SUPPORTED_QUOTES'
+            euro_kwargs={}
+            if code!='NBA' and self.euro_registration_archive is not None and box_receipts:
+                try:
+                    registration=await asyncio.to_thread(self.euro_registration_archive,target,cutoff)
+                    if registration is not None:euro_kwargs['euro_registration']=registration
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError):pass
             historical_records=[]
             try:
                 from hybrid_engine.runtime_reports import RuntimeLedgerReports
@@ -466,7 +479,7 @@ class VerifiedAnalyzeService:
                 historical_records=await asyncio.to_thread(read_memory,self.ledger.path,self.calibration_archives,code,cutoff)
             except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):pass
             prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs)
+                report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs,**euro_kwargs)
             if rotation_reason:prediction['components']['native_rotation_reason']=rotation_reason
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):

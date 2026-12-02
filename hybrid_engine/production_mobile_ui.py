@@ -162,6 +162,11 @@ def score_cards(snapshot,created):
             lines.append('Kadro/dakika koşullu; katılım teyidi yok.')
         else:lines.append('Dakika tahmini; kadro teyidi değil.')
     else:lines.append('Oyuncu etkisi uygulanmadı.')
+    eu=c.get('europe_player_shadow') or {}
+    if eu.get('shadow_score'):
+        q=eu['shadow_score'];lines.append(f"Avrupa koşullu oyuncu adayı: {n(q['home'])} – {n(q['away'])} | toplam {n(q['total'])}")
+        lines.append(f"200 dk/takım · {eu['training_games']} geçmiş maç · katılım teyitsiz, ana tahmin değişmedi.")
+    elif eu:lines.append('Avrupa oyuncu adayı: '+html.escape(str(eu.get('reason','VERİ YETERSİZ'))))
     if pace.get('active_for_primary_score'):
         value=player.get('pace_selected',pace['prediction']['metadata']['pace_mean'])
         lines.append('Tempo: '+n(value)+' pozisyon')

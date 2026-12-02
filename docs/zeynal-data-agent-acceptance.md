@@ -38,3 +38,7 @@ Resmî EL/EC sezon kaydı + son tamamlanan maç stats/box, robots-gated tek habe
 ## Avrupa tempo/model aktarımı
 
 İzole V5, ajanın kaydettiği tamamlanmış EL/EC maçlarına ait JSON box belgelerini ağ sorgusu olmadan yeniden doğrular. Aynı lig/sezon, son 10 maç/takım, normal süre, yerel hash, kaynak saati, maç ve skor eşleşmesi. 7 günlük alım yaşı sınırı, en çok 20 eşleşen geçmiş maç. Eski kaynak saati korunur; güncel fikstür/oyuncu durumu olarak sunulmaz. Mevcut hierarchical_pace_scores yeterli box verisi varsa devreye girer, yoksa mevcut skor modeli devam eder. Güncel oyuncu dakikası tahmini ve bağımsız piyasa kapsamı henüz tamamlanmamıştır. Model kaynak özeti değiştiğinden MODEL_DIGEST değişir; eski kayıtlar silinmez.
+
+## Avrupa oyuncu dakika/etki adayı
+
+40 dakika / takım başına 200 dakika, en az 6 son geçerli normal süre box her takım için, 1 saatlik resmî sezon dizini, %85 korunmuş tarihsel dakika kapsamı (mühendislik başlangıç eşiği). Kalan oyuncuların güncel dakikası bilinmiyor; aday tarihsel koşullu dağılımdır, kesin kadro/sağlık değildir. Aynı eğitim maçlarında takım kontrolü ve oyunculu ridge pace/rating karşılaştırılır; fark ilk tahminin ayrı shadow skoruna bir kez yansır. Asıl skor, olasılık ve piyasa karşılaştırması değişmez. Gerçek ileriye dönük performans ve maç katılımı teyidi olmadan otomatik ana modele terfi yoktur.

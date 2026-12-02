@@ -116,7 +116,7 @@ class LiveDataAgent:
             # ControlledTransport validates provider, URL, content digest and
             # unchanged source clocks; persist the exact observed JSON envelope.
             path=self._save(self.raw,'source',r)
-            if provider=='EUROLEAGUE_LIVE' and url.endswith('/stats'):
+            if provider=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people')):
                 self._remember_euro(url,r['ingested_at_utc'],path)
             with self.admission_lock:
                 self.admitted[(provider,url)]=(r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc'])
@@ -159,12 +159,12 @@ class LiveDataAgent:
                 if path.name!='source-'+digest(envelope)+'.json':continue
                 r=envelope['receipt'];url=r['source_url'];stamp=r['ingested_at_utc']
                 if (envelope['format']=='AGENT_SOURCE_ENVELOPE_V1' and r['provider']=='EUROLEAGUE_LIVE'
-                    and allowed(r['provider'],url) and url.endswith('/stats') and type(stamp) is int):
+                    and allowed(r['provider'],url) and url.endswith(('/stats','/people')) and type(stamp) is int):
                     self._remember_euro(url,stamp,path)
             except ERRORS:continue
         self.history_index_ready=True
 
-    def _historical_receipt(self,path,expected_url,cutoff):
+    def _historical_receipt(self,path,expected_url,cutoff,*,registration=False):
         if path.parent!=self.raw or path.is_symlink() or path.stat().st_size>32768:
             raise ValueError('AGENT_HISTORY_ENVELOPE_PATH')
         envelope=json.loads(path.read_text())
@@ -181,12 +181,12 @@ class LiveDataAgent:
         r=dict(envelope['receipt'],document=raw)
         if (digest(raw)!=pin or r.get('document_sha256')!=pin or digest(r)!=envelope['original_sha256']
             or r.get('provider')!='EUROLEAGUE_LIVE' or r.get('source_url')!=expected_url
-            or not allowed(r['provider'],expected_url) or not expected_url.endswith('/stats')
+            or not allowed(r['provider'],expected_url) or not expected_url.endswith('/people' if registration else '/stats')
             or r.get('status')!='DOCUMENT_RECEIVED' or r.get('http_status')!=200
             or r.get('transport_fallback')
             or any(type(r.get(k)) is not int for k in ('observed_at_utc','ingested_at_utc'))
             or not 0<r['observed_at_utc']<=r['ingested_at_utc']<=cutoff
-            or cutoff-r['observed_at_utc']>7*86400):
+            or cutoff-r['observed_at_utc']>(3600 if registration else 7*86400)):
             raise ValueError('AGENT_HISTORY_RECEIPT_REFUSED')
         return r
 
@@ -224,6 +224,27 @@ class LiveDataAgent:
             except ERRORS:continue
         with self.admission_lock:self.euro_handoff_hits+=len(receipts)
         return receipts
+
+    def archived_euro_registration(self,target,cutoff):
+        """Read a recent season directory, never imply match availability."""
+        from hybrid_engine.europe_native_roster_source import endpoint,parse_native
+        league=target['league'].upper();season=target['season']
+        with self.admission_lock:index=dict(self.euro_history_index)
+        teams={}
+        for side in ('home','away'):
+            club=target[side+'_team_id'];url=endpoint(league,season,club)
+            if url not in index:return None
+            r=self._historical_receipt(index[url][1],url,cutoff,registration=True)
+            body=json.dumps(r['document'],sort_keys=True,allow_nan=False).encode()
+            parsed=parse_native(dict(status='RECEIVED',body=body,observed_at_utc=r['observed_at_utc']),
+                                league,season,club,now=r['observed_at_utc'])
+            if parsed['status']!='OFFICIAL_SEASON_REGISTRATION_OBSERVED' or parsed['mapped_player_ids']!=parsed['named_players']:
+                return None
+            teams[side]=dict(team_id=club,players=sorted(p['player_id'] for p in parsed['registered_players']),
+                observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],
+                document_sha256=r['document_sha256'],receipt_sha256=digest(r),source_url=url)
+        return dict(league=target['league'],season=season,fixture_id=target['fixture_id'],
+                    teams=teams,scope='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY')
 
     def _euro_task(self,g,rows,year,now):
         from hybrid_engine.europe_native_roster_source import endpoint,parse_native

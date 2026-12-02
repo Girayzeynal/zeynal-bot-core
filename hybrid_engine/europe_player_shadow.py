@@ -1,0 +1,156 @@
+"""European player-minute association candidate. Never a confirmed lineup.
+Only observed regulation boxes and pinned season registration; 40/200 rules.
+The candidate is recorded alongside the first forecast, not applied to it.
+"""
+from collections import Counter,defaultdict
+import math
+import numpy as np
+from core.team_identity import digest
+from hybrid_engine.availability import effective_box_time
+from hybrid_engine.data import Abstain,STRICT,available_at,regulation
+from hybrid_engine.boxes import checked_stats
+from hybrid_engine.player_minutes import capped_rotation
+from hybrid_engine.rotation_efficiency import ridge,POLICY
+
+SIDES=('home','away')
+DURATION=40
+TEAM_MINUTES=200
+MIN_HISTORY=6
+MIN_RETAINED=.85
+
+
+def exact_minutes(box,side):
+    team=box[side+'_team_id'];out={}
+    for p in box['players']:
+        if p.get('side')!=side:continue
+        pid=p['player_id'];seconds=p.get('seconds_played')
+        if (p.get('team_id')!=team or not isinstance(pid,str) or not pid or pid in out
+            or p.get('data_kind')!='POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP'
+            or type(seconds) is not int or not 0<=seconds<=2400):
+            raise ValueError('EURO_PLAYER_BOX_ID_OR_SECONDS')
+        out[pid]=seconds/60
+    if not 5<=len(out)<=30 or abs(sum(out.values())-TEAM_MINUTES)>1/6 or sum(v>0 for v in out.values())<6:
+        raise ValueError('EURO_PLAYER_BOX_MINUTES_NOT_200')
+    return out
+
+
+def euro_rotation(weights):
+    # capped_rotation is a dimensionless proportional allocation when all
+    # duration/cap units scale together. 240/48 -> 200/40, exactly five players.
+    values=np.asarray(capped_rotation(weights),dtype=float)*(DURATION/48)
+    if not np.isfinite(values).all() or abs(values.sum()-TEAM_MINUTES)>1e-7 or np.any(values>DURATION+1e-8):
+        raise ValueError('EURO_ROTATION_CONSERVATION')
+    return values.tolist()
+
+
+def candidate(cut,registration):
+    target=cut.target;now=cut.cutoff_utc
+    if target['league'] not in ('EuroLeague','EuroCup') or not registration:
+        raise Abstain('EURO_REGISTRATION_UNAVAILABLE')
+    if (any(registration.get(k)!=target[k] for k in ('league','season','fixture_id'))
+        or registration.get('scope')!='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY'):
+        raise ValueError('EURO_REGISTRATION_TARGET')
+    directories={}
+    for side in SIDES:
+        x=registration['teams'][side];ids=x['players']
+        if (x['team_id']!=target[side+'_team_id'] or not 6<=len(ids)<=30
+            or len(set(ids))!=len(ids) or any(not isinstance(p,str) or not p for p in ids)
+            or not 0<x['observed_at_utc']<=x['ingested_at_utc']<=now
+            or now-x['observed_at_utc']>3600):
+            raise Abstain('EURO_DIRECTORY_IDENTITY_OR_AGE')
+        directories[side]=set(ids)
+    if directories['home']&directories['away']:raise ValueError('EURO_SHARED_REGISTERED_PLAYER')
+    games={}
+    for row in cut.history:
+        b=row.get('box')
+        if (not b or row['league']!=target['league'] or row['season']!=target['season']
+            or row['fixture_id']==target['fixture_id'] or not row['fixture_start_utc']<effective_box_time(b)<=now
+            or available_at(row,STRICT)>now or not b['regulation_eligible']
+            or any(b[k]!=row[k] for k in ('league','season','fixture_id','fixture_start_utc','home_team_id','away_team_id'))
+            or digest(b['source'])!=b['source_digest']):continue
+        try:
+            if [b['teams'][s]['points'] for s in SIDES]!=regulation(row):continue
+            stats=[checked_stats(b['teams'][s]) for s in SIDES]
+            if any(stats[i]!=b['teams'][s] for i,s in enumerate(SIDES)):continue
+            minutes={s:exact_minutes(b,s) for s in SIDES}
+            if set(minutes['home'])&set(minutes['away']):continue
+            pace=sum(x['possessions_estimate'] for x in stats)/2
+            if not math.isfinite(pace) or pace<=0:continue
+        except (ValueError,KeyError,TypeError):continue
+        games[row['fixture_id']]=dict(fixture_id=row['fixture_id'],fixture_start_utc=row['fixture_start_utc'],
+            home_team_id=row['home_team_id'],away_team_id=row['away_team_id'],minutes=minutes,
+            pace=pace,ratings=[100*x['points']/pace for x in stats],source_sha256=b['source_digest'])
+    games=sorted(games.values(),key=lambda g:(g['fixture_start_utc'],g['fixture_id']))
+    if not games:raise Abstain('EURO_NO_COMPLETE_PAST_PLAYER_BOXES')
+    rotations={};coverage={};unknown={};history_counts={}
+    for side in SIDES:
+        team=target[side+'_team_id']
+        recent=[g for g in games if team in (g['home_team_id'],g['away_team_id'])][-MIN_HISTORY:]
+        if len(recent)<MIN_HISTORY or now-recent[-1]['fixture_start_utc']>21*86400:
+            raise Abstain('EURO_INSUFFICIENT_RECENT_TEAM_MINUTES')
+        totals=defaultdict(float)
+        for g in recent:
+            own='home' if g['home_team_id']==team else 'away'
+            for pid,m in g['minutes'][own].items():totals[pid]+=m/len(recent)
+        ids=sorted(p for p in directories[side] if totals[p]>0)
+        retained=sum(totals[p] for p in ids)/sum(totals.values())
+        if retained<MIN_RETAINED or len(ids)<6:raise Abstain('EURO_INSUFFICIENT_REGISTERED_ROTATION_COVERAGE')
+        rotations[side]=dict(zip(ids,euro_rotation([totals[p] for p in ids])))
+        coverage[side]=retained
+        unknown[side]=sorted(directories[side]-set(ids))
+        history_counts[side]=len(recent)
+    teams=sorted({g[s+'_team_id'] for g in games for s in SIDES})
+    counts=Counter(p for g in games for r in g['minutes'].values() for p,m in r.items() if m>0)
+    players=sorted(sorted(counts,key=lambda p:(-counts[p],p))[:240])
+    ix={t:i for i,t in enumerate(teams)};pix={p:i for i,p in enumerate(players)}
+    n,m=len(teams),len(players);width=1+2*n
+    def vector(h,a,own,other,home):
+        x=np.zeros(width+2*m);x[0]=int(home);x[1+ix[h]]=1;x[1+n+ix[a]]=1
+        for offset,rotation in ((width,own),(width+m,other)):
+            for p,minutes in rotation.items():
+                if p in pix:x[offset+pix[p]]=minutes/DURATION
+        return x
+    x=[];y=[];xp=[];yp=[]
+    for g in games:
+        h,a=(g[s+'_team_id'] for s in SIDES);r,q=(g['minutes'][s] for s in SIDES)
+        v,w=vector(h,a,r,q,True),vector(a,h,q,r,False)
+        x.extend((v,w));y.extend(g['ratings']);xp.append((v+w)/2);yp.append(g['pace'])
+    x=np.asarray(x);xp=np.asarray(xp);y=np.asarray(y);yp=np.asarray(yp)
+    h,a=(target[s+'_team_id'] for s in SIDES);r,q=(rotations[s] for s in SIDES)
+    v,w=vector(h,a,r,q,True),vector(a,h,q,r,False)
+    def fit_predict(include):
+        k=width+2*m if include else width
+        ps=np.r_[1.,np.full(2*n,POLICY['pace_prior_team']),np.full(2*m,POLICY['pace_prior_player'])][:k]
+        rs=np.r_[3.,np.full(2*n,POLICY['rating_prior_team']),np.full(2*m,POLICY['rating_prior_player'])][:k]
+        pf=ridge(xp[:,:k],yp,ps);rf=ridge(x[:,:k],y,rs)
+        pace=float(pf['center']+np.dot((v[:k]+w[:k])/2,pf['coefficients']))
+        ratings=np.asarray([rf['center']+np.dot(z[:k],rf['coefficients']) for z in (v,w)])
+        score=pace*ratings/100
+        if not np.isfinite(score).all() or not 0<pace<=150 or np.any(score<=0):
+            raise Abstain('EURO_PLAYER_SCORE_INVALID')
+        return score
+    control=fit_predict(False);player=fit_predict(True)
+    return dict(status='EURO_CONDITIONAL_PLAYER_SHADOW_NOT_CALIBRATED',active_for_primary_score=False,
+        duration_minutes=DURATION,minutes_total={s:sum(rotations[s].values()) for s in SIDES},
+        expected_minutes=rotations,registered_minute_coverage=coverage,
+        unknown_current_minutes_player_ids=unknown,history_games=history_counts,training_games=len(games),
+        training_sha256=digest(games),registration=registration,
+        team_control=dict(zip(SIDES,map(float,control))),player_model=dict(zip(SIDES,map(float,player))),
+        player_delta=dict(zip(SIDES,map(float,player-control))),
+        lineup_verified=False,injury_status_verified=False,availability_probability=None,
+        rotation_input_kind='CONDITIONAL_REGISTERED_HISTORICAL_MINUTE_PRIOR',calibration_status='NOT_CALIBRATED')
+
+
+def attach(primary,result):
+    """Same original primary score, signed candidate difference only once.
+    No probability or market recommendation generated from this point shadow.
+    """
+    candidate_quarters={}
+    for s in SIDES:
+        raw=np.asarray(primary['quarters'][s],dtype=float);delta=result['player_delta'][s]
+        after=raw+raw/raw.sum()*delta
+        if not np.isfinite(after).all() or np.any(after<0):raise Abstain('EURO_SHADOW_INVALID_QUARTERS')
+        candidate_quarters[s]=after.tolist()
+    scores={s:sum(candidate_quarters[s]) for s in SIDES}
+    return dict(result,shadow_quarters=candidate_quarters,shadow_score=dict(scores,total=sum(scores.values())),
+                primary_score={s:primary[s] for s in SIDES},primary_unchanged=True)

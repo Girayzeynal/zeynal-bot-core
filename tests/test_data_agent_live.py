@@ -57,3 +57,15 @@ def test_euro_history_envelope_reopens_without_clock_rewrite(tmp_path):
     (a.raw/('document-'+digest(doc)+'.json')).write_text('{"changed":true}')
     with pytest.raises(ValueError):
         restored._historical_receipt(path,url,stamp+1)
+
+
+def test_europe_rotation_units_and_shadow_no_primary_mutation():
+    from hybrid_engine.europe_player_shadow import euro_rotation,attach
+    import pytest
+    weights=[40,37,33,28,24,18,12,8]
+    values=euro_rotation(weights)
+    assert sum(values)==pytest.approx(200) and max(values)<=40+1e-8
+    p=dict(home=80,away=76,quarters=dict(home=[20]*4,away=[19]*4))
+    result=attach(p,dict(player_delta=dict(home=2,away=-1)))
+    assert result['shadow_score']==dict(home=82,away=75,total=157)
+    assert p['home']==80 and p['quarters']['home']==[20]*4
