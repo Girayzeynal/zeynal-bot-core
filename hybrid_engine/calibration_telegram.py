@@ -79,6 +79,20 @@ async def command(update,context):
     state=context.application.bot_data
     result=await refresh(state)
     lines=render(result).splitlines()
+    lines.extend(["","ZEYNAL | OTOMATİK ADAPTİF HATA HAFIZASI",
+        "Skor konumu ve periyot düzeltmesi; olasılık kalibrasyonu değildir."])
+    if result.get('adaptive_memory_unavailable'):
+        lines.append("Hata hafızası okunamadı; düzeltme doğrulanmadı.")
+    for item in result.get('adaptive_memory',[]):
+        lines.extend([f"{item['league']} {item['season']} | {item['status']}",
+            f"Uygun yerel {item['n']} | aynı SHA {item['exact_digest_n']} | uyumlu önceki {item['compatible_predecessor_n']} | donör {item['donor_n']}",
+            f"Aday eşleşme {item['candidate_pairs']} | bağımsız seçim eşleşmesi {item['paired']} | çelişki {item['conflicting_fixtures']}",
+            f"Aday {item['selected_policy']} | kabul {item['correction_mode']} | Kanıt {item['evidence_sha256'][:12]}"])
+        if item['baseline'] and item['candidate']:
+            lines.append(f"Eş maç toplam MAE {number(item['baseline']['total']['mae'])} → {number(item['candidate']['total']['mae'])}")
+        if item['error_memory']:
+            lines.append(f"Hafıza toplam bias {number(item['error_memory']['total']['bias'],True)} | periyot MAE {number(item['error_memory']['period_total']['mae'])}")
+        lines.append("Düzeltme yeni tahminde yeniden hesaplanır; eski kayıt değiştirilmez.")
     archives=state.get('calibration_archives',())
     if archives:
         extra=await asyncio.to_thread(history_lines,state.get('ledger_reports'),archives)

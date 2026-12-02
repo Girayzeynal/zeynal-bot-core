@@ -170,6 +170,14 @@ async def refresh(state):
         cached=state.get('last_p3_calibration')
         if cached and 0<=int(time.time())-cached['observed_at_utc']<15:return cached
         result=await asyncio.to_thread(collect_with_history,state.get('ledger_reports'),state.get('calibration_archives',()))
+        reader=state.get('ledger_reports')
+        if getattr(reader,'path',None) is not None:
+            try:
+                from verified_analysis import MODEL_DIGEST
+                from hybrid_engine.adaptive_learning import memory_review
+                result['adaptive_memory']=await asyncio.to_thread(memory_review,reader,state.get('calibration_archives',()),result['observed_at_utc'],MODEL_DIGEST)
+            except (ValueError,KeyError,TypeError,OSError,RuntimeError):
+                result['adaptive_memory_unavailable']=True
         state['last_p3_calibration']=result
         return result
 

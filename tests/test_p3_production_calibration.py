@@ -183,3 +183,11 @@ class AdaptiveMemoryTests(TestCase):
         self.assertEqual(info['compatible_predecessor_n'],1)
         _,info=learn([good,bad],dict(TARGET,fixture_id=good['fixture_id']),NOW,MODEL)
         self.assertEqual(info['n'],0)
+
+
+    def test_regression_guard_holds_when_errors_alternate(self):
+        from hybrid_engine.adaptive_learning import learn,V5
+        rows=[row(i,offset=4*(-1)**i,model_version=V5) for i in range(14)]
+        shift,info=learn(rows,TARGET,NOW,MODEL)
+        self.assertFalse(info['guard_passed'])
+        np.testing.assert_array_equal(shift,0)

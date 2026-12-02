@@ -125,7 +125,7 @@ def choose(evaluated):
 
 def learn(rows,target,cutoff,model_digest):
     primary,donor,conflicts=clean_rows(rows,target,cutoff,model_digest)
-    evaluated=[];policy_base=[];policy_errors=[];policy_count=0
+    evaluated=[];decisions=[]
     for r,p,a in primary:
         g=r['prediction_generated_at_utc']
         local=[x for x in primary if x[0]['label_available_utc']<g]
@@ -136,11 +136,15 @@ def learn(rows,target,cutoff,model_digest):
         pick=choose(past)
         errs={k:(p+x-a if np.all(p+x>=0) else p-a) for k,x in opts.items()}
         if pick!='NONE':
-            policy_base.append(errs['NONE']);policy_errors.append(errs[pick]);policy_count+=1
+            decisions.append((pick,errs['NONE'],errs[pick]))
         evaluated.append((r,errs))
     chosen=choose(evaluated)
-    raw=scores(policy_base);adjusted=scores(policy_errors)
-    guard=bool(chosen!='NONE' and policy_count>=MIN_PAIRED and safe(raw,adjusted))
+    chosen_decisions=[(b,a) for pick,b,a in decisions if pick==chosen]
+    policy_count=len(chosen_decisions)
+    raw=scores([b for b,a in chosen_decisions]);adjusted=scores([a for b,a in chosen_decisions])
+    recent=chosen_decisions[-10:]
+    recent_raw=scores([b for b,a in recent]);recent_adjusted=scores([a for b,a in recent])
+    guard=bool(chosen!='NONE' and policy_count>=MIN_PAIRED and safe(raw,adjusted) and safe(recent_raw,recent_adjusted))
     options=candidates(primary,donor)
     shift=options[chosen] if guard else options['NONE']
     info=dict(status='ADAPTIVE_CAUSAL_GUARD_PASSED' if guard else 'ADAPTIVE_MEMORY_SHADOW_HOLD',
@@ -153,5 +157,23 @@ def learn(rows,target,cutoff,model_digest):
             donor=[r['snapshot_sha256'] for r,_,_ in donor],cutoff=cutoff)),
         compatible_predecessor_n=sum(r['model_digest']!=model_digest for r,_,_ in primary),
         exact_digest_n=sum(r['model_digest']==model_digest for r,_,_ in primary),
-        transfer_shape_only=True)
+        transfer_shape_only=True,latest_label_utc=max((r['label_available_utc'] for r,_,_ in primary+donor),default=None),
+        recent_baseline=recent_raw,recent_candidate=recent_adjusted)
     return shift,info
+
+
+
+def memory_review(reader,archives,now,model_digest):
+    """Refresh a read-only status for each league/season on the existing worker.
+    Forecast fitting independently re-reads the ledger at its exact cutoff.
+    """
+    from hybrid_engine.production_calibration import LEAGUES
+    path=getattr(reader,'path',None)
+    if path is None:return []
+    results=[]
+    for league in LEAGUES:
+        rows=read_memory(path,archives,league,now)
+        for season in sorted({r['season'] for r in rows}):
+            _,info=learn(rows,dict(league=league,season=season,fixture_id=None),now,model_digest)
+            results.append(dict(info,league=league,season=season))
+    return results
