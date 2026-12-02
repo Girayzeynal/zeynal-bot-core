@@ -288,6 +288,22 @@ def _page_candidates(body,source_url,*,participation=False):
                        official_player_id=None,fixture_id=None,
                        source_publication_verified=False,
                        match_availability_verified=False,model_input=False)
+            if participation and host=="basketballsphere.com":
+                # Only the actual injury-column anchor is a report lead;
+                # player profile/expected return links are not report proof.
+                injury_index=next((i for i,h in enumerate(headings) if h in ("injury","injuryreason")),None)
+                if injury_index is not None and injury_index<len(cells):
+                    cell=cells[injury_index]
+                    value["source_injury_text"]=cell.get_text(" ",strip=True)[:200]
+                    reports=[]
+                    for anchor in cell.find_all("a",href=True):
+                        href=urljoin(source_url,anchor["href"])
+                        parsed=urlsplit(href)
+                        if (_safe_url(href) and parsed.hostname==host
+                            and re.fullmatch(r"/en/[a-z0-9-]{5,200}/?",parsed.path)
+                            and not parsed.path.startswith("/en/players/")):
+                            reports.append(href)
+                    value["source_report_urls"]=sorted(set(reports))[:4]
             if participation:
                 # Preserve distinct statuses and round evidence; conflicting
                 # reports are resolved by the binder, not silently deleted.
@@ -298,6 +314,11 @@ def _page_candidates(body,source_url,*,participation=False):
             # the club section; never select between conflicting statuses.
             if key not in found:
                 found[key]=value
+            elif participation and host=="basketballsphere.com":
+                prior=found[key]
+                prior["source_report_urls"]=sorted(set(prior.get("source_report_urls",[])+value.get("source_report_urls",[])))[:4]
+                if not prior.get("source_injury_text") and value.get("source_injury_text"):
+                    prior["source_injury_text"]=value["source_injury_text"]
     rows=[v for k,v in found.items() if k not in conflicts][:(160 if participation else 96)]
     root=urlsplit(source_url)
     links=[];seen=set()
@@ -346,6 +367,16 @@ def _opponent_names(ctx,side):
 
 def _article_links_for_fixture(body,spec,ctx):
     """Same-origin, matchup-oriented article discovery. URLs are leads only."""
+    if spec["name"]=="BASKETBALL_SPHERE":
+        teams={_official_team_key(ctx.get("league"),ctx.get(side,{}).get("official_name")) for side in ("home","away")}
+        teams.discard(None)
+        rows,_=_page_candidates(body,spec["url"],participation=True)
+        leads={}
+        for row in rows:
+            if _official_team_key(ctx.get("league"),row.get("team_text")) not in teams:continue
+            for url in row.get("source_report_urls",[]):
+                leads[url]=dict(title=row["player_text"]+" | "+row.get("source_injury_text",""),url=url)
+        return [leads[url] for url in sorted(leads)[:12]]
     if spec["kind"]!="OFFICIAL_CLUB_INDEX" and spec["name"] not in ("EUROHOOPS","BASKETNEWS","OFFICIAL_LEAGUE"):return []
     soup=BeautifulSoup(body[:MAX_INDEX_BYTES],"html.parser")
     root=urlsplit(spec["url"])
@@ -370,7 +401,10 @@ def _article_links_for_fixture(body,spec,ctx):
             # A preview may not mention injury in its headline.
             if not any(_contains_words(key,n) for n in names) and not any(term in key for term in ("injury","injur","sakatlik","sakat","lesion","parte medico","medical report","roster update","kadro")):continue
             if spec["name"]=="euroleague_anadolu_efes_istanbul" and not re.fullmatch(r"/(?:(?:tr|en)/)?(?:news|haberler|haber)/[^/]{5,200}/?",parsed.path):continue
-            if spec["name"]=="euroleague_valencia_basket" and not re.fullmatch(r"/(?:(?:es|en|va|ca)/)?(?:(?:news|noticias)/)?[a-zA-Z0-9-]{12,180}/?",parsed.path):continue
+            if spec["name"]=="euroleague_valencia_basket":
+                route=re.sub(r"^/(?:es|en|va|ca)/","/",parsed.path).rstrip("/")
+                if route.startswith(("/news-team-","/newslist","/noticias-equipo-")):continue
+                if not re.fullmatch(r"/(?:(?:es|en|va|ca)/)?(?:(?:news|noticias)/)?[a-zA-Z0-9-]{12,180}/?",parsed.path):continue
         elif not (spec["name"]=="BASKETNEWS" and parsed.path=="/news-212393-euroleague-injury-report-updated.html"):
             if (not any(x in key for x in ("injury report","injury update","sakatlik raporu"))
                 or type(ctx.get("native_round")) is not int
@@ -713,8 +747,26 @@ def parse_participation_metadata(body,*,observed_at_utc,source_url):
     """Only article-specific published/modified clocks; never infer timezone."""
     from hybrid_engine.official_club_sources import _utc_timestamp
     soup=BeautifulSoup(body[:MAX_INDEX_BYTES],"html.parser")
-    dates={"published":set(),"modified":set()}
+    dates={"published":set(),"modified":set(),"collection_published":set(),"collection_modified":set()}
     invalid=set()
+    collection_source=(source_url.rstrip("/")=="https://basketballsphere.com/en/injuries/euroleague")
+    # A listing/category is not a particular injury article, even if the
+    # publisher labels it NewsArticle (observed on the archived Eurohoops page).
+    category_source=(source_url.rstrip("/")=="https://www.eurohoops.net/en/euroleague")
+    publication_date=None
+    if urlsplit(source_url).hostname=="www.valenciabasket.com":
+        details=soup.select("section.news-detail")
+        if len(details)==1:
+            dates_visible=details[0].select(".news-detail__header__date")
+            if len(dates_visible)==1:
+                date_text=dates_visible[0].get_text(" ",strip=True)
+                # Actual archive uses a day/month/year label, with no clock.
+                # Parse the day only, never construct a midnight timestamp.
+                m=re.fullmatch(r"([0-9]{1,2}) ([A-Za-z]{3}) ([0-9]{4})",date_text)
+                months=("Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec")
+                if m and m[2] in months:
+                    try:publication_date=datetime(int(m[3]),months.index(m[2])+1,int(m[1])).date().isoformat()
+                    except ValueError:pass
     def add(kind,value):
         if not isinstance(value,str) or not value.strip():return
         at=_utc_timestamp(value)
@@ -746,11 +798,26 @@ def parse_participation_metadata(body,*,observed_at_utc,source_url):
         for node in nodes(obj):
             types=node.get("@type",[])
             if isinstance(types,str):types=[types]
-            if not isinstance(types,list) or not any(t in ("Article","NewsArticle","BlogPosting","ReportageNewsArticle","SportsArticle") for t in types):continue
+            if not isinstance(types,list):continue
+            is_collection=collection_source and "CollectionPage" in types
+            is_article=any(t in ("Article","NewsArticle","BlogPosting","ReportageNewsArticle","SportsArticle") for t in types)
+            if not (is_collection or is_article):continue
             url=node.get("url") or node.get("mainEntityOfPage")
             if isinstance(url,dict):url=url.get("@id") or url.get("url")
             if not isinstance(url,str) or urljoin(source_url,url).rstrip("/")!=source_url.rstrip("/"):continue
-            add("published",node.get("datePublished"));add("modified",node.get("dateModified"))
+            if is_collection:
+                add("collection_published",node.get("datePublished"));add("collection_modified",node.get("dateModified"))
+            elif not (collection_source or category_source):
+                add("published",node.get("datePublished"));add("modified",node.get("dateModified"))
+    if collection_source or category_source:
+        dates["published"].clear();dates["modified"].clear()
+    cp=dates["collection_published"];cm=dates["collection_modified"]
+    collection_published=next(iter(cp)) if len(cp)==1 else None
+    collection_modified=next(iter(cm)) if len(cm)==1 else None
+    collection_valid=(type(collection_published) is int and type(collection_modified) is int
+        and not ({"collection_published","collection_modified"} & invalid)
+        and 0<collection_published<=collection_modified<=observed_at_utc
+        and observed_at_utc-collection_modified<=48*3600)
     p=dates["published"];m=dates["modified"]
     published=next(iter(p)) if len(p)==1 else None
     modified=next(iter(m)) if len(m)==1 else None
@@ -760,7 +827,12 @@ def parse_participation_metadata(body,*,observed_at_utc,source_url):
             (modified is not None and not published<=modified<=observed_at_utc) else
         "ARTICLE_EVIDENCE_EXPIRED" if observed_at_utc-published>48*3600 else
         "PRECISE_PAGE_PUBLICATION_TIME")
-    return dict(publication_time_status=status,published_utc=published,modified_utc=modified)
+    return dict(publication_time_status=status,published_utc=published,modified_utc=modified,
+        publication_date=publication_date,
+        collection_published_utc=collection_published if collection_valid else None,
+        collection_modified_utc=collection_modified if collection_valid else None,
+        collection_time_status="COLLECTION_PAGE_CLOCK_VERIFIED_NOT_PLAYER_PUBLICATION" if collection_valid else
+            "COLLECTION_PAGE_CLOCK_UNAVAILABLE" if collection_source else "NOT_APPLICABLE")
 
 
 def _verified_robots(receipt):
@@ -781,13 +853,14 @@ def _verified_robots(receipt):
     except (KeyError,TypeError,ValueError,UnicodeError,AttributeError):return False
 
 
-def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
+def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None,*,diagnostic_only=False,aliases=None):
     """Extract explicit statements in an unambiguous fixture section.
     Exact roster names, no fuzzy matches, training return is not clearance.
     """
     counts=diagnostics if diagnostics is not None else {}
     def reject(reason):counts[reason]=counts.get(reason,0)+1
-    if spec["kind"]!="OFFICIAL_CLUB_INDEX" or published is None or not 0<=stamp-published<=48*3600:
+    if spec["kind"]!="OFFICIAL_CLUB_INDEX" or (not diagnostic_only and
+        (type(published) is not int or not 0<=stamp-published<=48*3600)):
         reject("ARTICLE_EVIDENCE_EXPIRED");return []
     side=next((s for s in ("home","away") if _official_team_key(ctx["league"],ctx[s]["official_name"])==spec["name"]),None)
     rnd=ctx.get("native_round")
@@ -795,11 +868,31 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
         reject("ARTICLE_FIXTURE_SCOPE_MISMATCH");return []
     soup=BeautifulSoup(body,"html.parser")
     for tag in soup(["script","style","nav","footer","header","form","noscript","aside"]):tag.decompose()
-    main=soup.find("article") or soup.find("main")
-    if main is None:
-        reject("ARTICLE_MAIN_CONTENT_MISSING");return []
+    if spec["name"]=="euroleague_valencia_basket":
+        # The archived page's first article is an unrelated newsblock.
+        # Require one specific detail and one content element plus a matching
+        # headline; never read recommendations or the club's news index.
+        details=soup.select("section.news-detail")
+        if len(details)!=1:
+            reject("ARTICLE_MAIN_CONTENT_MISSING");return []
+        titles=details[0].select("h1.news-detail__title")
+        bodies=details[0].select(".news-detail__content")
+        og=soup.find("meta",property="og:title")
+        if (len(titles)!=1 or len(bodies)!=1 or og is None
+            or not _contains_words(og.get("content",""),titles[0].get_text(" ",strip=True))):
+            reject("ARTICLE_MAIN_CONTENT_IDENTITY_REFUSED");return []
+        main=bodies[0];selected_heading=titles[0].get_text(" ",strip=True)
+    else:
+        # Generic pages must have a single article containing the headline;
+        # an arbitrary first article (e.g. related news) is insufficient.
+        articles=[tag for tag in soup.find_all("article") if tag.find("h1")]
+        mains=[tag for tag in soup.find_all("main") if tag.find("h1")]
+        candidates=articles or mains
+        if len(candidates)!=1:
+            reject("ARTICLE_MAIN_CONTENT_MISSING");return []
+        main=candidates[0];selected_heading=main.find("h1").get_text(" ",strip=True)
     text=" ".join(main.get_text(" ",strip=True).split())[:24000]
-    heading=" ".join(t.get_text(" ",strip=True) for t in main.find_all("h1",limit=1))
+    heading=selected_heading
     if soup.title:heading+=" "+soup.title.get_text(" ",strip=True)
     opp=_opponent_names(ctx,side)
     # Match scope comes from the title and lead, not past-round references
@@ -825,6 +918,7 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
     found=[]
     clauses=[]
     for block in main.find_all(["p","li","blockquote","h2","h3"]):
+        if block.find_parent("table"):continue
         clauses.extend(re.split(r"(?<=[.!?;])\s+|\n"," ".join(block.get_text(" ",strip=True).split())))
     if not clauses:clauses=re.split(r"(?<=[.!?;])\s+|\n",text)
     for sentence in clauses:
@@ -840,17 +934,22 @@ def _club_article_rows(body,ctx,spec,names,published,stamp,diagnostics=None):
         if any(c["league"]==ctx["league"] and c["club_key"] not in (own,other) and
                _contains_words(sentence,c["official_team_name"]) for c in registry):
             reject("ARTICLE_FIXTURE_SCOPE_MISMATCH");continue
-        present=[(pid,name) for (s,pid),name in names.items() if s==side and isinstance(name,str) and _contains_words(sentence,name)]
+        present=[]
+        for (s,pid),name in names.items():
+            if s!=side or not isinstance(name,str):continue
+            spellings=(name,*((aliases or {}).get((s,pid),())))
+            matches=[n for n in spellings if _contains_words(sentence,n)]
+            if matches:present.append((pid,name,max(matches,key=len)))
         if len(present)!=1:
             if len(present)>1:reject("ARTICLE_PLAYER_ID_AMBIGUOUS")
             continue
-        pid,name=present[0];n=re.escape(_word_text(name))
+        pid,name,matched_name=present[0];n=re.escape(_word_text(matched_name))
         # Restrict explicit status to the named player. Do not promote a
         # separate player's injury or "returned to training" to CLEARED.
         if re.search(r"\b(?:not ruled out|not confirmed|no confirmation|no esta descartado|kesin degil|not yet cleared)\b",key):
             reject("ARTICLE_STATUS_AMBIGUOUS");continue
         uncertain=bool(re.search(r"\b(?:if|could|may|might|unless|doubtful|questionable|uncertain|podria|duda|belirsiz|supheli|ihtimal|ihtimali)\b",key))
-        out=bool(re.search(rf"\b{n}\s+(?:will not play|will miss (?:the |this )?(?:game|match|clash|fixture)|is ruled out|is out for (?:the |this )?(?:game|match|clash|fixture)|no jugara|no podra jugar|sera baja|forma giyemeyecek|oynamayacak)\b",key))
+        out=bool(re.search(rf"\b{n}\s+(?:however\s+)?(?:will remain sidelined|will not play|will miss (?:the |this )?(?:game|match|clash|fixture)|is ruled out|is out for (?:the |this )?(?:game|match|clash|fixture)|no jugara|no podra jugar|sera baja|forma giyemeyecek|oynamayacak)\b",key))
         question=bool(re.search(rf"\b{n}\s+(?:is doubtful|is questionable|is uncertain|is a game time decision|may return|could return|could play|may play|podria volver|podria regresar|es duda|es seria duda|oynamasi supheli|oynayabilir|kadroya donebilir|forma giyebilir)\b",key)
             or re.search(rf"\b(?:could welcome back|may welcome back|could recover|podria recuperar|podria contar con|kadroya donebilecek)\s+{n}\b",key))
         cleared=bool(re.search(rf"\b{n}\s+(?:is cleared to play|is available for this game|will be available for (?:this|the) (?:game|match|fixture)|esta disponible para este partido|forma giyebilecek|bu macta oynayabilecek)\b",key))
@@ -944,14 +1043,14 @@ def bind_participation(ctx,registration,observations,cutoff):
     league=ctx["league"];specs={x["url"]:x for x in participation_sources(ctx)}
     identity={k:ctx[k] for k in ("league","season","fixture_id","fixture_start_utc","home_team_id","away_team_id")}
     result=dict(identity,format="EURO_PLAYER_FIXTURE_PARTICIPATION_V1",asof_utc=cutoff,
-                archive_receipt_pins=[],official_report_verified_count=0,
+                archive_receipt_pins=[],official_report_verified_count=0,held_article_statements=[],
                 source_rows=[],players=[],source_status=[],actual_participation_verified=False,
                 availability_probability=None,model_input="CONDITIONAL_SENSITIVITY_ONLY",native_round=ctx.get("native_round"))
     if not 0<cutoff<ctx["fixture_start_utc"]:raise ValueError("PARTICIPATION_AFTER_TIPOFF")
     if (not isinstance(registration,dict) or registration.get("fixture_id")!=ctx["fixture_id"] or registration.get("season")!=ctx["season"]
         or str(registration.get("league","")).upper()!=league):
         return dict(result,status="NO_MATCHED_REGISTRATION")
-    lookup={};names={}
+    lookup={};names={};aliases={}
     for side in ("home","away"):
         reg=registration["teams"].get(side) if isinstance(registration.get("teams"),dict) else None
         team=ctx[side+"_team_id"]
@@ -969,6 +1068,14 @@ def bind_participation(ctx,registration,observations,cutoff):
             names[(side,pid)]=name
             key=player_key(name)
             if key and club:lookup.setdefault((club,key),[]).append((side,pid))
+            # Reviewed exact alias: official PAM roster player 012738,
+            # REUVERS, NATHAN, dorsal 3; archived Valencia match preview
+            # roster row explicitly lists 3 Nate Reuvers. Never fuzzy-match
+            # other players or use the alias if the current ID/name differs.
+            if (league=="EUROLEAGUE" and team=="PAM" and club=="euroleague_valencia_basket"
+                and pid=="012738" and key==player_key("Nathan Reuvers")):
+                aliases[(side,pid)]=("Nate Reuvers",)
+                lookup.setdefault((club,player_key("Nate Reuvers")),[]).append((side,pid))
     newest={};fresh={}
     for obs in observations if isinstance(observations,(tuple,list)) else ():
         if not isinstance(obs,dict) or not isinstance(obs.get("url"),str):continue
@@ -1003,6 +1110,15 @@ def bind_participation(ctx,registration,observations,cutoff):
             if spec["name"]=="BASKETLOGY":candidates.extend(_basketlogy_card_candidates(body,ctx,names))
             source_state["candidate_rows"]=len(candidates)
             meta=parse_participation_metadata(body,observed_at_utc=stamp,source_url=url)
+            source_state["collection_time_status"]=meta["collection_time_status"]
+            source_state["collection_published_at_utc"]=meta["collection_published_utc"]
+            source_state["collection_modified_at_utc"]=meta["collection_modified_utc"]
+            source_state["publication_time_status"]=meta["publication_time_status"]
+            if not candidates and not _article_links_for_fixture(body,spec,ctx):
+                if spec["name"]=="euroleague_anadolu_efes_istanbul" and b"/_next/static/chunks/app/" in body:
+                    source_state["discovery_status"]="NO_STATIC_FIXTURE_LINK_DYNAMIC_PAGE_UNVERIFIED"
+                elif spec["name"]=="EUROHOOPS":
+                    source_state["discovery_status"]="NO_TARGET_REPORT_LINK_IN_CATEGORY"
             published=meta["published_utc"] if meta["publication_time_status"]=="PRECISE_PAGE_PUBLICATION_TIME" else None
             if meta["publication_time_status"] in ("ARTICLE_PUBLICATION_CLOCK_REFUSED","ARTICLE_EVIDENCE_EXPIRED","ARTICLE_PUBLICATION_CONFLICT"):
                 source_state["status"]="SOURCE_PUBLICATION_CLOCK_REFUSED";candidates=[]
@@ -1018,6 +1134,9 @@ def bind_participation(ctx,registration,observations,cutoff):
                 "NO_EXACT_ROSTER_NAME" if not matches else "AMBIGUOUS_PLAYER" if len(matches)!=1 else None)
             if reason:
                 counts=source_state["rejection_counts"];counts[reason]=counts.get(reason,0)+1
+                if reason in ("NO_EXACT_ROSTER_NAME","AMBIGUOUS_PLAYER"):
+                    source_state.setdefault("unmatched_target_players",[]).append(dict(
+                        player_text=c.get("player_text"),team_text=c.get("team_text"),reason=reason))
                 continue
             side,pid=matches[0]
             if spec["kind"]=="OFFICIAL_CLUB_INDEX" and spec["name"]!=club:continue
@@ -1034,6 +1153,11 @@ def bind_participation(ctx,registration,observations,cutoff):
                      source_document_sha256=obs["document_sha256"],source_round=source_round,source_published_at_utc=published,
                      source_http_status=obs.get("http_status"),source_kind=spec["kind"],
                      source_receipt_sha256=digest(obs),source_modified_at_utc=meta["modified_utc"],
+                     collection_published_at_utc=meta["collection_published_utc"],
+                     collection_modified_at_utc=meta["collection_modified_utc"],
+                     source_report_urls=c.get("source_report_urls",[]),source_injury_text=c.get("source_injury_text"),
+                     source_player_text=c.get("player_text"),
+                     identity_match_method="REVIEWED_EXACT_ID_ALIAS" if player_key(c.get("player_text"))!=player_key(names[(side,pid)]) else "EXACT_REGISTERED_NAME",
                      player_identity_verified=True,fixture_scope_verified=scope=="ROUND_REPORT_MATCHED_NOT_LINEUP",
                      publication_time_verified=published is not None,
                      official_report_verified=(spec["kind"]=="OFFICIAL_LEAGUE" and scope=="ROUND_REPORT_MATCHED_NOT_LINEUP" and obs.get("http_status")==200 and _verified_robots(obs)),
@@ -1044,7 +1168,7 @@ def bind_participation(ctx,registration,observations,cutoff):
             if row["official_report_verified"]:source_state["official_report_verified_count"]+=1
         # Re-derive each still-fresh article from its own parent index and
         # exact bytes. Never redate an old article from the newest index.
-        if spec["kind"]=="OFFICIAL_CLUB_INDEX" or spec["name"] in ("EUROHOOPS","BASKETNEWS","OFFICIAL_LEAGUE"):
+        if spec["kind"]=="OFFICIAL_CLUB_INDEX" or spec["name"] in ("EUROHOOPS","BASKETNEWS","OFFICIAL_LEAGUE","BASKETBALL_SPHERE"):
             counts=source_state["rejection_counts"]
             def rejected(code):counts[code]=counts.get(code,0)+1
             seen=set()
@@ -1076,12 +1200,35 @@ def bind_participation(ctx,registration,observations,cutoff):
                         if not 0<len(raw)<=MAX_BYTES or hashlib.sha256(raw).hexdigest()!=article["document_sha256"]:
                             rejected("ARTICLE_BODY_HASH_REFUSED");continue
                         ameta=parse_participation_metadata(raw,observed_at_utc=stamp_a,source_url=article["url"])
-                        if ameta["publication_time_status"]!="PRECISE_PAGE_PUBLICATION_TIME":
-                            rejected(ameta["publication_time_status"]);continue
                         ap=ameta["published_utc"]
                         official_article=spec["kind"]=="OFFICIAL_CLUB_INDEX"
+                        if ameta["publication_time_status"]!="PRECISE_PAGE_PUBLICATION_TIME":
+                            rejected(ameta["publication_time_status"])
+                            # A date-only official statement is useful for
+                            # conflict prevention and diagnosis, not primary
+                            # admission or source publication verification.
+                            if (official_article and ameta["publication_time_status"]=="ARTICLE_PUBLICATION_TIME_MISSING"
+                                and ameta.get("publication_date")
+                                and _verified_robots(parent) and _verified_robots(article)):
+                                for c in _club_article_rows(raw,ctx,spec,names,None,stamp_a,diagnostics=counts,
+                                    diagnostic_only=True,aliases=aliases):
+                                    club=_official_team_key(league,c["team_text"])
+                                    matches=lookup.get((club,player_key(c["player_text"])),[])
+                                    status=PARTICIPATION_STATUSES.get(c.get("source_reported_status"))
+                                    if len(matches)!=1 or club!=spec["name"] or status is None:continue
+                                    side,pid=matches[0]
+                                    result["held_article_statements"].append(dict(identity,side=side,team_id=ctx[side+"_team_id"],
+                                        player_id=pid,player_name=names[(side,pid)],reported_status=status,
+                                        source=spec["name"],source_url=article["url"],source_round=c["source_round"],
+                                        source_publication_date=ameta["publication_date"],source_published_at_utc=None,
+                                        observed_at_utc=stamp_a,ingested_at_utc=ingest_a,evidence_text=c["evidence_text"],
+                                        source_document_sha256=article["document_sha256"],source_receipt_sha256=digest(parent),
+                                        player_identity_verified=True,fixture_scope_verified=True,publication_time_verified=False,
+                                        official_report_verified=False,actual_participation_verified=False,availability_probability=None,
+                                        model_input=False,reason="ARTICLE_PUBLICATION_TIME_MISSING"))
+                            continue
                         if official_article:
-                            rows=_club_article_rows(raw,ctx,spec,names,ap,stamp_a,diagnostics=counts)
+                            rows=_club_article_rows(raw,ctx,spec,names,ap,stamp_a,diagnostics=counts,aliases=aliases)
                         else:
                             rows=_page_candidates(raw,article["url"],participation=True)[0]
                             if spec["name"]=="EUROHOOPS":rows.extend(_editorial_article_candidates(raw,ctx,names))
@@ -1120,13 +1267,19 @@ def bind_participation(ctx,registration,observations,cutoff):
     for (side,pid),name in sorted(names.items()):
         reports=sorted(grouped.get((side,pid),[]),key=lambda x:(x["priority"],-x["ingested_at_utc"],x["source"]))
         statuses={x["reported_status"] for x in reports}
+        held=[x for x in result["held_article_statements"] if (x["side"],x["player_id"])==(side,pid)]
+        # An unclocked official contrary statement cannot verify CONFLICT,
+        # but it must prevent any otherwise eligible primary OUT admission.
+        held_conflict=bool(statuses and any(x["reported_status"] not in statuses or x["reported_status"]!="OUT" for x in held))
         resolved="UNKNOWN" if not reports else "CONFLICT" if len(statuses)>1 else reports[0]["reported_status"]
         result["players"].append(dict(side=side,team_id=ctx[side+"_team_id"],player_id=pid,player_name=name,
             resolved_status=resolved,preferred_source=reports[0]["source"] if reports else None,
             evidence_sha256=digest(reports),official_report_verified=any(r.get("official_report_verified") is True for r in reports),
+            held_article_statuses=sorted({r["reported_status"] for r in held}),
+            primary_blocked_by_unverified_report=held_conflict,
             reported_absence_candidate=bool(statuses & {"OUT","QUESTIONABLE"}),
             primary_rotation_policy="HISTORICAL_MINUTE_REFERENCE",
-            official_match_out_candidate=(statuses=={"OUT"} and any(
+            official_match_out_candidate=(not held_conflict and statuses=={"OUT"} and any(
                 r.get("source_http_status")==200 and (r["source_scope"]=="OFFICIAL_CLUB_MATCH_OUT_REPORTED" or
                 (r["source"]=="OFFICIAL_LEAGUE" and r["source_scope"]=="ROUND_REPORT_MATCHED_NOT_LINEUP"))
                 for r in reports)),
