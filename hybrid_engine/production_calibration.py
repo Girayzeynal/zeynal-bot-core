@@ -92,6 +92,26 @@ def collect(reader):
     return dict(observed_at_utc=now,leagues=result)
 
 
+def collect_with_history(reader, archives=()):
+    """Measure old verified forecasts alongside current ones, never transfer
+    old coefficients or count a duplicated fixture as independent evidence."""
+    from pathlib import Path
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    result=collect(reader);history=[]
+    seen=set()
+    if getattr(reader,'path',None) is not None:seen.add(Path(reader.path).resolve())
+    for path in archives:
+        p=Path(path)
+        if not p.is_absolute() or p.resolve()!=p or p in seen:continue
+        seen.add(p)
+        if not p.is_file():
+            history.append(dict(status='HISTORICAL_ARCHIVE_NOT_FOUND'));continue
+        entry=collect(RuntimeLedgerReports(p))
+        history.append(dict(status='HISTORICAL_ARCHIVE_READ_ONLY',leagues=entry['leagues']))
+    result['historical_archives']=history
+    return result
+
+
 def render(result):
     from telegram_delivery import tsi
     lines=['ZEYNAL | P3 HATA VE KALİBRASYON DENETİMİ',tsi(result['observed_at_utc']),'Normal süre · İlk arşiv korunur · Güven endeksi kalibre edilmedi.']
@@ -108,6 +128,15 @@ def render(result):
             if w:lines.append(f"3 sınıf Brier {w['brier']:.4f} | Log loss {w['log_loss']:.4f} | n={w['n']}")
             for p in g['probability_trial']['cohorts']:lines.append(f"Sıcaklık deneyi Brier {p['baseline_brier']:.4f} → {p['candidate_brier']:.4f} | önceki etiketli n={p['with_prior']}")
             lines.append('Periyot toplam MAE: '+' | '.join(f"{k} {v['mae']:.2f}" for k,v in {**g['periods'],**g['halves']}.items()))
+    for i,archive in enumerate(result.get('historical_archives',[]),1):
+        lines.append(f"Geçmiş arşiv {i}: {archive['status']} (ayrı model kohortları)")
+        for league,r in archive.get('leagues',{}).items():
+            if r['status']!='P3_REVIEW_OK':
+                lines.append(f"{league}: {r['status']}");continue
+            lines.append(f"{league} | İlk {r['first_forecasts']} | Sonuç {r['verified_finals']}")
+            for h in r['historical']:
+                m=h['metrics']
+                if m['n']:lines.append(f"{h['season']} | n={m['n']} | Takım MAE {m['team_mae']:.2f} | Toplam MAE {m['total_mae']:.2f}")
     lines.append('100 maç şartı yok. Olasılık adayı üretime alınmaz; piyasa kalibrasyonu değildir.')
     return '\n'.join(lines)
 
@@ -117,7 +146,7 @@ async def refresh(state):
     async with lock:
         cached=state.get('last_p3_calibration')
         if cached and 0<=int(time.time())-cached['observed_at_utc']<15:return cached
-        result=await asyncio.to_thread(collect,state.get('ledger_reports'))
+        result=await asyncio.to_thread(collect_with_history,state.get('ledger_reports'),state.get('calibration_archives',()))
         state['last_p3_calibration']=result
         return result
 

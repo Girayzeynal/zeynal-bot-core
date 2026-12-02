@@ -142,12 +142,19 @@ def score_cards(snapshot,created):
             ' · Eşit '+percent(q['regulation_tie_probability']))
     else:lines.append('Olasılık dağılımı yok.')
     ot=x.get('overtime') or {}
-    if ot.get('status')=='EMPIRICAL_OT_NOT_CALIBRATED':
+    if ot.get('status') in ('EMPIRICAL_OT_NOT_CALIBRATED','RATE_OT_NOT_CALIBRATED'):
         lines.append(f"Uzatma dahil: {n(ot['home'])} – {n(ot['away'])} | Ev {percent(ot['home_win_probability'])} · Dep. {percent(ot['away_win_probability'])}")
+    if ot.get('status')=='RATE_OT_NOT_CALIBRATED':
+        lines.append('Uzatma: 5 dk skor hızı modeli; ampirik teyit yok.')
     player=c.get('player') or {};pace=c.get('possession') or {}
     if player.get('active_for_primary_score'):
         d=player['player_delta']
         lines.append(f"Oyuncu/rotasyon etkisi: {n(d['home'],True)} / {n(d['away'],True)}")
+        if any((player.get('neutral_prior_player_ids') or {}).values()):
+            m=player['represented_minutes']
+            lines.append(f"Oyuncu eğitim kapsamı: {n(m['home'])}/240 · {n(m['away'])}/240 dk; kalan nötr önsel.")
+        if player.get('official_only_out_player_ids'):
+            lines.append('Resmî Out bildirimi rotasyona uygulandı; ikinci kaynak teyidi yok.')
         if player.get('rotation_input_kind')=='CONDITIONAL_HISTORICAL_ANCHOR' or player.get('unresolved_player_ids'):
             lines.append('Kadro/dakika koşullu; katılım teyidi yok.')
         else:lines.append('Dakika tahmini; kadro teyidi değil.')

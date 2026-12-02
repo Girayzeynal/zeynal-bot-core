@@ -34,6 +34,9 @@ async def build(root):
     state.update(entry_profile='V5_ISOLATED_ACCEPTANCE', verified_analysis_service=service,
                  nba_fixture_loader=service.list_nba_games, ledger_reports=LedgerReports(ledger.path),
                  expected_model_version=MODEL_VERSION, expected_model_digest=MODEL_DIGEST)
+    # Read the existing isolated research archive as separate historical evidence.
+    # No writes, coefficient transfer, or deletion of the previous ledger.
+    state['calibration_archives']=(Path.home()/'zeynal-test-isolated'/'data'/'live-nba'/'nba-hybrid.sqlite',)
     state.pop('hybrid_nba_service', None)
     install(state)
 

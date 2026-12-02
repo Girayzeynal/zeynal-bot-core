@@ -159,9 +159,11 @@ def rotation_score_delta(cut,cohort,inputs):
     a,b=(cut.target[s+'_team_id'] for s in ('home','away'))
     def predict(rotations,*,control=False):
         if set(rotations[0])&set(rotations[1]):raise Abstain('SAME_PLAYER_ON_BOTH_CURRENT_TEAMS')
-        for r in rotations:
-            if any(p not in players and v>0 for p,v in r.items()):
-                raise Abstain('ROTATION_PLAYER_NOT_IN_FITTED_BOX_HISTORY')
+        # The ridge design already omits unseen terms. Treat these terms as
+        # neutral population priors, not zero actual playing ability.
+        # Do not discard learned player effects because one player is unseen.
+        if not control and any(sum(v for pid,v in r.items() if pid in players)<=0 for r in rotations):
+            raise Abstain('NO_REPRESENTED_ROTATION_MINUTES')
         v=design(teams,players,a,b,*rotations,True)
         w=design(teams,players,b,a,rotations[1],rotations[0],False)
         pf,rf=pfit,rfit
@@ -177,7 +179,8 @@ def rotation_score_delta(cut,cohort,inputs):
     base=[rotations[s]['baseline_hypothetical_minutes'] for s in sides]
     control,control_pace,control_rating=predict(base,control=True)
     baseline,baseline_pace,baseline_rating=predict(base)
-    confirmed=[];uncertain=[]
+    confirmed=[];uncertain=[];official_only=[]
+    from hybrid_engine.player_minutes import _official_only_diagnostic_permission
     for i,s in enumerate(sides):
         grouped={}
         for row in review['records']:
@@ -188,13 +191,20 @@ def rotation_score_delta(cut,cohort,inputs):
             if pid not in base[i]:continue
             if {'ESPN','NBA_OFFICIAL_PDF'}<={r['source'] for r in rows} and all(r['status'] in ('Out','Suspended') for r in rows):
                 out.add(pid)
+            elif (_official_only_diagnostic_permission(review,rows,cut.cutoff_utc) and
+                  any(src.get('url')==review['official_report']['source_url'] and
+                      isinstance(src.get('body_sha256'),str) and len(src['body_sha256'])==64
+                      for src in review.get('sources',[]))):
+                # Exact fixture-bound, fresh first-party Out designation is
+                # sufficient for this conditional forecast, not medical confirmation.
+                out.add(pid);official_only.append(pid)
             elif not all(r['status']=='Available' for r in rows):
                 uncertain.append((i,pid))
         confirmed.append(out)
     def redistributed(i,excluded):
         values=base[i];return dict(zip(values,capped_rotation([0. if p in excluded else v for p,v in values.items()])))
     current=[redistributed(i,confirmed[i]) for i in range(2)]
-    if inputs['minutes'] is not None:
+    if inputs['minutes'] is not None and not official_only:
         packet=validate_minutes(inputs['minutes'],asof_utc=cut.cutoff_utc,fixture=cut.target)
         current=[{p['player_id']:p['expected_minutes'] for p in packet[s]} for s in sides]
     if any(current[i].get(p,0)>1e-8 for i in range(2) for p in confirmed[i]):
@@ -221,7 +231,10 @@ def rotation_score_delta(cut,cohort,inputs):
         pace_score_delta=by_side(pace_delta),rating_score_delta=by_side(rating_delta),
         pace_control=control_pace,pace_historical=baseline_pace,pace_selected=selected_pace,
         rating_control=by_side(control_rating),rating_historical=by_side(baseline_rating),rating_selected=by_side(selected_rating),
-        rotation_input_kind='VALIDATED_MINUTE_PRIOR' if inputs['minutes'] is not None else 'CONDITIONAL_HISTORICAL_ANCHOR',
+        rotation_input_kind='VALIDATED_MINUTE_PRIOR' if inputs['minutes'] is not None and not official_only else 'CONDITIONAL_HISTORICAL_ANCHOR',
+        official_only_out_player_ids=sorted(official_only),
+        represented_minutes={s:sum(v for pid,v in current[i].items() if pid in players) for i,s in enumerate(sides)},
+        neutral_prior_player_ids={s:sorted(pid for pid,v in current[i].items() if v>0 and pid not in players) for i,s in enumerate(sides)},
         unresolved_player_ids=sorted({p for _,p in uncertain}),
         lineup_verified=False,training_exclusions=excluded,
         confirmed_absences={s:sorted(confirmed[i]) for i,s in enumerate(sides)},conditional_sensitivity=sensitivity,

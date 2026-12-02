@@ -47,6 +47,15 @@ class P1IntegrationTests(TestCase):
         self.assertEqual(r['unresolved_player_ids'],['2']);self.assertIsNone(r['conditional_sensitivity'][0]['probability'])
         self.assertAlmostEqual(r['minutes_total']['home'],240.)
         self.assertGreater(abs(r['rotation_delta']['home']),1e-6)
+    def test_unseen_player_prior_does_not_drop_known_rotation(self):
+        self.base[0]['1']=20.
+        self.base[0]['999']=10.
+        r=self.compute()
+        self.assertEqual(r['neutral_prior_player_ids']['home'],['999'])
+        self.assertAlmostEqual(r['represented_minutes']['home'],230.)
+        self.assertAlmostEqual(r['minutes_total']['home'],240.)
+        self.assertTrue(r['active_for_primary_score'])
+        self.assertIsNone(r['availability_probability'])
     def test_stale_or_missing_history_abstains(self):
         self.inputs['valid_until_utc']=1000
         with self.assertRaises(Abstain):self.compute()

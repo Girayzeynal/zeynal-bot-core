@@ -128,6 +128,17 @@ class IntegratedLiveScoreTests(TestCase):
         self.assertTrue((final[:,0]!=final[:,1]).all())
         self.assertAlmostEqual(report['home_win_probability']+report['away_win_probability'],1.)
         self.assertIsNone(overtime_paths(f,[],'NBA')[0])
+        no_ot=[dict(periods=dict(home=[25]*4,away=[24]*4))]
+        for method in ('MC','RQMC_HALTON'):
+            f.metadata['method']=method
+            final,info=overtime_paths(f,no_ot,'NBA')
+            self.assertEqual(info['status'],'RATE_OT_NOT_CALIBRATED')
+            self.assertEqual(info['entered_overtime'],9900)
+            np.testing.assert_array_equal(final[:100],paths[:100].sum(axis=1))
+            self.assertTrue((final[:,0]!=final[:,1]).all())
+            self.assertTrue((final>=paths.sum(axis=1)).all())
+            np.testing.assert_allclose(info['rate_per_ot'],f.quarter_means.sum(axis=0)*5/48)
+            self.assertAlmostEqual(info['home_win_probability']+info['away_win_probability'],1.)
 
     def test_adaptive_uses_raw_earlier_predictions_only(self):
         from verified_analysis import adaptive_period_bias

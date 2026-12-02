@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock,patch
 
 import numpy as np
-from hybrid_engine.production_calibration import bias_review,collect,review,render,command
+from hybrid_engine.production_calibration import bias_review,collect,review,render,command,collect_with_history
 from hybrid_engine.runtime_reports import RuntimeLedgerReports
 from tests.test_ledger_reports import fixture
 
@@ -60,6 +60,18 @@ class P3Tests(TestCase):
         r=row(4);late=row(5);late['first_archived_at_utc']=late['fixture_start_utc']-100
         _,info=bias_review(rows+[r,deepcopy(r),late,row(6,label_available_utc=NOW+1)],TARGET,NOW,MODEL)
         self.assertEqual(info['n'],4);self.assertFalse(info['guard_passed'])
+
+    def test_old_archive_is_separate_and_read_only(self):
+        with TemporaryDirectory() as tmp:
+            old=Path(tmp)/'old.sqlite';fixture(old,models=2)
+            current=Path(tmp)/'missing.sqlite'
+            before=hashlib.sha256(old.read_bytes()).hexdigest()
+            result=collect_with_history(RuntimeLedgerReports(current),(old,old,current))
+            self.assertEqual(len(result['historical_archives']),1)
+            self.assertEqual(result['historical_archives'][0]['leagues']['NBA']['verified_finals'],1)
+            self.assertEqual(result['leagues']['NBA']['status'],'ARCHIVE_UNAVAILABLE')
+            self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(),before)
+            self.assertFalse(current.exists())
 
     def test_native_archive_stays_byte_identical(self):
         with TemporaryDirectory() as tmp:

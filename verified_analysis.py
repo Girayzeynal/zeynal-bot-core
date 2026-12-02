@@ -31,7 +31,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/overtime_rate.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -148,7 +148,10 @@ def overtime_paths(forecast,history,league):
         if len(h)==len(a)>4 and sum(h[:4])==sum(a[:4]):
             pool.extend(zip(h[4:],a[4:]))
     if not pool or not any(h!=a for h,a in pool):
-        return None,dict(status='NO_OBSERVED_TERMINATING_OT_LAW',observed_periods=len(pool))
+        # Structural fallback: 5-minute point-count model conditioned on
+        # predicted regulation rates. It is not an empirically fitted OT law.
+        from hybrid_engine.overtime_rate import rate_paths
+        return rate_paths(forecast,history,league,observed_periods=len(pool))
     pool=np.asarray(pool,dtype=np.int32)
     scores=forecast.samples.sum(axis=1).copy()
     tied=scores[:,0]==scores[:,1]
@@ -527,8 +530,9 @@ def render_analysis(p):
             d=case['score_delta_from_selected']
             lines.append(f"Belirsiz oyuncu {esc(case['player_id'])} yoksa: ek fark {d[0]:+.2f} / {d[1]:+.2f}; katılım olasılığı bilinmiyor.")
     ot=x.get('overtime') or {}
-    if ot.get('status')=='EMPIRICAL_OT_NOT_CALIBRATED':
+    if ot.get('status') in ('EMPIRICAL_OT_NOT_CALIBRATED','RATE_OT_NOT_CALIBRATED'):
         lines.append(f"Uzatma dahil: {ot['home']:.2f} – {ot['away']:.2f} | Ev %{100*ot['home_win_probability']:.1f} | Dep %{100*ot['away_win_probability']:.1f}")
+        if ot['status']=='RATE_OT_NOT_CALIBRATED':lines.append('Uzatma modeli: normal süre sayı hızından 5 dakika Poisson önseli; ampirik uzatma kalibrasyonu yok.')
     cal=c.get('adaptive_bias') or {}
     if cal.get('status'):lines.append(f"Adaptif hata düzeltmesi: {esc(cal['status'])} | n={cal.get('n',0)} | eşleşmiş={cal.get('paired',0)}")
     quotes=x.get('market') or []
