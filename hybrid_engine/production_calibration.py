@@ -88,7 +88,7 @@ def bias_review(rows,target,cutoff,model_digest):
 
 def review(report,now):
     from hybrid_engine.first_forecast_walkforward import review as census
-    from hybrid_engine.causal_probability_trial import trial
+    from hybrid_engine.causal_probability_trial import trial,frozen_review
     from hybrid_engine.live_metrics import metrics
     first=census(report,asof_utc=now)
     groups=defaultdict(list)
@@ -98,7 +98,7 @@ def review(report,now):
     for (league,season,version,model),rows in sorted(groups.items()):
         _,bias=bias_review(rows,dict(league=league,season=season,fixture_id=None),now,model)
         d=metrics(rows);p=trial(rows)
-        output.append(dict(league=league,season=season,model_version=version,model_digest=model,n=len(rows),team=d['team_scores'],total=d['total'],periods=d['period_totals'],halves=d['half_totals'],winner=d.get('winner'),bias=bias,probability_trial=p))
+        output.append(dict(league=league,season=season,model_version=version,model_digest=model,n=len(rows),team=d['team_scores'],total=d['total'],periods=d['period_totals'],halves=d['half_totals'],winner=d.get('winner'),bias=bias,probability_trial=p,frozen_probability_review=frozen_review(rows,now)))
     return dict(status='P3_REVIEW_OK',asof_utc=now,first_forecasts=first['first_forecasts'],verified_finals=first['matched_verified_finals'],pending=first['pending'],historical=first['league_season_descriptives'],cohorts=output,confidence_index=None,automatic_model_promotion=False)
 
 
@@ -106,7 +106,9 @@ def collect(reader):
     now=int(time.time());result={}
     for league in LEAGUES:
         try:
-            report=reader.read(league,None)
+            from hybrid_engine.runtime_reports import RuntimeLedgerReports
+            report=(RuntimeLedgerReports(reader.path).read(league,None,include_probability=True)
+                    if getattr(reader,'path',None) is not None else reader.read(league,None))
             result[league]=review(report,now) if report.get('status')=='VERIFIED_LIVE_REPORT' else dict(status='ARCHIVE_UNAVAILABLE')
         except Exception as exc:result[league]=dict(status='REVIEW_UNAVAILABLE',error_type=type(exc).__name__)
     return dict(observed_at_utc=now,leagues=result)
@@ -150,6 +152,9 @@ def render(result):
                 lines.append(f"Çeyrek dağılımı MAE {b['baseline']['quarters']['mae']:.2f} → {shape['quarters']['mae']:.2f} | Toplam korunur | Mod {b['correction_mode']}")
             if w:lines.append(f"3 sınıf Brier {w['brier']:.4f} | Log loss {w['log_loss']:.4f} | n={w['n']}")
             for p in g['probability_trial']['cohorts']:lines.append(f"Sıcaklık deneyi Brier {p['baseline_brier']:.4f} → {p['candidate_brier']:.4f} | önceki etiketli n={p['with_prior']}")
+            frozen=g.get('frozen_probability_review') or {}
+            if frozen.get('n'):
+                lines.append(f"Dondurulmuş aday n={frozen['n']} | Brier {frozen['baseline_brier']:.4f} → {frozen['candidate_brier']:.4f} | Log loss {frozen['baseline_log_loss']:.4f} → {frozen['candidate_log_loss']:.4f}")
             lines.append('Periyot toplam MAE: '+' | '.join(f"{k} {v['mae']:.2f}" for k,v in {**g['periods'],**g['halves']}.items()))
     for i,archive in enumerate(result.get('historical_archives',[]),1):
         lines.append(f"Geçmiş arşiv {i}: {archive['status']} (ayrı model kohortları)")

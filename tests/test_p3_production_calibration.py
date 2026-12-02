@@ -236,3 +236,22 @@ def test_europe_adaptive_memory_matches_native_name_to_ledger_code():
     primary,donors,conflicts=clean_rows([r,other],dict(league='EuroLeague',season=r['season'],fixture_id='future'),NOW,MODEL)
     assert len(primary)==1 and primary[0][0]['league']=='EUROLEAGUE'
     assert not donors and conflicts==0
+
+
+def test_frozen_temperature_candidate_is_causal_and_never_replaces_raw():
+    from hybrid_engine.causal_probability_trial import forecast_candidate,frozen_review
+    from copy import deepcopy
+    raw=[.6,.1,.3]
+    past=[row(i) for i in range(5)]
+    future=row(6,label_available_utc=NOW+1)
+    other=row(7,model_digest='b'*64)
+    candidate=forecast_candidate(past+[future,other],TARGET,NOW,'V5',MODEL,raw)
+    assert candidate['fit_count']==5 and candidate['fit_latest_label_utc']<NOW
+    assert candidate['raw']==raw and candidate['automatic_promotion'] is False
+    assert abs(sum(candidate['candidate'])-1)<1e-8
+    assert forecast_candidate([],TARGET,NOW,'V5',MODEL,raw)['candidate'] is None
+    current=row(8,prediction_generated_at_utc=NOW,first_archived_at_utc=NOW+1,
+        fixture_start_utc=NOW+1000,label_available_utc=NOW+2000,probability_candidate=candidate)
+    assert frozen_review([current],NOW+3000)['n']==1
+    bad=deepcopy(current);bad['probability_candidate']['fit_latest_label_utc']=NOW
+    assert frozen_review([bad],NOW+3000)['n']==0

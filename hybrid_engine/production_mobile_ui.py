@@ -185,6 +185,11 @@ def score_cards(snapshot,created):
     missing=set(x.get('missing_data') or snapshot.get('missing_data') or [])
     warnings=[label for key,label in [('injuries','sakatlık'),('lineups','ilk beş'),('coach','koç etkisi'),('unconditional_player_minutes','kesin oyuncu dakikası')] if key in missing]
     if warnings:lines.append('Eksik: '+', '.join(warnings))
+    pc=x.get('probability_candidate') or {}
+    if pc.get('candidate') is not None:
+        probs=pc['candidate']
+        lines.append(f"Deneysel olasılık adayı (önceki {pc['fit_count']} eş model sonucu): Ev {percent(probs[0])} · Eşit {percent(probs[1])} · Dep {percent(probs[2])}. Ham tahmin değişmedi.")
+    elif pc:lines.append('Olasılık adayı: aynı modelden uygun önceki sonuç yok.')
     lines.extend(['Güven endeksi: kalibrasyon yok.',
                   ('İlk tahmin: ' if created else 'Arşivdeki ilk tahmin: ')+tsi(snapshot.get('prediction_generated_at_utc'))])
     if not created:lines.append('Yeniden hesaplanmadı; fiyatlar ilk kayıttandır.')

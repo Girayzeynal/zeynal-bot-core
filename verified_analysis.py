@@ -32,7 +32,7 @@ IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='INTEGRATED_SCORE_BAYES_TEMPO_PLAYER_MC_RQMC_V5'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','historical_research.py')})
-MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
+MODEL_DIGEST=digest({'core':MODEL_DIGEST,**{f:hashlib.sha256((Path(__file__).parent/f).read_bytes()).hexdigest() for f in ('hybrid_engine/models.py','hybrid_engine/data.py','hybrid_engine/distributions.py','hybrid_engine/intervals.py','hybrid_engine/observed_markets.py','hybrid_engine/production_markets.py','hybrid_engine/production_calibration.py','hybrid_engine/causal_probability_trial.py','hybrid_engine/adaptive_learning.py','hybrid_engine/overtime_rate.py','hybrid_engine/availability_status_prior.py','hybrid_engine/integrated_possession.py','hybrid_engine/integrated_player.py','hybrid_engine/europe_player_shadow.py','hybrid_engine/player_minutes.py','hybrid_engine/player_inputs.py','hybrid_engine/rotation_efficiency.py','hybrid_engine/conditional_rotation.py','hybrid_engine/player_box_pilot.py','hybrid_engine/current_roster.py','hybrid_engine/possession.py','hybrid_engine/boxes.py','projection_integrity.py')}})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -414,6 +414,8 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 home_regulation_win_probability=qp[0],regulation_tie_probability=qp[1],
                 away_regulation_win_probability=qp[2]),
             home_win_probability=qp[0],winner=qp,intervals=bands,overtime=ot)
+        from hybrid_engine.causal_probability_trial import forecast_candidate
+        prediction['probability_candidate']=forecast_candidate(historical_records,target,cutoff,MODEL_VERSION,MODEL_DIGEST,qp)
         components.update(team_model='HIERARCHICAL_RIDGE_PACE_AND_RATING' if components.get('possession') else 'BAYES_TEAM_ATTACK_DEFENSE_V1',score_distribution=sm['model'],training_games=len(cut.history),
             training_scope='AVAILABLE_MATCH_HISTORY_NOT_NECESSARILY_FULL_LEAGUE',
             training_digest=model.training_digest,posterior_digest=model.artifact_digest,
@@ -523,6 +525,25 @@ class VerifiedAnalyzeService:
                 list({x['sha256']:x for x in historical.values()}.values()),
                 sum(source_key(p) in refs for p in pins))
 
+    def fresh_euro_registration(self,target):
+        from hybrid_engine.europe_native_roster_source import endpoint,parse_native
+        league=resolve_league(target['league']).code;season=target['season']
+        teams={}
+        for side in ('home','away'):
+            club=target[side+'_team_id']
+            url=endpoint(league,season,club)
+            r=checked_fetch(self.fetch,'EUROLEAGUE_LIVE',url)
+            body=json.dumps(r['document'],sort_keys=True,allow_nan=False).encode()
+            parsed=parse_native(dict(status='RECEIVED',body=body,observed_at_utc=r['observed_at_utc']),
+                                league,season,club,now=int(time.time()))
+            if parsed['status']!='OFFICIAL_SEASON_REGISTRATION_OBSERVED' or parsed['mapped_player_ids']!=parsed['named_players']:
+                raise ValueError('EURO_REGISTRATION_ID_COVERAGE')
+            teams[side]=dict(team_id=club,players=sorted(p['player_id'] for p in parsed['registered_players']),
+                observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],
+                document_sha256=r['document_sha256'],receipt_sha256=digest(r),source_url=url)
+        return dict(league=target['league'],season=season,fixture_id=target['fixture_id'],
+                    teams=teams,scope='SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY')
+
     async def list_nba_games(self,day):
         from nba_command import parse_espn_scoreboard,utc_dates_for_turkey_day
         games={}
@@ -621,6 +642,21 @@ class VerifiedAnalyzeService:
                     rotation_reason=str(exc) if isinstance(exc,ValueError) and str(exc).isupper() else type(exc).__name__
             target=dict(league=g['league'],season=report['season_id'],fixture_id=g['canonical_id'],
                 fixture_start_utc=g['start_ts_utc'],home_team_id=g['home_team_id'],away_team_id=g['away_team_id'])
+            euro_kwargs={};registration_status='NOT_APPLICABLE'
+            if code!='NBA' and box_receipts:
+                registration=None
+                if self.euro_registration_archive is not None:
+                    try:
+                        registration=await asyncio.to_thread(self.euro_registration_archive,target,int(time.time()))
+                    except (ValueError,KeyError,TypeError,OSError,RuntimeError):pass
+                registration_status='AGENT_REGISTRATION_OBSERVED' if registration is not None else 'REGISTRATION_UNAVAILABLE'
+                if registration is None and self.native_roster_enabled:
+                    try:
+                        registration=await asyncio.to_thread(self.fresh_euro_registration,target)
+                        registration_status='NATIVE_REGISTRATION_OBSERVED'
+                    except (ValueError,KeyError,TypeError,OSError,RuntimeError):
+                        registration_status='NATIVE_REGISTRATION_UNAVAILABLE'
+                if registration is not None:euro_kwargs['euro_registration']=registration
             quotes=[];market_status={};market_evidence={}
             if self.native_market_enabled:
                 try:
@@ -657,12 +693,6 @@ class VerifiedAnalyzeService:
                     try: quotes.extend(q for q in observe_espn(receipt,now_utc=cutoff)['quotes'] if q['payload']['fixture_id']==target['fixture_id'])
                     except (ValueError,KeyError,TypeError): continue
                 market_status['ESPN']='OBSERVED' if len(quotes)>n_before else 'NO_SUPPORTED_QUOTES'
-            euro_kwargs={}
-            if code!='NBA' and self.euro_registration_archive is not None and box_receipts:
-                try:
-                    registration=await asyncio.to_thread(self.euro_registration_archive,target,cutoff)
-                    if registration is not None:euro_kwargs['euro_registration']=registration
-                except (ValueError,KeyError,TypeError,OSError,RuntimeError):pass
             historical_records=[]
             try:
                 from hybrid_engine.runtime_reports import RuntimeLedgerReports
@@ -698,6 +728,7 @@ class VerifiedAnalyzeService:
                 # Historical final boxes are not current-fixture source pins.
                 # Keep their original acquisition clocks separate; no refresh.
                 prediction['components']['agent_europe_box_sources']=euro_archive_pins
+            if code!='NBA':prediction['components']['europe_registration_status']=registration_status
             prediction['market_sources']=market_status
             prediction['market_evidence']=market_evidence
             # Preserve admitted quote payloads inside the immutable snapshot; no mutable lookup on replay.
