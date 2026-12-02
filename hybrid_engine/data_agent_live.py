@@ -677,7 +677,7 @@ class LiveDataAgent:
         return year,list(found.values())
 
     def nba_p0_rosters(self,targets,year):
-        from hybrid_engine.current_roster import CurrentRosterReview
+        from hybrid_engine.current_roster import CurrentRosterReview,PREFIX,roster_ids,player_key
         if self.roster_reviewer is None:
             self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
                 report_archive=self.root/'roster',bounded_public_pdf_fallback=False)
@@ -697,7 +697,24 @@ class LiveDataAgent:
                 away=dict(provider_id=g['away_team_id'],official_name=g['names']['away']))
             ctx['original_snapshot_sha256']=digest(ctx)
             review=self.roster_reviewer.review(ctx);self._disk()
-            now=int(self.clock());dirs=review.get('directory_witnesses',{})
+            # Roster identity can be checked independently of a blocked PDF.
+            # Never rewrite the original review with later observations.
+            dirs=deepcopy(review.get('directory_witnesses',{}));directory_failures={}
+            for side in ('home','away'):
+                team=ctx[side];tid=team['provider_id']
+                if tid in dirs:continue
+                if self.calls>=PER_CYCLE or self.storage_limited:
+                    directory_failures[tid]='BUDGET_OR_STORAGE_DEFERRED';continue
+                try:
+                    dr=self.roster_reviewer._get(PREFIX+f'teams/{tid}/roster?season={year+1}',time.monotonic()+8)
+                    raw=json.loads(dr['body']);names=roster_ids(raw,dict(id=tid,name=team['official_name']),ctx['season'])
+                    dirs[tid]=dict(team_id=tid,season=ctx['season'],players=sorted(names.values()),
+                        name_to_id=names,source_url=dr['url'],body_sha256=dr['body_sha256'],
+                        observed_at_utc=dr['observed_at_utc'],http_status=dr.get('http_status'),
+                        complete=8<=len(names)<=30 and len(names)==len(raw['athletes']) and len(set(names.values()))==len(names))
+                except ERRORS as exc:directory_failures[tid]=str(exc)[:120]
+            self._disk()
+            now=int(self.clock())
             ids={g['home_team_id'],g['away_team_id']}
             report=review.get('official_report') or {};stamp=report.get('report_timestamp_utc')
             review_pin=digest(review);review_path=self.roster_reviewer.directory/('review-'+review_pin+'.json')
@@ -710,7 +727,16 @@ class LiveDataAgent:
                 and pdf_path.is_file() and not pdf_path.is_symlink()
                 and 8<=pdf_path.stat().st_size<=8*1024*1024
                 and hashlib.sha256(pdf_path.read_bytes()).hexdigest()==pdf_pin)
-            p01=bool(durable and pdf_body_ok and review.get('official_pdf_http_status')==200
+            extraction_pin=review.get('official_extraction_receipt_sha256')
+            extraction_ok=False
+            if isinstance(extraction_pin,str) and re.fullmatch(r'[0-9a-f]{64}',extraction_pin):
+                path=self.roster_reviewer.directory/('pdf-extraction-'+extraction_pin+'.json')
+                if path.is_file() and not path.is_symlink() and path.stat().st_size<=512*1024:
+                    extraction=json.loads(path.read_text())
+                    extraction_ok=(digest(extraction)==extraction_pin and extraction.get('source_pdf_sha256')==pdf_pin
+                        and extraction.get('rows_sha256')==review.get('official_rows_sha256')==digest(extraction.get('rows'))
+                        and extraction.get('worker_row_schema_verified') is True)
+            p01=bool(durable and pdf_body_ok and extraction_ok and review.get('official_pdf_http_status')==200
                 and review.get('official_pdf_clock_verified') is True
                 and review.get('official_code')=='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED'
                 and isinstance(review.get('official_rows_sha256'),str)
@@ -727,8 +753,14 @@ class LiveDataAgent:
                 and review.get('official_target_identity_unmatched')==0
                 and review.get('official_fixture_rejected_rows')==0
                 and review.get('espn_directory_unmatched')==0)
+            witness=dict(format='NBA_P0_DIRECTORY_EVIDENCE_V1',fixture_id=g['canonical_id'],
+                source_review_sha256=review_pin if durable else None,observed_at_utc=now,directories=dirs)
+            directory_pin=digest(witness) if self._save(self.raw,'nba-p0-directory',witness) is not None else None
+            directory_ok=bool(directory_ok and directory_pin);p02=bool(p02 and directory_ok)
             reports.append(dict(fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
-                status=review['status'],p01_pdf_evidence=p01,p02_identity_evidence=p02,
+                directory_receipt_sha256=directory_pin,status=review['status'],p01_pdf_evidence=p01,p02_identity_evidence=p02,
+                roster_directory_evidence=directory_ok,directory_failures=directory_failures,
+                official_extraction_receipt_sha256=extraction_pin,
                 full_report_completeness_verified=False,source_review_sha256=review_pin if durable else None,
                 official_report=report,official_pdf_sha256=pdf_pin,official_code=review.get('official_code'),
                 official_source_failure=review.get('official_source_failure'),official_rows_sha256=review.get('official_rows_sha256'),
@@ -957,7 +989,8 @@ def nba_p0_main():
     result['actual_cycle_requests']=agent.calls;result['request_limit']=PER_CYCLE
     if agent.calls>PER_CYCLE:raise RuntimeError('NBA_P0_CYCLE_BUDGET_EXCEEDED')
     print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
-    return 0 if result['status'] in ('P03_HISTORY_EVIDENCE_READY','P01_P02_MATCHED_EVIDENCE_OBSERVED_COMPLETENESS_OPEN') else 2
+    # The roster result is intentionally partial until completeness can be proven.
+    return 0 if result['status']=='P03_HISTORY_EVIDENCE_READY' else 2
 
 
 if __name__=='__main__':
