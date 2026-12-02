@@ -170,7 +170,7 @@ class LifecycleTests(IsolatedAsyncioTestCase):
                 with self.assertRaises(sqlite3.OperationalError):await reply_analysis(update,ctx,dict(html='x'),SimpleNamespace())
             message.reply_text.assert_not_called()
 
-    async def test_cached_v1_forecast_reuses_the_first_record_and_durable_time(self):
+    async def test_cached_verified_forecast_reuses_the_first_record_and_durable_time(self):
         from tests.test_release_integration import nba_fetcher,NOW,LiveAnalysisLedger,VerifiedAnalyzeService
         with TemporaryDirectory() as tmp:
             with patch('time.time',return_value=NOW):
@@ -183,7 +183,18 @@ class LifecycleTests(IsolatedAsyncioTestCase):
             self.assertFalse(second['new_record']);self.assertEqual(first['snapshot'],second['snapshot'])
             t=timeline(second,service,NOW+1200)
             self.assertEqual(t['first_archived_at_utc'],NOW);self.assertEqual(t['response_prepared_at_utc'],NOW+1200)
-            self.assertIsNone(t['prediction_generated_at_utc'])
+            self.assertEqual(p['prediction_generated_at_utc'],NOW)
+            self.assertEqual(t['prediction_generated_at_utc'],p['prediction_generated_at_utc'])
+            self.assertTrue(t['reused_forecast'])
+            self.assertIsNone(t['telegram_sent_at_utc'])
+
+    async def test_legacy_snapshot_without_generation_clock_is_not_backfilled(self):
+        snapshot=dict(created_at_utc=100,fixture_start_utc=1000)
+        t=timeline(dict(snapshot=snapshot,new_record=False),SimpleNamespace(),200)
+        self.assertIsNone(t['prediction_generated_at_utc'])
+        self.assertEqual(t['snapshot_created_at_utc'],100)
+        self.assertEqual(t['response_prepared_at_utc'],200)
+        self.assertTrue(t['reused_forecast'])
 
     async def test_after_tipoff_hybrid_replay_is_explicit_and_read_only(self):
         archive=FrozenArchive(ARCHIVE);r=next(iter(archive.records.values()));g=r['fixture']

@@ -15,7 +15,7 @@ from io import StringIO
 from core.team_identity import digest
 from hybrid_engine.challenger_summary import read_report,latest_report,summarize,main,MAX_BYTES
 from hybrid_engine.challenger_review import source_pins
-from hybrid_engine.challenger_forward import FORMAT,POLICY
+from hybrid_engine.challenger_forward import FORMAT,POLICY,load_plan
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -124,11 +124,29 @@ class CoverageSummaryTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
 
     def test_phone_registered_protocol_hash_is_unchanged(self):
-        # User-reported registration metadata + public source pins, not a
-        # fabricated copy of their private plan or an independent signature.
-        p=dict(format=FORMAT,registered_at_utc=1794926907,policy=POLICY,source_pins=source_pins(),production_enabled=False)
-        self.assertEqual(digest(p),'1e8f24a665a8b34a2ca22c37e408591ae8547b12788fe70c7150079b43249317')
-        self.assertNotIn('challenger_summary.py',source_pins())
+        # Preserve the historical source bytes from commit 907def27.
+        # All other 26 source pins still come from the actual checkout.
+        # The old private plan itself was not supplied; reconstruct only its
+        # documented public registration metadata for this integrity test.
+        current=source_pins()
+        old_reader=ROOT/'tests/fixtures/challenger-ledger-reports-20261117.txt'
+        historical=dict(current)
+        historical['../ledger_reports.py']=hashlib.sha256(old_reader.read_bytes()).hexdigest()
+        p=dict(format=FORMAT,registered_at_utc=1794926907,policy=POLICY,source_pins=historical,production_enabled=False)
+        pin='1e8f24a665a8b34a2ca22c37e408591ae8547b12788fe70c7150079b43249317'
+        self.assertEqual(digest(p),pin)
+        self.assertNotIn('challenger_summary.py',current)
+        self.assertNotEqual(current['../ledger_reports.py'],historical['../ledger_reports.py'])
+        # The historical protocol must NOT be admitted by the changed runtime.
+        # Never replace its pin with the current hash or weaken load_plan.
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            plan=root/('plan-'+pin+'.json')
+            plan.write_text(json.dumps(dict(payload=p,sha256=pin)))
+            before=plan.read_bytes()
+            with self.assertRaisesRegex(ValueError,'CHALLENGER_PROTOCOL_PIN_CLOCK_OR_POLICY'):
+                load_plan(root,now=1794926908)
+            self.assertEqual(plan.read_bytes(),before)
 
     def test_view_rejects_a_rehashed_report_claiming_replaced_forecasts(self):
         with TemporaryDirectory() as tmp:
