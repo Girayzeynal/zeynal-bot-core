@@ -350,12 +350,15 @@ def decision_top_market(rows):
     return list(result.values())[:3]
 
 
-def p0_market_lines(entry,now,*,period=None):
+def p0_market_lines(entry,now,*,period=None,top=None):
     rows=entry.get('p0_market_rows') or []
     expiry=entry.get('p0_candidate_valid_until_utc',0)
     fresh=[r for r in rows if now<min(expiry,r['valid_until_utc']) and not entry.get('restored_archive_session')]
     chosen=fresh or rows
-    chosen=[r for r in chosen if (r['period']==period if period else r['period']!='FULL')]
+    chosen=[r for r in chosen if period=='ALL' or (r['period']==period if period else r['period']!='FULL')]
+    if top is not None:
+        # A numerical displacement ranking, not a betting recommendation.
+        chosen=sorted((r for r in chosen if r['market']!='WINNER'),key=lambda r:-abs(r['delta']))
     labels={'TOTAL':'Toplam','HOME':'Ev TT','AWAY':'Dep TT','HOME_HANDICAP':'Ev Hcp','WINNER':'48 dk sonuç'}
     parts={'FULL':'MS','1Q':'1Ç','2Q':'2Ç','3Q':'3Ç','4Q':'4Ç','1H':'İY','2H':'2Y'}
     result=['<b>P0 '+html.escape(str(entry.get('p0_market_scenario','')))+' — '+('geçerli fiyat gözlemi' if fresh else 'arşiv / geçerli fiyat yok')+'</b>',
@@ -363,7 +366,7 @@ def p0_market_lines(entry,now,*,period=None):
     if not chosen:return result+['Bu kapsamda eşleşmiş P0 baremi yok.']
     seen=set()
     for r in chosen:
-        key=(r['period'],r['market'],r['line'])
+        key=(r['period'],r['market']) if top is not None else (r['period'],r['market'],r['line'])
         if key in seen:continue
         seen.add(key)
         p=r['probabilities'];kind=r['market']
@@ -372,8 +375,12 @@ def p0_market_lines(entry,now,*,period=None):
         model='Model Hcp' if kind=='HOME_HANDICAP' else 'Model farkı' if kind=='WINNER' else 'Model'
         result.append('• '+html.escape(parts.get(r['period'],r['period'])+' '+labels.get(kind,kind)+line+
             ' · '+model+' '+n(r['model'],kind in ('WINNER','HOME_HANDICAP'))+
+            (' · Δ '+n(r['delta'],True) if kind!='WINNER' else '')+
             ' · '+u+' '+percent(p['under'])+' / '+o+' '+percent(p['over'])+
-            (' · Eşit '+percent(p['push']) if p['push'] else '')+' · '+r['bookmaker']))
+            (' · Eşit '+percent(p['push']) if p['push'] else '')+' · '+r['bookmaker']+
+            (' · Oran '+u+' '+n(r['prices']['under'])+' / '+o+' '+n(r['prices']['over']) if set(r['prices'])=={'under','over'} else '')+
+            ' · Fiyat '+datetime.fromtimestamp(r['published_at_utc'],IST).strftime('%H:%M:%S')))
+        if top is not None and len(seen)>=top:break
     return result
 
 
@@ -591,7 +598,11 @@ def decision_compact_summary(summary,entry,original,candidate,blocked):
             'Güncel hesap: '+tsi(p['computed_at_utc']),'Kaynak kesiti: '+tsi(p['source_cutoff_utc'])]
         title='📈 Ayrı V3 fiyat farkları — P0 değil'
         if p.get('p0_market',{}).get('rows'):
-            lines+=['','P0 fiyat karşılaştırması Piyasa sekmesinde; ham normal süre, ödeme teyitsiz.']
+            # This static summary is an immutable calculation-time observation,
+            # not an assertion of quote freshness on a later button click.
+            market_view=p0_market_lines(entry,now,period='ALL',top=3)
+            lines+=['','<b>📈 P0 — hesap anındaki fiyat farkları</b>']+market_view[1:]
+            title=None
     elif score and total and band and model:
         h,a=(float(x.replace(',','.')) for x in score.groups())
         lines=header+['Ev <b>'+score[1]+'</b>  ·  Dep <b>'+score[2]+'</b>',
@@ -612,10 +623,11 @@ def decision_compact_summary(summary,entry,original,candidate,blocked):
         # No relabelling of a V1 or fallback score as V3/S1.
         return summary.split('\n📊 <b>Periyot / piyasa · normal süre</b>',1)[0]+'\nP0 yayımlanmadı: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:160])
     if 'Model eğitim kesiti 6 saatten eski' in raw:lines.append('⚠️ Model eğitim kesiti 6 saatten eski.')
-    lines+=['','<b>'+title+'</b>']
-    top=decision_top_market(rows)
-    lines.extend(decision_short_market(r) for r in top)
-    if not top:lines.append('Geçerli bağlı fiyat yok; arşiv Piyasa sekmesinde.')
+    if title is not None:
+        lines+=['','<b>'+title+'</b>']
+        top=decision_top_market(rows)
+        lines.extend(decision_short_market(r) for r in top)
+        if not top:lines.append('Geçerli bağlı fiyat yok; arşiv Piyasa sekmesinde.')
     lines+=['','V1 ilk: '+tsi(original['prediction_generated_at_utc']),
             '⚠️ Kalibrasyon yok · Ödeme kapsamı: Model / Kaynak.']
     return '\n'.join(lines)
@@ -834,6 +846,16 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                     name=p.get('directory_player_labels',{}).get(side,{}).get(pid,pid)
                     roster.append(html.escape(decision_roster_name(name))+': '+n(minute)+' dk · geçmiş tavan '+n(alternative['caps'][pid]))
             roster.append('Alternatif araştırma; seçili skor hesabına uygulanmadı.')
+        proof=p.get('gate_evidence') or {}
+        if proof:
+            roster+=['','<b>Teknik kaynak kanıtı / kabul ayrımı</b>',
+                'PDF SHA + ayrıştırılmış satırların tekrar eşleşmesi: '+str(proof['exact_official_and_espn_row_replay']),
+                'Native maç ve iki takım eşleşmesi: '+str(proof['exact_native_fixture_and_ordered_team_pair_replayed']),
+                'PDF maç saati niteliği: '+html.escape(', '.join(proof['pdf_clock_precisions'])),
+                'Tam rapor: '+str(proof['full_report_completeness_verified'])+
+                ' · Bağımsız statü sayısı: '+str(proof['independent_status_verified_count']),
+                'Tam dakika paketi: '+str(proof['full_minute_packet_present']),
+                'Dakika engeli: '+html.escape(str(proof['minute_packet_blocker'] or 'yok'))]
         # Separate stored section survives optional roster observation refreshes.
         pages('p0_roster',extra('\n'.join(roster)))
         entry['p0_candidate_valid_until_utc']=min(valid,p['fixture_start_utc']-900)
