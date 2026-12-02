@@ -135,11 +135,28 @@ def nba_p0_delivery_binding(report, state, parts, now):
         raise ValueError('P0_DELIVERY_REVIEW_PIN')
     page=nba_p0_assessment_page(w)
     indices=[i for i,v in enumerate(parts) if v==page]
-    if len(indices)!=1:raise ValueError('P0_DELIVERY_RENDER_BINDING')
+    mobile=report.get('p0_mobile_card') is True
+    token=None
+    if mobile:
+        token=report.get('p0_mobile_token')
+        if not re.fullmatch('[0-9a-f]{12}',str(token)):raise ValueError('P0_DELIVERY_CARD_TOKEN')
+        entry=state.get('premium_reports',{}).get(token)
+        markup=report.get('reply_markup')
+        callbacks=[b.callback_data for row in markup.inline_keyboard for b in row] if markup else []
+        if (not entry or parts!=[entry['summary']] or indices or
+                entry.get('p0_candidate_sha256')!=w['sha256'] or
+                entry.get('p0_candidate_page_sha256')!=digest(page) or
+                (entry.get('section_pages',{}).get('audit') or [None])[0]!=page or
+                not all('zui:'+token+':'+k in callbacks for k in
+                    ('period','ranges','market','audit','roster','archive','summary'))):
+            raise ValueError('P0_DELIVERY_MOBILE_RENDER_BINDING')
+    elif len(indices)!=1:raise ValueError('P0_DELIVERY_RENDER_BINDING')
     return dict(candidate_sha256=w['sha256'],original_snapshot_sha256=digest(snapshot),
         original_model_digest=snapshot['model_digest'],model_digest=p['model_digest'],
         release_sha=p['release_sha'],pdf_sha256=p['pdf_sha256'],extraction_sha256=p['extraction_sha256'],
-        source_review_sha256=p['source_review_sha256'],candidate_part_index=indices[0],
+        source_review_sha256=p['source_review_sha256'],candidate_part_index=None if mobile else indices[0],
+        mobile_card=mobile,card_token=token,candidate_page_sha256=digest(page),
+        candidate_section='audit' if mobile else None,
         primary=p['paired']['primary'],s2_conditional=p['paired']['s2_conditional'],
         source_valid_until_utc=p['paired']['source_valid_until_utc'],
         fixture_start_utc=p['fixture_start_utc'])
@@ -218,11 +235,55 @@ async def reply_analysis(update,context,report,service):
             records.append(dict(part_index=i,message_id=rr['telegram_message_id'],
                 message_sha256=rr['message_sha256'],telegram_sent_at_utc=rr['telegram_sent_at_utc'],
                 telegram_ack_at_utc=rr['telegram_ack_at_utc']))
-        await asyncio.to_thread(journal.append,key+':nba-p0-acceptance',
-            dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
+        if p0.get('mobile_card'):
+            # One actual summary message is not proof the detail was seen.
+            receipt=dict(status='ISOLATED_TELEGRAM_SUMMARY_DELIVERED_DETAILS_PENDING',
                 binding=p0,parts=records,completed_at_utc=max(x['telegram_ack_at_utc'] for x in records),
-                live_production_acceptance=False))
+                live_production_acceptance=False)
+            saved=await asyncio.to_thread(journal.append,key+':nba-p0-summary',receipt)
+            if saved!=receipt:raise ValueError('P0_SUMMARY_RECEIPT_CONFLICT')
+            entry=context.application.bot_data['premium_reports'].get(p0['card_token'])
+            if entry is None or entry.get('p0_candidate_sha256')!=p0['candidate_sha256']:
+                raise ValueError('P0_MOBILE_CACHE_CHANGED')
+            # In-memory only; restored sessions are archive views.
+            entry['p0_initial_delivery_key']=key
+        else:
+            await asyncio.to_thread(journal.append,key+':nba-p0-acceptance',
+                dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
+                    binding=p0,parts=records,completed_at_utc=max(x['telegram_ack_at_utc'] for x in records),
+                    live_production_acceptance=False))
     if acceptance:
         context.application.bot_data.setdefault('last_analysis_delivery_updates',{})[acceptance['league']]=(
             update.update_id,len(parts))
     return sent
+
+
+def record_nba_p0_detail_delivery(journal,entry,token,body,sent,message_id,update_id):
+    """Accept actual Telegram edit of the exact candidate detail, not a cached page."""
+    if entry.get('restored_archive_session') or not entry.get('p0_initial_delivery_key'):
+        return False
+    key=entry['p0_initial_delivery_key']
+    summary=journal.get(key+':nba-p0-summary')
+    if not summary or summary['status']!='ISOLATED_TELEGRAM_SUMMARY_DELIVERED_DETAILS_PENDING':
+        raise ValueError('P0_DETAIL_SUMMARY_RECEIPT_MISSING')
+    binding=summary['binding'];now=int(time.time())
+    deadline=min(binding['source_valid_until_utc'],binding['fixture_start_utc']-900)
+    edit_date=getattr(sent,'edit_date',None)
+    stamp=int(edit_date.timestamp()) if isinstance(edit_date,datetime) and edit_date.tzinfo is not None else None
+    if (not binding.get('mobile_card') or binding['card_token']!=token or
+            binding['candidate_sha256']!=entry.get('p0_candidate_sha256') or
+            binding['candidate_page_sha256']!=entry.get('p0_candidate_page_sha256') or
+            digest(body)!=binding['candidate_page_sha256'] or
+            len(summary['parts'])!=1 or type(message_id) is not int or message_id<=0 or
+            summary['parts'][0]['message_id']!=message_id or getattr(sent,'message_id',None)!=message_id or
+            type(update_id) is not int or type(stamp) is not int or
+            not summary['parts'][0]['telegram_sent_at_utc']<=stamp<=now<deadline):
+        return False
+    detail=dict(section='audit',page=0,delivery_kind='TELEGRAM_EDIT_ACK',
+        callback_update_id=update_id,message_id=message_id,message_sha256=digest(body),
+        telegram_sent_at_utc=stamp,telegram_ack_at_utc=now)
+    receipt=dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
+        binding=binding,parts=summary['parts'],detail_delivery=detail,completed_at_utc=now,
+        live_production_acceptance=False)
+    saved=journal.append(key+':nba-p0-acceptance',receipt)
+    return saved.get('binding')==binding and saved.get('detail_delivery',{}).get('message_sha256')==digest(body)
