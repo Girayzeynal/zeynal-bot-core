@@ -28,3 +28,5 @@ ancak kanıtlı kabulden sonra. Herhangi bir ücretli kaynak otomatik satın al�
 ## Canlı shadow bağlantısı
 
 İzole V5 çalışırken ayrı ajan, 5 dakika döngüsü, en fazla 16 native JSON isteği/döngü, bir NBA takım geçmişi/döngü, takım başına bir saat aralık. ESPN ve resmî EuroLeague/EuroCup fikstürleri; NBA geçmişi ve box doğrulaması. Kanıtlar agent-live/receipts içinde içerik adresli, 256 MiB/4096 dosya üst sınırı. Ücretli piyasa çağrısı yok, üretim veri hattı değişmez. Ajanın sakatlık/dakika ve Avrupa box/oyuncu adaptörleri bu sürümde bağlı değil. 429 ve erişim hataları veri eksikliği olarak kalır. /agent arşiv ve canlı durumu ayrı gösterir.
+
+NBA sakatlık adaptörü: 15–90 dakika penceresinde bir maç/döngü; takım geçmişi görevinin yerine çalışır, aynı native istek bütçesine tabidir. Resmî PDF ve ESPN gözlemleri ayrıdır, kadro doğrulandı iddiası yoktur. Avrupa katalogları 30 dakikaya kadar yalnız açıkça eski gözlem olarak gösterilir. Büyük JSON gövdeleri içerik adresli ayrı saklanır; zarf orijinal saati ve hash'i korur. Üretime okuma bağlantısı henüz yoktur.

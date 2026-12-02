@@ -51,6 +51,16 @@ class LiveDataAgent:
         self.last={};self.team_refresh={};self.calls=0;self.counts=Counter();self.bytes=0;self.files=0
         self.status={'status':'NOT_STARTED'}
         self.last_roster={};self.roster_reviewer=None
+        self.euro_cache={}
+
+    def _roster_get(self,url,*,deadline):
+        from hybrid_engine.current_roster import native_get
+        if self.calls>=PER_CYCLE:
+            return dict(status='AGENT_CYCLE_BUDGET')
+        self.calls+=1
+        result=native_get(url,deadline=deadline)
+        self.counts['ROSTER_'+str(result.get('status','UNKNOWN'))]+=1
+        return result
 
     def _native(self,provider,url):
         if self.calls>=PER_CYCLE:return dict(provider=provider,source_url=url,status='AGENT_CYCLE_BUDGET')
@@ -69,6 +79,19 @@ class LiveDataAgent:
 
     def _save(self,folder,kind,value):
         import json
+        # Deduplicate large native documents while retaining each receipt's
+        # original clocks and envelope hash. Reconstruction requires the body pin.
+        if kind=='source' and 'document' in value:
+            body=value['document'];pin=digest(body)
+            self._save(folder,'document',body)
+            value=dict(format='AGENT_SOURCE_ENVELOPE_V1',original_sha256=digest(value),
+                document_sha256=pin,receipt={k:v for k,v in value.items() if k!='document'})
+        elif kind=='catalog' and 'raw' in value.get('payload',{}):
+            body=value['payload']['raw'];pin=digest(body)
+            self._save(folder,'document',body)
+            value=dict(format='AGENT_CATALOG_ENVELOPE_V1',original_sha256=digest(value),
+                raw_sha256=pin,catalog_sha256=value['sha256'],
+                payload={k:v for k,v in value['payload'].items() if k!='raw'})
         path=folder/(kind+'-'+digest(value)+'.json')
         size=len((json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode())
         if path.exists():
@@ -129,14 +152,50 @@ class LiveDataAgent:
         for league,code in (('EUROLEAGUE','E'),('EUROCUP','U')):
             url=f'https://api-live.euroleague.net/v2/competitions/{code}/seasons/{code}{year}/games'
             try:
-                c=self._catalog('EUROLEAGUE_LIVE',url,year,code)
-                upcoming=sum(not g['completed'] and now+300<g['start_ts_utc']<=now+36*3600 for g in c['payload']['fixtures'])
-                result['leagues'][league]=['CATALOG_OBSERVED',f'UPCOMING_{upcoming}']
+                cached=self.euro_cache.get((code,year))
+                if cached and 0<=now-cached[0]<1800:
+                    stamp,fixtures=cached
+                    state='CATALOG_CACHED_NOT_FRESH'
+                else:
+                    c=self._catalog('EUROLEAGUE_LIVE',url,year,code)
+                    fixtures=[(g['completed'],g['start_ts_utc']) for g in c['payload']['fixtures']]
+                    stamp=c['payload']['observed_at_utc']
+                    self.euro_cache={(k,v):x for (k,v),x in self.euro_cache.items() if v==year}
+                    self.euro_cache[(code,year)]=(stamp,fixtures)
+                    state='CATALOG_OBSERVED'
+                upcoming=sum(not completed and now+300<start<=now+36*3600 for completed,start in fixtures)
+                result['leagues'][league]=[state,f'UPCOMING_{upcoming}',f'SOURCE_AGE_{now-stamp}s']
             except ERRORS as exc:result['leagues'][league]=['UNAVAILABLE_'+type(exc).__name__]
         for g in sorted(targets.values(),key=lambda g:(g['start_ts_utc'],g['canonical_id'])):
             for side in ('home','away'):teams.setdefault(g[side+'_team_id'],g['start_ts_utc'])
         eligible=[t for t in teams if now-self.team_refresh.get(t,0)>=HISTORY_REFRESH]
-        if eligible:
+        self.last_roster={k:v for k,v in self.last_roster.items() if now-v<7200}
+        roster_targets=[g for g in targets.values()
+            if 900<g['start_ts_utc']-now<=5400
+            and now-self.last_roster.get(g['canonical_id'],0)>=900]
+        if roster_targets and self.bytes<DISK_CAP-100*1024*1024 and self.files<MAX_FILES-32:
+            # Prioritize near-tip availability instead of an extra history task.
+            g=min(roster_targets,key=lambda x:(self.last_roster.get(x['canonical_id'],0),x['start_ts_utc'],x['canonical_id']))
+            self.last_roster[g['canonical_id']]=now
+            try:
+                from hybrid_engine.current_roster import CurrentRosterReview
+                if self.roster_reviewer is None:
+                    self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
+                        bounded_public_pdf_fallback=False)
+                ctx=dict(league='NBA',season=f'{year}/{year+1}',fixture_id=g['canonical_id'],
+                    provider_fixture_ids=g['provider_fixture_ids'],fixture_start_utc=g['start_ts_utc'],
+                    prediction_generated_at_utc=None,source_probe=True,
+                    home=dict(provider_id=g['home_team_id'],official_name=g['names']['home']),
+                    away=dict(provider_id=g['away_team_id'],official_name=g['names']['away']))
+                ctx['original_snapshot_sha256']=digest(ctx)
+                review=self.roster_reviewer.review(ctx)
+                result['roster']=dict(fixture_id=g['canonical_id'],status=review.get('status'),
+                    official_code=review.get('official_code'),official_rows=review.get('official_fixture_rows',0),
+                    observed_rows=len(review.get('records',[])),lineup_verified=False)
+                self._disk()
+            except ERRORS as exc:
+                result['roster']=dict(status='PARTIAL_OR_UNAVAILABLE',error=type(exc).__name__)
+        elif eligible:
             team=min(eligible,key=lambda t:(self.team_refresh.get(t,0),teams[t],t))
             # One team per cycle; schedule plus ten summaries fit within the budget.
             self.team_refresh[team]=now
@@ -162,7 +221,7 @@ class LiveDataAgent:
                 result['history']=dict(team_id=team,status='PARTIAL_OR_UNAVAILABLE',error=type(exc).__name__)
         result['native_requests']=self.calls;result['source_status']=dict(self.counts)
         result['stored_bytes']=self.bytes;result['stored_files']=self.files
-        result['roster']='NOT_COLLECTED_IN_THIS_STAGE'
+        if result['roster'] is None:result['roster']='NO_ELIGIBLE_WINDOW_OR_STORAGE_RESERVE'
         result['market']='PAID_QUERIES_DISABLED'
         result['completed_at_utc']=int(self.clock())
         result['status']='LIVE_SHADOW_OBSERVED' if any('CATALOG_OBSERVED' in v for v in result['leagues'].values()) else 'LIVE_SHADOW_NO_SOURCE'
@@ -180,7 +239,8 @@ class LiveDataAgent:
         lines.append(f"Son döngü native sorgu: {r.get('native_requests',0)} | üst sınır {PER_CYCLE}")
         lines.extend(k+': '+str(v) for k,v in sorted(r.get('source_status',{}).items()))
         lines.append(f"Kanıt alanı: {r.get('stored_files',0)} dosya / {r.get('stored_bytes',0)} bayt")
-        lines.append('Sakatlık ve Avrupa box/dakika/piyasa toplama bu aşamada bağlı değil.')
+        lines.append('NBA sakatlık: '+str(r.get('roster','NOT_STARTED')))
+        lines.append('Avrupa box/dakika/piyasa toplama bu aşamada bağlı değil.')
         lines.append('Gözlenen veri ≠ eksiksiz veri. Canlı skor faydası ölçülmedi.')
         return lines
 
