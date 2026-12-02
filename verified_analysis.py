@@ -1022,7 +1022,24 @@ def analysis_response(snapshot,created):
                     lines.append('Kaynak: '+html.escape(str(row['source_url']))+' | '+pub.strftime('%d.%m.%Y %H:%M:%S')+' TSİ | Gözlem '+obs.strftime('%H:%M:%S')+' TSİ | SHA '+html.escape(row['source_document_sha256'][:16]))
             delta=joint['score_delta']
             lines.append('Öğrenilmiş model farkı (ev/deplasman): '+f"{delta['home']:+.2f} / {delta['away']:+.2f}")
+        training=eu.get('training_sha256')
+        if training:
+            lines.append('Geçmiş gerçek box score eğitim SHA: '+html.escape(str(training)))
+        for side,label in (('home','Ev'),('away','Dep')):
+            mins=(eu.get('expected_minutes') or {}).get(side,{})
+            historic=(eu.get('historical_expected_minutes') or {}).get(side,{})
+            count=(eu.get('history_games') or {}).get(side)
+            coverage=(eu.get('registered_minute_coverage') or {}).get(side)
+            if mins and historic and isinstance(coverage,(int,float)):
+                lines.append(f'{label} | Geçmiş maç {count} | Native dakika kapsamı %{coverage*100:.2f} | S1 {sum(historic.values()):.2f} dk | Seçili {sum(mins.values()):.2f} dk')
+                lines.append(label+' dakika (oyuncu ID: S1 → seçili): '+html.escape(', '.join(
+                    f"{pid}: {historic.get(pid,0):.2f}→{mins.get(pid,0):.2f}" for pid in sorted(set(mins)|set(historic)))))
         paired=eu.get('paired_qmc_scores') or {}
+        if paired and paired.get('S2_official_out_rotation') is None:
+            lines.append('S2 QMC: YOK — ana skorda resmî OUT uygulanmadı.')
+        if paired.get('seed') is not None:
+            lines.append('Ortak QMC seed: '+html.escape(str(paired['seed'])))
+        lines.append('Kalibrasyon: '+html.escape(str(eu.get('calibration_status','NOT_VERIFIED'))))
         for key in ('S0_team_control','S1_historical_rotation','S2_official_out_rotation'):
             row=paired.get(key)
             if row:lines.append(key.split('_')[0]+' QMC: '+f"{row['home']:.2f} / {row['away']:.2f} / {row['total']:.2f}")
