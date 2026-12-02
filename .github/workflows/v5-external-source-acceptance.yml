@@ -1,0 +1,162 @@
+name: V5 external source acceptance
+on:
+  push:
+    branches:
+      - ci/v5-external-source-acceptance-20261202
+  workflow_dispatch:
+    inputs:
+      fixture_day:
+        description: "Prematch EuroLeague fixture date (TSI)"
+        required: true
+        default: "2026-12-03"
+      home:
+        description: "Exact home team"
+        required: true
+        default: "Anadolu Efes Istanbul"
+      away:
+        description: "Exact away team"
+        required: true
+        default: "Valencia Basket"
+permissions:
+  contents: read
+concurrency:
+  group: v5-external-source-acceptance
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+jobs:
+  code:
+    name: New resilience tests (no old synthetic replay)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install -r requirements.txt pytest pytest-asyncio
+      - name: Compile and run only new tests
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          git rev-parse HEAD | tee ci-evidence/commit.txt
+          python -m py_compile hybrid_engine/europe_injury_public_sources.py hybrid_engine/data_agent_live.py hybrid_engine/europe_player_shadow.py verified_analysis.py scripts/ci_source_access_audit.py
+          python -m pytest -v -s tests/test_data_agent_live.py -k euro_resilience --junitxml=ci-evidence/resilience.xml 2>&1 | tee ci-evidence/resilience.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: code-acceptance
+          path: ci-evidence/
+          retention-days: 14
+  native:
+    name: Native APIs, NBA PDF, public market endpoint, auth metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install -r requirements.txt
+      - name: Real network audit (no market credit queries)
+        env:
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          API_BASKETBALL_KEY: ${{ secrets.API_BASKETBALL_KEY }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          python -m scripts.ci_source_access_audit ci-evidence/native.json 2>&1 | tee ci-evidence/native.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-source-evidence
+          path: ci-evidence/
+          retention-days: 14
+  participation:
+    name: Actual fixture participation source gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install -r requirements.txt pytest pytest-asyncio
+      - name: Run unchanged strict live acceptance
+        env:
+          ZEYNAL_LIVE_PARTICIPATION: "1"
+          ZEYNAL_LIVE_FIXTURE_DAY: ${{ inputs.fixture_day || '2026-12-03' }}
+          ZEYNAL_LIVE_HOME: ${{ inputs.home || 'Anadolu Efes Istanbul' }}
+          ZEYNAL_LIVE_AWAY: ${{ inputs.away || 'Valencia Basket' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          python -m pytest -v -s --tb=short tests/test_data_agent_live.py::test_euro_participation_live_acceptance --junitxml=ci-evidence/participation.xml 2>&1 | tee ci-evidence/participation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: participation-source-evidence
+          path: ci-evidence/
+          retention-days: 14
+  clubs:
+    name: All 82 official club news entry points
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install -r requirements.txt
+      - name: Bounded robots-gated registry scan
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          python -m hybrid_engine.official_all_82_club_batch --live --summary | tee ci-evidence/clubs.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p=json.loads(Path('ci-evidence/clubs.json').read_text())
+          for row in p['results']:
+              print(row['club_key'], row['status'], 'robots',row.get('robots_http_status'),'HTTP',row.get('source_http_status'))
+          print({k:p[k] for k in ('registry_size','source_observed_count','source_blocked_or_unavailable_count','unattempted_count','scan_complete')})
+          assert p['registry_size']==82 and p['scan_complete'] and p['source_observed_count']==82, 'ALL_CLUB_ACCESS_NOT_VERIFIED'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: club-source-evidence
+          path: ci-evidence/
+          retention-days: 14
+  acceptance:
+    name: Overall access gate (fail closed)
+    needs: [code, native, participation, clubs]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every gate to succeed
+        env:
+          CODE: ${{ needs.code.result }}
+          NATIVE: ${{ needs.native.result }}
+          PARTICIPATION: ${{ needs.participation.result }}
+          CLUBS: ${{ needs.clubs.result }}
+        run: |
+          printf 'Code=%s Native=%s Participation=%s Clubs=%s\n' "$CODE" "$NATIVE" "$PARTICIPATION" "$CLUBS" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'No deployment, no actual player participation claim, no paid market coverage claim.' >> "$GITHUB_STEP_SUMMARY"
+          test "$CODE" = success && test "$NATIVE" = success && test "$PARTICIPATION" = success && test "$CLUBS" = success
