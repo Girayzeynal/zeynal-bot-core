@@ -272,7 +272,7 @@ def adaptive_period_bias(records,target,cutoff,model_digest):
     return bias_review(records,target,cutoff,model_digest)
 
 
-def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None,euro_participation=None):
+def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=(),box_receipts=(),player_directory=None,historical_records=(),rotation_inputs=None,euro_registration=None,euro_participation=None,euro_official_out_enabled=False):
     """One live score path: verified team posterior, then shared MC/RQMC.
     No external LLM, arbitrary tempo multiplier or unsigned player boost.
     """
@@ -327,7 +327,7 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
             missing.remove('pace')
         except (Abstain,ValueError,KeyError,TypeError) as exc:
             components['possession_reason']=str(exc) if isinstance(exc,Abstain) else 'INVALID_POSSESSION_INPUT'
-        if rotation_inputs is not None or player_directory:
+        if (rotation_inputs is not None or player_directory) and (target['league']=='NBA' or euro_registration is None):
             try:
                 from hybrid_engine.integrated_player import paired_player,rotation_score_delta
                 player=None
@@ -364,11 +364,11 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         # confirmed lineup. When the isolated agent provides its evidence,
         # apply the paired player delta once BEFORE all score simulations.
         # Retain the unadjusted control on exactly the same random law.
-        euro_player=None;control_means=None
+        euro_player=None;control_means=None;injury_reference_means=None
         if euro_registration is not None and target['league'] in ('EuroLeague','EuroCup'):
             try:
                 from hybrid_engine.europe_player_shadow import candidate
-                out_opt_in=os.getenv('ZEYNAL_EURO_OFFICIAL_OUT_PRIMARY')=='1'
+                out_opt_in=euro_official_out_enabled is True
                 candidate_player=(candidate(cut,euro_registration,euro_participation,allow_official_out=True)
                     if euro_participation is not None and out_opt_in else
                     candidate(cut,euro_registration,euro_participation) if euro_participation is not None else
@@ -376,6 +376,14 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 delta=np.asarray([candidate_player['player_delta'][k] for k in ('home','away')],dtype=float)
                 adjusted=means+means/means.sum(axis=0)*delta
                 if not np.isfinite(adjusted).all() or np.any(adjusted<0):raise ValueError('EURO_PLAYER_ADJUSTED_SCORE_INVALID')
+                if candidate_player.get('participation_changes_primary'):
+                    historic_delta=np.asarray([candidate_player['historical_player_model'][k]-
+                        candidate_player['team_control'][k] for k in ('home','away')],dtype=float)
+                    injury_reference_means=means+means/means.sum(axis=0)*historic_delta
+                    if not np.isfinite(injury_reference_means).all() or np.any(injury_reference_means<0):
+                        # Neither select an invalid reference nor apply an uncheckable change.
+                        injury_reference_means=None
+                        raise ValueError('EURO_OUT_HISTORICAL_REFERENCE_INVALID')
                 control_means=means.copy();means=adjusted
                 euro_player=candidate_player
                 components['player']=dict(euro_player,active_for_primary_score=True,
@@ -393,9 +401,11 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
         from hybrid_engine.adaptive_learning import learn
         correction,cal=learn(historical_records,target,cutoff,MODEL_DIGEST)
         components['adaptive_bias']=cal
-        if cal['guard_passed'] and np.all(means+correction>=0) and (control_means is None or np.all(control_means+correction>=0)):
+        if (cal['guard_passed'] and np.all(means+correction>=0) and (control_means is None or np.all(control_means+correction>=0))
+            and (injury_reference_means is None or np.all(injury_reference_means+correction>=0))):
             means+=correction;missing.remove('adaptive_bias');cal['applied']=True
             if control_means is not None:control_means+=correction
+            if injury_reference_means is not None:injury_reference_means+=correction
         elif cal['guard_passed']:
             cal['status']='BIAS_HELD_INVALID_TARGET_SCORE'
         mc,qmc=joint_period_paths(means,history,posterior=qref)
@@ -438,6 +448,12 @@ def project_live_scores(history,home_id,away_id,catalogs,target,cutoff,quotes=()
                 selected_score={k:prediction[k] for k in ('home','away','total')},
                 selected_quarters=deepcopy(prediction['quarters']),
                 paired_same_seed=True,automatic_production_promotion=False)
+            if injury_reference_means is not None:
+                _,injury_reference=joint_period_paths(injury_reference_means,history,posterior=qref)
+                ir=injury_reference.summary()
+                before=dict(home=ir['home'],away=ir['away'],total=ir['home']+ir['away'])
+                components['europe_player_shadow']['injury_reference_score']=before
+                components['europe_player_shadow']['injury_qmc_delta']={k:prediction[k]-before[k] for k in before}
         try:
             prediction['market']=compare_observed_quotes(quotes,target,qmc,cutoff,full_scores)
         except (ValueError,KeyError,TypeError):
@@ -703,6 +719,7 @@ class VerifiedAnalyzeService:
                         if type(native_round) is int and 1<=native_round<=99:pc['native_round']=native_round
                     packet=await asyncio.to_thread(self.euro_participation_archive,pc,euro_kwargs['euro_registration'],cutoff)
                     euro_kwargs['euro_participation']=packet
+                    euro_kwargs['euro_official_out_enabled']=os.getenv('ZEYNAL_EURO_OFFICIAL_OUT_PRIMARY')=='1'
                     participation_status=packet.get('status','SOURCE_PACKET_STATUS_MISSING') if isinstance(packet,dict) else 'SOURCE_PACKET_MISSING_OR_INVALID'
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError,OverflowError):
                     participation_status='AGENT_PARTICIPATION_READ_FAILED'
@@ -740,6 +757,18 @@ class VerifiedAnalyzeService:
                 prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
                     report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),None,historical_records,None)
                 prediction['components']['native_rotation_reason']='ROSTER_INPUT_EXPIRED_BEFORE_PUBLICATION'
+            if code!='NBA':
+                applied_out=prediction['components'].get('europe_player_shadow') or {}
+                if applied_out.get('participation_changes_primary'):
+                    deadline=(applied_out.get('official_out_joint') or {}).get('valid_until_utc')
+                    if type(deadline) is not int or int(time.time())>=deadline:
+                        euro_kwargs['euro_official_out_enabled']=False
+                        prediction,series=await asyncio.to_thread(project_live_scores,games,report['home']['provider_id'],
+                            report['away']['provider_id'],catalogs,target,cutoff,quotes,list(box_receipts.values()),
+                            os.getenv('ZEYNAL_PLAYER_INPUT_DIR'),historical_records,rotation_inputs,**euro_kwargs)
+                        prediction['components']['europe_official_out_publication_status']='OUT_HELD_EXPIRED_BEFORE_PUBLICATION'
+                    else:
+                        prediction['components']['europe_official_out_publication_status']='OUT_EVIDENCE_FRESH_AT_PUBLICATION_RECHECK'
             if code=='NBA':
                 prediction['components']['agent_nba_archived_summary_count']=len(nba_archive_receipts)
                 prediction['components']['agent_nba_archived_summary_sources']=[dict(receipt_sha256=digest(r),source={k:x for k,x in r.items() if k!='document'}) for r in nba_archive_receipts.values()]
@@ -876,6 +905,17 @@ def analysis_response(snapshot,created):
                     ' | '+html.escape(str(evidence['side']))+' | 0 dk varsayımı | '+html.escape(evidence['evidence_sha256'][:16]))
             delta=joint['score_delta']
             lines.append('Öğrenilmiş model farkı (ev/deplasman): '+f"{delta['home']:+.2f} / {delta['away']:+.2f}")
+        before=eu.get('injury_reference_score');after=eu.get('selected_score')
+        if before and after:
+            lines.append('OUT öncesi QMC (ev/deplasman/toplam): '+f"{before['home']:.2f} / {before['away']:.2f} / {before['total']:.2f}")
+            lines.append('OUT sonrası QMC (ev/deplasman/toplam): '+f"{after['home']:.2f} / {after['away']:.2f} / {after['total']:.2f}")
+        status=snapshot['prediction']['components'].get('europe_official_out_publication_status')
+        if status:lines.append('Yayın kapısı: '+html.escape(str(status)))
+        for source in (eu.get('participation') or {}).get('source_status',[]):
+            if not isinstance(source,dict):continue
+            counts=source.get('rejection_counts') or {}
+            if counts:
+                lines.append(html.escape(str(source.get('source'))+' | '+', '.join(f'{k}:{n}' for k,n in sorted(counts.items()))))
         lines.append('Gerçek maç katılımı doğrulanmadı; katılım olasılığı üretilmedi.')
         score+='\n\n'+'\n'.join(lines)
     parts=[score] if len(score.encode('utf-16-le'))//2<=3200 else split_blocks(score.splitlines(),limit=3200)
