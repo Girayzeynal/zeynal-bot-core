@@ -414,11 +414,23 @@ def _sphere_fixture_heading(text,ctx):
     # Publisher's English fixture preview headline, with native calendar day.
     # No inferred publication timestamp and no round invented from a date.
     key=_word_text(text)
-    expected=_word_text(d.strftime("%B")+" "+str(d.day)+" "+str(d.year))
+    months=("January","February","March","April","May","June","July","August","September","October","November","December")
+    expected=_word_text(months[d.month-1]+" "+str(d.day)+" "+str(d.year))
     if not _contains_words(key,expected) or not _contains_words(key,"euroleague"):return False
     sides=re.split(r"\bvs\b",key,maxsplit=1)
-    return len(sides)==2 and any(_contains_words(sides[0],n) for n in _opponent_names(ctx,"away")) and any(
-        _contains_words(sides[1],n) for n in _opponent_names(ctx,"home"))
+    def exact_team(side,phrase):
+        expected=ctx[side]["official_name"]
+        key=_official_team_key("EUROLEAGUE",expected)
+        # The source uses the short club display name in its fixture heading.
+        # Require the exact canonical team mapping, not a city substring.
+        if _official_team_key("EUROLEAGUE",phrase)==key and key:return True
+        reviewed={"euroleague_anadolu_efes_istanbul":("anadolu efes","anadolu efes istanbul"),
+                  "euroleague_valencia_basket":("valencia","valencia basket","valencia basketball")}
+        return _word_text(phrase) in {_word_text(expected),*reviewed.get(key,())}
+    if len(sides)!=2:return False
+    left=re.sub(r"^en\s+","",sides[0]).strip()
+    right=re.split(r"\b(?:prediction|predictions|odds|euroleague)\b",sides[1],maxsplit=1)[0].strip()
+    return exact_team("home",left) and exact_team("away",right)
 
 
 def _article_links_for_fixture(body,spec,ctx):
@@ -442,7 +454,7 @@ def _article_links_for_fixture(body,spec,ctx):
                 if not _safe_url(url) or p.hostname!="basketballsphere.com" or not re.fullmatch(r"/en/[a-z0-9-]{12,200}/?",p.path):continue
             except (TypeError,ValueError):continue
             label=a.get_text(" ",strip=True)
-            if not _sphere_fixture_heading(label+" "+p.path,ctx):continue
+            if not (_sphere_fixture_heading(label,ctx) or _sphere_fixture_heading(p.path,ctx)):continue
             leads[url]=dict(title=label[:120],url=url)
         return [leads[url] for url in sorted(leads)[:4]]
     if spec["kind"]!="OFFICIAL_CLUB_INDEX" and spec["name"] not in ("EUROHOOPS","EUROHOOPS_REPORTS","BASKETNEWS","OFFICIAL_LEAGUE"):return []
@@ -1246,6 +1258,8 @@ def bind_participation(ctx,registration,observations,cutoff):
             if not 0<len(body)<=MAX_INDEX_BYTES or hashlib.sha256(body).hexdigest()!=obs["document_sha256"]:
                 source_state["status"]="SOURCE_BODY_HASH_REFUSED";continue
             candidates,_=_page_candidates(body,url,participation=True)
+            if spec["name"] in ("EUROHOOPS_REPORTS","BASKETBALL_SPHERE_MATCH_REPORTS"):
+                candidates=[] # discovery index, never player/fixture evidence
             if spec["name"]=="BASKETLOGY":candidates.extend(_basketlogy_card_candidates(body,ctx,names))
             source_state["candidate_rows"]=len(candidates)
             meta=parse_participation_metadata(body,observed_at_utc=stamp,source_url=url)
@@ -1344,6 +1358,9 @@ def bind_participation(ctx,registration,observations,cutoff):
                         ameta=parse_participation_metadata(raw,observed_at_utc=stamp_a,source_url=article["url"])
                         ap=ameta["published_utc"]
                         official_article=spec["kind"]=="OFFICIAL_CLUB_INDEX"
+                        if spec["name"] in ("EUROHOOPS_REPORTS","BASKETBALL_SPHERE_MATCH_REPORTS") and not (
+                            _verified_robots(parent) and _verified_robots(article)):
+                            rejected("ARTICLE_ROBOTS_EVIDENCE_REFUSED");continue
                         if ameta["publication_time_status"]!="PRECISE_PAGE_PUBLICATION_TIME":
                             rejected(ameta["publication_time_status"])
                             # A date-only official statement is useful for
