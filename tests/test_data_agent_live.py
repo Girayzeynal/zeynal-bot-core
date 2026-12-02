@@ -69,3 +69,16 @@ def test_europe_rotation_units_and_shadow_no_primary_mutation():
     result=attach(p,dict(player_delta=dict(home=2,away=-1)))
     assert result['shadow_score']==dict(home=82,away=75,total=157)
     assert p['home']==80 and p['quarters']['home']==[20]*4
+
+
+def test_live_status_is_running_before_native_response(tmp_path):
+    seen=[]
+    def denied(provider,url):
+        seen.append(dict(a.status))
+        return dict(provider=provider,source_url=url,status='SOURCE_RATE_LIMITED',http_status=429,retry_after_seconds=600)
+    a=LiveDataAgent(tmp_path/'agent',fetcher=denied)
+    a.step()
+    assert seen and seen[0]['status']=='LIVE_SHADOW_RUNNING'
+    assert seen[0]['native_requests']==1
+    assert seen[0]['current_stage']=='REQUEST_IN_PROGRESS'
+    assert a.status['status']=='LIVE_SHADOW_NO_SOURCE'

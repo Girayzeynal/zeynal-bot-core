@@ -54,23 +54,36 @@ class LiveDataAgent:
         self.team_refresh={};self.calls=0;self.counts=Counter();self.bytes=0;self.files=0
         self.status={'status':'NOT_STARTED'}
         self.last_roster={};self.roster_reviewer=None
+        self.cycle_started=None
         self.euro_cache={};self.euro_tasks={};self.euro_box_attempts={};self.news_attempts={}
         self.admitted={};self.admission_lock=threading.Lock();self.handoff_hits=0
         self.last_euro=0;self.last_nba=0
         self.euro_history_index={};self.history_index_ready=False;self.euro_handoff_hits=0
+
+    def _progress(self,provider=None,stage=None):
+        # Publish a fresh, immutable status summary before blocking I/O.
+        # Telegram may read it while the worker is still inside a request.
+        if self.status.get('status')!='LIVE_SHADOW_RUNNING':return
+        self.status=dict(self.status,native_requests=self.calls,source_status=dict(self.counts),
+            stored_bytes=self.bytes,stored_files=self.files,progress_at_utc=int(self.clock()),
+            current_provider=provider or self.status.get('current_provider'),
+            current_stage=stage or self.status.get('current_stage'))
 
     def _roster_get(self,url,*,deadline):
         from hybrid_engine.current_roster import native_get
         if self.calls>=PER_CYCLE:
             return dict(status='AGENT_CYCLE_BUDGET')
         self.calls+=1
+        self._progress('NBA_ROSTER','REQUEST_IN_PROGRESS')
         result=native_get(url,deadline=deadline)
         self.counts['ROSTER_'+str(result.get('status','UNKNOWN'))]+=1
+        self._progress('NBA_ROSTER','RESPONSE_OBSERVED')
         return result
 
     def _native(self,provider,url):
         if self.calls>=PER_CYCLE:return dict(provider=provider,source_url=url,status='AGENT_CYCLE_BUDGET')
         self.calls+=1
+        self._progress(provider,'REQUEST_IN_PROGRESS')
         return self.fetcher(provider,url)
 
     def _disk(self):
@@ -121,6 +134,7 @@ class LiveDataAgent:
             with self.admission_lock:
                 self.admitted[(provider,url)]=(r['document_sha256'],r['observed_at_utc'],r['ingested_at_utc'])
                 while len(self.admitted)>64:self.admitted.pop(next(iter(self.admitted)))
+        self._progress(provider,'RESPONSE_OBSERVED')
         return r
 
     def forecast_transport(self,provider,url):
@@ -316,6 +330,7 @@ class LiveDataAgent:
                 def budgeted(url,**kw):
                     if self.calls>=PER_CYCLE:return dict(status='AGENT_CYCLE_BUDGET')
                     self.calls+=1
+                    self._progress('EUROPE_PUBLIC_NEWS','REQUEST_IN_PROGRESS')
                     return request(url,**kw)
                 news=probe(spec,requester=budgeted,now=now,read_article=False)
                 self._save(self.raw,'news-candidate',news)
@@ -335,6 +350,10 @@ class LiveDataAgent:
     def step(self):
         self.calls=0;self.counts=Counter()
         now=int(self.clock());local=datetime.fromtimestamp(now,IST)
+        self.cycle_started=now
+        self.status=dict(status='LIVE_SHADOW_RUNNING',observed_at_utc=now,progress_at_utc=now,
+            native_requests=0,source_status={},stored_bytes=self.bytes,stored_files=self.files,
+            current_stage='STORAGE_AND_ARCHIVE_CHECK',paid_requests=0)
         year=local.year if local.month>=7 else local.year-1
         result=dict(status='LIVE_SHADOW_PARTIAL',observed_at_utc=now,leagues={},history=None,
             roster=None,paid_requests=0,production_changed=False)
@@ -480,7 +499,12 @@ class LiveDataAgent:
         r=self.status
         lines=['','ZEYNAL | CANLI VERİ AJANI • SHADOW',
                r['status'],'NBA geçmişi: güvenli önbellek aktarımı • ek ücretli sorgu 0']
-        if r.get('observed_at_utc'):lines.append('Kontrol '+tsi(r['observed_at_utc']))
+        if r.get('observed_at_utc'):lines.append('Döngü başlangıcı '+tsi(r['observed_at_utc']))
+        if r.get('status')=='LIVE_SHADOW_RUNNING':
+            lines.append('İlk/sonraki döngü sürüyor; sonuç bekleniyor.')
+            lines.append('Son ilerleme '+tsi(r['progress_at_utc'])+' | '+str(r.get('current_provider') or 'YEREL')+' | '+str(r.get('current_stage')))
+        if r.get('completed_at_utc'):lines.append('Döngü tamamlandı '+tsi(r['completed_at_utc']))
+        if r.get('error'):lines.append('Hata: '+str(r['error']))
         for league,v in r.get('leagues',{}).items():lines.append(league+' | '+ ' / '.join(v))
         if 'nba_upcoming_observed' in r:lines.append(f"NBA gözlenen yaklaşan maç: {r['nba_upcoming_observed']}")
         if r.get('history'):lines.append('Takım geçmişi: '+str(r['history']))
@@ -488,7 +512,7 @@ class LiveDataAgent:
         lines.extend(k+': '+str(v) for k,v in sorted(r.get('source_status',{}).items()))
         lines.append(f"Kanıt alanı: {r.get('stored_files',0)} dosya / {r.get('stored_bytes',0)} bayt")
         lines.append('NBA sakatlık: '+str(r.get('roster','NOT_STARTED')))
-        lines.append('Avrupa görev: '+str(r.get('europe','NO_ELIGIBLE_TASK')))
+        lines.append('Avrupa görev: '+str(r.get('europe','NOT_YET_REPORTED' if r['status'] in ('NOT_STARTED','LIVE_SHADOW_RUNNING') else 'NO_ELIGIBLE_TASK')))
         lines.append('Piyasa: '+str(r.get('market','NOT_STARTED')))
         lines.append('Tahmin veri aktarımı (NBA geçmişi, toplam): '+str(r.get('forecast_handoff_hits',0)))
         lines.append('Avrupa arşivlenmiş box aktarımı (toplam): '+str(r.get('euro_handoff_hits',0))+' | indeks '+str(r.get('euro_history_indexed',0)))
@@ -502,5 +526,5 @@ async def run(app):
     while True:
         try:await asyncio.to_thread(agent.step)
         except asyncio.CancelledError:raise
-        except Exception as exc:agent.status={'status':'LIVE_SHADOW_ERROR','error':type(exc).__name__}
+        except Exception as exc:agent.status=dict(agent.status,status='LIVE_SHADOW_ERROR',error=type(exc).__name__,completed_at_utc=int(agent.clock()))
         await asyncio.sleep(INTERVAL)

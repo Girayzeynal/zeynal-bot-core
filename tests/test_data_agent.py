@@ -48,3 +48,16 @@ class AgentTests(TestCase):
             self.assertEqual(len(agent.settled),1);self.assertIsNotNone(agent.finished)
             self.assertEqual(path.read_bytes(),before)
             self.assertIn('canlı sorgu 0',' '.join(agent.render()))
+
+
+    def test_post_generation_pin_not_hidden_as_success(self):
+        pins=[dict(observed_at_utc=101,ingested_at_utc=102)]
+        p=dict(fixture_id='fixture',league='NBA',model_digest='m',prediction_generated_at_utc=100,
+               input_clocks=pins,source_digest=digest(pins),prediction={})
+        row=dict(fixture_id='fixture',league='NBA',model_digest='m',snapshot_sha256=digest(p),
+                 fixture_start_utc=1000,first_archived_at_utc=110,actual=None)
+        result=inspect_snapshot(row,p,SourceAssets({}))
+        self.assertEqual(result['fields']['source_clock'],BAD)
+        self.assertEqual(result['source_audit']['clock_post_generation_prearchive_pins'],1)
+        self.assertEqual(result['source_audit']['clock_invalid_order_or_post_archive_pins'],0)
+        self.assertEqual(result['source_audit']['clock_digest_mismatch_records'],0)

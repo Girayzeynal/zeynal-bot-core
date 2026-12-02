@@ -80,6 +80,16 @@ def inspect_snapshot(row,snapshot,assets):
         flags['source_clock']=OBS
     else:flags['source_clock']=BAD
     audit=source_audit(snapshot,assets)
+    # V5 legacy snapshots combine feature pins and the subsequent identity
+    # recheck. A late pin is not by itself proof of model data leakage.
+    # Preserve the strict clock flag; explain the distinct causes.
+    archived=row['first_archived_at_utc']
+    audit['clock_records_with_pins']=int(bool(pins))
+    audit['clock_late_publication_records']=int(bool(pins) and not clock_ok(generated,archived,tip-LEAD-1))
+    audit['clock_digest_mismatch_records']=int(bool(pins) and digest(pins)!=snapshot.get('source_digest'))
+    audit['clock_invalid_order_or_post_archive_pins']=sum(not clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),archived) for p in pins)
+    audit['clock_post_generation_prearchive_pins']=sum(clock_ok(p.get('observed_at_utc'),p.get('ingested_at_utc'),archived)
+        and type(generated) is int and p['ingested_at_utc']>generated for p in pins)
     if audit['invalid'] or audit['late']:flags['raw_source']=BAD
     elif not audit['expected'] or audit['missing'] or not pins or audit['pin_matches']!=len(pins):
         flags['raw_source']=GAP
@@ -186,6 +196,9 @@ class DataAgent:
         s=self.source_counts
         lines.append(f"Ham kaynak referansı {s['expected']} | hash+saat eşleşen {s['matched']} | eksik {s['missing']} | hatalı {s['invalid']} | geç {s['late']}")
         lines.append(f"Girdi pin eşleşmesi {s['pin_matches']}/{s['pin_count']} | kayıt denetim hatası {sum(self.failures.values())}")
+        lines.append(f"Saat ayrımı: son 5 dk/geçersiz yayın saati {s['clock_late_publication_records']} kayıt | kaynak pin özeti uyuşmazlığı {s['clock_digest_mismatch_records']} kayıt")
+        lines.append(f"Bozuk sıra veya arşiv sonrası {s['clock_invalid_order_or_post_archive_pins']} pin | skor kesimi sonrası, arşiv öncesi {s['clock_post_generation_prearchive_pins']} pin")
+        lines.append('Eski V5 son fikstür kontrolü ile model girdi pinleri ayrı değil; kesim sonrası pin tek başına veri sızıntısı kanıtı değildir.')
         lines.append('Gözlem ≠ bağımsız kaynak onayı. Tamamlanan tarama ≠ eksiksiz veri.')
         lines.append('Arşiv değişmediyse ve hata yoksa tarama tekrarlanmaz. Canlı kaynak durumu ayrı gösterilir.')
         return lines
