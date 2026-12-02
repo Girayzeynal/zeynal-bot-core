@@ -646,3 +646,226 @@ def install_display(state,assessments):
                 entry['section_pages']['audit']=split_blocks(entry['sections']['audit'].splitlines(),limit=3200)
             return result
     state['verified_analysis_service']=Display()
+
+
+def nba_p0_archive_assessment(root, review_sha256, *, original=None, live=False, release_sha=None, output=None):
+    """Read actual wave-one receipts; offline replay never creates a forecast.
+
+    Live isolated publication is a separate immutable current assessment,
+    never an update to the original ledger or its performance cohort.
+    """
+    import json,re
+    from hybrid_engine.boxes import normalize_box,url_for
+    from hybrid_engine.conditional_rotation import conditional_rotation
+    from hybrid_engine.player_minutes import projection
+    from hybrid_engine.rotation_efficiency import training_rows
+    from historical_research import historical_rows
+    from season_archive_inventory import validate_catalog
+    from verified_analysis import project_live_scores,MODEL_DIGEST,MODEL_VERSION
+    root=local_path(root)
+    def read(path,limit=8*1024*1024):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size>limit:
+            raise ValueError('P0_ARCHIVE_FILE_REFUSED')
+        return json.loads(path.read_text())
+    def pin(value):
+        if not isinstance(value,str) or not re.fullmatch('[0-9a-f]{64}',value):
+            raise ValueError('P0_ARCHIVE_PIN_REQUIRED')
+        return value
+    def content(folder,kind,p):
+        p=pin(p);v=read(folder/(kind+'-'+p+'.json'))
+        if digest(v)!=p:raise ValueError('P0_ARCHIVE_CONTENT_PIN')
+        return v
+    raw=root/'receipts';roster=root/'roster'
+    review_sha256=pin(review_sha256)
+    w=read(roster/('review-'+review_sha256+'.json'),1024*1024)
+    review=w['payload']
+    if w['sha256']!=review_sha256 or digest(review)!=review_sha256:
+        raise ValueError('P0_REVIEW_PIN')
+    now=int(time.time());cutoff=now if live else review['observed_at_utc']
+    if not 0<review['observed_at_utc']<=cutoff<=now or cutoff>=review['valid_until_utc']:
+        raise Abstain('P0_REVIEW_EXPIRED_OR_CLOCK_INVALID')
+    if live and not 900<review['fixture_start_utc']-cutoff<=5400:
+        raise Abstain('P0_LIVE_90_TO_15_MINUTE_WINDOW_REQUIRED')
+    if not live and original is not None:raise ValueError('P0_OFFLINE_ORIGINAL_NOT_REQUIRED')
+    pdf_pin=pin(review['official_pdf_sha256'])
+    pdf=roster/('pdf-'+pdf_pin+'.pdf')
+    if pdf.is_symlink() or not pdf.is_file() or not 8<=pdf.stat().st_size<=8*1024*1024:
+        raise ValueError('P0_PDF_FILE_REFUSED')
+    body=pdf.read_bytes()
+    if not body.startswith(b'%PDF-') or hashlib.sha256(body).hexdigest()!=pdf_pin:
+        raise ValueError('P0_PDF_PIN')
+    extraction=content(roster,'pdf-extraction',review['official_extraction_receipt_sha256'])
+    if (extraction.get('source_pdf_sha256')!=pdf_pin or
+            extraction.get('rows_sha256')!=review['official_rows_sha256'] or
+            digest(extraction['rows'])!=review['official_rows_sha256'] or
+            extraction.get('worker_row_schema_verified') is not True or
+            review.get('official_pdf_http_status')!=200 or
+            review.get('official_pdf_clock_verified') is not True or
+            review.get('official_code')!='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' or
+            any(review.get(k)!=0 for k in ('official_target_identity_unmatched',
+                'official_fixture_rejected_rows','espn_directory_unmatched'))):
+        raise Abstain('P0_PDF_EXTRACTION_OR_IDENTITY_REFUSED')
+    def bounded(folder,pattern):
+        paths=sorted(folder.glob(pattern))
+        if len(paths)>4096:raise ValueError('P0_ARCHIVE_SCAN_BUDGET')
+        return paths
+    # Replay exact raw directory sources, not just the witness player list.
+    directories={}
+    from hybrid_engine.current_roster import roster_ids,bind_summary
+    for tid,d in review['directory_witnesses'].items():
+        if d.get('complete') is not True or d.get('http_status')!=200 or not 0<=cutoff-d['observed_at_utc']<=300:
+            raise Abstain('P0_DIRECTORY_INCOMPLETE_OR_STALE')
+        sources=[v for v in review['sources'] if v.get('url')==d['source_url'] and v.get('body_sha256')==d['body_sha256']]
+        if len(sources)!=1:raise ValueError('P0_DIRECTORY_SOURCE_BINDING')
+        meta=sources[0]
+        doc=read(roster/('source-'+digest(meta)+'.json'),17*1024*1024)
+        raw_body=bytes.fromhex(doc.pop('body_hex'))
+        if doc!=meta or hashlib.sha256(raw_body).hexdigest()!=d['body_sha256']:
+            raise ValueError('P0_DIRECTORY_RAW_PIN')
+        parsed=json.loads(raw_body)
+        # Native team name is checked again against target below.
+        directories[tid]=(d,parsed)
+    # Recover exact native summary envelopes and catalog raw documents.
+    receipts={}
+    for path in bounded(raw,'source-*.json'):
+        e=read(path,32768)
+        if path.stem!='source-'+digest(e):raise ValueError('P0_SOURCE_ENVELOPE_PIN')
+        if e.get('format')!='AGENT_SOURCE_ENVELOPE_V1':continue
+        meta=e['receipt'];url=meta.get('source_url','')
+        if meta.get('provider')!='ESPN' or '/summary?event=' not in url or meta.get('ingested_at_utc',cutoff+1)>cutoff:continue
+        doc=content(raw,'document',e['document_sha256']);rr=dict(meta,document=doc)
+        if (digest(rr)!=e['original_sha256'] or rr.get('document_sha256')!=e['document_sha256'] or
+                rr.get('status')!='DOCUMENT_RECEIVED' or rr.get('http_status')!=200 or rr.get('transport_fallback') or
+                not 0<rr['observed_at_utc']<=rr['ingested_at_utc']<=cutoff):
+            raise ValueError('P0_SUMMARY_SOURCE_REFUSED')
+        receipts.setdefault(url,[]).append(rr)
+    target=None;target_catalogs=[];candidates={}
+    for path in bounded(raw,'catalog-*.json'):
+        e=read(path)
+        if path.stem!='catalog-'+digest(e):raise ValueError('P0_CATALOG_ENVELOPE_PIN')
+        if e.get('format')!='AGENT_CATALOG_ENVELOPE_V1':continue
+        p=e['payload']
+        if p.get('provider')!='ESPN' or p.get('ingested_at_utc',cutoff+1)>cutoff:continue
+        b=dict(payload=dict(p,raw=content(raw,'document',e['raw_sha256'])),sha256=e['catalog_sha256'])
+        if digest(b)!=e['original_sha256']:raise ValueError('P0_CATALOG_ORIGINAL_PIN')
+        p=validate_catalog(b,trusted_sha256=b['sha256'])
+        for g in p['fixtures']:
+            if g['canonical_id']==review['fixture_id']:
+                if g['completed'] or g['start_ts_utc']!=review['fixture_start_utc'] or g['provider_fixture_ids']!=review['provider_fixture_ids']:
+                    raise ValueError('P0_TARGET_FIXTURE_CONFLICT')
+                if target is not None and target!=g:raise ValueError('P0_TARGET_IDENTITY_CONFLICT')
+                target=g;target_catalogs.append(b)
+        # P0 admitted boxes were written from single-game summary catalogs.
+        if len(p['fixtures'])!=1 or not p['fixtures'][0]['completed']:continue
+        g=p['fixtures'][0]
+        if g['start_ts_utc']>=cutoff or g['canonical_id']==review['fixture_id']:continue
+        row=historical_rows([(b,b['sha256'])])[0][-1]
+        if row['season']!=review['season']:continue
+        for rr in receipts.get(url_for(row),[]):
+            if (rr['observed_at_utc'],rr['ingested_at_utc'])!=(p['observed_at_utc'],p['ingested_at_utc']):continue
+            try:
+                box=normalize_box(row,rr)
+                if not box.get('regulation_eligible'):continue
+                pathbox=raw/('box-'+digest(box)+'.json')
+                if not pathbox.is_file():continue
+                if content(raw,'box',digest(box))!=box:raise ValueError('P0_BOX_CONTENT')
+                accepted,_=training_rows([[dict(row,box=box)]],cutoff)
+                if len(accepted)!=1:continue
+            except (ValueError,KeyError,TypeError):continue
+            prev=candidates.get(row['fixture_id'])
+            if prev is None or (rr['ingested_at_utc'],digest(box))>(prev[2]['ingested_at_utc'],digest(prev[3])):
+                candidates[row['fixture_id']]=(g,b,rr,box)
+    if target is None:raise Abstain('P0_TARGET_NOT_ARCHIVED')
+    if live and not any(0<=cutoff-c['payload']['observed_at_utc']<=300 for c in target_catalogs):
+        raise Abstain('P0_LIVE_FIXTURE_WITNESS_STALE')
+    ids={target[s+'_team_id'] for s in ('home','away')}
+    if set(directories)!=ids:raise ValueError('P0_TARGET_DIRECTORY_TEAM_MISMATCH')
+    ctx=dict(league='NBA',season=review['season'],fixture_id=review['fixture_id'],
+        provider_fixture_ids=review['provider_fixture_ids'],fixture_start_utc=review['fixture_start_utc'],
+        original_snapshot_sha256=review['original_snapshot_sha256'],prediction_generated_at_utc=review['prediction_utc'])
+    rosters={}
+    # Use archived exact target scoreboard names and validate roster IDs again.
+    from hybrid_engine.current_roster import player_key
+    tc=max(target_catalogs,key=lambda c:c['payload']['observed_at_utc'])
+    event=next(e for e in tc['payload']['raw']['events'] if e['id'] in target['provider_fixture_ids'])
+    if event['competitions'][0]['status']['type']['name']!='STATUS_SCHEDULED':
+        raise Abstain('P0_TARGET_NOT_SCHEDULED')
+    for side in ('home','away'):
+        tid=target[side+'_team_id'];d,parsed=directories[tid]
+        name=next(t['team']['displayName'] for t in event['competitions'][0]['competitors'] if t['homeAway']==side)
+        ctx[side]=dict(provider_id=tid,official_name=name)
+        mapping=roster_ids(parsed,dict(id=tid,name=name),review['season'])
+        if mapping!=d['name_to_id'] or sorted(mapping.values())!=d['players']:
+            raise ValueError('P0_DIRECTORY_REPLAY_MISMATCH')
+        rosters[side]=dict(team_id=tid,season=d['season'],players=d['players'],
+            observed_at_utc=d['observed_at_utc'],source_sha256=d['body_sha256'])
+    if live:
+        if not isinstance(original,dict) or original.get('fixture_id')!=target['canonical_id'] or original.get('league')!='NBA':
+            raise Abstain('P0_IMMUTABLE_ORIGINAL_REQUIRED')
+        if (original.get('fixture_start_utc')!=target['start_ts_utc'] or original.get('season')!=review['season'] or
+                any(original[s]['provider_id']!=ctx[s]['provider_id'] for s in ('home','away')) or
+                original.get('prediction_generated_at_utc',cutoff+1)>cutoff):
+            raise ValueError('P0_ORIGINAL_FIXTURE_CLOCK_MISMATCH')
+    items=list(candidates.values());boxes=[i[3] for i in items]
+    scenarios=conditional_rotation(ctx,review,rosters,boxes,now=cutoff)
+    minutes=None;why=None
+    try:minutes=projection(ctx,review,rosters,boxes,generated_at_utc=cutoff)
+    except (ValueError,KeyError,TypeError) as exc:why=str(exc)
+    inputs=dict(context=ctx,review=review,rosters=rosters,scenarios=scenarios,minutes=minutes,
+        minute_reason=why,generated_at_utc=cutoff,valid_until_utc=review['valid_until_utc'],
+        box_pins=sorted(digest(b) for b in boxes))
+    t=dict(league='NBA',season=review['season'],fixture_id=target['canonical_id'],
+        fixture_start_utc=target['start_ts_utc'],home_team_id=target['home_team_id'],away_team_id=target['away_team_id'])
+    prediction,_=project_live_scores([i[0] for i in items],t['home_team_id'],t['away_team_id'],
+        [i[1] for i in items],t,cutoff,box_receipts=[i[2] for i in items],rotation_inputs=inputs)
+    paired=prediction['components'].get('nba_p0_scenarios')
+    if not paired:raise Abstain('P0_PAIRED_SCENARIO_UNAVAILABLE:'+str(prediction['components'].get('player_reason')))
+    player=prediction['components']['player']
+    for side in ('home','away'):
+        for rotation in (player['historical_expected_minutes'][side],player['conditional_expected_minutes'][side]):
+            if abs(sum(rotation.values())-240)>1e-6 or any(not 0<=v<=48+1e-8 for v in rotation.values()):
+                raise ValueError('P0_ROTATION_CONSERVATION')
+        if any(player['conditional_expected_minutes'][side].get(pid,0)!=0 for pid in player['confirmed_absences'][side]):
+            raise ValueError('P0_OUT_NOT_ZERO')
+    result=dict(format='NBA_P0_CURRENT_ASSESSMENT_V1',status='OFFLINE_ARCHIVE_REPLAY_NOT_LIVE',
+        fixture_id=t['fixture_id'],fixture_start_utc=t['fixture_start_utc'],season=t['season'],
+        source_cutoff_utc=cutoff,computed_at_utc=int(time.time()),source_review_sha256=review_sha256,
+        model_digest=MODEL_DIGEST,model_version=MODEL_VERSION,release_sha=release_sha,
+        pdf_sha256=pdf_pin,extraction_sha256=review['official_extraction_receipt_sha256'],
+        original_snapshot_sha256=digest(original) if original is not None else None,
+        historical_box_count=len(boxes),historical_box_sha256=inputs['box_pins'],
+        directory_player_counts={s:len(rosters[s]['players']) for s in ('home','away')},
+        unseen_current_roster_players={s:scenarios['teams'][s]['unseen_current_roster_players'] for s in ('home','away')},
+        paired=paired,historical_minutes=player['historical_expected_minutes'],
+        conditional_minutes=player['conditional_expected_minutes'],confirmed_absences=player['confirmed_absences'],
+        official_only_out=player['conditional_official_only_out_player_ids'],
+        eligible_for_original_forecast_metrics=False,forecast_created=False,production_changed=False,
+        calibration_status='NOT_CALIBRATED',api_requests=0)
+    if live:
+        if output is None or not re.fullmatch('[0-9a-f]{40}',str(release_sha)):
+            raise ValueError('P0_LIVE_RELEASE_OR_DIRECTORY_REQUIRED')
+        if int(time.time())>=min(review['valid_until_utc'],t['fixture_start_utc']-900):
+            raise Abstain('P0_CURRENT_CANDIDATE_EXPIRED_BEFORE_PUBLICATION')
+        result['status']='ISOLATED_CURRENT_ASSESSMENT_NOT_ORIGINAL_FORECAST'
+        folder=local_path(output);folder.mkdir(parents=True,exist_ok=True)
+        p=digest(result)
+        publish_json(folder/('nba-p0-assessment-'+p+'.json'),dict(payload=result,sha256=p))
+        return dict(payload=result,sha256=p)
+    return dict(payload=result,sha256=digest(result))
+
+
+def nba_p0_offline_main():
+    import argparse,json
+    p=argparse.ArgumentParser(description='Read-only P0 wave-two archived evidence replay')
+    p.add_argument('--root',required=True);p.add_argument('--review-sha',required=True,action='append')
+    a=p.parse_args();results=[]
+    for sha in a.review_sha:
+        try:results.append(nba_p0_archive_assessment(a.root,sha))
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError,np.linalg.LinAlgError) as exc:
+            results.append(dict(status='BLOCKED',review_sha256=sha,reason=str(exc),production_changed=False))
+    print(json.dumps(results,indent=2,allow_nan=False))
+    return 0 if all('payload' in r for r in results) else 2
+
+
+if __name__=='__main__':
+    raise SystemExit(nba_p0_offline_main())
