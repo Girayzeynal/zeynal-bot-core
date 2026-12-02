@@ -215,8 +215,11 @@ def install_decision_callbacks(application):
             except Exception as exc:
                 import logging
                 logging.getLogger(__name__).warning('Decision refresh unavailable: %s',type(exc).__name__)
-                await query.message.reply_text('Yenileme doğrulanamadı; önceki kart ve ilk tahmin korundu. '
-                    'P0 için geçerli arşiv kaydı gerekir.')
+                # Do not attribute an arbitrary transport/render error to P0
+                # archive admission. The existing analysis service reports
+                # its own P0 abstention in the returned summary.
+                code=str(exc) if isinstance(exc,ValueError) and str(exc).isupper() and len(str(exc))<=100 and str(exc).replace('_','').isalnum() else type(exc).__name__
+                await query.message.reply_text('Yenileme doğrulanamadı; önceki kart ve ilk tahmin korundu. Tanı: '+code)
             finally:
                 locks.pop(fid,None)
             raise ApplicationHandlerStop
@@ -287,6 +290,7 @@ def install_decision_callbacks(application):
 async def reply_analysis(update,context,report,service):
     refresh=getattr(update,'callback_query',None) is not None
     message=update.effective_message if refresh else update.message
+    if message is None:raise ValueError('TELEGRAM_REPLY_MESSAGE_REQUIRED')
     if report.get('p0_mobile_card'):install_decision_callbacks(context.application)
     now=int(time.time())
     p=report.get('snapshot',{}).get('prediction',{})
@@ -299,22 +303,22 @@ async def reply_analysis(update,context,report,service):
     if not report.get('compact_candidate_summary'):
         parts[-1]=render_timeline(parts[-1],times)
     journal=context.application.bot_data.get('delivery_journal')
-    key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='ANALYZE')) if journal else None
+    key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='REFRESH' if refresh else 'ANALYZE')) if journal else None
     acceptance=None
     if p0 and not journal:raise ValueError('P0_DELIVERY_JOURNAL_REQUIRED')
     if journal:
         from hybrid_engine.accuracy_delivery import release_sha
-        tokens=(getattr(update.message,'text',None) or '').split()
+        tokens=(getattr(message,'text',None) or '').split()
         league=tokens[1].upper() if len(tokens)>1 else None
         status=report.get('status')
-        if league in ('NBA','EUROLEAGUE','EUROCUP') and status in (
+        if not refresh and league in ('NBA','EUROLEAGUE','EUROCUP') and status in (
                 'ANALYSIS_OK','EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK','NBA_ARCHIVE_REPLAY_OK'):
             acceptance=dict(league=league,release_sha=release_sha(),report_status=status,
                 has_buttons=report.get('reply_markup') is not None)
     for i,text in enumerate(parts):
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
         part_key=key+':part:'+str(i) if journal else None
-        request_pin=digest(getattr(update.message,'text',''))
+        request_pin=digest(update.callback_query.data if refresh else getattr(message,'text',''))
         prior=await asyncio.to_thread(journal.get,part_key+':result') if journal else None
         if p0 and int(time.time())>=min(p0['source_valid_until_utc'],p0['fixture_start_utc']-900):
             raise ValueError('P0_DELIVERY_EXPIRED_BEFORE_SEND')
@@ -326,12 +330,12 @@ async def reply_analysis(update,context,report,service):
             from types import SimpleNamespace
             sent=SimpleNamespace(date=datetime.fromtimestamp(prior['telegram_sent_at_utc'],timezone.utc),message_id=prior['telegram_message_id'])
             continue
-        event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
+        event=dict(record_type='TELEGRAM_REFRESH_DELIVERY' if refresh else 'TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
             part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
         if acceptance:event['release_acceptance']=acceptance
         if p0:event['nba_p0_binding']=p0
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
-        try:sent=await update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
+        try:sent=await message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
             reply_markup=report.get('reply_markup') if i==0 else None)
         except Exception as exc:
             if journal:await asyncio.to_thread(journal.append,part_key+':result',dict(event,status='NOT_CONFIRMED',error_type=type(exc).__name__))
