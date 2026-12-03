@@ -88,3 +88,57 @@ class MobileServiceTests(IsolatedAsyncioTestCase):
             await details(SimpleNamespace(effective_message=message),context)
             self.assertIn('Kayıt SHA','\n'.join(x.args[0] for x in message.reply_text.await_args_list))
             self.assertEqual(digest(compact['snapshot']),before)
+
+
+class P0CompactDecisionTests(TestCase):
+    def test_clock_binding_single_line_and_no_mutation(self):
+        from hybrid_engine.production_mobile_ui import decision_audit_clock_lines
+        raw='ESPN/arşiv UTC: 2026-12-03T03:30:00+00:00 | Sağlayıcı UTC: 2026-12-03T03:40:00+00:00 | Fark: 600 sn | Maç öncesi son sınır UTC: 2026-12-03T03:30:00+00:00'
+        values=[raw,raw+'\n'+raw]
+        before=deepcopy(values)
+        lines=decision_audit_clock_lines(values)
+        self.assertEqual(len(lines),1)
+        self.assertIn('+600 sn',lines[0])
+        self.assertIn('06:30:00 / sağlayıcı 03.12 06:40:00',lines[0])
+        self.assertIn('kayıtlı son sınır 03.12 06:30:00 TSİ',lines[0])
+        self.assertEqual(values,before)
+        self.assertIn('tutarsız',decision_audit_clock_lines([raw.replace('600 sn','500 sn')])[0])
+
+    def test_pending_card_keeps_full_source_trace_in_archive(self):
+        from hybrid_engine.production_mobile_ui import nba_p0_mobile_report,decision_keyboard
+        original=dict(league='NBA',fixture_id='fixture-1',season='2026/2027',
+            fixture_start_utc=1796268600,prediction_generated_at_utc=1796140000,
+            model_digest='a'*64,home=dict(official_name='Home',provider_id='1'),
+            away=dict(official_name='Away',provider_id='2'),
+            prediction=dict(home=108.5,away=115.6,total=224.1,margin=-7.1))
+        raw='ESPN/arşiv UTC: 2026-12-03T03:30:00+00:00 | Sağlayıcı UTC: 2026-12-03T03:40:00+00:00 | Fark: 600 sn | Maç öncesi son sınır UTC: 2026-12-03T03:30:00+00:00'
+        old_summary='Güncel model hesap engeli: CURRENT_RESEARCH_BACKGROUND_PENDING\nESKİ UZUN ÖZET'
+        audit=['The Odds API: Gerçek fiyatlar alındı\n'+raw+'\nGözlem SHA: full-proof',
+            'The Odds API: Gerçek fiyatlar alındı\n'+raw]
+        market=['Oranlar: EV 2.42, DEP 1.6\n'+raw+'\nGözlem SHA: market-proof']
+        sections=dict(period='PERIYOT',ranges='ARALIK',audit='\n\n'.join(audit),market=market[0],roster='KADRO')
+        prior=dict(chat_id=7,tipoff_utc=original['fixture_start_utc'],summary=old_summary,
+            sections=sections,section_pages=dict(period=['PERIYOT'],ranges=['ARALIK'],audit=audit,market=market,roster=['KADRO']),
+            market_page_valid_until_utc=[1796268000])
+        cache={'abcdefabcdef':prior};state={'premium_reports':cache}
+        response=dict(status='ANALYSIS_OK',snapshot=original,html=old_summary,reply_markup=decision_keyboard('abcdefabcdef'))
+        before=digest(original);prior_before=deepcopy(prior)
+        out=nba_p0_mobile_report(response,state,7,blocked='P0_AUTO_SOURCE_FALLBACK · HTTP 403')
+        entry=cache[out['p0_mobile_token']]
+        summary=out['html']
+        self.assertIn('CURRENT_RESEARCH_BACKGROUND_PENDING',summary)
+        self.assertIn('V1 İLK TAHMİN — yalnız arşiv',summary)
+        self.assertIn('224,10',summary)
+        self.assertNotIn('ESKİ UZUN ÖZET',summary)
+        self.assertEqual(summary.count('P0_AUTO_SOURCE_FALLBACK'),1)
+        self.assertEqual(len(entry['section_pages']['audit']),1)
+        overview=entry['section_pages']['audit'][0]
+        self.assertEqual(overview.count('+600 sn'),1)
+        self.assertEqual(overview.count('The Odds API:'),1)
+        self.assertNotIn('full-proof',overview)
+        self.assertIn(audit[0],entry['section_pages']['archive'])
+        self.assertIn(market[0],entry['section_pages']['archive'])
+        self.assertEqual(entry['market_page_valid_until_utc'],prior['market_page_valid_until_utc'])
+        self.assertEqual(entry['section_pages']['market'],market)
+        self.assertEqual(digest(original),before)
+        self.assertEqual(prior,prior_before)

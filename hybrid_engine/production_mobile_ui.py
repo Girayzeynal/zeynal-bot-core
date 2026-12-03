@@ -574,6 +574,59 @@ def decision_roster_summary(entry,now):
     return value
 
 
+def decision_audit_clock_lines(values):
+    """Compact exact archived clock bindings without changing the cutoff."""
+    import re
+    seen=set(); lines=[]
+    for value in values:
+        for line in decision_plain(value).splitlines():
+            if not line.startswith('ESPN/arşiv UTC:') or line in seen:continue
+            seen.add(line)
+            m=re.fullmatch(r'ESPN/arşiv UTC: (\S+) \| Sağlayıcı UTC: (\S+) \| Fark: ([+-]?\d+) sn \| Maç öncesi son sınır UTC: (\S+)',line)
+            try:
+                if m is None:raise ValueError('CLOCK_FORMAT')
+                a,b,end=(datetime.fromisoformat(m[i].replace('Z','+00:00')) for i in (1,2,4))
+                if any(v.utcoffset() is None for v in (a,b,end)) or (b-a).total_seconds()!=int(m[3]):
+                    raise ValueError('CLOCK_DELTA')
+                delta=int(m[3])
+                lines.append('Saat farkı: '+('+' if delta>0 else '')+str(delta)+' sn · ESPN '+a.astimezone(IST).strftime('%d.%m %H:%M:%S')+
+                    ' / sağlayıcı '+b.astimezone(IST).strftime('%d.%m %H:%M:%S')+
+                    ' · kayıtlı son sınır '+end.astimezone(IST).strftime('%d.%m %H:%M:%S')+' TSİ')
+            except (ValueError,OverflowError):
+                lines.append('Saat bağı: tutarsız/okunamadı; tam kaynak izi arşivde.')
+    if len(seen)>1:lines.insert(0,'Birden fazla saat bağı gözlendi; kayıtlar birleştirilmedi.')
+    return list(dict.fromkeys(lines))
+
+
+def decision_audit_overview(values,*,blocked=None,original=None,candidate=None):
+    """Short read-only view; unabridged evidence remains in the archive."""
+    lines=['🛡 <b>Model / Kaynak — denetim özeti</b>']
+    if candidate is None:lines.append('P0: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:240]))
+    if original:
+        lines.append('V1 ilk kayıt: '+tsi(original['prediction_generated_at_utc'])+
+            ' · model SHA '+html.escape(original['model_digest'][:16]))
+    lines.append('48 dk ham model · NOT_CALIBRATED · Güven endeksi yok.')
+    prefixes=('Güncel model hesap engeli:', 'Aday model:', 'Aday kayıt SHA:', 'Skor üretimi:',
+        'Model eğitim kesiti:', 'The Odds API:', 'API-Basketball:', 'Kota (sağlayıcı yanıtı):',
+        'Kabul edilen satır sayıları:', 'Sorgulandığı halde dönmeyen türler:',
+        'Oyuncu performans baremleri', 'Kaynak hata sınıfı:', 'Sezon denetimi:', 'Sağlayıcı sezon değeri:',
+        'Doğrulanmış fikstür:', 'Orijinal kayıtlı fikstür URL’si')
+    selected=[]
+    for value in values:
+        for line in decision_plain(value).splitlines():
+            line=line.strip()
+            if line.startswith(prefixes) and line not in selected:selected.append(line)
+    lines.extend(html.escape(line) for line in selected)
+    clocks=decision_audit_clock_lines(values)
+    lines.extend(html.escape(line) for line in clocks)
+    if not clocks:
+        modes=list(dict.fromkeys(line.strip() for v in values for line in decision_plain(v).splitlines() if line.startswith('Saat bağı:')))
+        lines.extend(html.escape(line) for line in modes)
+    lines.extend(['Ödeme/uzatma kuralı doğrulanmadan kontrat getirisi ve karşılaştırılabilir avantaj yayımlanmaz.',
+        'V1, V3 ve P0 ayrı kayıtlardır. Tam kaynak, fiyat ve SHA izi: V1 Arşiv.'])
+    return '\n'.join(lines)
+
+
 def decision_compact_summary(summary,entry,original,candidate,blocked):
     import re,time
     now=int(time.time())
@@ -627,9 +680,18 @@ def decision_compact_summary(summary,entry,original,candidate,blocked):
             'V3 kayıt: '+html.escape(model[1])]
         title='📈 Öne çıkan V3 sayısal farkları'
     else:
-        # No relabelling of a V1 or fallback score as V3/S1.
-        value=summary.split('\n📊 <b>Periyot / piyasa · normal süre</b>',1)[0]
-        return value if 'P0 güncel aday: yayımlanmadı' in value else value+'\nP0 yayımlanmadı: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:240])
+        # V1 values come only from the immutable original snapshot.
+        p=original['prediction']
+        issue=re.search(r'(?m)^Güncel model hesap engeli: (.+)$',raw)
+        lines=header+['<b>GÜNCEL TAHMİN YAYIMLANMADI</b>',
+            'V3: '+html.escape(issue[1] if issue else 'Güncel kayıt doğrulanmadı'),
+            'P0: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:240]),
+            '', '<b>V1 İLK TAHMİN — yalnız arşiv</b>',
+            'Ev '+n(p['home'])+' · Dep '+n(p['away'])+' · Toplam '+n(p['total']),
+            'Ev farkı '+n(p['margin'],True)+' · İlk kayıt '+tsi(original['prediction_generated_at_utc']),
+            'Oyuncu etkili güncel skor yok. Kalibrasyon yok.',
+            'Aralıklar, piyasa ve tam kaynak izi ilgili düğmelerde.']
+        return '\n'.join(lines)
     if 'Model eğitim kesiti 6 saatten eski' in raw:lines.append('⚠️ Model eğitim kesiti 6 saatten eski.')
     if title is not None:
         lines+=['','<b>'+title+'</b>']
@@ -717,6 +779,8 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         pages('archive',extra('<b>V1 İLK TAHMİN — DEĞİŞMEZ ARŞİV</b>\n'+old_summary)+
             [v for k in ('period','ranges','market') for v in existing(k)])
     archive=list(existing('archive'))
+    raw_audit=list(existing('audit'))
+    archive.extend(['<b>TAM MODEL / KAYNAK İZİ — ARŞİV</b>']+raw_audit)
     result=dict(response)
     if candidate is None:
         # Never present a stale review as a fresh candidate or model input.
@@ -762,8 +826,6 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
             summary=('🏀 <b>'+html.escape(original['home']['official_name'])+' – '+
                 html.escape(original['away']['official_name'])+'</b>\n'+note+'\n'+clock+
                 '\nMevcut ayrı model özeti: Model / Kaynak düğmesinde.')
-        pages('audit',extra('<b>P0 GÜNCEL ADAY DURUMU</b>\n'+note+'\n'+clock)+
-            extra(old_summary)+existing('audit'))
         pages('archive',archive+extra(archive_note+'\nGüncel P0 adayı yayımlanmadı.'))
     else:
         p=candidate['payload'];paired=p['paired']
@@ -799,7 +861,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                 lines.append('📊 <b>Ayrı önceki model / periyot baremleri</b>'+snippet)
         lines.append('Aday SHA: '+candidate['sha256'])
         summary='\n'.join(lines)
-        pages('audit',[canonical]+extra('<b>AYRI V1/V3 MODEL VE KAYNAK ÖZETİ</b>\n'+old_summary)+existing('audit'))
+        pages('audit',[canonical])
         pages('period',extra(nba_p0_scenario_text(paired))+['<b>AYRI ÖNCEKİ MODEL — P0 DEĞİL</b>']+existing('period'))
         distribution=p.get('primary_distribution') or {}
         if distribution and distribution.get('scenario')==primary:
@@ -914,51 +976,12 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                 player_minutes='HISTORICAL_ROTATION' if primary=='S1' else 'CONDITIONAL_ROTATION',
                 injuries='HELD_CONDITIONAL' if paired['s2_conditional'] else 'ACCEPTED'))
         result['p0_mobile_card']=True
-    # Consolidate repetitive presentation warnings, preserving the canonical P0
-    # audit page, original archive and all source records.
-    audit_pages=list(existing('audit'))
-    head=audit_pages[:1] if candidate is not None else []
-    tail=audit_pages[1:] if candidate is not None else audit_pages
-    warnings=('⚠️ SÖZLEŞME UYUMU DOĞRULANMADI:', 'Başa baş yalnız oran matematiğidir;',
-        'Beklenen getiri ve karşılaştırılabilir avantaj: hesaplanamadı',
-        'Durum: Ödeme ve uzatma kuralı doğrulanmadı',
-        'Ham model · NOT_CALIBRATED · Güven endeksi: yok',
-        'Ödeme kapsamı ve oran matematiği: Model / Kaynak düğmesi.')
-    notes=[]
-    for value in tail:
-        for line in value.splitlines():
-            if any(decision_plain(line).startswith(w) for w in warnings) and line not in notes:notes.append(line)
-    raw_market=list(existing('market'))
-    trace=[]
-    for value in raw_market:
-        if 'ZAMAN DAMGALI FİYAT GÖZLEMİ' not in value:continue
-        lines=[]
-        for line in value.splitlines():
-            plain=decision_plain(line)
-            if any(plain.startswith(w) for w in warnings):
-                if line not in notes:notes.append(line)
-            elif plain.startswith(('Platform:','Beklenen ','Ham normal süre:','Baremle eşit skor:',
-                'Normal süre eşitliği:','Oranlar:','Fiyata erişim:','Değerlendirme:','Gözlem SHA:','Karar SHA:',
-                'Kuralı eşleşmiş ham ödeme')) or (' · ' in plain and line.startswith('<b>')):
-                lines.append(line)
-        if lines:trace.append('\n'.join(lines))
-    cleaned=[line for value in tail for line in value.splitlines()
-        if not any(decision_plain(line).startswith(w) for w in warnings)]
-    policy=['<b>ORTAK PİYASA / ÖDEME UYARILARI</b>',
-        '48 dk ham frekanslar kalibre değildir; uzatma/ödeme yalnız eşleşen sözleşmede geçerlidir.',
-        *notes]
-    # Short first audit view, followed by all original trace pages. P0's
-    # canonical first page remains byte-identical for delivery binding.
-    overview=['🛡 <b>Model / Kaynak — denetim özeti</b>',
-        '48 dk ham model · NOT_CALIBRATED · Güven endeksi yok.',
-        'Uzatma/ödeme yalnız doğrulanmış sözleşmeye bağlanabilir.',
-        'V1 ilk tahmini ile ayrı V3/P0 hesapları birbirine karıştırılmaz.']
-    prefixes=('Aday model:', 'Aday kayıt SHA:', 'Skor üretimi:', 'Model eğitim kesiti:',
-              'The Odds API:', 'API-Basketball:', 'Kota (sağlayıcı yanıtı):','Saat bağı:')
-    for line in cleaned:
-        if decision_plain(line).startswith(prefixes) and line not in overview:overview.append(line)
-    pages('audit',head+extra('\n'.join(overview))+extra('\n'.join(policy))+extra('\n'.join(cleaned))+
-        (extra('<b>BAĞLI FİYAT SATIRLARI — TAM KAYNAK İZİ</b>\n'+'\n\n'.join(trace)) if trace else []))
+    # Preserve canonical P0 page for delivery SHA binding. All raw audit
+    # and original market pages remain available in the archive.
+    head=list(existing('audit'))[:1] if candidate is not None else []
+    overview=decision_audit_overview([old_summary,*raw_audit,*existing('market')],
+        blocked=blocked,original=original,candidate=candidate)
+    pages('audit',head+extra(overview))
     if candidate is None:
         for key,value in decision_compact_v3_panels(entry,int(time.time())).items():
             pages(key,[value])
