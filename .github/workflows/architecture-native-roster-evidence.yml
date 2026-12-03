@@ -1,0 +1,56 @@
+name: Architecture native roster evidence - single official request
+on:
+  push:
+    branches:
+      - fix/architecture-priority1-20261203
+    paths:
+      - '.github/workflows/architecture-native-roster-evidence.yml'
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Read official Maccabi season registration once
+        run: |
+          python - <<'PY'
+          import collections, hashlib, json, time
+          from hybrid_engine.europe_native_roster_source import endpoint, fetch_native, parse_native
+          league, season, club = 'EUROLEAGUE', '2026/2027', 'TEL'
+          url = endpoint(league, season, club)
+          receipt = fetch_native(url)
+          report = dict(source_url=url, checked_at_utc=int(time.time()), request_scope='ONE_OFF_CI_NOT_BOT', requested_club=club,
+              source_status=receipt.get('status'), http_status=receipt.get('http_status'),
+              market_api_requests=0, archive_changed=False, production_changed=False)
+          if receipt.get('status') == 'RECEIVED':
+              body = receipt['body']
+              report.update(body_bytes=len(body), body_sha256=hashlib.sha256(body).hexdigest(), observed_at_utc=receipt['observed_at_utc'], http_status=200)
+              try:
+                  doc = json.loads(body)
+                  report.update(payload_type=type(doc).__name__, payload_count=len(doc) if isinstance(doc,(dict,list)) else None)
+                  if isinstance(doc,dict):
+                      report['top_level_fields'] = sorted(str(k)[:60] for k in doc)[:20]
+                  if isinstance(doc,list):
+                      rows = [r for r in doc if isinstance(r,dict)]
+                      players = [r for r in rows if r.get('type')=='J']
+                      ids = [r['person'].get('code') for r in players if isinstance(r.get('person'),dict)]
+                      report.update(player_rows=len(players), non_object_rows=len(doc)-len(rows),
+                          role_counts=dict(collections.Counter(str(r.get('type'))[:30] for r in rows)),
+                          duplicate_player_ids=sum(n-1 for n in collections.Counter(x for x in ids if isinstance(x,str)).values()),
+                          wrong_club_rows=sum(not isinstance(r.get('club'),dict) or r['club'].get('code')!=club for r in players),
+                          wrong_season_rows=sum(not isinstance(r.get('season'),dict) or r['season'].get('code')!='E2026' for r in players))
+                  parsed = parse_native(receipt,league,season,club,now=int(time.time()))
+                  report.update(parser_status=parsed['status'],named=parsed.get('named_players',0),mapped=parsed.get('mapped_player_ids',0))
+              except (ValueError,TypeError,KeyError) as exc:
+                  code=str(exc)
+                  report['parser_status']='REFUSED'
+                  report['parser_reason']=code if code.startswith('NATIVE_ROSTER_') and code.replace('_','').isalnum() else type(exc).__name__
+          print(json.dumps(report,sort_keys=True,ensure_ascii=False))
+          PY
