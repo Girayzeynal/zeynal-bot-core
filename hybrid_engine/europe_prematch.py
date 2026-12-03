@@ -147,6 +147,8 @@ class AutomaticEuropeanService(EuropeanService):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         self.manual_waiters=0
+        self.inference_idle=asyncio.Event();self.inference_idle.set()
+        self.inference_owner=None
         self.registry=SinglePrematchRegistry(self.registry.root,self.league,
             prior_registries=(self.previous.registry,) if self.previous is not None else (),legacy_archive=self.archive)
 
@@ -189,6 +191,7 @@ class AutomaticEuropeanService(EuropeanService):
         except (ValueError,OSError):
             return dict(status='ABSTAIN',reason='EUROPE_PREMATCH_LOCK_UNAVAILABLE',
                         html='Maç öncesi arşiv kilidi açılamadı. Yeni tahmin oluşturulmadı; eski kayıtlar korundu.')
+        owns=False
         try:
             until=time.monotonic()+(AUTO_LOCK_WAIT_SECONDS if automatic else MANUAL_LOCK_WAIT_SECONDS)
             replay_checked=False
@@ -198,6 +201,9 @@ class AutomaticEuropeanService(EuropeanService):
                                 html='Otomatik hazırlama manuel analiz için ertelendi.')
                 try:
                     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    owns=True;self.inference_idle.clear()
+                    self.inference_owner=dict(lane='AUTOMATIC' if automatic else 'MANUAL',
+                        day=day,home=home,away=away,acquired_monotonic=time.monotonic())
                     break
                 except BlockingIOError:
                     # Read the existing archive once, not every 50 ms. Never
@@ -208,11 +214,20 @@ class AutomaticEuropeanService(EuropeanService):
                         if old:return self.render(old)
                     if time.monotonic()>=until:
                         return dict(status='ABSTAIN',reason='EUROPE_PREMATCH_INFERENCE_BUSY',
-                            html='EUROPE_PREMATCH_INFERENCE_BUSY — lig işlem kilidi dolu. '
+                            diagnostic=dict(stage='LOCK',owner=self.owner_details()),html='EUROPE_PREMATCH_INFERENCE_BUSY — lig işlem kilidi dolu. '
                                  'Bu komutta yeni tahmin yok; eski kayıtlar korundu.')
                     await asyncio.sleep(.1)
             return await five_minute_analyze(self,league,day,home,away)
-        finally:os.close(fd)
+        finally:
+            os.close(fd)
+            if owns:
+                self.inference_owner=None;self.inference_idle.set()
+
+    def owner_details(self):
+        owner=self.inference_owner
+        if owner is None:return dict(lane='EXTERNAL_OR_UNOBSERVED')
+        return dict(lane=owner['lane'],day=owner['day'],home=owner['home'],away=owner['away'],
+            held_seconds=round(time.monotonic()-owner['acquired_monotonic'],3))
 
 
 def candidates(service,now):

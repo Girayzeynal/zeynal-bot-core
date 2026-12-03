@@ -44,7 +44,8 @@ SAFE_CODES=frozenset((
     'EUROPE_PREMATCH_INFERENCE_BUSY','EUROPE_MANUAL_PRIORITY','EUROPE_PREMATCH_LOCK_UNAVAILABLE',
     'EUROPE_ARCHIVED_FIXTURE_PIN','EUROPE_AUTO_DEADLINE','EUROPE_AUTO_VALIDATION_FAILED',
     'EUROPE_AUDIT_NATIVE_SOURCE_ONLY','EUROPE_AUDIT_NO_ELIGIBLE_FIXTURE',
-    'EUROPE_AUDIT_SERVICE_BUSY','EUROPE_AUDIT_FIXTURE_NOT_UNIQUE'))
+    'EUROPE_AUDIT_SERVICE_BUSY','EUROPE_AUDIT_FIXTURE_NOT_UNIQUE',
+    'EUROPE_AUDIT_ACTIVE_OWNER_DEADLINE'))
 STAGES=frozenset(('IDENTITY','ARCHIVE_REPLAY','PREFLIGHT','MODEL_LOAD','NATIVE_HISTORY',
     'INFERENCE','FIXTURE_RECHECK','PUBLICATION','LOCK','FIXTURE_SELECTION'))
 
@@ -125,11 +126,38 @@ def native_receipt_details(receipt):
         source_status='DOCUMENT_RECEIVED' if receipt.get('status')=='DOCUMENT_RECEIVED' else safe_code(receipt.get('status')))
 
 
-async def probe(service,fixture_id=None):
-    """Run the existing European service directly, bypassing all paid-market UI.
+OWNER_DRAIN_SECONDS=46
 
-    This may create a genuine *European* first forecast only through its
-    existing admission and exclusive publication. No replay is called new.
+
+def archived_target(service,fixture_id):
+    """Find only an exact requested canonical/native ID; never choose by name."""
+    matches=[item for item in service.registry.independent_records()
+        if fixture_id==item['payload']['fixture']['canonical_id']
+        or fixture_id in item['payload']['fixture']['provider_fixture_ids']]
+    if len(matches)>1:raise ValueError('EUROPE_AUDIT_FIXTURE_NOT_UNIQUE')
+    return matches[0] if matches else None
+
+
+def result_witness(item):
+    from telegram_delivery import tsi
+    p=item['payload']
+    return dict(forecast_sha256=digest(p),model_sha256=p['version'],
+        generated_tsi=tsi(p['prediction_generated_at_utc']),
+        published_tsi=tsi(item['publication']['first_archived_at_utc']),
+        components={k:dict(home=v['prediction']['home'],away=v['prediction']['away'],
+            total=v['prediction']['total'],quarters=v['prediction']['quarters'],
+            scenarios=v['intervals'].get('scenarios')) for k,v in p['components'].items()},
+        calibration_status='NOT_CALIBRATED')
+
+
+async def probe(service,fixture_id=None):
+    """Reserve manual priority BEFORE scanning; drain the active local owner.
+
+    The already admitted automatic job is not cancelled. No second worker is
+    launched while it owns the file lock. An explicit match already committed
+    by that job is replayed with its original SHA and clocks, not regenerated.
+    Cross-process flock and the original 12/45-second lock/inference limits,
+    all source checks and T-5 admission remain unchanged.
     """
     from hybrid_engine.europe_prematch import candidates
     from hybrid_engine.europe_premium_ui import publication
@@ -138,49 +166,64 @@ async def probe(service,fixture_id=None):
     from telegram_delivery import tsi
     if service.league!='EUROLEAGUE':
         raise ValueError('EUROPE_AUDIT_NATIVE_SOURCE_ONLY')
-    # Exact production staging transport: refuses unknown wrappers rather
-    # than trusting an arbitrary callable to have no market access.
     if type(service.fetcher) is not ControlledTransport or service.fetcher.primary is not fetch_document:
         raise ValueError('EUROPE_AUDIT_NATIVE_SOURCE_ONLY')
     if service.manual_waiters:
         return dict(status='ABSTAIN',stage='LOCK',reason='EUROPE_AUDIT_SERVICE_BUSY',market_api_requests=0)
-    with trace_attempt() as trace:
-        enter('FIXTURE_SELECTION')
-        try:
-            scan=await asyncio.to_thread(candidates,service,int(time.time()))
-            rows=scan['selected']
-            if fixture_id is not None:
-                rows=[r for r in rows if fixture_id==r['fixture_id'] or fixture_id in r['provider_fixture_ids']]
-            if not rows:
-                return dict(status='ABSTAIN',reason='EUROPE_AUDIT_NO_ELIGIBLE_FIXTURE',stage='FIXTURE_SELECTION',
-                    skipped=scan['skipped'],market_api_requests=0)
-            if fixture_id is not None and len(rows)!=1:
-                raise ValueError('EUROPE_AUDIT_FIXTURE_NOT_UNIQUE')
-            target=rows[0]
-            enter('LOCK')
-            result=await asyncio.wait_for(service.analyze('EUROLEAGUE',target['day'],target['home'],target['away']),timeout=45)
-            out=dict(status=result['status'],fixture=target,tipoff_tsi=tsi(target['fixture_start_utc']),
-                reason=safe_code(result.get('reason') or (result.get('preflight') or {}).get('reason')) if result['status']=='ABSTAIN' else None,
-                diagnostic=result.get('diagnostic'),trace=details(trace),
-                new_record=bool(result.get('new_record')),market_api_requests=0)
-            if result['status']=='EUROPE_HYBRID_OK':
-                item=await asyncio.to_thread(publication,service.registry,result['forecast_sha256'])
-                p=item['payload'];g=p['fixture']
-                if g['canonical_id']!=target['fixture_id']:
-                    raise ValueError('EUROPE_PREMATCH_PUBLICATION_REQUIRED')
-                out.update(forecast_sha256=result['forecast_sha256'],model_sha256=p['version'],
-                    generated_tsi=tsi(p['prediction_generated_at_utc']),
-                    published_tsi=tsi(item['publication']['first_archived_at_utc']),
-                    components={k:dict(home=v['prediction']['home'],away=v['prediction']['away'],
-                        total=v['prediction']['total'],quarters=v['prediction']['quarters'],
-                        scenarios=v['intervals'].get('scenarios')) for k,v in p['components'].items()},
-                    calibration_status='NOT_CALIBRATED')
-            return out
-        except (TimeoutError,asyncio.TimeoutError):
-            return dict(status='ABSTAIN',reason='EUROPE_AUTO_DEADLINE',trace=details(trace),market_api_requests=0)
-        except (ValueError,KeyError,TypeError,OSError) as exc:
-            return dict(status='ABSTAIN',reason=safe_code(str(exc)),trace=details(trace),
-                error_type=type(exc).__name__,market_api_requests=0)
+    service.manual_waiters+=1
+    try:
+        with trace_attempt() as trace:
+            target=None;owner=service.owner_details() if not service.inference_idle.is_set() else None
+            try:
+                if owner:
+                    try:await asyncio.wait_for(service.inference_idle.wait(),timeout=OWNER_DRAIN_SECONDS)
+                    except (TimeoutError,asyncio.TimeoutError):
+                        return dict(status='ABSTAIN',reason='EUROPE_AUDIT_ACTIVE_OWNER_DEADLINE',
+                            owner=service.owner_details(),trace=details(trace),new_record=False,market_api_requests=0)
+                enter('FIXTURE_SELECTION')
+                if fixture_id is not None:
+                    saved=await asyncio.to_thread(archived_target,service,fixture_id)
+                    if saved:
+                        p=saved['payload'];g=p['fixture']
+                        h,a=await asyncio.to_thread(service.pair,p)
+                        item=await asyncio.to_thread(publication,service.registry,digest(p))
+                        if not item['publication']['eligible_for_prospective_audit']:
+                            raise ValueError('EUROPE_PREMATCH_PUBLICATION_REQUIRED')
+                        return dict(status='EUROPE_HYBRID_OK',reason='EXACT_ARCHIVE_REPLAY',
+                            fixture=dict(fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
+                                home=h,away=a,fixture_start_utc=g['start_ts_utc']),
+                            tipoff_tsi=tsi(g['start_ts_utc']),new_record=False,
+                            prior_local_owner=owner,trace=details(trace),market_api_requests=0,**result_witness(item))
+                scan=await asyncio.to_thread(candidates,service,int(time.time()))
+                rows=scan['selected']
+                if fixture_id is not None:
+                    rows=[r for r in rows if fixture_id==r['fixture_id'] or fixture_id in r['provider_fixture_ids']]
+                if not rows:
+                    return dict(status='ABSTAIN',reason='EUROPE_AUDIT_NO_ELIGIBLE_FIXTURE',stage='FIXTURE_SELECTION',
+                        skipped=scan['skipped'],prior_local_owner=owner,trace=details(trace),market_api_requests=0)
+                if fixture_id is not None and len(rows)!=1:
+                    raise ValueError('EUROPE_AUDIT_FIXTURE_NOT_UNIQUE')
+                target=rows[0]
+                enter('LOCK')
+                result=await asyncio.wait_for(service.analyze('EUROLEAGUE',target['day'],target['home'],target['away']),timeout=45)
+                out=dict(status=result['status'],fixture=target,tipoff_tsi=tsi(target['fixture_start_utc']),
+                    reason=safe_code(result.get('reason') or (result.get('preflight') or {}).get('reason')) if result['status']=='ABSTAIN' else None,
+                    diagnostic=result.get('diagnostic'),trace=details(trace),prior_local_owner=owner,
+                    new_record=bool(result.get('new_record')),market_api_requests=0)
+                if result['status']=='EUROPE_HYBRID_OK':
+                    item=await asyncio.to_thread(publication,service.registry,result['forecast_sha256'])
+                    if item['payload']['fixture']['canonical_id']!=target['fixture_id']:
+                        raise ValueError('EUROPE_PREMATCH_PUBLICATION_REQUIRED')
+                    out.update(result_witness(item))
+                return out
+            except (TimeoutError,asyncio.TimeoutError):
+                return dict(status='ABSTAIN',reason='EUROPE_AUTO_DEADLINE',fixture=target,
+                    prior_local_owner=owner,trace=details(trace),market_api_requests=0)
+            except (ValueError,KeyError,TypeError,OSError) as exc:
+                return dict(status='ABSTAIN',reason=safe_code(str(exc)),fixture=target,
+                    prior_local_owner=owner,trace=details(trace),error_type=type(exc).__name__,market_api_requests=0)
+    finally:
+        service.manual_waiters-=1
 
 
 def render_probe(report):

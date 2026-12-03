@@ -85,3 +85,68 @@ def test_probe_runs_native_service_and_returns_actual_simulation_witness_on_synt
             assert len(service.registry.records())==1
             assert r['trace']['stage']=='PUBLICATION'
     asyncio.run(run())
+
+
+def test_probe_reserves_priority_before_scan_and_replays_inflight_commit(tmp_path):
+    from datetime import datetime,timezone
+    from tests.test_europe_integration import Source
+    from tests.test_europe_prematch import START
+    from tests.test_season_archive_audit import NOW
+    from hybrid_engine.europe_models import prepare,season_url
+    from hybrid_engine.europe_prematch import AutomaticEuropeanService,candidates,_AUTO_INFERENCE,five_minute_analyze
+    from hybrid_engine.source_policy import ControlledTransport
+    async def run():
+        now=[NOW]
+        with patch('time.time',side_effect=lambda:now[0]):
+            source=Source('EUROLEAGUE',lambda:now[0])
+            for g in source.raw['data']:
+                if not g['played']:g['utcDate']=datetime.fromtimestamp(START,timezone.utc).isoformat()
+            prepare(tmp_path/'models','EUROLEAGUE',2026,source('EUROLEAGUE_LIVE',season_url('EUROLEAGUE',2026)))
+            now[0]=START-3600
+            with patch('season_archive_collect.fetch_document',source):
+                s=AutomaticEuropeanService('EUROLEAGUE',tmp_path/'games',tmp_path/'models',ControlledTransport(source))
+                t=candidates(s,now[0])['selected'][0]
+                entered=asyncio.Event();release=asyncio.Event()
+                async def delayed(*args):
+                    entered.set();await release.wait()
+                    return await five_minute_analyze(*args)
+                async def automatic():
+                    token=_AUTO_INFERENCE.set(True)
+                    try:return await s.analyze('EUROLEAGUE',t['day'],t['home'],t['away'])
+                    finally:_AUTO_INFERENCE.reset(token)
+                with patch('hybrid_engine.europe_prematch.five_minute_analyze',side_effect=delayed) as called:
+                    active=asyncio.create_task(automatic());await entered.wait()
+                    diagnostic=asyncio.create_task(probe(s,t['provider_fixture_ids'][0]))
+                    await asyncio.sleep(0)
+                    assert s.manual_waiters==1 and not diagnostic.done()
+                    blocked=await automatic()
+                    assert blocked['reason']=='EUROPE_MANUAL_PRIORITY'
+                    release.set()
+                    first=await active;out=await diagnostic
+                    assert first['new_record'] and not out['new_record']
+                    assert out['reason']=='EXACT_ARCHIVE_REPLAY'
+                    assert out['forecast_sha256']==first['forecast_sha256']
+                    assert out['prior_local_owner']['lane']=='AUTOMATIC'
+                    assert out['market_api_requests']==0 and called.call_count==1
+                assert s.manual_waiters==0 and s.inference_idle.is_set()
+                assert len(s.registry.records())==1
+    asyncio.run(run())
+
+
+def test_probe_owner_timeout_and_cancellation_release_reservation(tmp_path):
+    from hybrid_engine.europe_prematch import AutomaticEuropeanService
+    from hybrid_engine.source_policy import ControlledTransport
+    from season_archive_collect import fetch_document
+    async def run():
+        s=AutomaticEuropeanService('EUROLEAGUE',tmp_path/'games',tmp_path/'models',ControlledTransport(fetch_document))
+        s.inference_idle.clear();s.inference_owner=dict(lane='AUTOMATIC',day='2026-12-03',home='A',away='B',acquired_monotonic=0.)
+        with patch('hybrid_engine.europe_calculation_diagnostics.OWNER_DRAIN_SECONDS',.01):
+            out=await probe(s)
+        assert out['reason']=='EUROPE_AUDIT_ACTIVE_OWNER_DEADLINE' and s.manual_waiters==0
+        assert not s.inference_idle.is_set()
+        task=asyncio.create_task(probe(s));await asyncio.sleep(0)
+        assert s.manual_waiters==1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):await task
+        assert s.manual_waiters==0 and not s.inference_idle.is_set()
+    asyncio.run(run())
