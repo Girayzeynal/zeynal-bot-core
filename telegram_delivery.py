@@ -163,6 +163,39 @@ def nba_p0_delivery_binding(report, state, parts, now):
         fixture_start_utc=p['fixture_start_utc'])
 
 
+def visual_summary_enabled():
+    import os
+    return os.environ.get('ZEYNAL_VISUAL_SUMMARY')=='1'
+
+
+async def prepare_visual_summary(body):
+    """Optional bounded renderer. Failure before transport retains native text."""
+    if not visual_summary_enabled():return None
+    try:
+        from hybrid_engine.production_mobile_ui import visual_summary_png
+        return await asyncio.wait_for(asyncio.to_thread(visual_summary_png,body),timeout=4)
+    except (ImportError,OSError,ValueError,TypeError,AttributeError,RuntimeError,asyncio.TimeoutError):
+        import logging
+        logging.getLogger(__name__).warning('Visual summary renderer unavailable; native text retained')
+        return None
+
+
+def visual_summary_body(entry,now):
+    """Apply existing freshness rules at display time, not a new analysis."""
+    from hybrid_engine.telegram_premium_ui import page_view
+    from hybrid_engine.production_mobile_ui import decision_expiry_note
+    view=entry
+    if entry.get('p0_candidate_sha256'):
+        view=dict(entry,current_assessment_panels=True,
+            current_assessment_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+    body,_=page_view(view,'summary',0,now=now)
+    return decision_expiry_note(entry,'summary',body,now) if entry.get('decision_card') else body
+
+
+VISUAL_CAPTION='Görsel özet · sunum anındaki gözlem; ham model, kalibre başarı değil.'
+VISUAL_COMPANION_CAPTION='Görsel kopya · ayrıntılar ve düğmeler önceki metin kartında.'
+
+
 def install_decision_callbacks(application):
     """UI-only handler in a distinct namespace; legacy zui callbacks remain untouched."""
     from telegram.ext import CallbackQueryHandler,ApplicationHandlerStop
@@ -270,8 +303,25 @@ def install_decision_callbacks(application):
         if len(body.encode('utf-16-le'))//2>4096:
             body='Bu sayfanın sunum sınırı aşıldı. İlk tahmin ve kaynak arşivi korundu.'
         try:
-            sent=await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,
-                reply_markup=decision_keyboard(token,section=section,page=page,pages=count))
+            markup=decision_keyboard(token,section=section,page=page,pages=count)
+            # Telegram cannot edit a photo into a text message. Keep P0's
+            # canonical same-message acceptance path strictly unchanged.
+            from_photo=bool(getattr(query.message,'photo',None))
+            if from_photo and entry.get('p0_candidate_sha256'):
+                raise ValueError('P0_PHOTO_CALLBACK_REFUSED')
+            png=await prepare_visual_summary(body) if section=='summary' and not entry.get('p0_candidate_sha256') else None
+            if png is not None:
+                import io
+                stream=io.BytesIO(png);stream.name='zeynal-summary.png'
+                if from_photo:
+                    from telegram import InputMediaPhoto
+                    sent=await query.edit_message_media(InputMediaPhoto(stream,caption=VISUAL_CAPTION),reply_markup=markup)
+                else:
+                    sent=await query.message.reply_photo(stream,caption=VISUAL_CAPTION,reply_markup=markup)
+            elif from_photo:
+                sent=await query.message.reply_text(body,parse_mode='HTML',disable_web_page_preview=True,reply_markup=markup)
+            else:
+                sent=await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,reply_markup=markup)
             if section=='audit' and page==0 and entry.get('p0_initial_delivery_key'):
                 await asyncio.to_thread(record_nba_p0_detail_delivery,state['delivery_journal'],entry,token,body,sent,
                     getattr(query.message,'message_id',None),getattr(update,'update_id',None))
@@ -316,6 +366,22 @@ async def reply_analysis(update,context,report,service):
                 'ANALYSIS_OK','EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK','NBA_ARCHIVE_REPLAY_OK'):
             acceptance=dict(league=league,release_sha=release_sha(),report_status=status,
                 has_buttons=report.get('reply_markup') is not None)
+    # Only exact, bound mobile summaries qualify. European and P0 paths
+    # retain canonical native text delivery; visual companions are separate.
+    visual_entry=None;visual_body=None;primary_png=None;companion=False
+    if visual_summary_enabled() and len(parts)==1 and report.get('reply_markup'):
+        try:
+            callback_data=report['reply_markup'].inline_keyboard[0][0].callback_data
+            token=callback_data.split(':')[1]
+            e=context.application.bot_data.get('premium_reports',{}).get(token)
+            if e and e.get('summary')==parts[0] and (e.get('decision_card') or e.get('europe_context')):
+                visual_entry=e
+                if e.get('decision_card') and not p0 and not e.get('p0_candidate_sha256'):
+                    visual_body=visual_summary_body(e,int(time.time()))
+                    primary_png=await prepare_visual_summary(visual_body)
+                else:companion=True
+        except (ValueError,KeyError,AttributeError,TypeError,IndexError):
+            visual_entry=None
     for i,text in enumerate(parts):
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
         part_key=key+':part:'+str(i) if journal else None
@@ -333,11 +399,25 @@ async def reply_analysis(update,context,report,service):
             continue
         event=dict(record_type='TELEGRAM_REFRESH_DELIVERY' if refresh else 'TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
             part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
-        if acceptance:event['release_acceptance']=acceptance
+        png=primary_png if i==0 else None
+        if png is not None:
+            import hashlib
+            # Legacy transport evidence is text-specific. Do not claim its
+            # acceptance for a photo. Preserve separate exact visual pins.
+            event.update(delivery_kind='TELEGRAM_VISUAL_SUMMARY',
+                canonical_summary_sha256=digest(text),rendered_summary_sha256=digest(visual_body),
+                media_sha256=hashlib.sha256(png).hexdigest(),message_sha256=digest(VISUAL_CAPTION))
+        elif acceptance:event['release_acceptance']=acceptance
         if p0:event['nba_p0_binding']=p0
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
-        try:sent=await message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
-            reply_markup=report.get('reply_markup') if i==0 else None)
+        try:
+            if png is not None:
+                import io
+                stream=io.BytesIO(png);stream.name='zeynal-summary.png'
+                sent=await message.reply_photo(stream,caption=VISUAL_CAPTION,reply_markup=report['reply_markup'])
+            else:
+                sent=await message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True,
+                    reply_markup=report.get('reply_markup') if i==0 else None)
         except Exception as exc:
             if journal:await asyncio.to_thread(journal.append,part_key+':result',dict(event,status='NOT_CONFIRMED',error_type=type(exc).__name__))
             raise
@@ -383,9 +463,22 @@ async def reply_analysis(update,context,report,service):
                 dict(status='ISOLATED_TELEGRAM_CANDIDATE_DELIVERED_NOT_PRODUCTION_ACCEPTANCE',
                     binding=p0,parts=records,completed_at_utc=max(x['telegram_ack_at_utc'] for x in records),
                     live_production_acceptance=False))
-    if acceptance:
+    if acceptance and primary_png is None:
         context.application.bot_data.setdefault('last_analysis_delivery_updates',{})[acceptance['league']]=(
             update.update_id,len(parts))
+    # Only after the canonical text and its receipt have been completed.
+    # No acceptance flag, callback or forecast side effect on the companion.
+    if companion and visual_entry is not None:
+        try:
+            body=visual_summary_body(visual_entry,int(time.time()))
+            png=await prepare_visual_summary(body)
+            if png is not None:
+                import io
+                stream=io.BytesIO(png);stream.name='zeynal-summary.png'
+                await message.reply_photo(stream,caption=VISUAL_COMPANION_CAPTION)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('Optional visual copy unavailable: %s',type(exc).__name__)
     return sent
 
 
