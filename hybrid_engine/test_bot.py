@@ -1584,7 +1584,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 # catalog receipts before the provider's 12s admission window.
                 binding=({'assessment_reference':entry['assessment_reference']}
                          if section=='market' and 'assessment_reference' in entry else {})
-                review=await asyncio.wait_for(asyncio.to_thread(reviewer.review,entry['europe_context'],section,**binding),
+                review=await asyncio.wait_for(optional_source_thread(reviewer.review,entry['europe_context'],section,**binding),
                                             timeout=45 if section=='market' else 20)
                 if review['original_forecast_sha256']!=entry['europe_forecast_sha256'] or review['section']!=section:
                     raise ValueError('EUROPE_SOURCE_REVIEW_BINDING')
@@ -1844,7 +1844,11 @@ def build_candidate_application(args, build_app, *, staging=False):
                 app.bot_data['last_result_poll']=await poll_once(jobs,journal)
                 await asyncio.sleep(args.result_poll_seconds)
         if not args.replay_only:tasks.append(background_task(collect()))
-        if staging and not args.replay_only:
+        # Explicit staging-only diagnostic switch. Default remains enabled;
+        # no producer, model, archive policy or publication gate is disabled.
+        central_audit_enabled=os.getenv('ZEYNAL_TEST_CENTRAL_AUDIT_ENABLED','1')!='0'
+        app.bot_data['central_audit_enabled']=bool(staging and not args.replay_only and central_audit_enabled)
+        if app.bot_data['central_audit_enabled']:
             from hybrid_engine.pipeline_orchestrator import PipelineOrchestrator
             app.bot_data['_agents_data_root']=str(root)
             orchestrator=PipelineOrchestrator(root,app.bot_data)
