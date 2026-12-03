@@ -1308,13 +1308,13 @@ def visual_summary_panel(body, page=0, *, match_name=None):
         pages[-1].append(value);used+=height
     def block(text,f=normal,fg=ink,bg=None):
         w=wrapped(text,f)
-        pad=5 if bg else 2
+        pad=(3 if bg else 1) if summary else (5 if bg else 2)
         step=f.size+5
         # Long paragraphs flow over subpages; no smaller fonts or ellipses.
         maxlines=max(1,(available-2*pad-8)//step)
         for off in range(0,len(w),maxlines):
             chunk=w[off:off+maxlines]
-            h=len(chunk)*step+2*pad+5
+            h=len(chunk)*step+2*pad+(2 if summary else 5)
             item(('text',chunk,f,fg,bg,pad,step,h),h)
     # Exact table parsers: retain source suffixes, timestamps and warnings.
     # A nonmatching row falls back to the original wrapped text, never guessed.
