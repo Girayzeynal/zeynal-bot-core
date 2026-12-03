@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from hybrid_engine.data import local_path
 from hybrid_engine.europe_prematch import EuropeanPrematchScheduler
-from hybrid_engine.forward_nba_results import read_confirmed
+from hybrid_engine.runtime_confirmed_nba import read_confirmed_runtime as read_confirmed
 from hybrid_engine.live_nba import LiveNBAHybridService
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from hybrid_engine.runtime_reports import REPORT_ERRORS
@@ -52,10 +52,29 @@ def error_code(exc):
     return 'REPORT_RUNTIME_FAILURE'
 
 
+def sqlite_reader_origin(exc):
+    # Only fixed, allowlisted frame labels; never expose local paths, SQL or
+    # arbitrary exception text. Distinguish pinned capture from runtime reads.
+    allowed={
+        ('ledger_reports','read'):'PINNED_LEDGER_REPORTS_READ',
+        ('hybrid_engine.forward_nba_results','read_confirmed'):'PINNED_CONFIRMED_READ',
+        ('hybrid_engine.runtime_confirmed_nba','read_confirmed_runtime'):'RUNTIME_CONFIRMED_READ',
+        ('hybrid_engine.runtime_reports','_read_rows_once'):'RUNTIME_LEDGER_READ'}
+    origin='SQLITE_ORIGIN_UNOBSERVED';tb=exc.__traceback__
+    while tb is not None:
+        frame=tb.tb_frame
+        origin=allowed.get((frame.f_globals.get('__name__'),frame.f_code.co_name),origin)
+        tb=tb.tb_next
+    return origin
+
+
 def stage_failure(report,stage,exc):
     code=error_code(exc)
-    report['stage_errors'].append(dict(stage=stage,error=code,error_type=type(exc).__name__))
-    LOG.warning('NBA overnight stage=%s error=%s type=%s',stage,code,type(exc).__name__)
+    detail=dict(stage=stage,error=code,error_type=type(exc).__name__)
+    if isinstance(exc,sqlite3.Error):detail['reader_origin']=sqlite_reader_origin(exc)
+    report['stage_errors'].append(detail)
+    LOG.warning('NBA overnight stage=%s error=%s type=%s reader=%s',
+        stage,code,type(exc).__name__,detail.get('reader_origin','-'))
     return code
 
 
