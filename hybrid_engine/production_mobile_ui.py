@@ -1236,9 +1236,9 @@ def europe_display_only(report,state,now):
 
 
 # Visual rendering is optional and presentation-only. Never fetch or infer data.
-VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V3'
-VISUAL_WIDTH=1000
-VISUAL_HEIGHT=1600
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V4'
+VISUAL_WIDTH=1200
+VISUAL_HEIGHT=1440
 
 
 def visual_summary_panel(body, page=0, *, match_name=None):
@@ -1270,12 +1270,12 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
     def font(size,bold=False):
         return ImageFont.truetype(font_paths[int(bold)],size)
-    normal=font(35 if summary else 38);bold=font(37 if summary else 40,True)
-    small=font(30);large=font(64,True);title=font(43,True)
-    tabfont=font(32);tabbold=font(32,True)
+    normal=font(40 if summary else 43);bold=font(42 if summary else 45,True)
+    small=font(34);large=font(72,True);title=font(48,True)
+    tabfont=font(36);tabbold=font(36,True)
     ink='#172437';muted='#4b5b70';blue='#eaf1f9'
     measure=ImageDraw.Draw(Image.new('RGB',(1,1)))
-    def wrapped(text,f,width=920):
+    def wrapped(text,f,width=VISUAL_WIDTH-80):
         out=[];line=''
         for word in text.split():
             if measure.textlength(word,font=f)>width:
@@ -1297,8 +1297,8 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     header_name=str(match_name or '').strip()
     if len(header_name)>200:raise ValueError('VISUAL_MATCH_NAME_LIMIT')
     if header_name and any(x==header_name for x in lines):lines.remove(header_name)
-    header_lines=wrapped(header_name,title,944) if header_name else []
-    header_height=72+len(header_lines)*50
+    header_lines=wrapped(header_name,title,VISUAL_WIDTH-56) if header_name else []
+    header_height=66+len(header_lines)*55
     available=VISUAL_HEIGHT-header_height-88
     def item(value,height):
         nonlocal used
@@ -1325,17 +1325,18 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     table_kind=None
     def tabrow(kind,values,suffix=None):
         nonlocal table_kind
-        widths=(208,128,200,200,208) if kind=='range' else (244,230,230,240)
-        if any(measure.textlength(v,font=tabfont)>w-14 for v,w in zip(values,widths)):
-            return False
-        detail=wrapped(suffix,small,920) if suffix else []
-        height=51+len(detail)*36+(8 if detail else 0)
+        widths=(205,185,250,250,254) if kind=='range' else (280,288,288,288)
         labels=('Bölüm','Medyan','%50','%80','%90') if kind=='range' else ('Bölüm','Ev','Dep.','Toplam')
+        if (any(measure.textlength(v,font=tabfont)>w-20 for v,w in zip(values,widths))
+                or any(measure.textlength(v,font=tabbold)>w-20 for v,w in zip(labels,widths))):
+            return False
+        detail=wrapped(suffix,small,VISUAL_WIDTH-80) if suffix else []
+        height=53+len(detail)*41+(8 if detail else 0)
         if table_kind!=kind or not pages[-1] or used+height>available:
-            if used+46+height>available and pages[-1]:
+            if used+50+height>available and pages[-1]:
                 # Reserve space for a repeated table header on continuation.
                 pages.append([]);reset_used()
-            item(('table',labels,widths,[],True,46),46)
+            item(('table',labels,widths,[],True,50),50)
             table_kind=kind
         item(('table',values,widths,detail,False,height),height)
         return True
@@ -1364,7 +1365,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
             continue
         score=re.fullmatch(score_pattern,line)
         if score:
-            item(('score',score[1],score[2],130),130)
+            item(('score',score[1],score[2],139),139)
         elif line.startswith('Güven = ') and not line.startswith('Güven = veri/kanıt endeksi:'):
             risk='Yüksek' if 'Risk = Yüksek' in line else 'Orta' if 'Risk = Orta' in line else 'Düşük' if 'Risk = Düşük' in line else None
             block(line,bold,'#8f2833' if risk=='Yüksek' else ink,
@@ -1389,36 +1390,36 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     d=ImageDraw.Draw(canvas)
     d.text((26,20),'ZEYNAL | ANALİZ',font=small,fill='#365879')
     label=f'{page+1}/{len(pages)}'
-    d.text((974-d.textlength(label,font=small),20),label,font=small,fill=muted)
-    y=62
+    d.text((VISUAL_WIDTH-26-d.textlength(label,font=small),20),label,font=small,fill=muted)
+    y=55
     for line in header_lines:
-        d.text((26,y),line,font=title,fill=ink);y+=50
+        d.text((26,y),line,font=title,fill=ink);y+=55
     y=header_height
     for row in pages[page]:
         if row[0]=='score':
-            for x,label,value in ((24,'EV',row[1]),(508,'DEPLASMAN',row[2])):
-                d.rounded_rectangle((x,y,x+468,y+118),radius=18,fill=blue)
+            for x,label,value in ((24,'EV',row[1]),(608,'DEPLASMAN',row[2])):
+                d.rounded_rectangle((x,y,x+568,y+127),radius=18,fill=blue)
                 d.text((x+15,y+8),label,font=small,fill=muted)
                 d.text((x+15,y+43),value,font=large,fill=ink)
             y+=row[-1]
         elif row[0]=='table':
             _,values,widths,detail,is_header,h=row
-            d.rectangle((26,y,974,y+h-2),fill='#e8ecf7' if is_header else '#f2f6fa')
+            d.rectangle((26,y,VISUAL_WIDTH-26,y+h-2),fill='#e8ecf7' if is_header else '#f2f6fa')
             x=28
             for value,width in zip(values,widths):
                 f=tabbold if is_header else tabfont
-                d.text((x+6,y+6),value,font=f,fill=ink)
+                d.text((x+8,y+6),value,font=f,fill=ink)
                 x+=width
             for i,line in enumerate(detail):
-                d.text((36,y+50+i*36),line,font=small,fill=muted)
+                d.text((36,y+53+i*41),line,font=small,fill=muted)
             y+=h
         else:
             _,w,f,fg,bg,pad,step,h=row
-            if bg:d.rounded_rectangle((24,y,976,y+h-5),radius=14,fill=bg)
+            if bg:d.rounded_rectangle((24,y,VISUAL_WIDTH-24,y+h-5),radius=14,fill=bg)
             for i,line in enumerate(w):
                 d.text((36,y+pad+i*step),line,font=f,fill=fg)
             y+=h
-    d.line((24,y+3,976,y+3),fill='#dce3eb',width=2)
+    d.line((24,y+3,VISUAL_WIDTH-24,y+3),fill='#dce3eb',width=2)
     d.text((28,y+15),'Ham model · sunum anındaki gözlem',font=small,fill=muted)
     canvas=canvas.crop((0,0,VISUAL_WIDTH,y+68))
     stream=io.BytesIO()
