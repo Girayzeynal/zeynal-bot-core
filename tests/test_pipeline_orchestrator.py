@@ -16,9 +16,9 @@ def test_serial_sealed_chain_and_presenter_read_only(tmp_path):
          patch.object(o.quant,'audit',side_effect=lambda now:(order.append(3) or outcome('FALLBACK','NO_FINALS',{'reports':{}},0))):
         assert o.tick()=='COMPLETE'
     assert order==[1,2,3]
-    folder=next(o.root.glob('cycle-*'));pins=[]
+    folder=next(o.root.glob('generation-*'));pins=[]
     for i,name in enumerate(FILES):
-        w=read_seal(folder/name,i,folder.name[6:],pins);pins.append(w['sha256'])
+        w=read_seal(folder/name,i,folder.name.split('-',1)[1],pins);pins.append(w['sha256'])
     before={p:p.read_bytes() for p in folder.iterdir()}
     with patch('socket.socket',side_effect=AssertionError('NETWORK')):
         assert 'COOL_DOWN' in o.render() and 'TelegramPresenterAgent' in o.render()
@@ -31,7 +31,7 @@ def test_lock_excludes_second_writer(tmp_path):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with patch.object(o.collector,'collect',side_effect=AssertionError('SECOND WRITER')):
             assert o.tick()=='WAITING_SINGLE_WRITER'
-        assert not list(o.root.glob('cycle-*'))
+        assert not list(o.root.glob('generation-*'))
     finally:os.close(fd)
 
 def test_429_cooldown_no_fabricated_fields():
@@ -67,7 +67,7 @@ def test_slow_stage_result_refused_before_next_stage(tmp_path):
     with patch.object(o.collector,'collect',return_value=outcome('PASS',None,{'untrusted':'late'},1)), \
         patch.object(o.roster,'audit',side_effect=lambda bundle,now:outcome('FALLBACK','NO_INPUT',{'received':bundle},0)):
         assert o.tick()=='COMPLETE'
-    folder=next(o.root.glob('cycle-*'))
+    folder=next(o.root.glob('generation-*'))
     first=json.loads((folder/FILES[0]).read_text())['payload']
     second=json.loads((folder/FILES[1]).read_text())['payload']
     assert first['reason']=='STAGE_DEADLINE_EXCEEDED' and second['data']['received']=={}
@@ -75,7 +75,7 @@ def test_slow_stage_result_refused_before_next_stage(tmp_path):
 def test_tampering_refused(tmp_path):
     o=PipelineOrchestrator(tmp_path,{})
     assert o.tick()=='COMPLETE'
-    path=next(o.root.glob('cycle-*'))/FILES[0]
+    path=next(o.root.glob('generation-*'))/FILES[0]
     value=json.loads(path.read_text());value['payload']['records']=999
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError,match='SEAL_REFUSED'):o.render()
@@ -134,17 +134,17 @@ def test_roster_offline_passes_six_pinned_minute_rows_without_guessing_out():
 def test_archive_byte_budget_no_old_record_deleted(tmp_path):
     o=PipelineOrchestrator(tmp_path,{})
     assert o.tick()=='COMPLETE'
-    folder=next(o.root.glob('cycle-*'));before={p:p.read_bytes() for p in folder.iterdir()}
+    folder=next(o.root.glob('generation-*'));before={p:p.read_bytes() for p in folder.iterdir()}
     with patch('hybrid_engine.pipeline_orchestrator.MAX_ARCHIVE_BYTES',1):
         assert o.tick()=='AGENT_ARCHIVE_BYTE_LIMIT'
-    assert len(list(o.root.glob('cycle-*')))==1
+    assert len(list(o.root.glob('generation-*')))==1
     assert all(p.read_bytes()==v for p,v in before.items())
 
 
 def test_seal_failure_reports_exact_agent_and_keeps_original_bytes(tmp_path):
     o=PipelineOrchestrator(tmp_path,{})
     assert o.tick()=='COMPLETE'
-    folder=next(o.root.glob('cycle-*'))
+    folder=next(o.root.glob('generation-*'))
     path=folder/FILES[2];w=json.loads(path.read_text());w['payload']['records']+=1
     path.write_text(json.dumps(w));before={p:p.read_bytes() for p in folder.iterdir()}
     report=o.render_safe()
@@ -156,7 +156,7 @@ def test_seal_failure_reports_exact_agent_and_keeps_original_bytes(tmp_path):
 def test_missing_stage_is_not_reported_as_bad_digest(tmp_path):
     o=PipelineOrchestrator(tmp_path,{})
     assert o.tick()=='COMPLETE'
-    folder=next(o.root.glob('cycle-*'));(folder/FILES[3]).unlink()
+    folder=next(o.root.glob('generation-*'));(folder/FILES[3]).unlink()
     report=o.render_safe()
     assert 'TelegramPresenterAgent' in report and 'FILE_MISSING_OR_NOT_REGULAR' in report
     assert 'SHA_MISMATCH' not in report
@@ -166,7 +166,7 @@ def test_valid_hash_with_wrong_upstream_ref_is_refused(tmp_path):
     from core.team_identity import digest
     o=PipelineOrchestrator(tmp_path,{})
     assert o.tick()=='COMPLETE'
-    path=next(o.root.glob('cycle-*'))/FILES[1];w=json.loads(path.read_text())
+    path=next(o.root.glob('generation-*'))/FILES[1];w=json.loads(path.read_text())
     w['payload']['upstream_sha256']=['a'*64];w['sha256']=digest(w['payload'])
     path.write_text(json.dumps(w))
     assert 'FIELD_UPSTREAM_SHA256' in o.render_safe()
@@ -187,4 +187,69 @@ def test_unpublished_stage_progress_not_success(tmp_path):
     o.last_verified_stages=(('CollectorGatekeeperAgent','FALLBACK','a'*12),)
     report=o.render_safe()
     assert 'HENÜZ YAYIMLANMADI' in report and 'WAITING' in report
-    assert 'QuantCalibrationCriticAgent' in report and not list(o.root.glob('cycle-*'))
+    assert 'QuantCalibrationCriticAgent' in report and not list(o.root.glob('generation-*'))
+
+
+def test_legacy_missing_collector_does_not_block_recovery(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    old=o.root/'cycle-1700000000000000000';old.mkdir()
+    evidence=old/FILES[2];evidence.write_bytes(b'old incomplete evidence')
+    before=evidence.read_bytes()
+    report=o.render_safe()
+    assert 'FILE_MISSING_OR_NOT_REGULAR' in report and '1700000000000000000' in report
+    assert o.tick()=='COMPLETE'
+    assert evidence.read_bytes()==before and not (old/FILES[0]).exists()
+    assert 'Yayımlanmamış/eksik çevrim: 1' in o.render_safe()
+    assert 'TelegramPresenterAgent' in o.render_safe()
+
+
+def test_uncommitted_generation_not_selected_after_restart(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import COMMIT_FILE
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    saved=next(o.root.glob('generation-*'));before={p:p.read_bytes() for p in saved.iterdir()}
+    partial=o.root/'generation-9999999999999999999';partial.mkdir()
+    (partial/FILES[0]).write_text('not sealed')
+    restarted=PipelineOrchestrator(tmp_path,{})
+    report=restarted.render_safe()
+    assert 'Yayımlanmamış/eksik çevrim: 1' in report and saved.name.split('-',1)[1] in report
+    assert '9999999999999999999' not in report
+    assert restarted.tick()=='COMPLETE'
+    assert not (partial/COMMIT_FILE).exists()
+    assert all(p.read_bytes()==v for p,v in before.items())
+
+
+def test_commit_marker_written_last_and_no_directory_rename(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import COMMIT_FILE
+    from hybrid_engine.boxes import publish_json
+    o=PipelineOrchestrator(tmp_path,{})
+    order=[]
+    def write(path,value):
+        order.append(path.name)
+        if path.name==COMMIT_FILE:
+            assert all((path.parent/name).is_file() for name in FILES)
+        publish_json(path,value)
+    with patch('hybrid_engine.pipeline_orchestrator.publish_json',side_effect=write), \
+            patch('hybrid_engine.pipeline_orchestrator.os.rename',side_effect=AssertionError('NO DIRECTORY RENAME')):
+        assert o.tick()=='COMPLETE'
+    assert order==[*FILES,COMMIT_FILE]
+    path=next(o.root.glob('generation-*'))/COMMIT_FILE
+    w=json.loads(path.read_text());w['payload']['stage_sha256'][0]='a'*64;path.write_text(json.dumps(w))
+    assert 'COMMIT_MARKER_REFUSED' in o.render_safe()
+
+
+def test_failed_generation_kept_and_next_cycle_recovers(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import COMMIT_FILE
+    from hybrid_engine.boxes import publish_json
+    o=PipelineOrchestrator(tmp_path,{})
+    def write(path,value):
+        if path.name==FILES[1]:raise OSError('synthetic I/O failure')
+        publish_json(path,value)
+    with patch('hybrid_engine.pipeline_orchestrator.publish_json',side_effect=write):
+        assert o.tick()=='REPORT_FILE_ACCESS_OR_IO'
+    old=next(o.root.glob('generation-*'))
+    assert (old/FILES[0]).is_file() and not (old/COMMIT_FILE).exists()
+    before=(old/FILES[0]).read_bytes()
+    assert o.tick()=='COMPLETE'
+    assert (old/FILES[0]).read_bytes()==before
+    assert 'Yayımlanmamış/eksik çevrim: 1' in o.render_safe()

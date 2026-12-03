@@ -10,3 +10,5 @@ Base: 955300b9c752a7f8c30853f98187d28cabaff4ba
 - ResearchCycle already serializes current assessment, readiness, V2, readiness, issue90, player history.
 
 Other protected writers: prematch, settlement, model renewal, rotation, market capture. Not migrated. This is central audit/cache orchestration, not global single-writer producer migration. Existing owners and quotas unchanged. Timeout discards late results and drains the thread; does not forcibly kill Python code. No new native or paid requests. The append-only directory has a 8192-cycle / 256 MiB limit; stops instead of deleting evidence. Live device acceptance and migration of all producer writes remain open.
+
+Recovery protocol: existing incomplete cycle directories are preserved and included in byte accounting. New generation directories use immutable commit.json published last after all stage seals are reopened in their final location; readers do not select uncommitted new generations. No directory rename. Previously complete legacy cycles remain readable. An incomplete generation is not proof of a filesystem defect; actual device cause remains unverified.

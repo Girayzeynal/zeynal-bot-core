@@ -13,8 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
-import tempfile
+import stat
 import threading
 import time
 from zoneinfo import ZoneInfo
@@ -374,23 +373,26 @@ class QuantCalibrationCriticAgent:
 
 class StageSealError(ValueError):
     """Safe structured diagnosis: no raw payload, secret or arbitrary path."""
-    def __init__(self,idx,detail,*,expected=None,observed=None):
+    def __init__(self,idx,detail,*,expected=None,observed=None,cycle=None):
         super().__init__('AGENT_STAGE_SEAL_REFUSED')
-        self.idx=idx;self.detail=detail;self.expected=expected;self.observed=observed
+        self.idx=idx;self.detail=detail;self.expected=expected;self.observed=observed;self.cycle=cycle
 
     def render(self):
         lines=[STAGES[self.idx]+' · '+FILES[self.idx]+' · '+self.detail]
+        if self.cycle is not None:lines.append('Çevrim: '+self.cycle)
         if self.expected is not None:lines.append('Beklenen SHA: '+self.expected)
         if self.observed is not None:lines.append('Okunan SHA: '+self.observed)
         return '\n'.join(lines)
 
 
 def read_seal(path,idx,cycle,parents):
-    def refuse(detail,**kw):raise StageSealError(idx,detail,**kw)
+    def refuse(detail,**kw):raise StageSealError(idx,detail,cycle=cycle,**kw)
     try:
         path=local_path(path)
-        if not path.is_file():refuse('FILE_MISSING_OR_NOT_REGULAR')
-        if path.stat().st_size>MAX_BUNDLE:refuse('FILE_SIZE_LIMIT')
+        try:info=path.stat()
+        except FileNotFoundError:refuse('FILE_MISSING_OR_NOT_REGULAR')
+        if not stat.S_ISREG(info.st_mode):refuse('FILE_MISSING_OR_NOT_REGULAR')
+        if info.st_size>MAX_BUNDLE:refuse('FILE_SIZE_LIMIT')
         w=json.loads(path.read_text())
     except StageSealError:raise
     except OSError:refuse('FILE_ACCESS_OR_IO')
@@ -453,6 +455,57 @@ class TelegramPresenterAgent:
         lines.append('Sıfır yeni kaynak/piyasa isteği. Arşiv gözlemi; kalibre edilmedi. Korunan üreticiler ayrı çalışır.')
         return outcome('PASS',None,dict(text='\n'.join(lines)),len(seals))
 
+
+COMMIT_FILE='commit.json'
+COMMIT_FORMAT='CENTRAL_AUDIT_COMMIT_V1'
+
+
+def archive_inventory(root):
+    """Inventory without assuming every old generation contains every file.
+
+    Do not delete, rename or repair previous evidence. Count real stored bytes
+    even for incomplete generations. Never traverse symlinks or arbitrary trees.
+    """
+    folders=[];used=0;incomplete=[];ready=[]
+    for folder in sorted(root.iterdir()):
+        if not folder.name.startswith(('cycle-','generation-','.pending-')):continue
+        if len(folders)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
+        info=folder.lstat()
+        if not stat.S_ISDIR(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+        folder=local_path(folder);folders.append(folder)
+        names=set()
+        for child in folder.iterdir():
+            if len(names)>=16:raise ValueError('AGENT_ARCHIVE_ENTRY_LIMIT')
+            child_info=child.lstat()
+            if not stat.S_ISREG(child_info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+            used+=child_info.st_size;names.add(child.name)
+        legacy=folder.name.startswith('cycle-')
+        new=folder.name.startswith('generation-')
+        if (legacy or new) and re.fullmatch(r'[0-9]{19}',folder.name.split('-',1)[1]) is None:
+            raise ValueError('AGENT_ARCHIVE_CYCLE_ID')
+        if legacy and set(FILES)<=names or new and COMMIT_FILE in names:
+            ready.append(folder)
+        else:incomplete.append(folder)
+    ready.sort(key=lambda p:p.name.split('-',1)[1])
+    return folders,used,ready,incomplete
+
+
+def read_generation(folder):
+    cycle=folder.name.split('-',1)[1];parents=[];seals=[]
+    for idx in range(4):
+        w=read_seal(folder/FILES[idx],idx,cycle,parents)
+        parents.append(w['sha256']);seals.append(w)
+    if folder.name.startswith('generation-'):
+        try:
+            marker=read_json(folder/COMMIT_FILE,32768)
+            expected=dict(format=COMMIT_FORMAT,cycle=cycle,stage_sha256=parents)
+            if marker!={'payload':expected,'sha256':digest(expected)}:
+                raise ValueError('AGENT_COMMIT_MARKER_PIN')
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            raise StageSealError(3,'COMMIT_MARKER_REFUSED',cycle=cycle) from exc
+    return cycle,seals
+
+
 class PipelineOrchestrator:
     def __init__(self,root,state,*,clock=time.time,monotonic=time.monotonic,limits=LIMITS):
         self.root=local_path(root/'central-agents');self.root.mkdir(parents=True,exist_ok=True)
@@ -474,17 +527,19 @@ class PipelineOrchestrator:
 
     def tick(self):
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
-        fd=None;pending=None;self.running=True
+        fd=None;self.running=True
         self.last_failure=None;self.last_verified_stages=()
         try:
             fd=os.open(local_path(self.root/'writer.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:return 'WAITING_SINGLE_WRITER'
-            cycles=bounded(self.root,'cycle-*',MAX_CYCLES)
+            cycles,used,_,_=archive_inventory(self.root)
             if len(cycles)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
-            used=sum(local_path(folder/name).stat().st_size for folder in cycles for name in FILES)
             if used>=MAX_ARCHIVE_BYTES:raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
-            cycle=str(time.time_ns());pending=Path(tempfile.mkdtemp(prefix='.pending-',dir=self.root))
+            cycle=str(time.time_ns());pending=self.root/('generation-'+cycle)
+            # Write in the final directory; no directory rename. Only the last
+            # immutable commit marker makes this generation visible to readers.
+            pending.mkdir(mode=0o700)
             parents=[]
             for idx in range(4):
                 self.active_stage=STAGES[idx];started=self.monotonic()
@@ -496,13 +551,24 @@ class PipelineOrchestrator:
                     else:r=self.presenter.present(prior)
                     if self.monotonic()-started>self.limits[idx]:r=outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
                 except ERRORS as exc:r=outcome('FALLBACK',failure(exc),{},0)
+                # Bound even a failed/incomplete generation's disk footprint.
                 self._seal(pending,cycle,idx,parents,r,started)
+                if used+sum(q.stat().st_size for q in pending.iterdir())>MAX_ARCHIVE_BYTES:
+                    raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
                 w=read_seal(pending/FILES[idx],idx,cycle,parents);parents.append(w['sha256'])
                 self.last_verified_stages=(*self.last_verified_stages,(STAGES[idx],w['payload']['status'],w['sha256'][:12]))
-            # Publish only a complete generation. Never overwrite prior JSON.
-            if used+sum((pending/name).stat().st_size for name in FILES)>MAX_ARCHIVE_BYTES:
+            # Reopen every file in its final location before committing.
+            checked=[]
+            for idx in range(4):
+                checked.append(read_seal(pending/FILES[idx],idx,cycle,checked)['sha256'])
+            if checked!=parents:raise ValueError('AGENT_COMMIT_STAGE_PIN')
+            body=dict(format=COMMIT_FORMAT,cycle=cycle,stage_sha256=checked)
+            marker=dict(payload=body,sha256=digest(body))
+            marker_size=len((json.dumps(marker,sort_keys=True,allow_nan=False)+'\n').encode())
+            if used+sum((pending/name).stat().st_size for name in FILES)+marker_size>MAX_ARCHIVE_BYTES:
                 raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
-            os.rename(pending,self.root/('cycle-'+cycle));pending=None
+            publish_json(pending/COMMIT_FILE,marker)
+            read_generation(pending)
             dfd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
             try:os.fsync(dfd)
             finally:os.close(dfd)
@@ -512,7 +578,7 @@ class PipelineOrchestrator:
             self.last_failure=exc.render() if isinstance(exc,StageSealError) else type(exc).__name__+' · '+self.last_status
             return self.last_status
         finally:
-            if pending is not None:shutil.rmtree(pending)
+            # Failed generations are retained, not silently cleaned up.
             if fd is not None:os.close(fd)
             self.running=False;self.active_stage=None;self._lock.release()
 
@@ -531,16 +597,20 @@ class PipelineOrchestrator:
         finally:pool.shutdown(wait=False,cancel_futures=True)
 
     def render(self):
-        paths=bounded(self.root,'cycle-*',MAX_CYCLES)
+        _,_,paths,incomplete=archive_inventory(self.root)
         if not paths:
+            if incomplete and not self.running:
+                old=next((p for p in reversed(incomplete) if p.name.startswith('cycle-')),None)
+                if old is not None:
+                    for idx,name in enumerate(FILES):
+                        if not (old/name).is_file():raise StageSealError(idx,'FILE_MISSING_OR_NOT_REGULAR',cycle=old.name.split('-',1)[1])
             status='WAITING' if self.running or self.last_status=='WAITING' else 'FALLBACK'
             lines=['4 ajan · '+status+' · '+self.last_status+' · '+str(self.active_stage or 'İlk kayıt bekleniyor')]
             for agent,seal,pin in self.last_verified_stages:lines.append(agent+' · '+seal+' · '+pin+' · HENÜZ YAYIMLANMADI')
             if self.last_failure:lines.append(self.last_failure)
+            if incomplete:lines.append('Yayımlanmamış/eksik çevrim: '+str(len(incomplete))+' · Korundu; kullanılmadı.')
             return '\n'.join(lines)+'\nKaynak/piyasa isteği 0.'
-        folder=paths[-1];cycle=folder.name.removeprefix('cycle-');seals=[];parents=[]
-        for idx in range(4):
-            w=read_seal(folder/FILES[idx],idx,cycle,parents);parents.append(w['sha256']);seals.append(w)
+        folder=paths[-1];cycle,seals=read_generation(folder)
         p=seals[3]['payload'];txt=p['data'].get('text','Sunum FALLBACK')
         if not isinstance(txt,str):raise StageSealError(3,'PRESENTATION_TEXT_SCHEMA')
         # Never interpret an absent or failed Presenter as a successful card.
@@ -548,6 +618,8 @@ class PipelineOrchestrator:
             txt='ZEYNAL | 4 AJAN | Sunum FALLBACK'
             for w in seals[:3]:
                 q=w['payload'];txt+='\n'+q['agent']+' · '+q['status']+' · '+str(q['records'])+' kayıt · '+w['sha256'][:12]+' · '+str(q.get('reason') or '')
+        if incomplete:txt+='\nYayımlanmamış/eksik çevrim: '+str(len(incomplete))+' · Korundu; kullanılmadı.'
+        if self.last_failure:txt+='\nSon çevrim hatası: '+self.last_failure+' · Gösterilen kayıt önceki çevrim olabilir.'
         return txt+'\n'+p['agent']+' · '+p['status']+' · '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+seals[3]['sha256'][:12]+' · '+str(p['records'])+' kayıt · '+str(p.get('reason') or '')+'\n  '+p['module']+'\nÇevrim '+cycle+' · '+self.last_status+(' · '+self.active_stage if self.active_stage else '')
 
 
