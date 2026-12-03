@@ -825,6 +825,10 @@ class LiveDataAgent:
                 valid_until_utc=review.get('valid_until_utc'),directory_witnesses=dirs,
                 target_team_rows=team_rows,identity_unmatched=review.get('official_target_identity_unmatched'),
                 target_rejected_rows=review.get('official_fixture_rejected_rows'),
+                espn_directory_unmatched=review.get('espn_directory_unmatched'),
+                index_failure=review.get('index_failure'),alternate_index_failure=review.get('alternate_index_failure'),
+                official_discovery_mode=review.get('official_discovery_mode'),official_pdf_http_status=review.get('official_pdf_http_status'),
+                official_index_http_status=next((s.get('http_status') for s in review.get('sources',[]) if s.get('url')=='https://www.nba.com/news/nba-injury-report'),None),
                 status_conflicts=review.get('official_target_status_conflicts'),
                 records=review.get('records',[]),forecast_created=False))
         return reports

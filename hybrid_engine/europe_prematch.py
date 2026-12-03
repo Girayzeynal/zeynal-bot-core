@@ -287,9 +287,12 @@ class EuropeanPrematchScheduler:
                             break
                         token=_AUTO_INFERENCE.set(True)
                         try:result=await asyncio.wait_for(service.analyze(code,target['day'],target['home'],target['away']),timeout=45)
-                        except (ValueError,KeyError,TypeError,OSError,TimeoutError,asyncio.TimeoutError):
+                        except (TimeoutError,asyncio.TimeoutError) as exc:
                             self.retry_after[(code,target['fixture_id'])]=int(self.clock())+300
-                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_INFERENCE_OR_TIMEOUT',new_record=False,forecast_sha256=None));continue
+                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_DEADLINE',error_type=type(exc).__name__,new_record=False,forecast_sha256=None));continue
+                        except (ValueError,KeyError,TypeError,OSError) as exc:
+                            self.retry_after[(code,target['fixture_id'])]=int(self.clock())+300
+                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_VALIDATION_FAILED',error_type=type(exc).__name__,new_record=False,forecast_sha256=None));continue
                         finally:_AUTO_INFERENCE.reset(token)
                         reason=result.get('reason') or result.get('preflight',{}).get('reason')
                         if result['status']=='ABSTAIN' and reason is None:
@@ -298,7 +301,7 @@ class EuropeanPrematchScheduler:
                             code_text=line.removeprefix('Analiz durduruldu: ')
                             reason=code_text if code_text.startswith('EUROPE_') and code_text.replace('_','').isalnum() else 'VERIFIED_MODEL_HISTORY_OR_ARCHIVE_REQUIRED'
                         rows.append(dict(**target,status=result['status'],reason=reason,new_record=result.get('new_record',False),
-                                         forecast_sha256=result.get('forecast_sha256')))
+                                         forecast_sha256=result.get('forecast_sha256'),error_type=result.get('error_type'),stage=result.get('stage')))
                         if result['status']=='ABSTAIN':self.retry_after[(code,target['fixture_id'])]=int(self.clock())+300
                     if len(ready)>len(rows):self.next_scan[code]=int(self.clock())+60
                     if not ready and scan['selected']:

@@ -122,7 +122,16 @@ class NBAOvernightScheduler:
 
     def progress(self):
         from hybrid_engine.challenger_forward import performance
-        r=performance(self.service.ledger.path,self.active_protocol())
+        path=self.active_protocol()
+        try:r=performance(self.service.ledger.path,path)
+        except sqlite3.OperationalError as exc:
+            from hybrid_engine.sqlite_read_guard import error_reason
+            if self.protocol_rollover_root is None or error_reason(exc)!='SQLITE_QUERY_INTERRUPTED':raise
+            from hybrid_engine.challenger_progress_runtime import progress_view
+            fallback=progress_view(self.service.ledger.path,path)
+            fallback['protocol_transition']=self.protocol_transition
+            LOG.info('NBA challenger progress: pinned reader interrupted; runtime descriptive view only')
+            return fallback
         return dict(status='REGISTERED_PROTOCOL_VALID',protocol_transition=self.protocol_transition,protocol_sha256=r['protocol_sha256'],
             settled=r['settled'],pending=r['pending'],groups=[dict(cohort=g['cohort'],
                 matched=g['preregistered_primary_interval']['n'],day_clusters=g['preregistered_primary_interval']['day_clusters'],

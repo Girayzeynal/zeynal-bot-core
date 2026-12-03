@@ -24,9 +24,11 @@ from universal_analysis import render_preflight
 async def analyze(self,league,day,home,away):
     """New forward-only admission at T-300, preserving pinned model and replay flow."""
     async with self.lock:
+        stage='IDENTITY'
         try:
             if resolve_league(league).code!=self.league:raise ValueError('EUROPE_SERVICE_LEAGUE_MISMATCH')
             datetime.strptime(day,'%Y-%m-%d')
+            stage='ARCHIVE_REPLAY'
             old=await asyncio.to_thread(self.existing,day,home,away)
             if old:return self.render(old)
             if self.previous is not None:
@@ -35,6 +37,7 @@ async def analyze(self,league,day,home,away):
             legacy=self.legacy(day,home,away)
             if legacy is not None and self.fallback is not None:
                 return await self.fallback.analyze('EUROLEAGUE',legacy['fixture']['start_iso_utc'][:10],home,away)
+            stage='PREFLIGHT'
             check=await self.preflight.preflight(self.league,day,home,away)
             if check.get('stage')!='MODEL_INPUTS' or check.get('reason')!='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED':
                 return dict(status='ABSTAIN',html=render_preflight(check),preflight=check)
@@ -45,7 +48,9 @@ async def analyze(self,league,day,home,away):
                 saved=next((v for v in self.previous.registry.independent_records() if v['payload']['fixture']['canonical_id']==g['canonical_id']),None)
                 if saved:return self.previous._render(saved,self.previous._pair(saved['payload']),new=False)
             if g['completed'] or g['start_ts_utc']<=now+PREMATCH_MINIMUM_LEAD_SECONDS:raise Abstain('EUROPE_SAFE_PRETIPOFF_WINDOW_CLOSED')
+            stage='MODEL_LOAD'
             prepared=await asyncio.to_thread(PreparedEurope,self.models,self.league,year)
+            stage='NATIVE_HISTORY'
             receipt=await asyncio.to_thread(self.fetcher,'EUROLEAGUE_LIVE',season_url(self.league,year))
             b=catalog(receipt,self.league,year);cohort=historical_rows([(b,b['sha256'])]);freeze=int(time.time())
             if not any(v==g for v in b['payload']['fixtures']):raise ValueError('EUROPE_FIXTURE_CHANGED_BEFORE_SIMULATION')
@@ -60,12 +65,15 @@ async def analyze(self,league,day,home,away):
                 reference=v1_forecast(cut)
                 return {n:dict(status='FORECAST_CREATED',prediction=f.summary(),intervals=prediction_intervals(f))
                     for n,f in (('BAYES_QMC',qmc),('BAYES_MC',mc),('FAZ13_REFERENCE',reference))}
+            stage='INFERENCE'
             components=await asyncio.to_thread(infer)
+            stage='FIXTURE_RECHECK'
             latest=await asyncio.to_thread(self.fetcher,'EUROLEAGUE_LIVE',season_url(self.league,year))
             lc=catalog(latest,self.league,year)
             if not any(v==g for v in lc['payload']['fixtures']):raise ValueError('EUROPE_FIXTURE_CHANGED_DURING_SIMULATION')
             generated=int(time.time())
             if generated>=g['start_ts_utc']:raise Abstain('EUROPE_TIPOFF_DURING_SIMULATION')
+            stage='PUBLICATION'
             source=self.registry.asset('source',receipt);recheck=self.registry.asset('source',latest)
             model_ref=self.registry.asset('prepared',prepared.wrapper);training=self.registry.asset('training',prepared.receipt)
             cut_ref=self.registry.asset('cut',asdict(cut))
@@ -83,6 +91,8 @@ async def analyze(self,league,day,home,away):
             return dict(status='ABSTAIN',html='Analiz durduruldu: '+reason+'\n'+
                 ('İzole model hazırlığı: --prepare-europe. ' if reason=='EUROPE_OFFLINE_PREPARATION_REQUIRED' else '')+
                 'Yeni PREMATCH kaydı üretilmedi; eski kayıtlar korundu.')
-        except (ValueError,KeyError,TypeError,OSError):
-            return dict(status='ABSTAIN',html='Avrupa lig kaynağı/modeli/arşivi doğrulanamadı. İzole --prepare-europe durumunu kontrol edin. Eski kayıtlar korundu.')
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            reason='EUROPE_'+stage+'_VALIDATION_FAILED'
+            return dict(status='ABSTAIN',reason=reason,stage=stage,error_type=type(exc).__name__,
+                html='Analiz durduruldu: '+reason+'\nAvrupa lig kaynağı/modeli/arşivi doğrulanamadı. Eski kayıtlar korundu.')
 

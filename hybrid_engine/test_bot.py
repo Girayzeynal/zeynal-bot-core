@@ -773,6 +773,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     return response,None,str(exc)
         app.bot_data['verified_analysis_service']=P0CurrentDisplay()
         app.bot_data['nba_p0_archive_root']=str(p0_root)
+        from hybrid_engine.p0_background import P0Background
+        app.bot_data['nba_p0_background']=P0Background(nba_service.ledger,p0_sources,
+            lambda original,pin:nba_p0_archive_assessment(p0_root,pin,original=original,
+                live=True,release_sha=release_sha(),output=p0_output,quotes=(),
+                price_status='P0_BACKGROUND_NO_PRICE_REQUEST'),release_sha)
 
     async def journal_write(key,event):
         request=app.bot.request
@@ -1011,6 +1016,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     'UTC maç saati ve tam native kimlik/durum kontrolleri korunur.'])
             study=app.bot_data.get('issue90_research')
             if study:lines.extend(study.render().splitlines())
+            p0_worker=app.bot_data.get('nba_p0_background')
+            if p0_worker:lines.extend(p0_worker.render())
             cycle=app.bot_data.get('research_cycle')
             if cycle:lines.extend(cycle.render().splitlines())
             history=app.bot_data.get('historical_player_review')
@@ -1035,6 +1042,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     lines.append('Gelecek tur öncelikli maç: '+
                         (', '.join(cycle.requested_fixtures[:3]) if cycle.requested_fixtures else 'YOK'))
                 lines.extend(assessments.render_performance().splitlines())
+                from hybrid_engine.research_progress_view import paired_details
+                lines.extend(paired_details(last))
             bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
             if bridge is not None and getattr(bridge,'rule_book',None):
                 lines.append('Piyasa ödeme kuralı makbuzları: '+bridge.rule_book.status())
@@ -1061,6 +1070,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             lines.append('İleri deney: '+str(progress.get('status','HENÜZ_DOĞRULANMADI'))+
                 ' · Sonuçlu '+str(progress.get('settled','?'))+' · Bekleyen '+str(progress.get('pending','?')))
             if progress.get('protocol_sha256'):lines.append('Korunan plan SHA: '+progress['protocol_sha256'][:12])
+            if progress.get('operational_status'):
+                lines.append('İleri deney: '+progress['operational_status']+' · resmî istatistik kapısı '+str(progress.get('official_statistical_gate')))
             skipped=(last.get('acceptance') or {}).get('skipped',{})
             if skipped.get('ORIGINAL_INPUTS_TOO_OLD_FOR_PROTOCOL'):
                 lines.append('Eski girdili '+str(skipped['ORIGINAL_INPUTS_TOO_OLD_FOR_PROTOCOL'])+' tahmin kabul deneyine alınmadı; ilk kayıtlar korundu.')
@@ -1692,6 +1703,8 @@ def build_candidate_application(args, build_app, *, staging=False):
             app.bot_data['iddaa_auto_enabled']=True
         overnight=app.bot_data.get('nba_overnight_scheduler')
         if overnight and not args.replay_only:tasks.append(background_task(overnight.run(app)))
+        p0_worker=app.bot_data.get('nba_p0_background')
+        if staging and p0_worker and not args.replay_only:tasks.append(asyncio.create_task(p0_worker.run()))
         adaptive=app.bot_data.get('adaptive_v2_worker')
         if adaptive and not args.replay_only:
             cycle=app.bot_data.get('research_cycle')
