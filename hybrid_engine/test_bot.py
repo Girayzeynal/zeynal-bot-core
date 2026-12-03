@@ -1854,8 +1854,8 @@ def build_candidate_application(args, build_app, *, staging=False):
             maintenance=EuroLeagueModelRenewal(app.bot_data['europe_services']['EUROLEAGUE'].models)
             app.bot_data['euroleague_model_renewal']=maintenance
             tasks.append(asyncio.create_task(maintenance.run()))
-            from hybrid_engine.euroleague_forward_players import EuroLeagueForwardPlayers
-            euro_player=EuroLeagueForwardPlayers(app.bot_data['europe_services']['EUROLEAGUE'],root/'euroleague-player-forward')
+            from hybrid_engine.euroleague_policy_history import PolicyHistoryEuroLeagueForwardPlayers
+            euro_player=PolicyHistoryEuroLeagueForwardPlayers(app.bot_data['europe_services']['EUROLEAGUE'],root/'euroleague-player-forward')
             app.bot_data['euroleague_forward_players']=euro_player
             tasks.append(asyncio.create_task(euro_player.run()))
         bulletin=app.bot_data.get('iddaa_bulletin')
