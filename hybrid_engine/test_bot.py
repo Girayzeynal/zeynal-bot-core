@@ -1421,6 +1421,57 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     if nba_service is not None:app.add_handler(CommandHandler('nba',isolated_fixtures),group=-50)
     if forward_el is not None or 'EUROLEAGUE' in europe_services:app.add_handler(CommandHandler('euroleague',isolated_fixtures),group=-50)
     if 'EUROCUP' in europe_services:app.add_handler(CommandHandler('eurocup',isolated_fixtures),group=-50)
+    # A single optional review may run independently of PTB's serial update
+    # handler. Never edit a Telegram message from a late background result.
+    # The next click reads the refreshed, exact-bound cache.
+    europe_review_tasks={}
+    europe_review_retry={}
+    app.bot_data['europe_review_tasks']=europe_review_tasks
+
+    async def refresh_europe_entry(entry,section,cache,token,timeout):
+        reviewer=app.bot_data['europe_data_review']
+        # First market review may retrieve two bounded official club
+        # catalog receipts before the provider's 12s admission window.
+        binding=({'assessment_reference':entry['assessment_reference']}
+                 if section=='market' and 'assessment_reference' in entry else {})
+        review=await asyncio.wait_for(optional_source_thread(reviewer.review,entry['europe_context'],section,**binding),
+                                    timeout=timeout)
+        if review['original_forecast_sha256']!=entry['europe_forecast_sha256'] or review['section']!=section:
+            raise ValueError('EUROPE_SOURCE_REVIEW_BINDING')
+        latest=cache.get(token)
+        if (latest is None or latest.get('europe_context')!=entry['europe_context']
+                or latest.get('europe_forecast_sha256')!=entry['europe_forecast_sha256']
+                or latest.get('assessment_reference')!=entry.get('assessment_reference')
+                or latest.get('restored_archive_session')):
+            raise ValueError('EUROPE_SOURCE_REVIEW_SESSION_CHANGED')
+        if review.get('fixture_id',entry['europe_context']['fixture_id'])!=entry['europe_context']['fixture_id']:
+            raise ValueError('EUROPE_SOURCE_REVIEW_FIXTURE_BINDING')
+        entry=latest
+        from hybrid_engine.elite_render import split_blocks
+        from hybrid_engine.telegram_premium_ui import cache_report
+        entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
+        original=entry.get('europe_original_sections',{}).get(section,'')
+        entry['sections'][section]=review['html']
+        if section=='roster' or 'archive' not in entry['sections']:
+            entry['sections'][section]+='\n\n<b>İLK TAHMİN / ARŞİV KANITI</b>\n'+original
+        entry['section_pages'][section]=split_blocks(entry['sections'][section].splitlines(),limit=3200)
+        if section=='market':
+            details=review.get('details',{})
+            reference=binding.get('assessment_reference')
+            reported=details.get('current_assessment_sha256')
+            if binding and reported is not None and (reference is None or reference.sha256!=reported):
+                raise ValueError('EUROPE_MARKET_ASSESSMENT_BINDING')
+            # 120-second review cache TTL is not the native price expiry.
+            entry['quote_valid_until_utc']=details.get('quote_valid_until_utc',review['valid_until_utc'])
+            if details.get('admitted_observations'):
+                entry['summary']=entry['summary'].replace('Güncel doğrulanmış barem yok; piyasa ayrıntıları butonda.',
+                    'Güncel piyasa kaynak gözlemleri Piyasa düğmesinde; kapsam ve kalibrasyon durumuna bakın.')
+        if section=='roster':
+            entry['roster_review_at_utc']=review['observed_at_utc']
+            entry['roster_valid_until_utc']=review['valid_until_utc']
+        cache_report(cache,token,entry)
+        return entry
+
     async def premium_callback(update,context):
         from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
         query=update.callback_query
@@ -1576,41 +1627,59 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     else:
                         entry['nba_market_refresh_note']=note
         if section in ('market','roster') and page==0 and entry.get('europe_context'):
+            if app.running:
+                ctx=entry['europe_context'];now=int(time.time())
+                deadline=ctx['fixture_start_utc']-PREMATCH_MINIMUM_LEAD_SECONDS
+                key=(token,section)
+                note=None
+                expires=entry.get('quote_valid_until_utc' if section=='market' else 'roster_valid_until_utc')
+                if replay_only or entry.get('restored_archive_session') or ctx.get('prediction_generated_at_utc') is None or now>=deadline:
+                    note='Maç önü kaynak kontrol penceresi kapalı; yalnız kayıtlı gözlem.'
+                elif type(expires) is int and now<expires:
+                    pass
+                elif europe_review_tasks or getattr(app.bot_data['europe_data_review'],'lock',None) is not None and app.bot_data['europe_data_review'].lock.locked():
+                    note='Kaynak kontrolü sürüyor; mevcut kayıt gösteriliyor. Sonucu bu düğmeden tekrar açın.'
+                elif now<europe_review_retry.get(key,0):
+                    note='Kaynak kontrolü bekleme süresinde; önceki gözlem güncel kabul edilmez.'
+                else:
+                    note='Kaynak kontrolü arka planda başladı. Sonucu bu düğmeden tekrar açın.'
+                    async def background_review():
+                        try:
+                            await refresh_europe_entry(entry,section,cache,token,
+                                min(45 if section=='market' else 20,max(0,deadline-time.time())))
+                        except Exception as exc:
+                            logging.getLogger(__name__).warning('European source review unavailable: %s',type(exc).__name__)
+                            europe_review_retry[key]=int(time.time())+60
+                        finally:
+                            europe_review_tasks.pop(key,None)
+                    # Bounded retry bookkeeping, not a forecast/source clock.
+                    for old_key,until in list(europe_review_retry.items()):
+                        if until<=now:europe_review_retry.pop(old_key,None)
+                    europe_review_tasks[key]=app.create_task(background_review(),update=update)
+                await query.answer()
+                try:
+                    view=entry
+                    if note:
+                        # Do not label an older observation as current while
+                        # a refresh is pending/refused.
+                        view=dict(entry)
+                        view['quote_valid_until_utc' if section=='market' else 'roster_valid_until_utc']=0
+                    body,count=page_view(view,section,page,now=now)
+                    if note:body=note+'\n\n'+body
+                    await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,
+                        reply_markup=keyboard(token,section=section,page=page,pages=count,
+                            include_iddaa=iddaa_available,include_archive='archive' in entry.get('sections',{})))
+                except ValueError:
+                    return
+                except Exception as exc:
+                    if 'Message is not modified' not in str(exc):raise
+                return
+            # Direct/offline handler invocation has no running Application
+            # lifecycle. Await the same bound review for deterministic callers.
             await query.answer('Güncel Avrupa kaynakları kontrol ediliyor…')
             answered=True
             try:
-                reviewer=app.bot_data['europe_data_review']
-                # First market review may retrieve two bounded official club
-                # catalog receipts before the provider's 12s admission window.
-                binding=({'assessment_reference':entry['assessment_reference']}
-                         if section=='market' and 'assessment_reference' in entry else {})
-                review=await asyncio.wait_for(optional_source_thread(reviewer.review,entry['europe_context'],section,**binding),
-                                            timeout=45 if section=='market' else 20)
-                if review['original_forecast_sha256']!=entry['europe_forecast_sha256'] or review['section']!=section:
-                    raise ValueError('EUROPE_SOURCE_REVIEW_BINDING')
-                from hybrid_engine.elite_render import split_blocks
-                from hybrid_engine.telegram_premium_ui import cache_report
-                entry=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
-                original=entry.get('europe_original_sections',{}).get(section,'')
-                entry['sections'][section]=review['html']
-                if section=='roster' or 'archive' not in entry['sections']:
-                    entry['sections'][section]+='\n\n<b>İLK TAHMİN / ARŞİV KANITI</b>\n'+original
-                entry['section_pages'][section]=split_blocks(entry['sections'][section].splitlines(),limit=3200)
-                if section=='market':
-                    details=review.get('details',{})
-                    reference=binding.get('assessment_reference')
-                    reported=details.get('current_assessment_sha256')
-                    if binding and reported is not None and (reference is None or reference.sha256!=reported):
-                        raise ValueError('EUROPE_MARKET_ASSESSMENT_BINDING')
-                    # 120-second review cache TTL is not the native price expiry.
-                    entry['quote_valid_until_utc']=details.get('quote_valid_until_utc',review['valid_until_utc'])
-                    if details.get('admitted_observations'):
-                        entry['summary']=entry['summary'].replace('Güncel doğrulanmış barem yok; piyasa ayrıntıları butonda.',
-                            'Güncel piyasa kaynak gözlemleri Piyasa düğmesinde; kapsam ve kalibrasyon durumuna bakın.')
-                if section=='roster':
-                    entry['roster_review_at_utc']=review['observed_at_utc']
-                    entry['roster_valid_until_utc']=review['valid_until_utc']
-                cache_report(cache,token,entry)
+                entry=await refresh_europe_entry(entry,section,cache,token,45 if section=='market' else 20)
             except Exception as exc:
                 logging.getLogger(__name__).warning('European source review unavailable: %s',type(exc).__name__)
                 await query.edit_message_text('Avrupa veri kaynağı denetlenemedi veya süre aşıldı. '
