@@ -610,7 +610,7 @@ QUANT_SIGNATURE_MAX_ENTRIES=8192
 QUANT_SIGNATURE_MAX_SECONDS=3
 
 
-def quant_input_pin(paths):
+def quant_input_pin(paths,*,diagnostic=None):
     """Bounded metadata manifest including WAL, file identity and ctime.
 
     Missing optional paths are represented explicitly; symlink, permission,
@@ -639,12 +639,16 @@ def quant_input_pin(paths):
             end=path.lstat()
             if (end.st_dev,end.st_ino,end.st_mode,end.st_uid,end.st_size,end.st_mtime_ns,end.st_ctime_ns)!=signature:
                 raise ValueError('QUANT_SIGNATURE_CHANGED')
-    if not paths:return None
+    if not paths:
+        if diagnostic is not None:diagnostic['reason']='NO_CACHE_INPUTS'
+        return None
     try:
         for path in sorted(set(Path(p).absolute() for p in paths)):
             visit(local_path(path),optional=True)
         return digest(entries)
-    except (ValueError,OSError,TypeError,RuntimeError):return None
+    except (ValueError,OSError,TypeError,RuntimeError) as exc:
+        if diagnostic is not None:diagnostic['reason']=failure(exc)
+        return None
 
 
 def ledger_inputs(path):
@@ -658,8 +662,8 @@ class QuantReportCache:
     def __init__(self):self.entries={}
 
     def run(self,name,fn,paths,now,accepted):
-        started=time.monotonic()
-        before=quant_input_pin(paths)
+        started=time.monotonic();before_diagnostic={}
+        before=quant_input_pin(paths,diagnostic=before_diagnostic)
         old=self.entries.get(name)
         if (before and old and before==old['input_sha256'] and
                 0<=now-old['verified_at_utc']<QUANT_CACHE_TTL and
@@ -673,7 +677,8 @@ class QuantReportCache:
         value=fn()
         # If the input set was changed during the read, do not cache it.
         # The existing validators still decide whether the live report is usable.
-        after=quant_input_pin(paths) if before else None
+        after_diagnostic={}
+        after=quant_input_pin(paths,diagnostic=after_diagnostic) if before else None
         meta=dict(mode='FRESH_READ',verified_at_utc=now,age_seconds=0,
             input_sha256=before if before==after else None,report_sha256=digest(value),
             seconds=round(time.monotonic()-started,3))
@@ -681,7 +686,13 @@ class QuantReportCache:
         if before and before==after and accepted(value) and len(raw.encode())<=QUANT_CACHE_MAX_BYTES:
             self.entries[name]=dict(input_sha256=before,verified_at_utc=now,
                 report_sha256=meta['report_sha256'],report=json.loads(raw))
-        else:meta['mode']='FRESH_READ_NOT_CACHED'
+        else:
+            meta['mode']='FRESH_READ_NOT_CACHED'
+            meta['cache_refusal_reason']=(before_diagnostic.get('reason') if not before else
+                after_diagnostic.get('reason') if not after else
+                'QUANT_SIGNATURE_CHANGED' if before!=after else
+                'QUANT_REPORT_NOT_ADMITTED' if not accepted(value) else
+                'QUANT_REPORT_CACHE_BYTES_LIMIT') or 'QUANT_SIGNATURE_UNAVAILABLE'
         return value,meta
 
 
@@ -755,7 +766,7 @@ class QuantCalibrationCriticAgent:
                 lambda v:v.get('status')=='VERIFIED_LIVE_REPORT'))
         if worker and assessments:
             jobs.append(('fixed_v3_experiments',lambda:evaluate(assessments.root,worker.ledger.path),
-                db+[assessments.root],lambda v:v.get('status')=='DEVELOPMENT_COHORT_MATCHED'))
+                db+[assessments.root/'policy.json',assessments.root/'records'],lambda v:v.get('status')=='DEVELOPMENT_COHORT_MATCHED'))
         if europe:
             jobs.append(('euroleague',lambda:europe.report(probability=False),
                 [europe.service.registry.root,europe.records,europe.assets],lambda v:v.get('status')=='DESCRIPTIVE_NOT_CALIBRATED'))
@@ -893,7 +904,7 @@ class TelegramPresenterAgent:
             lines.append('Arşiv engeli: '+k+' · '+v+suffix)
         for k,m in perf.items():
             if k=='paired_preflight':continue
-            lines.append('  '+k+' · '+m['mode']+' · '+str(m['seconds'])+' sn'+(' · veri kontrolü '+stamp(m['verified_at_utc']) if m.get('verified_at_utc') else ''))
+            lines.append('  '+k+' · '+m['mode']+' · '+str(m['seconds'])+' sn'+(' · veri kontrolü '+stamp(m['verified_at_utc']) if m.get('verified_at_utc') else '')+(' · '+m['cache_refusal_reason'] if m.get('cache_refusal_reason') else ''))
         if perf:lines.append('Quant önbellek: '+str(c.get('cache_hits',0))+' isabet')
         legacy=a.get('legacy',[])
         unseen=[x['name'] for x in legacy if x['execution']=='NOT_OBSERVED']
