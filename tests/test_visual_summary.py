@@ -205,9 +205,9 @@ class VisualV3Tests(unittest.TestCase):
         with patch.object(ImageDraw.ImageDraw,'text',capture):
             png,count=visual_summary_panel('Sayı aralıkları — V3\n• Maç toplamı 226 · 215–238 · 205–248 · 199–255')
         self.assertEqual(count,1)
-        self.assertEqual(VISUAL_WIDTH,1440)
-        self.assertEqual(VISUAL_HEIGHT,1728)
-        self.assertLessEqual(VISUAL_HEIGHT/VISUAL_WIDTH,1.2)
+        self.assertEqual(VISUAL_WIDTH,1600)
+        self.assertEqual(VISUAL_HEIGHT,1500)
+        self.assertLessEqual(VISUAL_HEIGHT/VISUAL_WIDTH,0.9375)
         labels=('Bölüm','Medyan','%50','%80','%90')
         for a,b in zip(labels,labels[1:]):
             self.assertGreaterEqual(seen[b][0]-seen[a][1],20)
@@ -220,6 +220,7 @@ class VisualV3Tests(unittest.TestCase):
         self.assertEqual(count,1)
         self.assertEqual(img.width,VISUAL_WIDTH)
         self.assertLessEqual(img.height,VISUAL_HEIGHT)
+        self.assertLessEqual(img.height/img.width,0.9375)
         text=' '.join(v for _,v in rows)
         for field in ('ALT 58,5 %81,2','ALT 119 %70,0','ALT 232,5 %64,5'):
             self.assertIn(field,text)
@@ -262,3 +263,16 @@ class VisualV3Tests(unittest.TestCase):
             values=[v for _,v in rows]
             self.assertNotIn('Fark',values)
             self.assertIn('vs',' '.join(values))
+
+
+    def test_every_long_detail_page_respects_wide_aspect(self):
+        from PIL import Image
+        body='Model / Kaynak — denetim özeti\n'+'\n'.join(
+            'Kayıt '+str(i)+' · Kaynak saati bilinmiyor; ödeme kuralı teyitsiz.' for i in range(65))
+        png,count=visual_summary_panel(body,match_name='Miami Heat – Washington Wizards')
+        self.assertGreater(count,1)
+        for i in range(count):
+            data,_=visual_summary_panel(body,i,match_name='Miami Heat – Washington Wizards')
+            image=Image.open(io.BytesIO(data))
+            self.assertEqual(image.width,1600)
+            self.assertLessEqual(image.height/image.width,0.9375)
