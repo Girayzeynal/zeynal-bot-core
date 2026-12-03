@@ -535,3 +535,20 @@ def test_presenter_collapses_missing_dataset_and_unseen_workers():
     r=TelegramPresenterAgent().present([seal('a',a),seal('b',b),seal('c',{})])
     assert r['data']['text'].count('NO_OBSERVED_TARGET')==1
     assert 'İşçiler henüz gözlenmedi: worker' in r['data']['text']
+
+
+def test_paired_overflow_witness_reuse_and_invalidation(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import PairedBudgetWitness
+    from hybrid_engine.paired_archive_audit import protocols,MAX_PROTOCOLS
+    from unittest.mock import Mock
+    root=tmp_path/'research-protocols'/'nba-v3'
+    for i in range(MAX_PROTOCOLS+1):
+        p=root/('protocol-'+str(i));p.mkdir(parents=True);(p/'plan.json').write_text('{}')
+    witness=PairedBudgetWitness();discover=Mock(wraps=protocols)
+    assert witness.count(tmp_path,discover,MAX_PROTOCOLS)==(MAX_PROTOCOLS+1,False)
+    assert witness.count(tmp_path,discover,MAX_PROTOCOLS)==(MAX_PROTOCOLS+1,True)
+    assert discover.call_count==1
+    # Simulate a changed protocol inventory; no production archive is touched.
+    (root/'protocol-0'/'plan.json').unlink()
+    assert witness.count(tmp_path,discover,MAX_PROTOCOLS)==(MAX_PROTOCOLS,False)
+    assert discover.call_count==2

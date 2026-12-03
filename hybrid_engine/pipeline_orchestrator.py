@@ -591,9 +591,42 @@ class QuantReportCache:
         return value,meta
 
 
+class PairedBudgetWitness:
+    """Cache only a proven lower bound of over-budget protocol membership.
+
+    A witness is not a result cache and never grants archive admission. If
+    one directory/plan disappears, a fresh bounded discovery is required.
+    """
+    def __init__(self):self.members=()
+
+    @staticmethod
+    def plan_marker(folder):
+        for path in (folder/'plan.json',folder/'policy.json'):
+            if path.is_file() and not path.is_symlink():return path
+        return next((p for p in folder.glob('plan-*.json') if p.is_file() and not p.is_symlink()),None)
+
+    def count(self,root,protocols,limit):
+        if len(self.members)==limit+1:
+            try:
+                if all(folder.is_dir() and not folder.is_symlink() and local_path(folder)==folder
+                       and marker.is_file() and not marker.is_symlink() for folder,marker in self.members):
+                    return limit+1,True
+            except (ValueError,OSError):pass
+        self.members=()
+        found=list(islice(protocols(root),limit+1))
+        if len(found)>limit:
+            witness=[]
+            for family,folder in found:
+                marker=self.plan_marker(folder)
+                if marker is None:break
+                witness.append((folder,marker))
+            if len(witness)==limit+1 and len({folder for folder,_ in witness})==limit+1:self.members=tuple(witness)
+        return len(found),False
+
+
 class QuantCalibrationCriticAgent:
     def __init__(self,state,root):
-        self.state=state;self.root=root;self.cache=QuantReportCache();self.active_job=None
+        self.state=state;self.root=root;self.cache=QuantReportCache();self.active_job=None;self.paired_budget=PairedBudgetWitness()
 
     def audit(self,now):
         from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
@@ -609,11 +642,15 @@ class QuantCalibrationCriticAgent:
             # the protected MAX_PROTOCOLS or silently evaluate a partial cohort.
             started=time.monotonic()
             try:
-                found=list(islice(protocols(self.root),MAX_PROTOCOLS+1))
-                if len(found)>MAX_PROTOCOLS:raise ValueError('PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET')
-                performance['paired_preflight']=dict(mode='PROTOCOL_COUNT',observed=len(found),limit=MAX_PROTOCOLS,
+                count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
+                if count>MAX_PROTOCOLS:
+                    errors['paired_archive']='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET'
+                    performance['paired_preflight']=dict(mode='BUDGET_WITNESS_REUSED' if reused else 'REFUSED_BEFORE_LABEL_SCAN',
+                        observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
+                else:
+                    performance['paired_preflight']=dict(mode='PROTOCOL_COUNT',observed=count,limit=MAX_PROTOCOLS,
                     seconds=round(time.monotonic()-started,3))
-                jobs.append(('paired_archive',lambda:audit(self.root,reader,now=now),[],lambda v:False))
+                    jobs.append(('paired_archive',lambda:audit(self.root,reader,now=now),[],lambda v:False))
             except ERRORS as exc:
                 errors['paired_archive']=failure(exc)
                 performance['paired_preflight']=dict(mode='REFUSED_BEFORE_LABEL_SCAN',observed_at_least=MAX_PROTOCOLS+1 if errors['paired_archive']=='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET' else None,
@@ -738,6 +775,7 @@ class TelegramPresenterAgent:
         for k,v in c.get('errors',{}).items():
             budget=perf.get('paired_preflight',{}) if k=='paired_archive' else {}
             suffix=' · ≥'+str(budget['observed_at_least'])+'/'+str(budget['limit'])+' protokol; etiket taraması yapılmadı' if budget.get('observed_at_least') is not None else ''
+            if budget.get('mode')=='BUDGET_WITNESS_REUSED':suffix+=' · bütçe kanıtı tekrar kullanıldı'
             lines.append('Arşiv engeli: '+k+' · '+v+suffix)
         for k,m in perf.items():
             if k=='paired_preflight':continue

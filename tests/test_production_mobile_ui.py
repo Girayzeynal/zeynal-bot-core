@@ -190,3 +190,22 @@ class EvidencePeriodTests(TestCase):
         self.assertIn('bağlı barem/olasılık yok',state['premium_reports'][token]['sections']['period'])
         self.assertEqual(digest(e),before)
         self.assertEqual(state['premium_reports'][token]['sections']['market'],'original')
+
+
+    def test_compact_p0_market_preserves_both_masses_and_no_repricing(self):
+        from hybrid_engine.production_mobile_ui import p0_market_lines
+        row=dict(period='FULL',market='TOTAL',model=170.2,line=167.5,delta=2.7,bookmaker='Test',
+                 probabilities=dict(under=.438,over=.562,push=0),valid_until_utc=200,published_at_utc=100)
+        e=dict(p0_market_rows=[row],p0_candidate_valid_until_utc=200,p0_market_scenario='S1')
+        before=digest(e);s='\n'.join(p0_market_lines(e,150,period='FULL'))
+        self.assertIn('170,20 vs 167,50 (Test) → ALT %43,8 / ÜST %56,2',s)
+        self.assertEqual(digest(e),before)
+
+    def test_v3_band_only_same_clock(self):
+        from hybrid_engine.production_mobile_ui import v3_evidence_band
+        clock='03.12.2026 15:00 TSİ'
+        e=dict(section_pages=dict(period=['Kayıtlı V3 · '+clock],ranges=[
+            'Maç toplamı · Medyan 170\nOrta %50 160–180\n%80 150–190 · %90 145–195\nKayıtlı V3 · '+clock]))
+        b,total=v3_evidence_band(e,'Beklenen toplam <b>170,2</b>\nV3 kayıt: '+clock)
+        self.assertEqual(total,170.2);self.assertEqual(b['p95'],195)
+        self.assertEqual(v3_evidence_band(e,'Beklenen toplam 170,2\nV3 kayıt: other'),(None,None))
