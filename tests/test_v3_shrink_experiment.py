@@ -58,3 +58,21 @@ def test_outcome_not_used_to_choose_candidate_and_paired_metrics():
     assert m['candidate']['total_bias']==8
     assert np.array_equal(c,shrink(v1,v3,high_pace=True))
     assert POLICY['automatic_promotion'] is False
+
+
+def test_total_metrics_use_exact_archived_team_scores_not_rounded_quarters():
+    q=np.full((4,2),25.)
+    r=dict(v1=q,v3=q,candidate=q,actual_quarters=q,
+        v1_scores=np.array([100.01,100.02]),v3_scores=np.array([100.,100.]),candidate_scores=np.array([100.,100.]))
+    m=measures([r])
+    assert m['v1']['total_mae']==pytest.approx(.03)
+    assert m['v1']['quarter_mae']==[0.,0.,0.,0.]
+    assert m['v3']['total_mae']==0.
+
+
+def test_weighted_pace_and_profile_contrasts_reported_without_refit():
+    model,t,origin,q=model_fixture()
+    out=decompose(model,t,origin,q)
+    h=out['rate_contributions'][0]
+    assert h['recency_pace_score_contrast']==pytest.approx((out['pace']-h['recent_unweighted_pace'])*h['full_rate']/100)
+    assert h['recency_profile_second_half_contrast']==pytest.approx(0.)

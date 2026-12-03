@@ -32,7 +32,9 @@ POLICY=dict(version=VERSION,downward_shrink_fraction=.5,
     target='TOTAL_MAE',no_label_input=True,automatic_promotion=False,
     point_scores_only=True)
 DEVELOPMENT_ASOF=int(datetime.fromisoformat('2026-12-03T10:39:40+03:00').timestamp())
-EXPECTED=dict(n=11,v1_mae=13.74,v3_mae=15.29,v1_bias=1.77,v3_bias=-1.50)
+EXPECTED=dict(n=11,v1_mae=13.74,v3_mae=15.29,v1_bias=1.77,v3_bias=-1.50,
+    v1_team_mae=8.70,v3_team_mae=9.09,v1_quarter_mae=[6.66,7.32,4.56,5.58],
+    v3_quarter_mae=[6.25,7.46,5.33,6.19])
 CRITICAL=('48f9635a2b4d59c20ba7aa29133090eebad1af33dae6b15d09e633db2c3fdfbf',
           '1fd54fa952d7ed6fdcc0320c671a68da69e3626488087d8deeeda06272228889',
           'b666fdafe8e1ca2a5b834be4aeeccfdda1c45f6246cc70a26a61eab363a2a505')
@@ -65,7 +67,7 @@ def decompose(model,target,origin,q):
         or len(set(p['training_ids']))!=len(history)
         or any(not 0<r['start']<r['available']<=p['cutoff_utc'] or not 50<float(r['pace'])<160 for r in history)):
         raise ValueError('SHRINK_MODEL_TRAINING_BINDING')
-    profiles=[];recent={};rows=[]
+    profiles=[];unweighted_profiles=[];recent={};rows=[]
     for side,other in (('home','away'),('away','home')):
         tid=target[side+'_team_id'];opp=target[other+'_team_id']
         entries=[r for r in history if tid in (r['home'],r['away'])]
@@ -77,6 +79,7 @@ def decompose(model,target,origin,q):
         values=np.array([np.asarray(r['quarters'])[:,0 if tid==r['home'] else 1] for r in entries])
         profile=np.average(values,axis=0,weights=weights)
         profiles.append(profile/profile.sum())
+        unweighted=np.mean(values,axis=0);unweighted_profiles.append(unweighted/unweighted.sum())
         x=nba_dynamic._vector(teams,tid,opp,side=='home')
         rows.append(dict(side=side,neutral_rate=float(coef[0]),home_rate=float(coef[1] if side=='home' else 0),
             own_rate=float(coef[2+teams.index(tid)]),opponent_rate=float(coef[2+len(teams)+teams.index(opp)]),
@@ -90,12 +93,15 @@ def decompose(model,target,origin,q):
     archived=quarter_array(q['quarters'],[q['home'],q['away']])
     if not np.allclose(replay,archived,atol=1e-7,rtol=0):
         raise ValueError('SHRINK_V3_MEAN_REPLAY_CONFLICT')
+    unweighted_pace=float(np.mean([r['pace'] for r in recent.values()]))
     for j,row in enumerate(rows):
         row.update(own_score_effect=row['own_rate']*pace/100,
             opponent_score_effect=row['opponent_rate']*pace/100,
             home_score_effect=row['home_rate']*pace/100,
             second_half_share=float(np.sum(profiles[j][2:])),
-            recent_unweighted_pace=float(np.mean([r['pace'] for r in recent.values()])),
+            recent_unweighted_pace=unweighted_pace,
+            recency_pace_score_contrast=(pace-unweighted_pace)*row['full_rate']/100,
+            recency_profile_second_half_contrast=float((np.sum(profiles[j][2:])-np.sum(unweighted_profiles[j][2:]))*replay[:,j].sum()),
             expected_score=float(replay[:,j].sum()))
     return dict(pace=pace,high_pace_threshold=threshold,high_pace=pace>=threshold,
         rate_contributions=rows,causal_attribution=False)
@@ -123,10 +129,13 @@ def measures(pairs):
     out={}
     for key in ('v1','v3','candidate'):
         e=np.stack([r[key] for r in pairs])-y
-        total=e.sum(axis=(1,2))
+        # The original card may round quarters independently; full-game
+        # metrics use the exact archived team scores, like live_metrics.
+        team=np.stack([np.asarray(r.get(key+'_scores',r[key].sum(axis=0)),dtype=float)-r['actual_quarters'].sum(axis=0) for r in pairs])
+        total=team.sum(axis=1)
         out[key]=dict(n=len(pairs),total_mae=float(np.mean(abs(total))),
             total_bias=float(np.mean(total)),total_rmse=float(np.sqrt(np.mean(total**2))),
-            team_mae=float(np.mean(abs(e.sum(axis=1)))),
+            team_mae=float(np.mean(abs(team))),
             quarter_mae=np.mean(abs(e.sum(axis=2)),axis=0).tolist(),
             half_mae=np.mean(abs(e.reshape(len(e),2,2,2).sum(axis=(2,3))),axis=0).tolist())
     return out
@@ -178,22 +187,37 @@ def experiment(folder,ledger,*,asof=DEVELOPMENT_ASOF):
         terms=decompose(model,t,p['feature_cutoff_utc'],q)
         v1=quarter_array(r['predicted_quarters'],r['prediction'])
         v3=quarter_array(q['quarters'],[q['home'],q['away']])
-        candidate=shrink(v1,v3,high_pace=terms['high_pace'])
+        # Preserve native V1 quarter errors for the benchmark; reconcile
+        # rounding only in the candidate's input. Its team/period sums agree.
+        v1_scores=np.asarray(r['prediction'],dtype=float)
+        v3_scores=np.asarray([q['home'],q['away']],dtype=float)
+        if np.any(v1.sum(axis=0)<=0) or np.any(v3.sum(axis=0)<=0):raise ValueError('SHRINK_ZERO_TEAM_PROFILE')
+        candidate=shrink(v1*v1_scores/v1.sum(axis=0),v3*v3_scores/v3.sum(axis=0),high_pace=terms['high_pace'])
         # Outcome is consulted only after candidate point estimates are fixed.
         actual=quarter_array(np.asarray([r['actual_periods'][s][:4] for s in ('home','away')]).T,r['actual'])
         pairs.append(dict(fixture_id=fid,home=r['home'],away=r['away'],original_sha256=r['snapshot_sha256'],
             v3_sha256=digest(p),model_sha256=model['sha256'],v1=v1,v3=v3,candidate=candidate,
+            v1_scores=v1_scores,v3_scores=v3_scores,candidate_scores=candidate.sum(axis=0),
             actual_quarters=actual,terms=terms))
     if not pairs:raise ValueError('SHRINK_NO_PAIRED_DEVELOPMENT_ROWS')
     summary=measures(pairs)
-    matches=(len(pairs)==EXPECTED['n'] and all(abs(summary[k]['total_'+metric]-EXPECTED[k+'_'+metric])<=.00501
-        for k in ('v1','v3') for metric in ('mae','bias')) and set(CRITICAL)<=set(r['fixture_id'] for r in pairs))
+    by_id={r['fixture_id']:r for r in pairs}
+    critical_errors=((-15.32,-31.44),(-16.00,-25.98),(-21.89,-27.13))
+    matches=(len(pairs)==EXPECTED['n'] and len(by_id)==len(pairs)
+        and all(abs(summary[k]['total_'+metric]-EXPECTED[k+'_'+metric])<=.00501
+            for k in ('v1','v3') for metric in ('mae','bias'))
+        and all(abs(summary[k]['team_mae']-EXPECTED[k+'_team_mae'])<=.00501
+            and np.allclose(summary[k]['quarter_mae'],EXPECTED[k+'_quarter_mae'],atol=.00501,rtol=0) for k in ('v1','v3'))
+        and set(CRITICAL)<=set(by_id)
+        and all(abs(float(by_id[fid][k+'_scores'].sum()-by_id[fid]['actual_quarters'].sum())-value)<=.00501
+            for fid,errors in zip(CRITICAL,critical_errors) for k,value in zip(('v1','v3'),errors)))
     rows=[]
     for r in pairs:
-        row={k:v for k,v in r.items() if k not in ('v1','v3','candidate','actual_quarters')}
+        row={k:v for k,v in r.items() if k not in ('v1','v3','candidate','actual_quarters','v1_scores','v3_scores','candidate_scores')}
         actual=float(r['actual_quarters'].sum());row['actual_total']=actual
         for k in ('v1','v3','candidate'):
-            row[k+'_total']=float(r[k].sum());row[k+'_error']=row[k+'_total']-actual
+            row[k+'_total']=float(r[k+'_scores'].sum());row[k+'_error']=row[k+'_total']-actual
+            row[k+'_team_scores']=r[k+'_scores'].tolist()
             row[k+'_quarter_totals']=r[k].sum(axis=1).tolist()
         row['actual_quarter_totals']=r['actual_quarters'].sum(axis=1).tolist()
         row['actual_team_scores']=r['actual_quarters'].sum(axis=0).tolist()
@@ -208,7 +232,7 @@ def experiment(folder,ledger,*,asof=DEVELOPMENT_ASOF):
 
 def render(report):
     lines=['ZEYNAL | V3 SHRINKAGE — GELİŞTİRME DENEYİ',report['status'],
-        'Protokol: '+report['protocol_sha256'][:16]+' · Deney politika SHA: '+report['policy_sha256'][:16],
+        'Protokol: '+report['protocol_sha256']+' · Deney politika SHA: '+report['policy_sha256'],
         'Kohort SHA: '+report['cohort_sha256'], 'Sabit %50 aşağı revizyon sönümleme; yüksek tempo = eğitim geçmişi P75.',
         'Gerçek sonuçlar yalnız ölçümde; yeni geçmiş tahmini, kalibrasyon veya terfi yok.']
     for key in ('v1','v3','candidate'):
@@ -221,8 +245,10 @@ def render(report):
         if r['fixture_id'] in CRITICAL:
             t=r['terms']
             lines.append(f"Kritik: tempo {t['pace']:.2f}, P75 {t['high_pace_threshold']:.2f}, yüksek tempo {t['high_pace']}")
+            lines.append('Gerçek takım skorları: '+'–'.join(f'{x:.0f}' for x in r['actual_team_scores'])+' · V3 '+'–'.join(f'{x:.2f}' for x in r['v3_team_scores']))
             for v in t['rate_contributions']:
-                lines.append(f"{v['side']} · kendi oran {v['own_rate']:+.3f} ({v['own_score_effect']:+.2f} sayı) · rakip oran {v['opponent_rate']:+.3f} ({v['opponent_score_effect']:+.2f} sayı) · 2Y pay {v['second_half_share']:.3f}")
+                lines.append(f"{v['side']} · temel {v['neutral_rate']:.3f} · ev {v['home_rate']:+.3f} · kendi oran {v['own_rate']:+.3f} ({v['own_score_effect']:+.2f} sayı) · rakip oran {v['opponent_rate']:+.3f} ({v['opponent_score_effect']:+.2f} sayı) · 2Y pay {v['second_half_share']:.3f}")
+                lines.append(f"Recency karşılaştırması (aynı geçmiş, eşit ağırlığa göre): tempo {v['recency_pace_score_contrast']:+.2f} sayı · 2Y profil {v['recency_profile_second_half_contrast']:+.2f} sayı; katsayı yeniden fit edilmedi.")
             lines.append('Gerçek 1–4Ç: '+' / '.join(f'{x:.0f}' for x in r['actual_quarter_totals'])+' · V3: '+' / '.join(f'{x:.2f}' for x in r['v3_quarter_totals']))
     lines.append('Terim katkıları aritmetik ayrıştırmadır; nedensellik kanıtı değildir. Bağımsız ileriye dönük doğrulama zorunlu.')
     return '\n'.join(lines)
