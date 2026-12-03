@@ -54,6 +54,24 @@ class CentralIOError(OSError):
                 s=p.lstat()
                 details.append(label+' · UID '+str(s.st_uid)+' · GID '+str(s.st_gid)+' · mode '+oct(stat.S_IMODE(s.st_mode)))
             except OSError:details.append(label+' · metadata okunamadı')
+        # Diagnostic only: distinguish absolute pathname failure from a
+        # directory-relative metadata call. Never admit or modify the object
+        # based on this probe; the original denial remains authoritative.
+        if self.operation=='ENTRY_LSTAT' and self.errno in (errno.EPERM,errno.EACCES):
+            fd=None
+            try:
+                if not hasattr(os,'O_NOFOLLOW') or not hasattr(os,'O_DIRECTORY'):
+                    details.append('DIRFD_METADATA_PROBE_UNSUPPORTED')
+                else:
+                    fd=os.open(self.path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                    s=os.stat(self.path.name,dir_fd=fd,follow_symlinks=False)
+                    details.append('DIRFD_METADATA_OBSERVED_NOT_ADMITTED · UID '+str(s.st_uid)+
+                        ' · GID '+str(s.st_gid)+' · mode '+oct(stat.S_IMODE(s.st_mode)))
+            except (OSError,NotImplementedError,TypeError) as exc:
+                details.append('DIRFD_METADATA_UNAVAILABLE · '+type(exc).__name__+
+                    ' · errno='+str(getattr(exc,'errno',None)))
+            finally:
+                if fd is not None:os.close(fd)
         return '\n'.join(details)
 
 
@@ -859,8 +877,13 @@ class TelegramPresenterAgent:
                 '  '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+w['sha256'][:12],
                 '  '+p['module']+(' · '+p['reason'] if p['reason'] else '')])
         a,b,c=[w['payload']['data'] for w in seals]
-        for league,row in b.get('leagues',{}).items():
-            fixture=row.get('fixture') or {};source=a.get('leagues',{}).get(league,{})
+        source_rows=a.get('leagues',{});roster_rows=b.get('leagues',{})
+        for league in dict.fromkeys((*source_rows,*roster_rows)):
+            source=source_rows.get(league,{})
+            row=roster_rows.get(league) or dict(fixture=source.get('fixture'),
+                status='UNVERIFIED',diagnostic='A2_RESULT_UNAVAILABLE',
+                original_score=source.get('original_score'))
+            fixture=row.get('fixture') or {}
             lines.append(league+(' · '+' – '.join(fixture['teams']) if fixture.get('teams') else ''))
             first=source.get('diagnostic',source.get('status','UNVERIFIED'))
             second=row.get('diagnostic',row['status'])
@@ -877,7 +900,7 @@ class TelegramPresenterAgent:
             missing=[]
             for key,q in (('S0',row.get('original_score')),('S1',(row.get('S1') or {}).get('score')),('S2',(row.get('S2') or {}).get('score'))):
                 if q and all(k in q for k in ('home','away','total')):
-                    lines.append('  '+key+' · '+format(q['home'],'.2f')+' – '+format(q['away'],'.2f')+' · Σ '+format(q['total'],'.2f')+(' · KOŞULLU' if key=='S2' else ''))
+                    lines.append('  '+key+' · '+format(q['home'],'.2f')+' – '+format(q['away'],'.2f')+' · Σ '+format(q['total'],'.2f')+(' · KOŞULLU' if key=='S2' else ' · ARŞİV' if source.get('archive_only') and key=='S0' else ''))
                 else:missing.append(key)
             if missing:lines.append('  '+', '.join(missing)+' · SAYISAL ADAY YOK')
         eu=c.get('reports',{}).get('euroleague',{})
