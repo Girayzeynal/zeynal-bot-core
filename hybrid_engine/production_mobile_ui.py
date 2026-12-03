@@ -1236,9 +1236,9 @@ def europe_display_only(report,state,now):
 
 
 # Visual rendering is optional and presentation-only. Never fetch or infer data.
-VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V4_COMPARISON'
-VISUAL_WIDTH=1200
-VISUAL_HEIGHT=1440
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V4_WIDE'
+VISUAL_WIDTH=1440
+VISUAL_HEIGHT=1728
 
 
 def visual_summary_panel(body, page=0, *, match_name=None):
@@ -1270,9 +1270,9 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
     def font(size,bold=False):
         return ImageFont.truetype(font_paths[int(bold)],size)
-    normal=font(40 if summary else 43);bold=font(42 if summary else 45,True)
-    small=font(34);large=font(72,True);title=font(48,True)
-    tabfont=font(36);tabbold=font(36,True)
+    normal=font(48 if summary else 51);bold=font(50 if summary else 53,True)
+    small=font(40);large=font(84,True);title=font(55,True)
+    tabfont=font(42);tabbold=font(42,True)
     ink='#172437';muted='#4b5b70';blue='#eaf1f9'
     measure=ImageDraw.Draw(Image.new('RGB',(1,1)))
     def wrapped(text,f,width=VISUAL_WIDTH-80):
@@ -1298,8 +1298,8 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     if len(header_name)>200:raise ValueError('VISUAL_MATCH_NAME_LIMIT')
     if header_name and any(x==header_name for x in lines):lines.remove(header_name)
     header_lines=wrapped(header_name,title,VISUAL_WIDTH-56) if header_name else []
-    header_height=66+len(header_lines)*55
-    available=VISUAL_HEIGHT-header_height-88
+    header_height=74+len(header_lines)*64
+    available=VISUAL_HEIGHT-header_height-100
     def item(value,height):
         nonlocal used
         if height>available:raise ValueError('VISUAL_ROW_TOO_LONG')
@@ -1339,20 +1339,20 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     def tabrow(kind,values,suffix=None):
         nonlocal table_kind
         if kind=='range':
-            widths=(205,185,250,250,254);labels=('Bölüm','Medyan','%50','%80','%90')
+            widths=(250,225,300,300,309);labels=('Bölüm','Medyan','%50','%80','%90')
         elif kind=='comparison':
-            widths=(340,268,268,268);labels=('Barem türü','Model','Piyasa','Fark')
+            widths=(400,328,328,328);labels=('Barem türü','Model','Piyasa','Fark')
         elif kind=='period_comparison':
-            widths=(140,185,185,210,210,214);labels=('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')
+            widths=(190,210,210,240,240,294);labels=('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')
         else:
-            widths=(280,288,288,288);labels=('Bölüm','Ev','Dep.','Toplam')
+            widths=(340,348,348,348);labels=('Bölüm','Ev','Dep.','Toplam')
         if (any(measure.textlength(v,font=tabfont)>w-20 for v,w in zip(values,widths))
                 or any(measure.textlength(v,font=tabbold)>w-20 for v,w in zip(labels,widths))):
             return False
         detail=wrapped(suffix,small,VISUAL_WIDTH-80) if suffix else []
-        row_base=46 if summary and kind=='comparison' else 53
-        detail_step=38 if summary and kind=='comparison' else 41
-        head_height=44 if summary and kind=='comparison' else 50
+        row_base=52 if summary and kind=='comparison' else 62
+        detail_step=46 if summary and kind=='comparison' else 49
+        head_height=54 if summary and kind=='comparison' else 60
         height=row_base+len(detail)*detail_step+(3 if summary and detail else 8 if detail else 0)
         if table_kind!=kind or not pages[-1] or used+height>available:
             if used+head_height+height>available and pages[-1]:
@@ -1409,7 +1409,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
             continue
         score=re.fullmatch(score_pattern,line)
         if score:
-            item(('score',score[1],score[2],139),139)
+            item(('score',score[1],score[2],160),160)
         elif line.startswith('Güven = ') and not line.startswith('Güven = veri/kanıt endeksi:'):
             risk='Yüksek' if 'Risk = Yüksek' in line else 'Orta' if 'Risk = Orta' in line else 'Düşük' if 'Risk = Düşük' in line else None
             block(line,bold,'#8f2833' if risk=='Yüksek' else ink,
@@ -1435,16 +1435,16 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     d.text((26,20),'ZEYNAL | ANALİZ',font=small,fill='#365879')
     label=f'{page+1}/{len(pages)}'
     d.text((VISUAL_WIDTH-26-d.textlength(label,font=small),20),label,font=small,fill=muted)
-    y=55
+    y=62
     for line in header_lines:
-        d.text((26,y),line,font=title,fill=ink);y+=55
+        d.text((26,y),line,font=title,fill=ink);y+=64
     y=header_height
     for row in pages[page]:
         if row[0]=='score':
-            for x,label,value in ((24,'EV',row[1]),(608,'DEPLASMAN',row[2])):
-                d.rounded_rectangle((x,y,x+568,y+127),radius=18,fill=blue)
+            for x,label,value in ((24,'EV',row[1]),(VISUAL_WIDTH//2+8,'DEPLASMAN',row[2])):
+                d.rounded_rectangle((x,y,x+VISUAL_WIDTH//2-32,y+148),radius=18,fill=blue)
                 d.text((x+15,y+8),label,font=small,fill=muted)
-                d.text((x+15,y+43),value,font=large,fill=ink)
+                d.text((x+15,y+50),value,font=large,fill=ink)
             y+=row[-1]
         elif row[0]=='table':
             _,values,widths,detail,is_header,h,row_base,detail_step=row
@@ -1466,7 +1466,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     d.line((24,y+3,VISUAL_WIDTH-24,y+3),fill='#dce3eb',width=2)
     footer='Fark = model − piyasa; ham model.' if any(row[0]=='table' and len(row[1]) in (4,6) and (row[1][0]=='Barem türü' or len(row[1])==6) for row in pages[page]) else 'Ham model · sunum anındaki gözlem'
     d.text((28,y+15),footer,font=small,fill=muted)
-    canvas=canvas.crop((0,0,VISUAL_WIDTH,y+68))
+    canvas=canvas.crop((0,0,VISUAL_WIDTH,y+80))
     stream=io.BytesIO()
     canvas.save(stream,format='PNG',optimize=False)
     data=stream.getvalue()
