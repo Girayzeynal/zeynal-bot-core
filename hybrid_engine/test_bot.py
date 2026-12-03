@@ -1428,14 +1428,21 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     europe_review_retry={}
     app.bot_data['europe_review_tasks']=europe_review_tasks
 
-    async def refresh_europe_entry(entry,section,cache,token,timeout):
+    async def refresh_europe_entry(entry,section,cache,token,timeout,*,deadline=None):
         reviewer=app.bot_data['europe_data_review']
         # First market review may retrieve two bounded official club
         # catalog receipts before the provider's 12s admission window.
         binding=({'assessment_reference':entry['assessment_reference']}
                  if section=='market' and 'assessment_reference' in entry else {})
-        review=await asyncio.wait_for(optional_source_thread(reviewer.review,entry['europe_context'],section,**binding),
-                                    timeout=timeout)
+        def read_review():
+            # A queued source job must still be within its admission window
+            # when the underlying blocking worker actually starts.
+            if deadline is not None and time.time()>=deadline:
+                raise ValueError('EUROPE_SOURCE_REVIEW_WINDOW_CLOSED')
+            return reviewer.review(entry['europe_context'],section,**binding)
+        review=await asyncio.wait_for(optional_source_thread(read_review),timeout=timeout)
+        if deadline is not None and time.time()>=deadline:
+            raise ValueError('EUROPE_SOURCE_REVIEW_WINDOW_CLOSED')
         if review['original_forecast_sha256']!=entry['europe_forecast_sha256'] or review['section']!=section:
             raise ValueError('EUROPE_SOURCE_REVIEW_BINDING')
         latest=cache.get(token)
@@ -1639,21 +1646,21 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     pass
                 elif europe_review_tasks or getattr(app.bot_data['europe_data_review'],'lock',None) is not None and app.bot_data['europe_data_review'].lock.locked():
                     note='Kaynak kontrolü sürüyor; mevcut kayıt gösteriliyor. Sonucu bu düğmeden tekrar açın.'
-                elif now<europe_review_retry.get(key,0):
-                    note='Kaynak kontrolü bekleme süresinde; önceki gözlem güncel kabul edilmez.'
+                elif now<europe_review_retry.get(key,(0,None))[0]:
+                    note='Kaynak kontrolü tamamlanamadı: '+europe_review_retry[key][1]+'. Önceki gözlem güncel kabul edilmez.'
                 else:
                     note='Kaynak kontrolü arka planda başladı. Sonucu bu düğmeden tekrar açın.'
                     async def background_review():
                         try:
                             await refresh_europe_entry(entry,section,cache,token,
-                                min(45 if section=='market' else 20,max(0,deadline-time.time())))
+                                min(45 if section=='market' else 20,max(0,deadline-time.time())),deadline=deadline)
                         except Exception as exc:
                             logging.getLogger(__name__).warning('European source review unavailable: %s',type(exc).__name__)
-                            europe_review_retry[key]=int(time.time())+60
+                            europe_review_retry[key]=(int(time.time())+60, failure(exc))
                         finally:
                             europe_review_tasks.pop(key,None)
                     # Bounded retry bookkeeping, not a forecast/source clock.
-                    for old_key,until in list(europe_review_retry.items()):
+                    for old_key,(until,_) in list(europe_review_retry.items()):
                         if until<=now:europe_review_retry.pop(old_key,None)
                     europe_review_tasks[key]=app.create_task(background_review(),update=update)
                 await query.answer()
