@@ -63,6 +63,16 @@ def central_io(operation,path):
     except OSError as exc:raise CentralIOError(operation,path,exc) from exc
 
 
+def require_owner(path,info,operation):
+    if info.st_uid!=os.geteuid():
+        with central_io(operation,path):
+            raise PermissionError(errno.EACCES,'OWNER_MISMATCH_NO_CHMOD',str(path))
+
+
+def denied_access(exc):
+    return isinstance(exc,CentralIOError) and exc.errno in (errno.EPERM,errno.EACCES)
+
+
 def owned_access(path,bits,kind,repairs):
     """Add ONLY necessary owner bits on a known central object, never chown.
 
@@ -74,10 +84,9 @@ def owned_access(path,bits,kind,repairs):
     expected=stat.S_ISDIR if kind=='DIRECTORY' else stat.S_ISREG
     if not expected(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
     mode=stat.S_IMODE(info.st_mode)
+    require_owner(path,info,'OWNER_PERMISSION_'+kind)
     if mode&bits==bits:return
     with central_io('OWNER_PERMISSION_'+kind,path):
-        if info.st_uid!=os.geteuid():
-            raise PermissionError(errno.EACCES,'OWNER_MISMATCH_NO_CHMOD',str(path))
         if path.resolve()!=path.absolute():raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
         path.chmod(mode|bits,follow_symlinks=False)
         after=path.lstat()
@@ -577,38 +586,74 @@ COMMIT_FILE='commit.json'
 COMMIT_FORMAT='CENTRAL_AUDIT_COMMIT_V1'
 
 
-def archive_inventory(root,*,repairs=None):
-    """Inventory without assuming every old generation contains every file.
+# Unknown physical size is not treated as zero. Reserve a full maximum
+# four-bundle generation plus commit allowance against the logical budget.
+BLOCKED_CYCLE_RESERVE=4*MAX_BUNDLE+32768
 
-    Do not delete, rename or repair previous evidence. Count real stored bytes
-    even for incomplete generations. Never traverse symlinks or arbitrary trees.
+
+def archive_inventory(root,*,repairs=None,blocked=None):
+    """Isolate access-denied generations, without deleting or moving evidence.
+
+    Root and lock remain mandatory and owner-bound. Denied generations count
+    toward the cycle limit and a conservative logical byte reservation.
+    Other I/O or structural errors still fail closed. No symlink following.
     """
     folders=[];used=0;incomplete=[];ready=[]
+    if blocked is None:blocked=[]
+    with central_io('ARCHIVE_ROOT_LSTAT',root):root_info=root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+    require_owner(root,root_info,'ARCHIVE_ROOT_OWNER')
     with central_io('ARCHIVE_LIST',root):entries=sorted(root.iterdir())
     for folder in entries:
         if not folder.name.startswith(('cycle-','generation-','.pending-')):continue
         if len(folders)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
-        with central_io('GENERATION_LSTAT',folder):info=folder.lstat()
-        if not stat.S_ISDIR(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
-        if repairs is not None:owned_access(folder,0o500,'DIRECTORY',repairs)
-        with central_io('GENERATION_LOCAL_PATH',folder):folder=local_path(folder)
-        folders.append(folder);names=set()
-        with central_io('GENERATION_LIST',folder):children=list(folder.iterdir())
-        for child in children:
-            if len(names)>=16:raise ValueError('AGENT_ARCHIVE_ENTRY_LIMIT')
-            with central_io('ENTRY_LSTAT',child):child_info=child.lstat()
-            if not stat.S_ISREG(child_info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
-            if repairs is not None and child.name in (*FILES,COMMIT_FILE):owned_access(child,0o400,'FILE',repairs)
-            used+=child_info.st_size;names.add(child.name)
+        folders.append(folder)
         legacy=folder.name.startswith('cycle-')
         new=folder.name.startswith('generation-')
         if (legacy or new) and re.fullmatch(r'[0-9]{19}',folder.name.split('-',1)[1]) is None:
             raise ValueError('AGENT_ARCHIVE_CYCLE_ID')
+        names=set();size=0;known=[]
+        try:
+            with central_io('GENERATION_LSTAT',folder):info=folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+            require_owner(folder,info,'GENERATION_OWNER')
+            if repairs is not None:owned_access(folder,0o500,'DIRECTORY',repairs)
+            with central_io('GENERATION_LOCAL_PATH',folder):folder=local_path(folder)
+            with central_io('GENERATION_LIST',folder):children=list(folder.iterdir())
+            for child in children:
+                if len(names)>=16:raise ValueError('AGENT_ARCHIVE_ENTRY_LIMIT')
+                with central_io('ENTRY_LSTAT',child):child_info=child.lstat()
+                if not stat.S_ISREG(child_info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+                require_owner(child,child_info,'ENTRY_OWNER')
+                size+=child_info.st_size;names.add(child.name)
+                if child.name in (*FILES,COMMIT_FILE):known.append(child)
+            # Inspect all entries before adding any missing known file bits.
+            if repairs is not None:
+                for child in known:owned_access(child,0o400,'FILE',repairs)
+        except CentralIOError as exc:
+            if not denied_access(exc):raise
+            charge=max(size,BLOCKED_CYCLE_RESERVE)
+            used+=charge
+            blocked.append(dict(folder=folder,error=exc,charged_bytes=charge))
+            continue
+        used+=size
         if legacy and set(FILES)<=names or new and COMMIT_FILE in names:
             ready.append(folder)
         else:incomplete.append(folder)
     ready.sort(key=lambda p:p.name.split('-',1)[1])
     return folders,used,ready,incomplete
+
+
+def blocked_report(blocked):
+    if not blocked:return ''
+    lines=['4 ajan · FALLBACK · AGENT_ARCHIVE_ACCESS_PARTIAL',
+        'Erişilemeyen çevrim: '+str(len(blocked))+' · Korundu; kullanılmadı.',
+        'Arşiv boyutu tam ölçülemedi; erişilemeyen kayıtlar için kota rezervi uygulanır.']
+    for item in blocked[:3]:
+        lines.append(item['error'].report())
+    if len(blocked)>3:lines.append('Diğer erişim engelleri: '+str(len(blocked)-3))
+    return '\n'.join(lines)
+
 
 
 def read_generation(folder):
@@ -635,7 +680,7 @@ class PipelineOrchestrator:
         self.collector=CollectorGatekeeperAgent(state);self.roster=RosterMinutesAuditorAgent()
         self.quant=QuantCalibrationCriticAgent(state,root);self.presenter=TelegramPresenterAgent()
         self.running=False;self.last_status='WAITING';self.active_stage=None;self._lock=threading.Lock()
-        self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[]
+        self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[];self.blocked_cycles=[]
         # Do not let an audit-directory access error crash the protected bot.
         try:
             with central_io('ROOT_LOCAL_PATH',self.root):self.root=local_path(self.root)
@@ -656,7 +701,7 @@ class PipelineOrchestrator:
     def tick(self):
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
         fd=None;self.running=True
-        self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[]
+        self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[];self.blocked_cycles=[]
         try:
             with central_io('ROOT_LOCAL_PATH',self.root):self.root=local_path(self.root)
             ensure_directory(self.root,self.permission_repairs)
@@ -664,7 +709,7 @@ class PipelineOrchestrator:
             with central_io('WRITER_FLOCK',lock):
                 try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 except BlockingIOError:return 'WAITING_SINGLE_WRITER'
-            cycles,used,_,_=archive_inventory(self.root,repairs=self.permission_repairs)
+            cycles,used,_,_=archive_inventory(self.root,repairs=self.permission_repairs,blocked=self.blocked_cycles)
             if len(cycles)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
             if used>=MAX_ARCHIVE_BYTES:raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
             cycle=str(time.time_ns());pending=self.root/('generation-'+cycle)
@@ -737,7 +782,9 @@ class PipelineOrchestrator:
                 except FileNotFoundError:pass
             if fd is not None:
                 with central_io('READER_FLOCK',lock):
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError('AGENT_LOCK_NOT_REGULAR')
+                    info=os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):raise ValueError('AGENT_LOCK_NOT_REGULAR')
+                    require_owner(lock,info,'READER_LOCK_OWNER')
                     try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
                     except BlockingIOError:
                         return '4 ajan · WAITING · SINGLE_WRITER_ACTIVE · '+str(self.active_stage or 'Başka süreç')+'\nKaynak/piyasa isteği 0.'
@@ -746,8 +793,20 @@ class PipelineOrchestrator:
             if fd is not None:os.close(fd)
 
     def _render_locked(self):
-        _,_,paths,incomplete=archive_inventory(self.root)
-        if not paths:
+        blocked=[]
+        _,_,paths,incomplete=archive_inventory(self.root,blocked=blocked)
+        # Skip only access-denied generations, never bypass SHA corruption.
+        selected=None
+        for folder in reversed(paths):
+            try:selected=read_generation(folder);break
+            except CentralIOError as exc:
+                if not denied_access(exc):raise
+                blocked.append(dict(folder=folder,error=exc,charged_bytes=0))
+        if selected is None:
+            if blocked:
+                text=blocked_report(blocked)+'\nGeçerli erişilebilir çevrim yok.'
+                if self.last_failure:text+='\nSon yazıcı hatası: '+self.last_failure
+                return text+'\nKaynak/piyasa isteği 0.'
             if incomplete and not self.running:
                 old=next((p for p in reversed(incomplete) if p.name.startswith('cycle-')),None)
                 if old is not None:
@@ -759,7 +818,7 @@ class PipelineOrchestrator:
             if self.last_failure:lines.append(self.last_failure)
             if incomplete:lines.append('Yayımlanmamış/eksik çevrim: '+str(len(incomplete))+' · Korundu; kullanılmadı.')
             return '\n'.join(lines)+'\nKaynak/piyasa isteği 0.'
-        folder=paths[-1];cycle,seals=read_generation(folder)
+        cycle,seals=selected
         p=seals[3]['payload'];txt=p['data'].get('text','Sunum FALLBACK')
         if not isinstance(txt,str):raise StageSealError(3,'PRESENTATION_TEXT_SCHEMA')
         # Never interpret an absent or failed Presenter as a successful card.
@@ -767,6 +826,7 @@ class PipelineOrchestrator:
             txt='ZEYNAL | 4 AJAN | Sunum FALLBACK'
             for w in seals[:3]:
                 q=w['payload'];txt+='\n'+q['agent']+' · '+q['status']+' · '+str(q['records'])+' kayıt · '+w['sha256'][:12]+' · '+str(q.get('reason') or '')
+        if blocked:txt=blocked_report(blocked)+'\nSon erişilebilir mühürlü çevrim (güncel engel ayrı):\n'+txt
         if incomplete:txt+='\nYayımlanmamış/eksik çevrim: '+str(len(incomplete))+' · Korundu; kullanılmadı.'
         if self.last_failure:txt+='\nSon çevrim hatası: '+self.last_failure+' · Gösterilen kayıt önceki çevrim olabilir.'
         for repair in self.permission_repairs[:6]:txt+='\nİzin onarımı: '+repair['path']+' · '+repair['before']+' → '+repair['after']

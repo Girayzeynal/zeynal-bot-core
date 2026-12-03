@@ -303,8 +303,10 @@ def test_permission_error_reports_exact_directory_and_operation(tmp_path):
         text=o.render_safe()
         assert 'GENERATION_LIST' in text and str(folder) in text
         assert 'errno=13' in text and 'PermissionError' in text
-        assert o.tick()=='REPORT_FILE_ACCESS_OR_IO'
-        assert 'GENERATION_LIST' in o.last_failure and str(folder) in o.last_failure
+        assert o.tick()=='COMPLETE',o.last_failure
+        assert o.blocked_cycles[0]['error'].operation=='GENERATION_LIST'
+        assert o.blocked_cycles[0]['folder']==folder
+        assert 'Son erişilebilir mühürlü çevrim' in o.render_safe()
     assert all(p.read_bytes()==raw for p,raw in before.items())
 
 
@@ -336,3 +338,102 @@ def test_exclusive_file_never_overwrites(tmp_path):
     with pytest.raises(CentralIOError) as exc:publish_json(p,{'first':False})
     assert 'EXCLUSIVE_JSON_CREATE' in exc.value.report()
     assert p.read_bytes()==before
+
+
+@pytest.mark.parametrize('errnum',[1,13])
+def test_legacy_entry_lstat_denied_preserved_new_generation_recovers(tmp_path,errnum):
+    from pathlib import Path
+    from hybrid_engine.pipeline_orchestrator import archive_inventory,BLOCKED_CYCLE_RESERVE
+    o=PipelineOrchestrator(tmp_path,{})
+    old=o.root/'cycle-1796294466971926737';old.mkdir(mode=0o700)
+    child=old/FILES[0];child.write_bytes(b'legacy inaccessible evidence')
+    raw=child.read_bytes();mode=child.stat().st_mode;original=Path.lstat
+    def denied(path,*args,**kwargs):
+        if path==child:raise PermissionError(errnum,'Operation not permitted',str(path))
+        return original(path,*args,**kwargs)
+    with patch.object(Path,'lstat',denied):
+        text=o.render_safe()
+        assert 'AGENT_ARCHIVE_ACCESS_PARTIAL' in text and 'ENTRY_LSTAT' in text
+        assert str(child) in text and 'errno='+str(errnum) in text
+        assert 'Geçerli erişilebilir çevrim yok' in text
+        assert o.tick()=='COMPLETE',o.last_failure
+        blocked=[];folders,used,ready,incomplete=archive_inventory(o.root,blocked=blocked)
+        assert len(folders)==2 and len(ready)==1 and len(blocked)==1
+        assert used>=BLOCKED_CYCLE_RESERVE
+        assert blocked[0]['folder']==old and blocked[0]['error'].path==child
+        restarted=PipelineOrchestrator(tmp_path,{})
+        text=restarted.render_safe()
+        assert 'AGENT_ARCHIVE_ACCESS_PARTIAL' in text and 'TelegramPresenterAgent' in text
+        assert ready[0].name.split('-',1)[1] in text
+    assert child.read_bytes()==raw and child.stat().st_mode==mode
+
+
+def test_foreign_generation_even_readable_is_not_admitted(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    o=PipelineOrchestrator(tmp_path,{})
+    old=o.root/'cycle-1796294466971926737';old.mkdir()
+    child=old/FILES[0];child.write_bytes(b'other user')
+    original=Path.lstat
+    def foreign(path,*args,**kwargs):
+        result=original(path,*args,**kwargs)
+        if path==old:return SimpleNamespace(st_mode=result.st_mode,st_uid=os.geteuid()+1,st_gid=result.st_gid)
+        if path==child:raise AssertionError('foreign child was traversed')
+        return result
+    with patch.object(Path,'lstat',foreign):
+        assert o.tick()=='COMPLETE',o.last_failure
+        assert 'GENERATION_OWNER' in o.render_safe()
+        assert 'OWNER_MISMATCH_NO_CHMOD' in o.render_safe()
+    assert child.read_bytes()==b'other user'
+
+
+def test_blocked_size_reservation_cannot_bypass_capacity(tmp_path):
+    from pathlib import Path
+    from hybrid_engine.pipeline_orchestrator import BLOCKED_CYCLE_RESERVE
+    o=PipelineOrchestrator(tmp_path,{})
+    old=o.root/'cycle-1796294466971926737';old.mkdir()
+    child=old/FILES[0];child.write_bytes(b'legacy')
+    original=Path.lstat
+    def denied(path,*args,**kwargs):
+        if path==child:raise PermissionError(1,'Operation not permitted',str(path))
+        return original(path,*args,**kwargs)
+    with patch.object(Path,'lstat',denied),patch('hybrid_engine.pipeline_orchestrator.MAX_ARCHIVE_BYTES',BLOCKED_CYCLE_RESERVE):
+        assert o.tick()=='AGENT_ARCHIVE_BYTE_LIMIT'
+        assert not list(o.root.glob('generation-*'))
+        assert 'ENTRY_LSTAT' in o.render_safe()
+    assert child.read_bytes()==b'legacy'
+
+
+def test_latest_read_denied_uses_previous_verified_only(tmp_path):
+    from pathlib import Path
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    earlier=next(o.root.glob('generation-*'))
+    assert o.tick()=='COMPLETE'
+    later=sorted(o.root.glob('generation-*'))[-1]
+    denied_file=later/FILES[0];original=Path.read_text
+    def denied(path,*args,**kwargs):
+        if path==denied_file:raise PermissionError(1,'Operation not permitted',str(path))
+        return original(path,*args,**kwargs)
+    with patch.object(Path,'read_text',denied):
+        text=o.render_safe()
+        assert 'SEAL_READ' in text and str(denied_file) in text
+        assert 'Son erişilebilir mühürlü çevrim' in text
+        assert 'Çevrim '+earlier.name.split('-',1)[1] in text
+
+
+def test_nonpermission_io_error_stays_fail_closed(tmp_path):
+    from pathlib import Path
+    import errno
+    o=PipelineOrchestrator(tmp_path,{})
+    old=o.root/'cycle-1796294466971926737';old.mkdir()
+    child=old/FILES[0];child.write_bytes(b'legacy')
+    original=Path.lstat
+    def denied(path,*args,**kwargs):
+        if path==child:raise OSError(errno.EIO,'I/O error',str(path))
+        return original(path,*args,**kwargs)
+    with patch.object(Path,'lstat',denied):
+        assert o.tick()=='REPORT_FILE_ACCESS_OR_IO'
+        assert not list(o.root.glob('generation-*'))
+        assert 'AGENT_READ_FAILED' in o.render_safe()
+    assert child.read_bytes()==b'legacy'
