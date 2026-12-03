@@ -7,7 +7,7 @@ from contextlib import contextmanager
 import errno
 from collections import Counter,defaultdict,deque
 from itertools import islice
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
 import fcntl
 import hashlib
@@ -420,6 +420,39 @@ def euro_registration_diagnostics(cache,target,now):
         out[side]=detail
     return out
 
+def eurocup_cache(state,now):
+    """Archive-only EuroCup admission. No new source or player model claim."""
+    from hybrid_engine.europe_report_assets import EuropeanReportAssets
+    service=(state.get('europe_services') or {}).get('EUROCUP')
+    out=dict(league='EUROCUP',fixture=None,registration=None,history=[],
+        participation_receipts=[],failures=[],market=None,status='UNVERIFIED')
+    if service is None:return dict(out,reason='EUROCUP_SERVICE_UNAVAILABLE')
+    if service.league!='EUROCUP':raise ValueError('AGENT_EUROCUP_LEAGUE_BINDING')
+    assets=EuropeanReportAssets(service.registry)
+    rows=assets.registry.independent_records()
+    if not rows:return dict(out,status='NO_OBSERVED_TARGET')
+    eligible=[item for item in rows if item['publication']['eligible_for_prospective_audit']
+        and item['publication']['first_archived_at_utc']<item['payload']['fixture']['start_ts_utc']-300
+        and item['publication']['first_archived_at_utc']<=now]
+    if not eligible:return dict(out,reason='EUROCUP_NO_ELIGIBLE_ORIGINAL')
+    future=[item for item in eligible if now<item['payload']['fixture']['start_ts_utc']<=now+36*3600]
+    item=min(future,key=lambda item:item['payload']['fixture']['start_ts_utc']) if future else max(
+        eligible,key=lambda item:item['payload']['fixture']['start_ts_utc'])
+    p=item['payload'];g=p['fixture']
+    pair=assets.pair(p)
+    receipt,_=assets.source_index(p['fixture_source'],g['season_start_year'])
+    if not 0<receipt['observed_at_utc']<=receipt['ingested_at_utc']<=p['prediction_generated_at_utc']<=now:
+        raise ValueError('AGENT_EUROCUP_SOURCE_CLOCK')
+    fixture=dict(fixture_id=g['canonical_id'],tipoff_utc=g['start_ts_utc'],
+        season=str(g['season_start_year'])+'/'+str(g['season_start_year']+1),
+        teams=list(pair),team_ids={side:g[side+'_team_id'] for side in SIDES},
+        source_sha256=digest(receipt),source_observed_at_utc=receipt['observed_at_utc'],
+        original_sha256=digest(p),model_sha256=p['version'])
+    # Never mark a historical source current or call the EuroLeague S1/S2 owner.
+    return dict(out,fixture=fixture,status='ARCHIVED_ORIGINAL_ONLY',
+        reason='EUROCUP_CURRENT_PLAYER_EVIDENCE_NOT_BOUND',archive_only=True,
+        original_score={k:p['components']['BAYES_QMC']['prediction'][k] for k in ('home','away','total')})
+
 def collector_diagnostic(league,row):
     """Only report missing evidence observed in this sealed input."""
     items=[row['status']]
@@ -464,7 +497,7 @@ class CollectorGatekeeperAgent:
         self.state=state;self.last_verified_euro_fixture=None
     def collect(self,now):
         rows={}
-        for league,fn in (('NBA',nba_cache),('EUROLEAGUE',euro_cache)):
+        for league,fn in (('NBA',nba_cache),('EUROLEAGUE',euro_cache),('EUROCUP',eurocup_cache)):
             try:rows[league]=fn(self.state,now)
             except ERRORS as exc:rows[league]=dict(status='UNVERIFIED',reason=failure(exc),fixture=None,failures=[])
         euro=rows['EUROLEAGUE'];fixture=euro.get('fixture')
@@ -505,6 +538,8 @@ class RosterMinutesAuditorAgent:
             result=dict(fixture=fixture,status='COLLECTING_HISTORY',history_coverage=None,conflicts=[],
                 S0='ORIGINAL_UNCHANGED',original_score=source.get('original_score'),S1=None,S2=None)
             if not fixture:rows[league]=dict(result,status='UNVERIFIED');continue
+            if source.get('archive_only') is True:
+                rows[league]=dict(result,status='ARCHIVED_ORIGINAL_ONLY');continue
             near=900<fixture['tipoff_utc']-now<=5400
             if league=='NBA':
                 review=source.get('review') or {};candidate=source.get('candidate') or {}
@@ -724,12 +759,17 @@ class QuantCalibrationCriticAgent:
         if europe:
             jobs.append(('euroleague',lambda:europe.report(probability=False),
                 [europe.service.registry.root,europe.records,europe.assets],lambda v:v.get('status')=='DESCRIPTIVE_NOT_CALIBRATED'))
+        cup=(self.state.get('europe_services') or {}).get('EUROCUP')
+        cup_reader=(self.state.get('europe_prediction_reports') or {}).get('EUROCUP')
+        if cup is not None and cup_reader is not None:
+            jobs.append(('eurocup_original',lambda:cup_reader.read('EUROCUP'),
+                [cup.registry.root],lambda v:v.get('status')=='VERIFIED_LIVE_REPORT' and v.get('league')=='EUROCUP'))
         for name,fn,paths,accepted in jobs:
             self.active_job=name;started=time.monotonic()
             try:
                 def compact():
                     value=fn()
-                    if name=='nba_original':value={k:value[k] for k in ('status','groups','unique_fixtures') if k in value}
+                    if name in ('nba_original','eurocup_original'):value={k:value[k] for k in ('status','league','groups','unique_fixtures','pending') if k in value}
                     elif name=='fixed_v3_experiments':value={k:value[k] for k in ('status','metrics','cohort_sha256','policy_sha256','prospective_validation') if k in value}
                     elif name=='euroleague':value={k:v for k,v in value.items() if k!='last_candidates'}
                     return value
@@ -744,6 +784,7 @@ class QuantCalibrationCriticAgent:
             errors['paired_archive']='PARTIAL_ARCHIVE_READ'
         eu=reports.get('euroleague') or {}
         n=eu.get('original_settled',0)+(reports.get('nba_original') or {}).get('unique_fixtures',0)
+        n+=(reports.get('eurocup_original') or {}).get('unique_fixtures',0)
         ok=bool(reports) and not errors and n>0
         return outcome('PASS' if ok else 'FALLBACK',None if ok else 'ARCHIVE_PARTIAL_OR_UNAVAILABLE',
             dict(reports=reports,errors=errors,performance=performance,cache_hits=sum(x.get('mode')=='UNCHANGED_CACHE' for x in performance.values()),network_requests=0,automatic_promotion=False,
@@ -833,6 +874,12 @@ class TelegramPresenterAgent:
         if original:
             lines.append('EuroLeague n='+str(eu['original_settled'])+' · MAE '+format(original['total']['mae'],'.2f')+
                 ' · Brier '+format(original['winner']['brier'],'.4f')+' · ECE '+format(original['winner']['home_or_under_calibration']['ece'],'.4f'))
+        cup=c.get('reports',{}).get('eurocup_original') or {}
+        if cup:
+            lines.append('EuroCup · arşiv denetimi · '+str(cup.get('unique_fixtures',0))+' maç · '+str(cup.get('status')))
+            for group in cup.get('groups',[])[:12]:
+                lines.append('  '+group['model_version']+' · n='+str(group['n'])+
+                    ' · toplam MAE '+format(group['total_mae'],'.2f'))
         fixed=c.get('reports',{}).get('fixed_v3_experiments',{})
         if fixed.get('status')=='DEVELOPMENT_COHORT_MATCHED':
             lines.append('NBA sabit geliştirme kohortu (ileriye dönük kanıt değil):')
@@ -957,6 +1004,8 @@ class PipelineOrchestrator:
         self.running=False;self.last_status='WAITING';self.active_stage=None;self._lock=threading.Lock()
         self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[];self.blocked_cycles=[]
         self._delivery_ids=deque(maxlen=128);self._delivery_lock=threading.Lock()
+        self._roster_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='central-roster-readonly')
+        self._roster_future=None
         # Do not let an audit-directory access error crash the protected bot.
         try:
             with central_io('ROOT_LOCAL_PATH',self.root):self.root=local_path(self.root)
@@ -982,6 +1031,18 @@ class PipelineOrchestrator:
         if len(json.dumps(w,allow_nan=False).encode())>MAX_BUNDLE:raise ValueError('AGENT_BUNDLE_SIZE')
         publish_json(folder/FILES[idx],w)
 
+    def _bounded_roster(self,bundle,now,remaining):
+        # Read-only worker. Python cannot kill a running thread: discard late
+        # output and never submit a second A2 job until the first has drained.
+        if self._roster_future is not None and not self._roster_future.done():
+            return outcome('FALLBACK','ROSTER_PREVIOUS_DEADLINE_DRAIN',{},0)
+        if remaining<=0:return outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
+        self._roster_future=self._roster_pool.submit(self.roster.audit,bundle,now)
+        try:return self._roster_future.result(timeout=remaining)
+        except FutureTimeout:
+            self._roster_future.cancel()
+            return outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
+
     def tick(self):
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
         fd=None;self.running=True
@@ -1006,7 +1067,7 @@ class PipelineOrchestrator:
                 try:
                     prior=[read_seal(pending/FILES[j],j,cycle,parents[:j]) for j in range(idx)]
                     if idx==0:r=self.collector.collect(int(self.clock()))
-                    elif idx==1:r=self.roster.audit(prior[0]['payload']['data'],int(self.clock()))
+                    elif idx==1:r=self._bounded_roster(prior[0]['payload']['data'],int(self.clock()),self.limits[idx]-(self.monotonic()-started))
                     elif idx==2:r=self.quant.audit(int(self.clock()))
                     else:r=self.presenter.present(prior)
                     if self.monotonic()-started>self.limits[idx]:r=outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
@@ -1054,7 +1115,9 @@ class PipelineOrchestrator:
                     self.last_status='WAITING_TIMEOUT_DRAIN'
                     await asyncio.shield(f)
                 await asyncio.sleep(POLL)
-        finally:pool.shutdown(wait=False,cancel_futures=True)
+        finally:
+            pool.shutdown(wait=False,cancel_futures=True)
+            self._roster_pool.shutdown(wait=False,cancel_futures=True)
 
     def render(self):
         # Readers must not enumerate a directory while a writer is creating
