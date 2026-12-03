@@ -1124,7 +1124,16 @@ def v3_evidence_band(entry,summary):
     import re
     raw=decision_plain('\n'.join(entry.get('section_pages',{}).get('ranges',[])))
     period=decision_plain('\n'.join(entry.get('section_pages',{}).get('period',[])))
-    clocks=re.findall(r'(?m)^Kayıtlı V3 · (.+)
+    clocks=re.findall(r'(?m)^Kayıtlı V3 · (.+)$',period+'\n'+raw)
+    if not clocks or len(set(clocks))!=1 or 'İLK V1' in period+raw:return None,None
+    if 'V3 kayıt: '+clocks[0] not in decision_plain(summary):return None,None
+    m=re.search(r'(?m)^Maç toplamı · Medyan [^\n]+\nOrta %50\s+([\d,.]+)\s*[–-]\s*([\d,.]+)\n%80\s+[^\n]+?·\s*%90\s+([\d,.]+)\s*[–-]\s*([\d,.]+)$',raw)
+    total=re.search(r'Beklenen toplam\s+([\d,.]+)',decision_plain(summary))
+    if not m or not total:return None,None
+    return dict(zip(('p25','p75','p05','p95'),(float(x.replace(',','.')) for x in m.groups()))),float(total[1].replace(',','.'))
+
+
+def decision_add_evidence(summary,entry,original,candidate,now):
     import re
     if candidate is not None:
         p=candidate['payload'];paired=p['paired'];q=paired['scenarios'][paired['primary']]['qmc']
@@ -1204,8 +1213,7 @@ def europe_display_only(report,state,now):
     total=re.search(r'(?m)^Toplam ([\d.,]+)',raw)
     value=float(total[1].replace(',','.')) if total else None
     band=(ctx.get('intervals') or {}).get('markets',{}).get('TOTAL')
-    # Only newly admitted first publication gets current-score credit. A replay
-    # never inherits a new clock merely because a delivery was prepared now.
+    # Only a newly admitted first publication receives current-score credit.
     generated=ctx.get('prediction_generated_at_utc');archived=ctx.get('first_archived_at_utc')
     current=(report.get('new_record') is True and type(generated) is int and type(archived) is int
              and 0<generated<=archived<=now and now-generated<=300)
@@ -1217,199 +1225,6 @@ def europe_display_only(report,state,now):
     if summary==old['summary']:return report
     entry=dict(old,sections=dict(old['sections']),section_pages={k:list(v) for k,v in old['section_pages'].items()})
     audit=entry['sections']['audit'].replace('NOT_CALIBRATED · Güven endeksi yok.','NOT_CALIBRATED · Kalibre başarı endeksi yok.')+'\n'+EVIDENCE_NOTE
-    entry['sections']['audit']=audit;entry['section_pages']['audit']=split_blocks(audit.splitlines(),limit=3200)
-    periods=re.sub(r'(?m)^(<b>[1-4]Q</b>: [^\n]+|<b>[12]H</b>: [^\n]+)$',
-        r'\1 | bağlı barem/olasılık yok',entry['sections']['period'])
-    entry['sections']['period']=periods;entry['section_pages']['period']=split_blocks(periods.splitlines(),limit=3200)
-    entry['summary']=summary;entry['evidence_display_v1']=True
-    if len(summary.encode('utf-16-le'))//2>3500:return report
-    cache[token]=entry
-    return dict(report,html=summary,html_parts=[summary],compact_candidate_summary=True)
-,period+'\n'+raw)
-    if not clocks or len(set(clocks))!=1 or 'İLK V1' in period+raw:return None,None
-    if 'V3 kayıt: '+clocks[0] not in decision_plain(summary):return None,None
-    m=re.search(r'(?m)^Maç toplamı · Medyan [^\n]+\nOrta %50\s+([\d,.]+)\s*[–-]\s*([\d,.]+)\n%80\s+[^\n]+?·\s*%90\s+([\d,.]+)\s*[–-]\s*([\d,.]+)
-    import re
-    if candidate is not None:
-        p=candidate['payload'];paired=p['paired'];q=paired['scenarios'][paired['primary']]['qmc']
-        band=(p.get('primary_distribution') or {}).get('intervals',{}).get('markets',{}).get('TOTAL')
-        fresh=now<entry.get('p0_candidate_valid_until_utc',0) and not entry.get('restored_archive_session')
-        g=evidence_grade(now=now,tipoff=original['fixture_start_utc'],score_current=fresh,source_fresh=fresh,
-            roster_verified=paired['primary']=='S2' and not paired['s2_conditional'],band=band,total=q['total'])
-    else:
-        # A V3 text card is not evidence of current injury/registration data.
-        # Never borrow the V1 distribution for the separately displayed V3.
-        raw=decision_plain(summary)
-        if 'V1 İLK TAHMİN — yalnız arşiv' in raw:
-            g=evidence_grade(now=now,tipoff=original['fixture_start_utc'],
-                band=(original.get('intervals') or {}).get('markets',{}).get('TOTAL'),total=original['prediction']['total'])
-        else:
-            expiry=entry.get('current_assessment_valid_until_utc')
-            g=evidence_grade(now=now,tipoff=original['fixture_start_utc'],
-                score_current=type(expiry) is int and now<expiry and not entry.get('restored_archive_session'))
-    entry['decision_grade']=g
-    lines=summary.splitlines()
-    index=next((i+1 for i,line in enumerate(lines) if line.startswith(('48 dk:','48 dk olasılık:'))),None)
-    if index is None:index=next((i+1 for i,line in enumerate(lines) if line.startswith('Ev farkı')),len(lines))
-    lines.insert(index,evidence_line(g))
-    return '\n'.join(lines)
-
-
-def decision_p0_periods(entry,now):
-    scores=entry.get('decision_p0_period_scores')
-    if not scores:return None
-    fresh=now<min(entry.get('p0_candidate_valid_until_utc',0),entry['tipoff_utc']) and not entry.get('restored_archive_session')
-    lines=['📊 <b>Periyotlar — P0 '+html.escape(entry['decision_p0_primary'])+'</b>',
-           'Ev – Dep · Toplam | '+('ham NS' if fresh else 'ARŞİV · güncel değil')]
-    for part,label in zip(('1Q','2Q','3Q','4Q','1H','2H'),('1Ç','2Ç','3Ç','4Ç','İY','2Y')):
-        a,b=scores[part]
-        rows=[r for r in entry.get('p0_market_rows',[]) if r['period']==part and r['market']=='TOTAL'
-              and fresh and now<r['valid_until_utc']]
-        row=max(rows,key=lambda r:(r['published_at_utc'],r['bookmaker'],r['line'])) if rows else None
-        suffix=' | geçerli bağlı barem yok'
-        if row:
-            p=row['probabilities']
-            suffix=' | '+html.escape(n(row['line'])+' ('+row['bookmaker']+') → ALT '+percent(p['under'])+' / ÜST '+percent(p['over'])+
-                (' · Eşit '+percent(p['push']) if p['push'] else ''))
-            if len(rows)>1:suffix+=' · +'+str(len(rows)-1)+' alternatif'
-        lines.append('• <b>'+label+'</b> '+n(a)+' – '+n(b)+' · '+n(a+b)+suffix)
-    return '\n'.join(lines+['Ham olasılık · Model / Kaynak.'])
-
-
-def decision_expiry_note(entry,section,body,now):
-    import re
-    if section not in ('summary','period'):return body
-    expired=(entry.get('restored_archive_session') or now>=entry['tipoff_utc']-300
-        or any(type(v) is int and now>=v for v in (
-            entry.get('p0_candidate_valid_until_utc'),entry.get('current_assessment_valid_until_utc'))))
-    quotes=entry.get('market_page_valid_until_utc') or []
-    if section=='summary' and expired:
-        body=re.sub(r'Güven = %\d+ \(veri/kanıt endeksi\) · Risk = (?:Düşük|Orta|Yüksek)',
-                    'Güven = güncel ölçüm yok · Risk = Yüksek (arşiv)',body)
-    if expired or any(type(v) is int and now>=v for v in quotes):
-        body='⚠️ Önceki skor/fiyat gözlemi; güncellik yeniden doğrulanmadı.\n\n'+body
-    return body
-
-
-def europe_display_only(report,state,now):
-    """Adapt only an already-bound European summary; no new quote access."""
-    import re
-    markup=report.get('reply_markup')
-    if not markup:return report
-    try:token=markup.inline_keyboard[0][0].callback_data.split(':')[1]
-    except (AttributeError,IndexError,TypeError):return report
-    cache=state.get('premium_reports',{});old=cache.get(token)
-    if not old or not old.get('europe_context') or old.get('decision_card'):return report
-    if old.get('evidence_display_v1'):
-        return dict(report,html=old['summary'],html_parts=[old['summary']],compact_candidate_summary=True)
-    if report.get('html')!=old['summary'] or report.get('html_parts')!=[old['summary']]:return report
-    ctx=old['europe_context'];raw=decision_plain(old['summary'])
-    total=re.search(r'(?m)^Toplam ([\d.,]+)',raw)
-    value=float(total[1].replace(',','.')) if total else None
-    band=(ctx.get('intervals') or {}).get('markets',{}).get('TOTAL')
-    g=evidence_grade(now=now,tipoff=old['tipoff_utc'],band=band,total=value)
-    summary=old['summary'].replace('NOT_CALIBRATED · Güven endeksi: yok',evidence_line(g)+'\nHam model · Model / Kaynak.')
-    if summary==old['summary']:return report
-    entry=dict(old,sections=dict(old['sections']),section_pages={k:list(v) for k,v in old['section_pages'].items()})
-    audit=entry['sections']['audit']+'\n'+EVIDENCE_NOTE
-    entry['sections']['audit']=audit;entry['section_pages']['audit']=split_blocks(audit.splitlines(),limit=3200)
-    periods=re.sub(r'(?m)^(<b>[1-4]Q</b>: [^\n]+|<b>[12]H</b>: [^\n]+)$',
-        r'\1 | bağlı barem/olasılık yok',entry['sections']['period'])
-    entry['sections']['period']=periods;entry['section_pages']['period']=split_blocks(periods.splitlines(),limit=3200)
-    entry['summary']=summary;entry['evidence_display_v1']=True
-    if len(summary.encode('utf-16-le'))//2>3500:return report
-    cache[token]=entry
-    return dict(report,html=summary,html_parts=[summary],compact_candidate_summary=True)
-,raw)
-    total=re.search(r'Beklenen toplam\s+([\d,.]+)',decision_plain(summary))
-    if not m or not total:return None,None
-    return dict(zip(('p25','p75','p05','p95'),(float(x.replace(',','.')) for x in m.groups()))),float(total[1].replace(',','.'))
-
-
-def decision_add_evidence(summary,entry,original,candidate,now):
-    import re
-    if candidate is not None:
-        p=candidate['payload'];paired=p['paired'];q=paired['scenarios'][paired['primary']]['qmc']
-        band=(p.get('primary_distribution') or {}).get('intervals',{}).get('markets',{}).get('TOTAL')
-        fresh=now<entry.get('p0_candidate_valid_until_utc',0) and not entry.get('restored_archive_session')
-        g=evidence_grade(now=now,tipoff=original['fixture_start_utc'],score_current=fresh,source_fresh=fresh,
-            roster_verified=paired['primary']=='S2' and not paired['s2_conditional'],band=band,total=q['total'])
-    else:
-        # A V3 text card is not evidence of current injury/registration data.
-        # Never borrow the V1 distribution for the separately displayed V3.
-        raw=decision_plain(summary)
-        if 'V1 İLK TAHMİN — yalnız arşiv' in raw:
-            g=evidence_grade(now=now,tipoff=original['fixture_start_utc'],
-                band=(original.get('intervals') or {}).get('markets',{}).get('TOTAL'),total=original['prediction']['total'])
-        else:
-            expiry=entry.get('current_assessment_valid_until_utc')
-            g=evidence_grade(now=now,tipoff=original['fixture_start_utc'],
-                score_current=type(expiry) is int and now<expiry and not entry.get('restored_archive_session'))
-    entry['decision_grade']=g
-    lines=summary.splitlines()
-    index=next((i+1 for i,line in enumerate(lines) if line.startswith(('48 dk:','48 dk olasılık:'))),None)
-    if index is None:index=next((i+1 for i,line in enumerate(lines) if line.startswith('Ev farkı')),len(lines))
-    lines.insert(index,evidence_line(g))
-    return '\n'.join(lines)
-
-
-def decision_p0_periods(entry,now):
-    scores=entry.get('decision_p0_period_scores')
-    if not scores:return None
-    fresh=now<min(entry.get('p0_candidate_valid_until_utc',0),entry['tipoff_utc']) and not entry.get('restored_archive_session')
-    lines=['📊 <b>Periyotlar — P0 '+html.escape(entry['decision_p0_primary'])+'</b>',
-           'Ev – Dep · Toplam | '+('ham NS' if fresh else 'ARŞİV · güncel değil')]
-    for part,label in zip(('1Q','2Q','3Q','4Q','1H','2H'),('1Ç','2Ç','3Ç','4Ç','İY','2Y')):
-        a,b=scores[part]
-        rows=[r for r in entry.get('p0_market_rows',[]) if r['period']==part and r['market']=='TOTAL'
-              and fresh and now<r['valid_until_utc']]
-        row=max(rows,key=lambda r:(r['published_at_utc'],r['bookmaker'],r['line'])) if rows else None
-        suffix=' | geçerli bağlı barem yok'
-        if row:
-            p=row['probabilities']
-            suffix=' | '+html.escape(n(row['line'])+' ('+row['bookmaker']+') → ALT '+percent(p['under'])+' / ÜST '+percent(p['over'])+
-                (' · Eşit '+percent(p['push']) if p['push'] else ''))
-            if len(rows)>1:suffix+=' · +'+str(len(rows)-1)+' alternatif'
-        lines.append('• <b>'+label+'</b> '+n(a)+' – '+n(b)+' · '+n(a+b)+suffix)
-    return '\n'.join(lines+['Ham olasılık · Model / Kaynak.'])
-
-
-def decision_expiry_note(entry,section,body,now):
-    import re
-    if section not in ('summary','period'):return body
-    expired=(entry.get('restored_archive_session') or now>=entry['tipoff_utc']-300
-        or any(type(v) is int and now>=v for v in (
-            entry.get('p0_candidate_valid_until_utc'),entry.get('current_assessment_valid_until_utc'))))
-    quotes=entry.get('market_page_valid_until_utc') or []
-    if section=='summary' and expired:
-        body=re.sub(r'Güven = %\d+ \(veri/kanıt endeksi\) · Risk = (?:Düşük|Orta|Yüksek)',
-                    'Güven = güncel ölçüm yok · Risk = Yüksek (arşiv)',body)
-    if expired or any(type(v) is int and now>=v for v in quotes):
-        body='⚠️ Önceki skor/fiyat gözlemi; güncellik yeniden doğrulanmadı.\n\n'+body
-    return body
-
-
-def europe_display_only(report,state,now):
-    """Adapt only an already-bound European summary; no new quote access."""
-    import re
-    markup=report.get('reply_markup')
-    if not markup:return report
-    try:token=markup.inline_keyboard[0][0].callback_data.split(':')[1]
-    except (AttributeError,IndexError,TypeError):return report
-    cache=state.get('premium_reports',{});old=cache.get(token)
-    if not old or not old.get('europe_context') or old.get('decision_card'):return report
-    if old.get('evidence_display_v1'):
-        return dict(report,html=old['summary'],html_parts=[old['summary']],compact_candidate_summary=True)
-    if report.get('html')!=old['summary'] or report.get('html_parts')!=[old['summary']]:return report
-    ctx=old['europe_context'];raw=decision_plain(old['summary'])
-    total=re.search(r'(?m)^Toplam ([\d.,]+)',raw)
-    value=float(total[1].replace(',','.')) if total else None
-    band=(ctx.get('intervals') or {}).get('markets',{}).get('TOTAL')
-    g=evidence_grade(now=now,tipoff=old['tipoff_utc'],band=band,total=value)
-    summary=old['summary'].replace('NOT_CALIBRATED · Güven endeksi: yok',evidence_line(g)+'\nHam model · Model / Kaynak.')
-    if summary==old['summary']:return report
-    entry=dict(old,sections=dict(old['sections']),section_pages={k:list(v) for k,v in old['section_pages'].items()})
-    audit=entry['sections']['audit']+'\n'+EVIDENCE_NOTE
     entry['sections']['audit']=audit;entry['section_pages']['audit']=split_blocks(audit.splitlines(),limit=3200)
     periods=re.sub(r'(?m)^(<b>[1-4]Q</b>: [^\n]+|<b>[12]H</b>: [^\n]+)$',
         r'\1 | bağlı barem/olasılık yok',entry['sections']['period'])
