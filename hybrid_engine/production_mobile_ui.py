@@ -1236,7 +1236,7 @@ def europe_display_only(report,state,now):
 
 
 # Visual rendering is optional and presentation-only. Never fetch or infer data.
-VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V4'
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V4_COMPARISON'
 VISUAL_WIDTH=1200
 VISUAL_HEIGHT=1440
 
@@ -1322,23 +1322,45 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     period_re=re.compile(r'^•\s+(1\. çeyrek|2\. çeyrek|3\. çeyrek|4\. çeyrek|İlk yarı|İkinci yarı)\s+('+num+r')\s+–\s+('+num+r')\s+·\s+('+num+r')\s*\|\s*(.+)$')
     range_re=re.compile(r'^•\s+(Maç toplamı|Ev sahibi|Deplasman|Ev farkı|1\. çeyrek|2\. çeyrek|3\. çeyrek|4\. çeyrek|İlk yarı|İkinci yarı)\s+('+num+r')\s+·\s+([^·]+)\s+·\s+([^·]+)\s+·\s+([^·]+)$')
     short={'Maç toplamı':'MS','Ev sahibi':'Ev','Deplasman':'Dep.','Ev farkı':'Ev farkı','1. çeyrek':'1Ç','2. çeyrek':'2Ç','3. çeyrek':'3Ç','4. çeyrek':'4Ç','İlk yarı':'İY','İkinci yarı':'2Y'}
+    from decimal import Decimal
+    def decimal_value(value):
+        return Decimal(value.replace(',','.'))
+    def signed_gap(model,line):
+        value=decimal_value(model)-decimal_value(line)
+        return ('+' if value>0 else '')+format(value,'.2f').replace('.',',').replace('-','−')
+    # Only exact, already bound comparison strings. Raw Iddaa rows without
+    # a matched model, and winner markets without a numerical line, stay raw.
+    market_re=re.compile(r'^•\s+((?:MS|İY|2Y|[1-4]Ç)\s+(?:Toplam|Ev TT|Dep TT|Ev Hcp)):\s*('+num+r')\s+vs\s+('+num+r')\s+(\(.+\)\s*→\s*.+)$')
+    bound_period_re=re.compile(r'^('+num+r')\s+(\(.+\)\s*→\s*.+)$')
+    # P0 comparison semantics are not inferred from the compact V3 format.
+    v3_context=any('V3' in x for x in lines) and not any(
+        x.startswith(('Model katmanları — P0','P0 S0','P0 S1','P0 S2','P0 — hesap')) for x in lines)
     table_kind=None
     def tabrow(kind,values,suffix=None):
         nonlocal table_kind
-        widths=(205,185,250,250,254) if kind=='range' else (280,288,288,288)
-        labels=('Bölüm','Medyan','%50','%80','%90') if kind=='range' else ('Bölüm','Ev','Dep.','Toplam')
+        if kind=='range':
+            widths=(205,185,250,250,254);labels=('Bölüm','Medyan','%50','%80','%90')
+        elif kind=='comparison':
+            widths=(340,268,268,268);labels=('Barem türü','Model','Piyasa','Fark')
+        elif kind=='period_comparison':
+            widths=(140,185,185,210,210,214);labels=('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')
+        else:
+            widths=(280,288,288,288);labels=('Bölüm','Ev','Dep.','Toplam')
         if (any(measure.textlength(v,font=tabfont)>w-20 for v,w in zip(values,widths))
                 or any(measure.textlength(v,font=tabbold)>w-20 for v,w in zip(labels,widths))):
             return False
         detail=wrapped(suffix,small,VISUAL_WIDTH-80) if suffix else []
-        height=53+len(detail)*41+(8 if detail else 0)
+        row_base=46 if summary and kind=='comparison' else 53
+        detail_step=38 if summary and kind=='comparison' else 41
+        head_height=44 if summary and kind=='comparison' else 50
+        height=row_base+len(detail)*detail_step+(3 if summary and detail else 8 if detail else 0)
         if table_kind!=kind or not pages[-1] or used+height>available:
-            if used+50+height>available and pages[-1]:
+            if used+head_height+height>available and pages[-1]:
                 # Reserve space for a repeated table header on continuation.
                 pages.append([]);reset_used()
-            item(('table',labels,widths,[],True,50),50)
+            item(('table',labels,widths,[],True,head_height,head_height,detail_step),head_height)
             table_kind=kind
-        item(('table',values,widths,detail,False,height),height)
+        item(('table',values,widths,detail,False,height,row_base,detail_step),height)
         return True
     def reset_used():
         nonlocal used
@@ -1346,8 +1368,30 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     for i,line in enumerate(lines):
         period=period_re.fullmatch(line)
         ranges=range_re.fullmatch(line)
-        if period and tabrow('period',(short[period[1]],period[2],period[3],period[4]),period[5]):
-            continue
+        if period:
+            quote=bound_period_re.fullmatch(period[5]) if v3_context else None
+            if quote and tabrow('period_comparison',
+                (short[period[1]],period[2],period[3],period[4],quote[1],signed_gap(period[4],quote[1])),
+                period[5]):
+                continue
+            if v3_context and period[5]=='geçerli bağlı barem yok' and tabrow('period_comparison',
+                (short[period[1]],period[2],period[3],period[4],'—','—'),period[5]):
+                continue
+            if tabrow('period',(short[period[1]],period[2],period[3],period[4]),period[5]):
+                continue
+        market=market_re.fullmatch(line) if v3_context else None
+        if market:
+            label,model,line_value,detail=market.groups()
+            if label.endswith('Ev Hcp'):
+                # Convert the displayed home margin into its theoretical
+                # home handicap. Do not recalculate the recorded direction.
+                fair=-decimal_value(model)
+                fair_value=format(fair,'.2f').replace('.',',')
+                detail='Model ev farkı '+model+' · '+detail
+                if tabrow('comparison',(label,fair_value,line_value,signed_gap(fair_value,line_value)),detail):
+                    continue
+            elif tabrow('comparison',(label,model,line_value,signed_gap(model,line_value)),detail):
+                continue
         if ranges and tabrow('range',(short[ranges[1]],*(x.strip() for x in ranges.groups()[1:]))):
             continue
         table_kind=None
@@ -1403,7 +1447,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 d.text((x+15,y+43),value,font=large,fill=ink)
             y+=row[-1]
         elif row[0]=='table':
-            _,values,widths,detail,is_header,h=row
+            _,values,widths,detail,is_header,h,row_base,detail_step=row
             d.rectangle((26,y,VISUAL_WIDTH-26,y+h-2),fill='#e8ecf7' if is_header else '#f2f6fa')
             x=28
             for value,width in zip(values,widths):
@@ -1411,7 +1455,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 d.text((x+8,y+6),value,font=f,fill=ink)
                 x+=width
             for i,line in enumerate(detail):
-                d.text((36,y+53+i*41),line,font=small,fill=muted)
+                d.text((36,y+row_base+i*detail_step),line,font=small,fill=muted)
             y+=h
         else:
             _,w,f,fg,bg,pad,step,h=row
@@ -1420,7 +1464,8 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 d.text((36,y+pad+i*step),line,font=f,fill=fg)
             y+=h
     d.line((24,y+3,VISUAL_WIDTH-24,y+3),fill='#dce3eb',width=2)
-    d.text((28,y+15),'Ham model · sunum anındaki gözlem',font=small,fill=muted)
+    footer='Fark = model − piyasa; ham model.' if any(row[0]=='table' and len(row[1]) in (4,6) and (row[1][0]=='Barem türü' or len(row[1])==6) for row in pages[page]) else 'Ham model · sunum anındaki gözlem'
+    d.text((28,y+15),footer,font=small,fill=muted)
     canvas=canvas.crop((0,0,VISUAL_WIDTH,y+68))
     stream=io.BytesIO()
     canvas.save(stream,format='PNG',optimize=False)
