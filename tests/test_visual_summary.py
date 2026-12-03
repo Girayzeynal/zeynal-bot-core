@@ -222,3 +222,37 @@ class VisualV3Tests(unittest.TestCase):
         text=' '.join(v for _,v in rows)
         for field in ('ALT 58,5 %81,2','ALT 119 %70,0','ALT 232,5 %64,5'):
             self.assertIn(field,text)
+
+
+    def test_explicit_model_market_gap_columns_and_handicap_sign(self):
+        body=('Piyasa — Ana Baremler (1/3)\nV3 · Arşiv fiyatı · güncel değil\n'
+              '• MS Toplam: 226,30 vs 232,50 (DraftKings) → ALT 232,5 %64,5\n'
+              '• MS Ev Hcp: 8,90 vs -10,50 (BetOnline.ag) → DEP KARŞILAR %54,2\n'
+              '• MS Ev TT: 117,60 vs 121,00 (BetOnline.ag) → ALT 121 %59,5\n'
+              'Oran: ÜST 1,91, ALT 1,91\n'
+              '• MS Sonuç: 8,90 (BetOnline.ag) → EV %70,1 · Eşit %2,1')
+        rows,_,_=self.capture(body)
+        values=[v for _,v in rows]
+        for field in ('Model','Piyasa','Fark','226,30','232,50','−6,20','-8,90','-10,50','+1,60','−3,40'):
+            self.assertIn(field,values)
+        flat=' '.join(values)
+        for field in ('Arşiv fiyatı · güncel değil','DEP KARŞILAR %54,2','Model ev farkı 8,90','Oran: ÜST 1,91, ALT 1,91','EV %70,1'):
+            self.assertIn(field,flat)
+
+    def test_period_barem_gap_and_missing_without_invention(self):
+        body=('Periyotlar — V3\n'
+              '• 2. çeyrek 27,3 – 24,0 · 51,3 | 58,50 (DraftKings) → ALT 58,5 %81,2\n'
+              '• 3. çeyrek 30,3 – 29,4 · 59,7 | geçerli bağlı barem yok')
+        rows,_,_=self.capture(body)
+        values=[v for _,v in rows]
+        for field in ('Toplam','Piyasa','Fark','51,3','58,50','−7,20','59,7','—','geçerli bağlı barem yok'):
+            self.assertIn(field,values)
+
+    def test_unmatched_and_p0_rows_not_reinterpreted(self):
+        for body in (
+            'İddaa Programı (2/3)\n• MS Toplam: 226,30 vs 232,50 (DraftKings) → ALT 232,5 %64,5',
+            'P0 S2 — geçerli fiyat gözlemi\nAyrı V3 referansı\n• MS Ev Hcp: +8,90 vs -10,50 (Test) → DEP %54,2'):
+            rows,_,_=self.capture(body)
+            values=[v for _,v in rows]
+            self.assertNotIn('Fark',values)
+            self.assertIn('vs',' '.join(values))
