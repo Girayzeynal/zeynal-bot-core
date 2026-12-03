@@ -190,6 +190,46 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         self.assertNotIn('OTHER_MODEL_PRICE',self.api.edits[-1])
         self.assertIn('EUROPE_SOURCE_REVIEW_UNAVAILABLE',self.api.edits[-1])
 
+    async def test_running_application_review_does_not_block_navigation_or_overwrite_visible_card(self):
+        import asyncio
+        import threading
+        report=await self.open()
+        token=report['reply_markup'].inline_keyboard[0][0].callback_data.split(':')[1]
+        entry=self.app.bot_data['premium_reports'][token]
+        self.assertLess(self.clock,entry['europe_context']['fixture_start_utc']-300)
+        reviewer=self.app.bot_data['europe_data_review']
+        release=threading.Event();started=threading.Event()
+        original_sha=entry['europe_forecast_sha256'];before=self.files()
+        def slow(ctx,section,**kwargs):
+            started.set()
+            if not release.wait(5):raise TimeoutError('SYNTHETIC_TEST_DEADLINE')
+            return dict(original_forecast_sha256=original_sha,section=section,
+                fixture_id=ctx['fixture_id'],observed_at_utc=self.clock,
+                valid_until_utc=self.clock+120,html='BOUND_BACKGROUND_ROSTER')
+        await self.app.start()
+        try:
+            with patch.object(reviewer,'review',side_effect=slow) as called:
+                await asyncio.wait_for(self.click(token,'roster'),timeout=2)
+                self.assertIn('arka planda',self.api.edits[-1])
+                self.assertTrue(await asyncio.to_thread(started.wait,1))
+                jobs=self.app.bot_data['europe_review_tasks']
+                task=jobs[(token,'roster')]
+                self.assertFalse(task.done())
+                await asyncio.wait_for(self.click(token,'period'),timeout=2)
+                self.assertIn('1Q',self.api.edits[-1]);n=len(self.api.edits)
+                release.set()
+                await asyncio.wait_for(task,timeout=3)
+                self.assertEqual(len(self.api.edits),n)
+                self.assertIn('1Q',self.api.edits[-1])
+                await self.click(token,'roster')
+                self.assertIn('BOUND_BACKGROUND_ROSTER',self.api.edits[-1])
+                called.assert_called_once()
+                self.assertEqual(self.app.bot_data['premium_reports'][token]['europe_forecast_sha256'],original_sha)
+                self.assertEqual(before,self.files())
+        finally:
+            release.set()
+            await self.app.stop()
+
     async def test_nba_dispatch_output_is_unchanged(self):
         r=await self.app.bot_data['verified_analysis_service'].analyze('NBA','2026-11-11','A','B')
         self.assertEqual(r,dict(status='UNCHANGED_NBA_CONTROL',html='NBA original'))
