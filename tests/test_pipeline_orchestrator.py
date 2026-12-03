@@ -253,3 +253,86 @@ def test_failed_generation_kept_and_next_cycle_recovers(tmp_path):
     assert o.tick()=='COMPLETE'
     assert (old/FILES[0]).read_bytes()==before
     assert 'Yayımlanmamış/eksik çevrim: 1' in o.render_safe()
+
+
+def test_central_writer_works_without_hardlink_or_rename(tmp_path):
+    import stat
+    from hybrid_engine.pipeline_orchestrator import COMMIT_FILE
+    o=PipelineOrchestrator(tmp_path,{})
+    old_umask=os.umask(0o777)
+    try:
+        with patch('hybrid_engine.pipeline_orchestrator.os.link',side_effect=PermissionError('hardlink refused')), \
+             patch('hybrid_engine.pipeline_orchestrator.os.rename',side_effect=PermissionError('rename refused')):
+            assert o.tick()=='COMPLETE',o.last_failure
+    finally:os.umask(old_umask)
+    folder=next(o.root.glob('generation-*'))
+    assert stat.S_IMODE(folder.stat().st_mode)==0o700
+    assert stat.S_IMODE((o.root/'writer.lock').stat().st_mode)==0o600
+    assert all(stat.S_IMODE((folder/name).stat().st_mode)==0o600 for name in (*FILES,COMMIT_FILE))
+    assert 'TelegramPresenterAgent' in o.render_safe()
+
+
+def test_owner_permission_repair_preserves_bytes(tmp_path):
+    import stat
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    folder=next(o.root.glob('generation-*'))
+    file=folder/FILES[0];raw=file.read_bytes()
+    file.chmod(0o200);folder.chmod(0o300)
+    try:
+        assert o.tick()=='COMPLETE',o.last_failure
+        assert file.read_bytes()==raw
+        assert stat.S_IMODE(file.stat().st_mode)==0o600
+        assert stat.S_IMODE(folder.stat().st_mode)==0o700
+        assert len(o.permission_repairs)==2
+    finally:folder.chmod(0o700);file.chmod(0o600)
+
+
+def test_permission_error_reports_exact_directory_and_operation(tmp_path):
+    import errno
+    from pathlib import Path
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    folder=next(o.root.glob('generation-*'))
+    original=Path.iterdir
+    def denied(path):
+        if path==folder:raise PermissionError(errno.EACCES,'Permission denied',str(path))
+        return original(path)
+    before={p:p.read_bytes() for p in folder.iterdir()}
+    with patch.object(Path,'iterdir',denied):
+        text=o.render_safe()
+        assert 'GENERATION_LIST' in text and str(folder) in text
+        assert 'errno=13' in text and 'PermissionError' in text
+        assert o.tick()=='REPORT_FILE_ACCESS_OR_IO'
+        assert 'GENERATION_LIST' in o.last_failure and str(folder) in o.last_failure
+    assert all(p.read_bytes()==raw for p,raw in before.items())
+
+
+def test_reader_never_repairs_or_scans_while_writer_active(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    fd=os.open(o.root/'writer.lock',os.O_CREAT|os.O_RDWR,0o600)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with patch('hybrid_engine.pipeline_orchestrator.archive_inventory',side_effect=AssertionError('RACING_SCAN')):
+            assert 'SINGLE_WRITER_ACTIVE' in o.render_safe()
+    finally:os.close(fd)
+
+
+def test_foreign_owner_permissions_refused_without_chmod(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import owned_access,CentralIOError
+    from pathlib import Path
+    path=tmp_path/'owned-test';path.mkdir(mode=0o300)
+    try:
+        with patch('hybrid_engine.pipeline_orchestrator.os.geteuid',return_value=path.stat().st_uid+1), \
+             patch.object(Path,'chmod',side_effect=AssertionError('FOREIGN_CHMOD')):
+            with pytest.raises(CentralIOError) as exc:owned_access(path,0o500,'DIRECTORY',[])
+            assert 'OWNER_MISMATCH_NO_CHMOD' in exc.value.report()
+    finally:path.chmod(0o700)
+
+
+def test_exclusive_file_never_overwrites(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import publish_json,CentralIOError
+    p=tmp_path/'evidence.json';publish_json(p,{'first':True});before=p.read_bytes()
+    with pytest.raises(CentralIOError) as exc:publish_json(p,{'first':False})
+    assert 'EXCLUSIVE_JSON_CREATE' in exc.value.report()
+    assert p.read_bytes()==before

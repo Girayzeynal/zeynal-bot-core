@@ -3,6 +3,8 @@ Existing prediction, collection, settlement and maintenance owners are NOT
 migrated. Four serial agents own only the new immutable audit generations.
 """
 import asyncio
+from contextlib import contextmanager
+import errno
 from collections import Counter,defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -18,7 +20,7 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 from core.team_identity import digest
-from hybrid_engine.boxes import publish_json,normalize_box,url_for
+from hybrid_engine.boxes import normalize_box,url_for
 from hybrid_engine.data import local_path
 from hybrid_engine.data_agent_live import LiveDataAgent,allowed,MAX_FILES
 from hybrid_engine.runtime_reports import RuntimeLedgerReports,REPORT_ERRORS,failure
@@ -35,6 +37,121 @@ FILES=('verified_input_bundle.json','verified_roster_bundle.json','quant_audit_r
 LIMITS=(35,15,90,5)
 ERRORS=REPORT_ERRORS+(AttributeError,OverflowError)
 SIDES=('home','away')
+
+class CentralIOError(OSError):
+    def __init__(self,operation,path,exc):
+        super().__init__(exc.errno,exc.strerror or type(exc).__name__,str(path))
+        self.operation=operation;self.path=Path(path);self.cause_type=type(exc).__name__
+
+    def report(self):
+        details=['İşlem: '+self.operation,
+            'Yol: '+json.dumps(str(self.path),ensure_ascii=False),
+            'Neden: '+self.cause_type+' · errno='+str(self.errno)+' · '+str(self.strerror),
+            'EUID: '+str(os.geteuid())]
+        for label,p in (('Nesne',self.path),('Üst dizin',self.path.parent)):
+            try:
+                s=p.lstat()
+                details.append(label+' · UID '+str(s.st_uid)+' · GID '+str(s.st_gid)+' · mode '+oct(stat.S_IMODE(s.st_mode)))
+            except OSError:details.append(label+' · metadata okunamadı')
+        return '\n'.join(details)
+
+
+@contextmanager
+def central_io(operation,path):
+    try:yield
+    except CentralIOError:raise
+    except OSError as exc:raise CentralIOError(operation,path,exc) from exc
+
+
+def owned_access(path,bits,kind,repairs):
+    """Add ONLY necessary owner bits on a known central object, never chown.
+
+    The archive writer invokes this for owned directories and known evidence
+    files. A reader never repairs permissions. No symlink or foreign owner
+    is modified, and no existing byte content is rewritten.
+    """
+    with central_io('LSTAT_'+kind,path):info=path.lstat()
+    expected=stat.S_ISDIR if kind=='DIRECTORY' else stat.S_ISREG
+    if not expected(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+    mode=stat.S_IMODE(info.st_mode)
+    if mode&bits==bits:return
+    with central_io('OWNER_PERMISSION_'+kind,path):
+        if info.st_uid!=os.geteuid():
+            raise PermissionError(errno.EACCES,'OWNER_MISMATCH_NO_CHMOD',str(path))
+        if path.resolve()!=path.absolute():raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+        path.chmod(mode|bits,follow_symlinks=False)
+        after=path.lstat()
+        if (after.st_uid,after.st_ino,after.st_dev)!=(info.st_uid,info.st_ino,info.st_dev) or stat.S_IMODE(after.st_mode)&bits!=bits:
+            raise PermissionError(errno.EACCES,'OWNER_PERMISSION_REPAIR_NOT_EFFECTIVE',str(path))
+    repairs.append(dict(path=str(path),before=oct(mode),after=oct(stat.S_IMODE(after.st_mode))))
+
+
+def ensure_directory(path,repairs,*,new=False):
+    with central_io('MKDIR',path):
+        # Only the central root or its generation, never an external parent.
+        os.makedirs(path,mode=0o700,exist_ok=not new)
+    owned_access(path,0o700,'DIRECTORY',repairs)
+
+
+def open_writer_lock(path,repairs):
+    # The lock is never truncated, deleted or replaced. Existing owner-only
+    # repair may be necessary before opening it under a restrictive umask.
+    with central_io('LOCK_LSTAT',path):
+        try:info=path.lstat()
+        except FileNotFoundError:info=None
+    if info is not None:owned_access(path,0o600,'LOCK',repairs)
+    with central_io('LOCK_OPEN',path):
+        fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        try:
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):raise ValueError('AGENT_LOCK_NOT_REGULAR')
+            if info.st_uid!=os.geteuid():raise PermissionError(errno.EACCES,'LOCK_OWNER_MISMATCH',str(path))
+            if stat.S_IMODE(info.st_mode)&0o600!=0o600:
+                os.fchmod(fd,stat.S_IMODE(info.st_mode)|0o600)
+                if stat.S_IMODE(os.fstat(fd).st_mode)&0o600!=0o600:
+                    raise PermissionError(errno.EACCES,'LOCK_MODE_NOT_EFFECTIVE',str(path))
+                repairs.append(dict(path=str(path),before=oct(stat.S_IMODE(info.st_mode)),after=oct(stat.S_IMODE(os.fstat(fd).st_mode))))
+            return fd
+        except BaseException:
+            os.close(fd);raise
+
+
+def publish_json(path,value):
+    """Central-only immutable exclusive write; no hard link or rename.
+
+    The writer holds the archive lock. Readers only open committed generations
+    with a shared lock. A crash may leave incomplete bytes, which are retained
+    and never used as a verified report. Do not modify boxes.publish_json.
+    """
+    path=Path(path)
+    body=(json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode()
+    with central_io('EXCLUSIVE_JSON_CREATE',path):
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        with central_io('JSON_MODE',path):
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid():
+                raise PermissionError(errno.EACCES,'JSON_OWNER_OR_TYPE_REFUSED',str(path))
+            if stat.S_IMODE(info.st_mode)!=0o600:os.fchmod(fd,0o600)
+            if stat.S_IMODE(os.fstat(fd).st_mode)!=0o600:
+                raise PermissionError(errno.EACCES,'JSON_MODE_NOT_EFFECTIVE',str(path))
+        with central_io('JSON_WRITE_FSYNC',path):
+            view=memoryview(body)
+            while view:
+                n=os.write(fd,view)
+                if n<=0:raise OSError(errno.EIO,'JSON_SHORT_WRITE')
+                view=view[n:]
+            os.fsync(fd)
+    finally:os.close(fd)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    with central_io('DIRECTORY_FSYNC',path):
+        fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+
 
 def read_json(path,limit=MAX_BUNDLE):
     path=local_path(path)
@@ -388,14 +505,14 @@ class StageSealError(ValueError):
 def read_seal(path,idx,cycle,parents):
     def refuse(detail,**kw):raise StageSealError(idx,detail,cycle=cycle,**kw)
     try:
-        path=local_path(path)
-        try:info=path.stat()
-        except FileNotFoundError:refuse('FILE_MISSING_OR_NOT_REGULAR')
+        with central_io('SEAL_LOCAL_PATH',path):path=local_path(path)
+        with central_io('SEAL_LSTAT',path):
+            try:info=path.lstat()
+            except FileNotFoundError:refuse('FILE_MISSING_OR_NOT_REGULAR')
         if not stat.S_ISREG(info.st_mode):refuse('FILE_MISSING_OR_NOT_REGULAR')
         if info.st_size>MAX_BUNDLE:refuse('FILE_SIZE_LIMIT')
-        w=json.loads(path.read_text())
-    except StageSealError:raise
-    except OSError:refuse('FILE_ACCESS_OR_IO')
+        with central_io('SEAL_READ',path):w=json.loads(path.read_text())
+    except (StageSealError,CentralIOError):raise
     except (UnicodeError,json.JSONDecodeError):refuse('JSON_DECODE_FAILED')
     except ValueError:refuse('LOCAL_PATH_REFUSED')
     if not isinstance(w,dict) or not isinstance(w.get('payload'),dict):refuse('ENVELOPE_SCHEMA')
@@ -460,24 +577,28 @@ COMMIT_FILE='commit.json'
 COMMIT_FORMAT='CENTRAL_AUDIT_COMMIT_V1'
 
 
-def archive_inventory(root):
+def archive_inventory(root,*,repairs=None):
     """Inventory without assuming every old generation contains every file.
 
     Do not delete, rename or repair previous evidence. Count real stored bytes
     even for incomplete generations. Never traverse symlinks or arbitrary trees.
     """
     folders=[];used=0;incomplete=[];ready=[]
-    for folder in sorted(root.iterdir()):
+    with central_io('ARCHIVE_LIST',root):entries=sorted(root.iterdir())
+    for folder in entries:
         if not folder.name.startswith(('cycle-','generation-','.pending-')):continue
         if len(folders)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
-        info=folder.lstat()
+        with central_io('GENERATION_LSTAT',folder):info=folder.lstat()
         if not stat.S_ISDIR(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
-        folder=local_path(folder);folders.append(folder)
-        names=set()
-        for child in folder.iterdir():
+        if repairs is not None:owned_access(folder,0o500,'DIRECTORY',repairs)
+        with central_io('GENERATION_LOCAL_PATH',folder):folder=local_path(folder)
+        folders.append(folder);names=set()
+        with central_io('GENERATION_LIST',folder):children=list(folder.iterdir())
+        for child in children:
             if len(names)>=16:raise ValueError('AGENT_ARCHIVE_ENTRY_LIMIT')
-            child_info=child.lstat()
+            with central_io('ENTRY_LSTAT',child):child_info=child.lstat()
             if not stat.S_ISREG(child_info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+            if repairs is not None and child.name in (*FILES,COMMIT_FILE):owned_access(child,0o400,'FILE',repairs)
             used+=child_info.st_size;names.add(child.name)
         legacy=folder.name.startswith('cycle-')
         new=folder.name.startswith('generation-')
@@ -497,10 +618,11 @@ def read_generation(folder):
         parents.append(w['sha256']);seals.append(w)
     if folder.name.startswith('generation-'):
         try:
-            marker=read_json(folder/COMMIT_FILE,32768)
+            with central_io('COMMIT_READ',folder/COMMIT_FILE):marker=read_json(folder/COMMIT_FILE,32768)
             expected=dict(format=COMMIT_FORMAT,cycle=cycle,stage_sha256=parents)
             if marker!={'payload':expected,'sha256':digest(expected)}:
                 raise ValueError('AGENT_COMMIT_MARKER_PIN')
+        except CentralIOError:raise
         except (ValueError,KeyError,TypeError,OSError) as exc:
             raise StageSealError(3,'COMMIT_MARKER_REFUSED',cycle=cycle) from exc
     return cycle,seals
@@ -508,12 +630,18 @@ def read_generation(folder):
 
 class PipelineOrchestrator:
     def __init__(self,root,state,*,clock=time.time,monotonic=time.monotonic,limits=LIMITS):
-        self.root=local_path(root/'central-agents');self.root.mkdir(parents=True,exist_ok=True)
+        self.root=Path(root).absolute()/'central-agents'
         self.state=state;self.clock=clock;self.monotonic=monotonic;self.limits=limits
         self.collector=CollectorGatekeeperAgent(state);self.roster=RosterMinutesAuditorAgent()
         self.quant=QuantCalibrationCriticAgent(state,root);self.presenter=TelegramPresenterAgent()
         self.running=False;self.last_status='WAITING';self.active_stage=None;self._lock=threading.Lock()
-        self.last_failure=None;self.last_verified_stages=()
+        self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[]
+        # Do not let an audit-directory access error crash the protected bot.
+        try:
+            with central_io('ROOT_LOCAL_PATH',self.root):self.root=local_path(self.root)
+            ensure_directory(self.root,self.permission_repairs)
+        except (OSError,ValueError) as exc:
+            self.last_status=failure(exc);self.last_failure=exc.report() if isinstance(exc,CentralIOError) else failure(exc)
 
     def _seal(self,folder,cycle,idx,parents,result,start):
         if result['status'] not in ('PASS','FALLBACK'):raise ValueError('AGENT_INVALID_TERMINAL_STATE')
@@ -528,18 +656,21 @@ class PipelineOrchestrator:
     def tick(self):
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
         fd=None;self.running=True
-        self.last_failure=None;self.last_verified_stages=()
+        self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[]
         try:
-            fd=os.open(local_path(self.root/'writer.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:return 'WAITING_SINGLE_WRITER'
-            cycles,used,_,_=archive_inventory(self.root)
+            with central_io('ROOT_LOCAL_PATH',self.root):self.root=local_path(self.root)
+            ensure_directory(self.root,self.permission_repairs)
+            lock=self.root/'writer.lock';fd=open_writer_lock(lock,self.permission_repairs)
+            with central_io('WRITER_FLOCK',lock):
+                try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:return 'WAITING_SINGLE_WRITER'
+            cycles,used,_,_=archive_inventory(self.root,repairs=self.permission_repairs)
             if len(cycles)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
             if used>=MAX_ARCHIVE_BYTES:raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
             cycle=str(time.time_ns());pending=self.root/('generation-'+cycle)
             # Write in the final directory; no directory rename. Only the last
             # immutable commit marker makes this generation visible to readers.
-            pending.mkdir(mode=0o700)
+            ensure_directory(pending,self.permission_repairs,new=True)
             parents=[]
             for idx in range(4):
                 self.active_stage=STAGES[idx];started=self.monotonic()
@@ -552,8 +683,9 @@ class PipelineOrchestrator:
                     if self.monotonic()-started>self.limits[idx]:r=outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
                 except ERRORS as exc:r=outcome('FALLBACK',failure(exc),{},0)
                 # Bound even a failed/incomplete generation's disk footprint.
-                self._seal(pending,cycle,idx,parents,r,started)
-                if used+sum(q.stat().st_size for q in pending.iterdir())>MAX_ARCHIVE_BYTES:
+                with central_io('STAGE_PUBLISH',pending/FILES[idx]):self._seal(pending,cycle,idx,parents,r,started)
+                with central_io('GENERATION_BYTE_ACCOUNTING',pending):size=sum(q.stat().st_size for q in pending.iterdir())
+                if used+size>MAX_ARCHIVE_BYTES:
                     raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
                 w=read_seal(pending/FILES[idx],idx,cycle,parents);parents.append(w['sha256'])
                 self.last_verified_stages=(*self.last_verified_stages,(STAGES[idx],w['payload']['status'],w['sha256'][:12]))
@@ -565,17 +697,16 @@ class PipelineOrchestrator:
             body=dict(format=COMMIT_FORMAT,cycle=cycle,stage_sha256=checked)
             marker=dict(payload=body,sha256=digest(body))
             marker_size=len((json.dumps(marker,sort_keys=True,allow_nan=False)+'\n').encode())
-            if used+sum((pending/name).stat().st_size for name in FILES)+marker_size>MAX_ARCHIVE_BYTES:
+            with central_io('FINAL_BYTE_ACCOUNTING',pending):size=sum((pending/name).stat().st_size for name in FILES)
+            if used+size+marker_size>MAX_ARCHIVE_BYTES:
                 raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
-            publish_json(pending/COMMIT_FILE,marker)
+            with central_io('COMMIT_PUBLISH',pending/COMMIT_FILE):publish_json(pending/COMMIT_FILE,marker)
             read_generation(pending)
-            dfd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
-            try:os.fsync(dfd)
-            finally:os.close(dfd)
+            sync_directory(self.root)
             self.last_status='COMPLETE';return self.last_status
         except ERRORS as exc:
             self.last_status=failure(exc)
-            self.last_failure=exc.render() if isinstance(exc,StageSealError) else type(exc).__name__+' · '+self.last_status
+            self.last_failure=exc.render() if isinstance(exc,StageSealError) else exc.report() if isinstance(exc,CentralIOError) else type(exc).__name__+' · '+self.last_status
             return self.last_status
         finally:
             # Failed generations are retained, not silently cleaned up.
@@ -597,6 +728,24 @@ class PipelineOrchestrator:
         finally:pool.shutdown(wait=False,cancel_futures=True)
 
     def render(self):
+        # Readers must not enumerate a directory while a writer is creating
+        # files or committing a generation. No file is created by /test agents.
+        lock=self.root/'writer.lock';fd=None
+        try:
+            with central_io('READER_LOCK_OPEN',lock):
+                try:fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW)
+                except FileNotFoundError:pass
+            if fd is not None:
+                with central_io('READER_FLOCK',lock):
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError('AGENT_LOCK_NOT_REGULAR')
+                    try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return '4 ajan · WAITING · SINGLE_WRITER_ACTIVE · '+str(self.active_stage or 'Başka süreç')+'\nKaynak/piyasa isteği 0.'
+            return self._render_locked()
+        finally:
+            if fd is not None:os.close(fd)
+
+    def _render_locked(self):
         _,_,paths,incomplete=archive_inventory(self.root)
         if not paths:
             if incomplete and not self.running:
@@ -620,6 +769,7 @@ class PipelineOrchestrator:
                 q=w['payload'];txt+='\n'+q['agent']+' · '+q['status']+' · '+str(q['records'])+' kayıt · '+w['sha256'][:12]+' · '+str(q.get('reason') or '')
         if incomplete:txt+='\nYayımlanmamış/eksik çevrim: '+str(len(incomplete))+' · Korundu; kullanılmadı.'
         if self.last_failure:txt+='\nSon çevrim hatası: '+self.last_failure+' · Gösterilen kayıt önceki çevrim olabilir.'
+        for repair in self.permission_repairs[:6]:txt+='\nİzin onarımı: '+repair['path']+' · '+repair['before']+' → '+repair['after']
         return txt+'\n'+p['agent']+' · '+p['status']+' · '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+seals[3]['sha256'][:12]+' · '+str(p['records'])+' kayıt · '+str(p.get('reason') or '')+'\n  '+p['module']+'\nÇevrim '+cycle+' · '+self.last_status+(' · '+self.active_stage if self.active_stage else '')
 
 
@@ -628,5 +778,7 @@ class PipelineOrchestrator:
         try:return self.render()
         except StageSealError as exc:
             return '4 ajan · FALLBACK · AGENT_STAGE_SEAL_REFUSED\n'+exc.render()+'\nGeçersiz çevrim kullanılmadı. Arşiv değişmedi. Kaynak/piyasa isteği 0.'
+        except CentralIOError as exc:
+            return '4 ajan · FALLBACK · AGENT_READ_FAILED\n'+exc.cause_type+' · '+failure(exc)+'\n'+exc.report()+'\nArşiv içerikleri değişmedi. Kaynak/piyasa isteği 0.'
         except ERRORS as exc:
             return '4 ajan · FALLBACK · AGENT_READ_FAILED\n'+type(exc).__name__+' · '+failure(exc)+'\nArşiv değişmedi. Kaynak/piyasa isteği 0.'
