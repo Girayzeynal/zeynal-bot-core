@@ -77,3 +77,72 @@ def test_candidate_record_is_append_only_and_after_window_rejected(tmp_path):
     assert path.read_bytes()==before
     with pytest.raises(ValueError,match='WINDOW_CLOSED'):
         w._store('S1',dict(t,fixture_id='b'*64,fixture_start_utc=now+300),original,now,{},player(),{},dict(raw='synthetic'))
+
+
+
+def test_real_worker_builds_rotation_from_native_synthetic_receipts(tmp_path):
+    """Exercise full native -> pinned box -> fitted player -> separate record."""
+    import asyncio
+    from datetime import datetime,timezone
+    from tests.test_europe_integration import Source
+    from tests.test_season_archive_audit import NOW
+    from tests.test_europe_prematch import START
+    from hybrid_engine.europe_models import prepare,season_url
+    from hybrid_engine.europe_prematch import AutomaticEuropeanService,candidates
+    from hybrid_engine.data_agent_live import PER_CYCLE
+
+    async def run():
+        now=[NOW]
+        with patch('time.time',side_effect=lambda:now[0]):
+            source=Source('EUROLEAGUE',lambda:now[0])
+            for g in source.raw['data']:
+                if not g['played']:g['utcDate']=datetime.fromtimestamp(START,timezone.utc).isoformat()
+            prepare(tmp_path/'models','EUROLEAGUE',2026,source('EUROLEAGUE_LIVE',season_url('EUROLEAGUE',2026)))
+            s=AutomaticEuropeanService('EUROLEAGUE',tmp_path/'games',tmp_path/'models',source)
+            now[0]=START-3600
+            t=candidates(s,now[0])['selected'][0]
+            r=await s.analyze('EUROLEAGUE',t['day'],t['home'],t['away'])
+            assert r['status']=='EUROPE_HYBRID_OK',r
+            old={p:p.read_bytes() for p in s.registry.root.glob('*.json')}
+            worker=EuroLeagueForwardPlayers(s,tmp_path/'forward')
+            def native(provider,url):
+                assert provider=='EUROLEAGUE_LIVE'
+                if url.endswith('/people'):
+                    code=url.split('/')[-2]
+                    doc=[dict(type='J',person=dict(code=code+str(j),name='Player '+str(j)),
+                        club=dict(code=code),season=dict(code='E2026')) for j in range(8)]
+                    return source.receipt(url,doc)
+                if url.endswith('/stats'):
+                    number=int(url.split('/')[-2])
+                    g=next(g for g in source.raw['data'] if g['gameCode']==number)
+                    doc={}
+                    for side in ('local','road'):
+                        code=g[side]['club']['code'];points=g[side]['score'];made=points//2;ft=points%2
+                        doc[side]=dict(total=dict(fieldGoalsMade2=made,fieldGoalsAttempted2=made+10,
+                            fieldGoalsMade3=0,fieldGoalsAttempted3=15,freeThrowsMade=ft,
+                            freeThrowsAttempted=ft+2,offensiveRebounds=7,defensiveRebounds=20,
+                            turnovers=10,foulsCommited=18,points=points),
+                            players=[dict(player=dict(club=dict(code=code),season=dict(code='E2026'),
+                                person=dict(code=code+str(j))),stats=dict(timePlayed=m*60,points=0))
+                                for j,m in enumerate([35,32,30,28,25,20,17,13])])
+                    return source.receipt(url,doc)
+                return source(provider,url)
+            worker.agent.fetcher=native;worker.agent.clock=lambda:now[0]
+            with patch.object(worker.agent,'collect_euro_participation',return_value={'status':'SOURCE_ACCESS_DENIED','http_status':403}):
+                first=worker.tick()
+                assert first['status']=='ABSTAIN',first
+                assert first['native_requests']<=PER_CYCLE and first['market_api_requests']==0
+                assert not list(worker.records.glob('*.json'))
+                now[0]+=301
+                second=worker.tick()
+                assert second['status']=='CANDIDATE_READY',second
+                assert second['new_candidates']==['S1'],second
+                assert second['native_requests']<=PER_CYCLE and second['market_api_requests']==0
+                assert all(abs(x-200.)<1e-7 for x in second['rotation_minutes'].values())
+                assert second['history_games']=={'home':6,'away':6}
+                assert 'S2' not in second['scenarios']
+                assert second['bias']['status']=='INSUFFICIENT_PAST_LABELS'
+                assert all(p.read_bytes()==v for p,v in old.items())
+                assert worker.report()['registered_candidates']==1
+                assert worker.report()['paired']['historical']['S1']['n']==0
+    asyncio.run(run())

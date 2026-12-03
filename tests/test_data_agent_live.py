@@ -670,7 +670,9 @@ def test_euro_resilience_joint_official_out_opt_in():
     selected=candidate(cut,registration,packet,allow_official_out=True)
     assert selected['participation_changes_primary']
     assert selected['official_out_joint']['excluded_player_ids']['home']==['A0','A1']
-    assert not {'A0','A1'} & set(selected['expected_minutes']['home'])
+    # Zero-minute identities remain present for the OUT audit; they must not
+    # consume any of the 200 regulation minutes.
+    assert all(selected['expected_minutes']['home'][pid]==0. for pid in ('A0','A1'))
     assert all(abs(sum(x.values())-200)<1e-7 and max(x.values())<=40+1e-8 for x in selected['expected_minutes'].values())
     for side in ('home','away'):
         assert np.isclose(selected['player_delta'][side],
@@ -680,4 +682,4 @@ def test_euro_resilience_joint_official_out_opt_in():
     tampered['source_rows'][0]['source_http_status']=403
     tampered['players'][0]['evidence_sha256']=digest([tampered['source_rows'][0]])
     held=candidate(cut,registration,tampered,allow_official_out=True)
-    assert 'A0' in held['expected_minutes']['home']
+    assert held['expected_minutes']['home']['A0']>0.

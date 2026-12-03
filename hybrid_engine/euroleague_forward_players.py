@@ -148,7 +148,7 @@ def calibration_inputs(assets,items,now):
         actual=[sum(outcome['periods'][s][:4]) for s in SIDES]
         result.append(dict(fixture_id=g['canonical_id'],snapshot_sha256=digest(p),
             league='EUROLEAGUE',season=body['season'],model_version=body['format']+':'+digest(body['source_pins'])+':'+body['season'],
-            model_digest=w['sha256'],period='FULL',market='WINNER',line=0.,
+            model_digest=w['sha256'],outcome_sha256=digest(outcome),period='FULL',market='WINNER',line=0.,
             settlement_scope='REGULATION_ONLY',data_class='REAL_CAPTURED_PREMATCH',
             prediction=[q['home'],q['away']],probabilities=q['winner'],
             actual=actual,actual_quarters=np.asarray([outcome['periods'][s][:4] for s in SIDES]).T.tolist(),
@@ -177,10 +177,11 @@ class EuroLeagueForwardPlayers:
     def __init__(self,service,directory):
         if service.league!='EUROLEAGUE':raise ValueError('EURO_FORWARD_LEAGUE_SCOPE')
         self.service=service;self.root=local_path(directory);self.root.mkdir(parents=True,exist_ok=True)
-        self.records=self.root/'records';self.records.mkdir(exist_ok=True)
-        self.assets=self.root/'assets';self.assets.mkdir(exist_ok=True)
-        self.agent=LiveDataAgent(self.root/'native')
         self.policy=policy_pin()
+        self.protocol=self.root/'protocols'/self.policy;self.protocol.mkdir(parents=True,exist_ok=True)
+        self.records=self.protocol/'records';self.records.mkdir(exist_ok=True)
+        self.assets=self.protocol/'assets';self.assets.mkdir(exist_ok=True)
+        self.agent=LiveDataAgent(self.root/'native')
         self.last=None;self.visits={}
 
     def _read(self,path):
@@ -200,8 +201,10 @@ class EuroLeagueForwardPlayers:
         return p
 
     def _store(self,kind,target,original,cutoff,scenarios,player,bias,witness):
+        if kind not in ('S1','S2','CAL'):raise ValueError('EURO_FORWARD_SCENARIO_KIND')
         path=self.records/(kind+'-'+target['fixture_id']+'.json')
         if path.exists():return False
+        if int(time.time())>=target['fixture_start_utc']-300:raise Abstain('EURO_FORWARD_PUBLICATION_WINDOW_CLOSED')
         if len(list(self.records.glob('*.json')))>=2048:raise ValueError('EURO_FORWARD_RECORD_BUDGET')
         # All raw clocks and receipts are frozen separately from the forecasts.
         raw_pin=digest(witness);ref=dict(file=raw_pin+'.json',sha256=raw_pin)
@@ -227,7 +230,7 @@ class EuroLeagueForwardPlayers:
         now=int(time.time());r=dict(status='CHECKING',evaluated_at_utc=now,native_requests=0,
             native_request_limit=PER_CYCLE,market_api_requests=0,original_changed=False,
             new_candidates=[],calibration_status='NOT_CALIBRATED')
-        fd=None
+        fd=None;native_started=False
         try:
             fd=os.open(local_path(self.root/'cycle.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -236,7 +239,7 @@ class EuroLeagueForwardPlayers:
             if last and (not last.isdigit() or not 0<int(last)<=now):raise ValueError('EURO_FORWARD_CYCLE_CLOCK')
             if last and now-int(last)<POLICY['collect_interval_seconds']:
                 r['status']='CYCLE_COOLDOWN';return r
-            plan=read_or_register_plan(self.root/'probability-plan')
+            read_or_register_plan(self.protocol/'probability-plan')
             assets,items=original_rows(self.service)
             upcoming=[]
             for item in items:
@@ -245,7 +248,7 @@ class EuroLeagueForwardPlayers:
                     or not 0<p['prediction_generated_at_utc']<=item['publication']['first_archived_at_utc']<g['start_ts_utc']-300
                     or not 900<lead<=POLICY['lookahead_seconds']):continue
                 fid=g['canonical_id']
-                if all((self.records/(k+'-'+fid+'.json')).exists() for k in ('S1','S2')):continue
+                if all((self.records/(k+'-'+fid+'.json')).exists() for k in ('S1','S2','CAL')):continue
                 upcoming.append(item)
             r['eligible']=len(upcoming)
             if not upcoming:r['status']='NO_ELIGIBLE_ORIGINAL';return r
@@ -255,7 +258,7 @@ class EuroLeagueForwardPlayers:
             r['fixture_id']=fid;r['provider_fixture_ids']=g['provider_fixture_ids'];r['teams']=list(assets.pair(p))
             self.visits[fid]=now
             os.lseek(fd,0,os.SEEK_SET);os.ftruncate(fd,0);os.write(fd,str(now).encode());os.fsync(fd)
-            a=self.agent;a.calls=0;a.counts=Counter();a._disk();a._index_archive()
+            a=self.agent;a.calls=0;a.counts=Counter();native_started=True;a._disk();a._index_archive()
             if a.storage_limited:raise Abstain('EURO_FORWARD_NATIVE_STORAGE_LIMIT')
             receipt=a.fetch('EUROLEAGUE_LIVE',season_url('EUROLEAGUE',year))
             r['source_status']=receipt.get('status');r['source_http']=receipt.get('http_status')
@@ -263,6 +266,25 @@ class EuroLeagueForwardPlayers:
             cat=catalog(receipt,'EUROLEAGUE',year)
             if g not in cat['payload']['fixtures']:raise Abstain('EURO_FORWARD_FIXTURE_CHANGED')
             assert_unstarted(receipt,g)
+            cutoff=int(time.time());base=p['components']['BAYES_QMC']['prediction']
+            bias=dict(status='WAITING_NEAR_WINDOW',applied=False)
+            if 900<g['start_ts_utc']-cutoff<=5400:
+                try:
+                    labels=calibration_inputs(assets,items,cutoff)
+                    labels=[x for x in labels if x['season']==target['season']]
+                    bias=fit_bias(labels,cutoff,fid)
+                    if bias['applied']:
+                        fit_labels=[x for x in labels if x['fixture_id'] in bias['fit_ids']]
+                        if self._store('CAL',target,p,cutoff,{'S0':summary(exact_quarters(base)),
+                            'S0_CAL':shifted(base,bias['correction'])},{},bias,
+                            dict(native_catalog=receipt,fit_labels=fit_labels)):
+                            r['new_candidates'].append('CAL')
+                except ERRORS as exc:
+                    bias=dict(status='CALIBRATION_INPUT_OR_PUBLICATION_REFUSED',error_type=type(exc).__name__,applied=False)
+                r['bias']=bias
+            # Calibration does not depend on roster/box availability.
+            if all((self.records/(k+'-'+fid+'.json')).exists() for k in ('S1','S2')):
+                r['status']='CANDIDATE_READY' if r['new_candidates'] else 'FIRST_CANDIDATE_PRESERVED';return r
             raw=[x for x in receipt['document']['data'] if x['identifier'] in g['provider_fixture_ids']]
             if len(raw)!=1:raise ValueError('EURO_FORWARD_NATIVE_ID')
             native_round=raw[0].get('round')
@@ -297,13 +319,7 @@ class EuroLeagueForwardPlayers:
             player=candidate(cut,registration,packet,allow_official_out=False,require_verified_reports=True)
             r['history_games']=player['history_games'];r['rotation_minutes']=player['minutes_total']
             r['official_out_status']=player['official_out_status']
-            base=p['components']['BAYES_QMC']['prediction'];scenarios=score_candidates(base,player)
-            # Score bias is fitted exclusively on earlier verified settled originals.
-            labels=calibration_inputs(assets,items,cutoff)
-            labels=[x for x in labels if x['season']==target['season']]
-            bias=fit_bias(labels,cutoff,fid)
-            if bias['applied']:scenarios['S0_CAL']=shifted(base,bias['correction'])
-            r['bias']=bias
+            scenarios=score_candidates(base,player)
             reg_receipts=[]
             for side in SIDES:
                 x=registration['teams'][side];entry=a.euro_history_index[x['source_url']]
@@ -329,6 +345,8 @@ class EuroLeagueForwardPlayers:
                     witness['out_recheck_receipts']=a._participation_receipts(ctx,at)
                 except ERRORS:
                     scenarios.pop('S2');r['official_out_status']='OUT_RECHECK_REFUSED'
+                    player=dict(player,official_out_status='OUT_RECHECK_REFUSED',official_out_joint=None,
+                        paired_score_models=dict(player['paired_score_models'],S2_official_out_rotation=None,delta_injury=None,delta_total=None))
             if self._store('S1',target,p,cutoff,{k:v for k,v in scenarios.items() if k!='S2'},player,bias,witness):
                 r['new_candidates'].append('S1')
             if 'S2' in scenarios and self._store('S2',target,p,cutoff,scenarios,player,bias,witness):
@@ -338,12 +356,12 @@ class EuroLeagueForwardPlayers:
             return r
         except ERRORS as exc:
             s=str(exc)
-            r.update(status='ABSTAIN',reason=s if isinstance(exc,Abstain) and len(s)<100 and s.replace('_','').isalnum() else type(exc).__name__)
+            r.update(status='PARTIAL_CANDIDATE_READY' if r['new_candidates'] else 'ABSTAIN',reason=s if isinstance(exc,Abstain) and len(s)<100 and s.replace('_','').isalnum() else type(exc).__name__)
             return r
         finally:
             if fd is not None:os.close(fd)
             # Only agent native/news calls are counted; no paid market route.
-            if 'collection' in r or 'source_status' in r:r['native_requests']=self.agent.calls
+            if native_started:r['native_requests']=self.agent.calls
             self.last=r
 
     def report(self,*,probability=False):
@@ -361,7 +379,6 @@ class EuroLeagueForwardPlayers:
             if label is None:continue
             row=dict(p['scenarios'],actual_quarters=label['actual_quarters'])
             pairs[p['kind']].append(row)
-            if p['kind']=='S1' and 'S0_CAL' in row:pairs['CAL'].append(row)
         r=dict(status='DESCRIPTIVE_NOT_CALIBRATED',policy_sha256=self.policy,
             original_settled=len(labels),original_pending=len(items)-len(labels),
             registered_candidates=len(all_candidates),paired={
@@ -375,11 +392,11 @@ class EuroLeagueForwardPlayers:
                 winner=probability_metrics([x['probabilities'] for x in labels],[x['outcome'] for x in labels]),
                 scope='ROLLING_PREPARED_MODEL_POLICY_DESCRIPTIVE_NOT_SINGLE_FIT')
         if probability:
-            plan=read_or_register_plan(self.root/'probability-plan')
+            plan=read_or_register_plan(self.protocol/'probability-plan')
             r['probability_shadow']=shadow_walk_forward(labels,plan,asof_utc=now)
         r['last_candidates']=[dict(fixture_id=x['fixture']['fixture_id'],kind=x['kind'],
-            cutoff_utc=x['cutoff_utc'],scenarios=x['scenarios'],history_games=x['player']['history_games'],
-            minutes=x['player']['expected_minutes'],official_out_status=x['player']['official_out_status'],
+            cutoff_utc=x['cutoff_utc'],scenarios=x['scenarios'],history_games=x['player'].get('history_games'),
+            minutes=x['player'].get('expected_minutes'),official_out_status=x['player'].get('official_out_status'),bias=x['bias'],
             participation_status=(x['player'].get('participation') or {}).get('status'))
             for x in sorted(all_candidates,key=lambda x:x['published_at_utc'],reverse=True)[:2]]
         return r
