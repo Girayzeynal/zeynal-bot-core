@@ -79,3 +79,63 @@ def test_tampering_refused(tmp_path):
     value=json.loads(path.read_text());value['payload']['records']=999
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError,match='SEAL_REFUSED'):o.render()
+
+
+def test_real_native_cache_source_envelope_and_freshness(tmp_path):
+    """Actual archive parser + catalog binding, synthetic native data only."""
+    from types import SimpleNamespace
+    from datetime import datetime,timezone
+    from tests.test_europe_integration import Source
+    from tests.test_europe_prematch import START
+    from hybrid_engine.data_agent_live import LiveDataAgent
+    from hybrid_engine.europe_models import catalog,season_url
+    from hybrid_engine.euroleague_forward_players import target_for
+    from hybrid_engine.pipeline_orchestrator import euro_cache,native_receipt
+    now=START-3600
+    with patch('time.time',return_value=now):
+        source=Source('EUROLEAGUE',lambda:now)
+        for g in source.raw['data']:
+            if not g['played']:g['utcDate']=datetime.fromtimestamp(START,timezone.utc).isoformat()
+        receipt=source('EUROLEAGUE_LIVE',season_url('EUROLEAGUE',2026))
+        bundle=catalog(receipt,'EUROLEAGUE',2026)
+        fixture=next(g for g in bundle['payload']['fixtures'] if not g['completed'])
+        a=LiveDataAgent(tmp_path/'native')
+        assert a._save(a.raw,'source',receipt)
+        raw=next(a.raw.glob('source-*.json'))
+        assert native_receipt(a.raw,raw,now)==receipt
+        owner=SimpleNamespace(agent=a,last=dict(fixture_id=fixture['canonical_id']),records=tmp_path/'no-candidates')
+        before={p:p.read_bytes() for p in a.raw.iterdir()}
+        with patch('socket.socket',side_effect=AssertionError('NETWORK')):
+            result=euro_cache({'euroleague_forward_players':owner},now)
+            assert result['fixture']['fixture_id']==fixture['canonical_id']
+            assert result['status']=='COLLECTING_HISTORY'
+            assert result['registration'] is None and result['market'] is None
+            assert euro_cache({'euroleague_forward_players':owner},now+241)['status']=='FIXTURE_CACHE_STALE'
+        assert all(p.read_bytes()==v for p,v in before.items())
+
+def test_roster_offline_passes_six_pinned_minute_rows_without_guessing_out():
+    from hybrid_engine.pipeline_orchestrator import RosterMinutesAuditorAgent
+    now=int(time.time());fixture=dict(fixture_id='a'*64,tipoff_utc=now+3600,teams=['A','B'])
+    registration=dict(teams={side:dict(team_id=team,observed_at_utc=now-1,
+        players=[team+str(i) for i in range(8)]) for side,team in [('home','A'),('away','B')]})
+    history=[dict(fixture_id=str(i),start_utc=now-(i+1)*86400,
+        team_ids={'home':'A','away':'B'},minutes={s:{t+str(j):25. for j in range(8)}
+        for s,t in [('home','A'),('away','B')]}) for i in range(6)]
+    source=dict(fixture=fixture,registration=registration,history=history,context={},participation_receipts=[])
+    with patch('socket.socket',side_effect=AssertionError('NETWORK')),patch(
+            'hybrid_engine.europe_injury_public_sources.bind_participation',return_value={'status':'NO_ADMITTED_REPORTS','players':[]}):
+        out=RosterMinutesAuditorAgent().audit({'leagues':{'EUROLEAGUE':source}},now)
+    r=out['data']['leagues']['EUROLEAGUE']
+    assert r['history_coverage']=={'home':6,'away':6}
+    assert r['S1']['status']=='HISTORICAL_MINUTES_PRIOR_NOT_SCORE'
+    assert all(abs(sum(v.values())-200)<1e-6 for v in r['S1']['minutes'].values())
+    assert r['S2'] is None and out['status']=='FALLBACK'
+
+def test_archive_byte_budget_no_old_record_deleted(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    folder=next(o.root.glob('cycle-*'));before={p:p.read_bytes() for p in folder.iterdir()}
+    with patch('hybrid_engine.pipeline_orchestrator.MAX_ARCHIVE_BYTES',1):
+        assert o.tick()=='AGENT_ARCHIVE_BYTE_LIMIT'
+    assert len(list(o.root.glob('cycle-*')))==1
+    assert all(p.read_bytes()==v for p,v in before.items())

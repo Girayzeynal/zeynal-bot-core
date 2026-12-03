@@ -29,7 +29,8 @@ TTL=300
 PER_CYCLE=16
 POLL=900
 MAX_BUNDLE=24*1024*1024
-MAX_CYCLES=256
+MAX_CYCLES=8192
+MAX_ARCHIVE_BYTES=256*1024*1024
 STAGES=('CollectorGatekeeperAgent','RosterMinutesAuditorAgent','QuantCalibrationCriticAgent','TelegramPresenterAgent')
 FILES=('verified_input_bundle.json','verified_roster_bundle.json','quant_audit_report.json','telegram_card.json')
 LIMITS=(35,15,90,5)
@@ -137,6 +138,7 @@ def nba_cache(state,now):
     p=item['snapshot'];fid=p['fixture_id']
     out['fixture']=dict(fixture_id=fid,tipoff_utc=p['fixture_start_utc'],season=p['season'],
         teams=[p[s]['official_name'] for s in SIDES],original_sha256=item['snapshot_sha256'])
+    out['original_score']={k:p['prediction'][k] for k in ('home','away','total') if k in p['prediction']}
     pin=fresh_review(root,p,now)
     if pin:
         review,_=pinned(root/'roster'/('review-'+pin+'.json'),'review-',1024*1024,wrapped=True)
@@ -150,11 +152,17 @@ def nba_cache(state,now):
         out['review']=dict(sha256=pin,pdf_sha256=pdfpin,records=review['records'],
             valid_until_utc=review['valid_until_utc'],full_report_completeness_verified=review.get('full_report_completeness_verified'),
             scope='SOURCE_OBSERVATION_NOT_MEDICAL_CONFIRMATION')
-    # An existing P0 candidate is a cache witness, not a new model execution.
-    cpin=last.get('candidate_sha256')
-    if isinstance(cpin,str) and re.fullmatch('[0-9a-f]{64}',cpin):
-        path=local_path(state['_agents_data_root'])/'nba-p0-current-assessments'/('nba-p0-assessment-'+cpin+'.json')
-        c,_=pinned(path,'nba-p0-assessment-',wrapped=True)
+    # Read a currently valid candidate from its immutable owner archive, not
+    # only the last in-memory tick (an idle tick can hide a prior publication).
+    folder=local_path(state['_agents_data_root'])/'nba-p0-current-assessments'
+    candidates=[]
+    for path in bounded(folder,'nba-p0-assessment-*.json'):
+        if path.stat().st_mtime<now-TTL:continue
+        c,cpin=pinned(path,'nba-p0-assessment-',wrapped=True)
+        if c.get('fixture_id')==fid and time_ok(c.get('source_cutoff_utc'),now,TTL):
+            candidates.append((c['source_cutoff_utc'],cpin,c))
+    if candidates:
+        _,cpin,c=max(candidates,key=lambda x:x[:2])
         if (c['fixture_id']==fid and c['original_snapshot_sha256']==item['snapshot_sha256']
                 and c['source_review_sha256']==pin and c['forecast_created'] is False
                 and c['production_changed'] is False and c['status']=='ISOLATED_CURRENT_ASSESSMENT_NOT_ORIGINAL_FORECAST'
@@ -216,6 +224,23 @@ def euro_cache(state,now):
         out['history'].append(dict(fixture_id=r['fixture_id'],start_utc=r['fixture_start_utc'],
             team_ids={s:r[s+'_team_id'] for s in SIDES},minutes=mins,source_sha256=digest(rr),box_sha256=digest(box)))
     if registration:out['participation_receipts']=cache._participation_receipts(ctx,now)
+    # Existing separate S1/S2 candidates are read, not regenerated. The
+    # exact original publication must also be pinned to this same fixture.
+    from hybrid_engine.europe_premium_ui import publication
+    out['candidates']={}
+    for kind in ('S1','S2'):
+        path=owner.records/(kind+'-'+fid+'.json')
+        if not path.is_file():continue
+        c=owner._read(path)
+        original=publication(owner.service.registry,c['original_sha256'])
+        if (c['fixture']!=target or original['payload']['fixture']!=g
+                or not original['publication']['eligible_for_prospective_audit']
+                or c['original_model_sha256']!=original['payload']['version']):
+            raise ValueError('AGENT_EURO_CANDIDATE_BINDING')
+        out['candidates'][kind]=dict(sha256=digest(c),cutoff_utc=c['cutoff_utc'],
+            player=c['player'],scenarios=c['scenarios'])
+        q=original['payload']['components']['BAYES_QMC']['prediction']
+        out['original_score']={k:q[k] for k in ('home','away','total')}
     out['status']='VERIFIED_CACHE' if registration and out['history'] else 'COOL_DOWN' if out['failures'] else 'COLLECTING_HISTORY'
     return out
 
@@ -247,11 +272,13 @@ def rotation_valid(rot,total,cap):
 class RosterMinutesAuditorAgent:
     def audit(self,bundle,now):
         from hybrid_engine.europe_injury_public_sources import bind_participation
-        from hybrid_engine.europe_player_shadow import euro_rotation
+        from hybrid_engine.europe_player_shadow import euro_rotation,MIN_RETAINED
+        from verified_analysis import euro_out_evidence_unchanged
         rows={}
         for league,source in bundle.get('leagues',{}).items():
             fixture=source.get('fixture')
-            result=dict(fixture=fixture,status='COLLECTING_HISTORY',history_coverage=None,conflicts=[],S0='ORIGINAL_UNCHANGED',S1=None,S2=None)
+            result=dict(fixture=fixture,status='COLLECTING_HISTORY',history_coverage=None,conflicts=[],
+                S0='ORIGINAL_UNCHANGED',original_score=source.get('original_score'),S1=None,S2=None)
             if not fixture:rows[league]=dict(result,status='UNVERIFIED');continue
             near=900<fixture['tipoff_utc']-now<=5400
             if league=='NBA':
@@ -260,10 +287,12 @@ class RosterMinutesAuditorAgent:
                 coverage=source.get('history_coverage');result['history_coverage']=coverage
                 if near and coverage and all(coverage.get(s,0)>=6 for s in SIDES) and candidate and now<review.get('valid_until_utc',0):
                     if all(rotation_valid(candidate['historical_minutes'][s],240,48) for s in SIDES):
-                        result['S1']=dict(status='ARCHIVED_HISTORICAL_ROTATION',minutes=candidate['historical_minutes'],sha256=candidate['sha256'])
+                        result['S1']=dict(status='ARCHIVED_HISTORICAL_ROTATION',minutes=candidate['historical_minutes'],sha256=candidate['sha256'],
+                            score=candidate['paired']['scenarios']['S1']['qmc'])
                     if (not result['conflicts'] and result['S1'] and candidate['gates']['full_minute_packet_present']
                             and all(rotation_valid(candidate['conditional_minutes'][s],240,48) for s in SIDES)):
-                        result['S2']=dict(status='EXISTING_CONDITIONAL_SCENARIO_ONLY',minutes=candidate['conditional_minutes'])
+                        result['S2']=dict(status='EXISTING_CONDITIONAL_SCENARIO_ONLY',minutes=candidate['conditional_minutes'],
+                            score=candidate['paired']['scenarios']['S2']['qmc'])
             else:
                 registration=source.get('registration');history=source.get('history') or []
                 coverage={};rot={}
@@ -284,12 +313,27 @@ class RosterMinutesAuditorAgent:
                             side=next(k for k,v in row['team_ids'].items() if v==team)
                             for pid,m in row['minutes'][side].items():sums[pid]+=m/6
                         ids=sorted(p for p in directory['players'] if sums[p]>0)
-                        if len(ids)>=6 and sum(sums[p] for p in ids)>=.8*sum(sums.values()):
+                        if len(ids)>=6 and sum(sums[p] for p in ids)>=MIN_RETAINED*sum(sums.values()):
                             rot[s]=dict(zip(ids,euro_rotation([sums[p] for p in ids])))
                     result['history_coverage']=coverage
                     if near and set(rot)==set(SIDES) and all(rotation_valid(rot[s],200,40) for s in SIDES):
                         result['S1']=dict(status='HISTORICAL_MINUTES_PRIOR_NOT_SCORE',minutes=rot)
-                    # S2 publication stays with the protected existing owner.
+                    saved=source.get('candidates') or {}
+                    s1=saved.get('S1') or {}
+                    if result['S1'] and s1 and time_ok(s1['cutoff_utc'],now,3600):
+                        player=s1['player'];mins=player['historical_expected_minutes']
+                        if all(rotation_valid(mins[s],200,40) for s in SIDES):
+                            result['S1']=dict(status='EXISTING_ARCHIVED_PLAYER_SCORE',minutes=mins,
+                                score=s1['scenarios']['S1'],sha256=s1['sha256'])
+                    s2=saved.get('S2') or {}
+                    if near and result['S1'] and not result['conflicts'] and s2:
+                        player=s2['player'];joint=player.get('official_out_joint') or {}
+                        if (now<joint.get('valid_until_utc',0) and player.get('verified_report_gate_required') is True
+                                and euro_out_evidence_unchanged(player,packet)
+                                and all(rotation_valid(joint['expected_minutes'][s],200,40) for s in SIDES)
+                                and all(joint['expected_minutes'][s].get(pid,0)==0 for s in SIDES for pid in joint['excluded_player_ids'][s])):
+                            result['S2']=dict(status='EXISTING_OFFICIAL_OUT_CONDITIONAL_SCORE',minutes=joint['expected_minutes'],
+                                score=s2['scenarios']['S2'],sha256=s2['sha256'])
             result['status']='CONFLICT' if result['conflicts'] else 'WINDOW_LOCKED' if not near else 'HISTORICAL_READY' if result['S1'] else 'COLLECTING_HISTORY'
             rows[league]=result
         ok=bool(rows) and all(r['status']=='HISTORICAL_READY' and r['S2'] is not None for r in rows.values())
@@ -330,7 +374,8 @@ class QuantCalibrationCriticAgent:
 
 def read_seal(path,idx,cycle,parents):
     w=read_json(path);p=w['payload']
-    if (digest(p)!=w['sha256'] or p['agent']!=STAGES[idx] or p['cycle']!=cycle
+    if (digest(p)!=w['sha256'] or p['agent']!=STAGES[idx] or p['cycle']!=cycle or p['format']!=VERSION
+            or p['module']!='hybrid_engine/pipeline_orchestrator.py' or type(p['records']) is not int or p['records']<0
             or p['upstream_sha256']!=parents or p['status'] not in ('PASS','FALLBACK')):
         raise ValueError('AGENT_STAGE_SEAL_REFUSED')
     return w
@@ -350,12 +395,24 @@ class TelegramPresenterAgent:
         for league,row in b.get('leagues',{}).items():
             fixture=row.get('fixture') or {}
             lines.append(league+' · '+' – '.join(fixture.get('teams',[]))+' · '+row['status'])
-            lines.append('  6/6 geçmiş: '+str(row.get('history_coverage'))+' · S1 '+('VAR' if row.get('S1') else 'YOK')+' · S2 '+('KOŞULLU' if row.get('S2') else 'YOK'))
+            coverage=row.get('history_coverage') or {}
+            lines.append('  Geçmiş ev/deplasman: '+str(coverage.get('home','?'))+'/6 · '+str(coverage.get('away','?'))+'/6')
+            for key,q in (('S0',row.get('original_score')),('S1',(row.get('S1') or {}).get('score')),('S2',(row.get('S2') or {}).get('score'))):
+                if q and all(k in q for k in ('home','away','total')):
+                    lines.append('  '+key+' · '+format(q['home'],'.2f')+' – '+format(q['away'],'.2f')+' · Σ '+format(q['total'],'.2f')+(' · KOŞULLU' if key=='S2' else ''))
+                else:lines.append('  '+key+' · SAYISAL ADAY YOK')
+            if row['conflicts']:lines.append('  Çelişki: '+str(len(row['conflicts'])))
         eu=c.get('reports',{}).get('euroleague',{})
         original=eu.get('original') or {}
         if original:
             lines.append('EuroLeague n='+str(eu['original_settled'])+' · MAE '+format(original['total']['mae'],'.2f')+
                 ' · Brier '+format(original['winner']['brier'],'.4f')+' · ECE '+format(original['winner']['home_or_under_calibration']['ece'],'.4f'))
+        fixed=c.get('reports',{}).get('fixed_v3_experiments',{})
+        if fixed.get('status')=='DEVELOPMENT_COHORT_MATCHED':
+            lines.append('NBA sabit geliştirme kohortu (ileriye dönük kanıt değil):')
+            for k,v in fixed['metrics'].items():
+                lines.append('  '+k+' · n='+str(v['n'])+' · MAE '+format(v['total_mae'],'.2f')+' · bias '+format(v['total_bias'],'+.2f'))
+        for k,v in c.get('errors',{}).items():lines.append('Arşiv engeli: '+k+' · '+v)
         lines.append('Eski işçiler (gerçek modül / son gözlem):')
         for x in a.get('legacy',[]):
             lines.append(x['name']+' · '+x['execution']+' · '+stamp(x['last_at_utc'])+' · '+x['module']+' · n='+str(x['record_count']))
@@ -387,7 +444,10 @@ class PipelineOrchestrator:
             fd=os.open(local_path(self.root/'writer.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:return 'WAITING_SINGLE_WRITER'
-            if len(bounded(self.root,'cycle-*',MAX_CYCLES))>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
+            cycles=bounded(self.root,'cycle-*',MAX_CYCLES)
+            if len(cycles)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
+            used=sum(local_path(folder/name).stat().st_size for folder in cycles for name in FILES)
+            if used>=MAX_ARCHIVE_BYTES:raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
             cycle=str(time.time_ns());pending=Path(tempfile.mkdtemp(prefix='.pending-',dir=self.root))
             parents=[]
             for idx in range(4):
@@ -403,7 +463,12 @@ class PipelineOrchestrator:
                 self._seal(pending,cycle,idx,parents,r,started)
                 w=read_seal(pending/FILES[idx],idx,cycle,parents);parents.append(w['sha256'])
             # Publish only a complete generation. Never overwrite prior JSON.
+            if used+sum((pending/name).stat().st_size for name in FILES)>MAX_ARCHIVE_BYTES:
+                raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
             os.rename(pending,self.root/('cycle-'+cycle));pending=None
+            dfd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(dfd)
+            finally:os.close(dfd)
             self.last_status='COMPLETE';return self.last_status
         except ERRORS as exc:
             self.last_status=failure(exc);return self.last_status
