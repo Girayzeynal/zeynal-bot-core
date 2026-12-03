@@ -225,9 +225,15 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         # retains its own native source receipt, original binding and clocks.
         shared_p0_root=os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT') if not replay_only else None
         shared_reports=local_path(shared_p0_root)/'roster' if shared_p0_root else root/'official-reports'
-        app.bot_data['current_roster_review']=roster_review or CurrentRosterReview(
-            root/'current-roster',report_archive=shared_reports,
-            bounded_public_pdf_fallback=True)
+        p0_shared_cache=None
+        if shared_p0_root:
+            from hybrid_engine.p0_automatic_sources import SharedRosterCache,SharedRosterReview
+            p0_shared_cache=SharedRosterCache(shared_reports)
+            app.bot_data['current_roster_review']=roster_review or SharedRosterReview(p0_shared_cache)
+        else:
+            app.bot_data['current_roster_review']=roster_review or CurrentRosterReview(
+                root/'current-roster',report_archive=shared_reports,
+                bounded_public_pdf_fallback=True)
         # /analyze launches the bounded optional data continuation by itself.
         # Production-only services have no such opt-in. This never edits a
         # stored forecast or introduces uncalibrated player score corrections.
@@ -657,6 +663,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.production_mobile_ui import nba_p0_mobile_report
         from hybrid_engine.accuracy_delivery import release_sha
         p0_root=local_path(p0_root);p0_output=root/'nba-p0-current-assessments'
+        from hybrid_engine.p0_automatic_sources import P0AutomaticSources
+        p0_sources=P0AutomaticSources(p0_root,p0_shared_cache)
         p0_base=app.bot_data['verified_analysis_service']
         class P0CurrentDisplay:
             ledger=getattr(p0_base,'ledger',None)
@@ -668,24 +676,25 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     return response
                 def assess():
                     from hybrid_engine.data import Abstain
-                    now=int(time.time())
-                    if not 900<original['fixture_start_utc']-now<=5400:
-                        raise Abstain('P0_LIVE_90_TO_15_MINUTE_WINDOW_REQUIRED')
                     stored=nba_service.ledger.get('NBA',original['fixture_id'],original['model_digest'])
                     if stored is None or digest(stored)!=digest(original):
                         raise Abstain('P0_ORIGINAL_LEDGER_BINDING')
-                    paths=sorted((p0_root/'roster').glob('review-*.json'))
-                    if len(paths)>4096:raise ValueError('P0_REVIEW_SCAN_BUDGET')
-                    eligible=[]
-                    for path in paths:
-                        if path.is_symlink() or path.stat().st_size>1024*1024:continue
-                        w=json.loads(path.read_text());p=w['payload']
-                        if p.get('fixture_id')!=original['fixture_id']:continue
-                        if digest(p)!=w['sha256'] or path.stem!='review-'+w['sha256']:
-                            raise ValueError('P0_REVIEW_PIN')
-                        if p.get('observed_at_utc',0)<=now<p.get('valid_until_utc',0):
-                            eligible.append((p['observed_at_utc'],w['sha256']))
-                    if not eligible:raise Abstain('P0_FRESH_ARCHIVE_REVIEW_REQUIRED')
+                    def prepare(force=False):
+                        observed=p0_sources.prepare(stored,force=force)
+                        response['p0_auto_source']={k:observed.get(k) for k in
+                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason')}
+                        pin=observed.get('review_sha256')
+                        if not pin:
+                            retry=observed.get('next_attempt_utc')
+                            label=observed['status']
+                            if observed.get('reason'):label+=': '+observed['reason']
+                            if type(retry) is int and retry>int(time.time()):
+                                label+=' · Sonraki kaynak döngüsü: '+str(retry)+' UTC epoch'
+                            raise Abstain(label)
+                        if not 900<stored['fixture_start_utc']-int(time.time())<=5400:
+                            raise Abstain('P0_LIVE_90_TO_15_MINUTE_WINDOW_REQUIRED')
+                        return pin
+                    pin=prepare()
                     # Re-admit the actual native price receipts; never reuse
                     # V3 probabilities or reconstruct quotes from display text.
                     quotes=[];price_status='NO_NATIVE_PRICE_RECEIPTS'
@@ -710,9 +719,27 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                             price_status='NATIVE_RECEIPTS_READMITTED' if quotes else 'NO_ADMITTED_NATIVE_LINES'
                         except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError):
                             quotes=[];price_status='P0_NATIVE_PRICE_READMISSION_FAILED'
-                    return nba_p0_archive_assessment(p0_root,max(eligible)[1],original=stored,
-                        live=True,release_sha=release_sha(),output=p0_output,
-                        quotes=quotes,price_status=price_status)
+                    def calculate(review_pin):
+                        return nba_p0_archive_assessment(p0_root,review_pin,original=stored,
+                            live=True,release_sha=release_sha(),output=p0_output,
+                            quotes=quotes,price_status=price_status)
+                    try:
+                        candidate=calculate(pin)
+                    except Abstain as exc:
+                        # Only retry a cache-reuse failure once through the existing
+                        # cycle lock; never waive a gate or silently extend clocks.
+                        retryable=('P0_LIVE_FIXTURE_WITNESS_STALE','P0_REVIEW_EXPIRED_OR_CLOCK_INVALID',
+                            'P0_CURRENT_CANDIDATE_EXPIRED_BEFORE_PUBLICATION','CONDITIONAL_ROTATION_HISTORY_INCOMPLETE',
+                            'INSUFFICIENT_MATCHED_TEAM_PLAYER_HISTORY','P0_TARGET_NOT_ARCHIVED',
+                            'P0_PAIRED_SCENARIO_UNAVAILABLE:')
+                        if (response['p0_auto_source']['status']!='P0_AUTO_FRESH_REVIEW_REUSED'
+                                or not str(exc).startswith(retryable)):
+                            raise
+                        candidate=calculate(prepare(force=True))
+                    after=nba_service.ledger.get('NBA',original['fixture_id'],original['model_digest'])
+                    if after is None or digest(after)!=digest(original):
+                        raise Abstain('P0_ORIGINAL_LEDGER_BINDING')
+                    return candidate
                 try:
                     candidate=await asyncio.to_thread(assess)
                     result=nba_p0_mobile_report(response,app.bot_data,chat_id,candidate=candidate)
