@@ -847,6 +847,10 @@ def read_seal(path,idx,cycle,parents):
     except (StageSealError,CentralIOError):raise
     except (UnicodeError,json.JSONDecodeError):refuse('JSON_DECODE_FAILED')
     except ValueError:refuse('LOCAL_PATH_REFUSED')
+    return validate_seal(w,idx,cycle,parents)
+
+def validate_seal(w,idx,cycle,parents):
+    def refuse(detail,**kw):raise StageSealError(idx,detail,cycle=cycle,**kw)
     if not isinstance(w,dict) or not isinstance(w.get('payload'),dict):refuse('ENVELOPE_SCHEMA')
     p=w['payload'];pin=w.get('sha256')
     if not isinstance(pin,str) or not re.fullmatch('[0-9a-f]{64}',pin):refuse('SHA_FORMAT')
@@ -947,7 +951,61 @@ COMMIT_FORMAT='CENTRAL_AUDIT_COMMIT_V1'
 BLOCKED_CYCLE_RESERVE=4*MAX_BUNDLE+32768
 
 
-def archive_inventory(root,*,repairs=None,blocked=None):
+def read_generation_relative(folder):
+    """Recovery only for an already listed, complete central generation.
+    OS access checks still apply. No symlink, mode changes, copying or writes.
+    Every seal and (where applicable) commit marker must validate.
+    """
+    if not re.fullmatch(r'(?:cycle|generation)-[0-9]{19}',folder.name):
+        raise ValueError('AGENT_ARCHIVE_CYCLE_ID')
+    root=local_path(folder.parent)
+    cycle=folder.name.split('-',1)[1]
+    parents=[];seals=[];size=0
+    with central_io('DIRFD_GENERATION_READ',folder):
+        rootfd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            require_owner(root,os.fstat(rootfd),'DIRFD_ROOT_OWNER')
+            fd=os.open(folder.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=rootfd)
+            try:
+                require_owner(folder,os.fstat(fd),'DIRFD_GENERATION_OWNER')
+                names=set(os.listdir(fd))
+                expected=set(FILES)|({COMMIT_FILE} if folder.name.startswith('generation-') else set())
+                if not expected<=names or len(names)>16:
+                    raise ValueError('AGENT_DIRFD_COMPLETE_GENERATION_REQUIRED')
+                def load(name,limit):
+                    nonlocal size
+                    info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+                    require_owner(folder/name,info,'DIRFD_ENTRY_OWNER')
+                    if info.st_size>limit:raise ValueError('AGENT_FILE_OR_SIZE_REFUSED')
+                    child=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                    try:
+                        opened=os.fstat(child)
+                        sig=lambda v:(v.st_dev,v.st_ino,v.st_uid,v.st_mode,v.st_size,v.st_mtime_ns,v.st_ctime_ns)
+                        if sig(opened)!=sig(info):raise ValueError('AGENT_DIRFD_ENTRY_CHANGED')
+                        with os.fdopen(child,'rb',closefd=False) as stream:raw=stream.read(limit+1)
+                        if len(raw)!=info.st_size or sig(os.fstat(child))!=sig(info):
+                            raise ValueError('AGENT_DIRFD_ENTRY_CHANGED')
+                        size+=len(raw)
+                        return json.loads(raw)
+                    finally:os.close(child)
+                for idx,name in enumerate(FILES):
+                    w=validate_seal(load(name,MAX_BUNDLE),idx,cycle,parents)
+                    parents.append(w['sha256']);seals.append(w)
+                if COMMIT_FILE in expected:
+                    marker=load(COMMIT_FILE,32768)
+                    body=dict(format=COMMIT_FORMAT,cycle=cycle,stage_sha256=parents)
+                    if marker!={'payload':body,'sha256':digest(body)}:raise ValueError('AGENT_COMMIT_MARKER_PIN')
+                for name in names-expected:
+                    info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
+                    require_owner(folder/name,info,'DIRFD_ENTRY_OWNER');size+=info.st_size
+                if set(os.listdir(fd))!=names:raise ValueError('AGENT_DIRFD_GENERATION_CHANGED')
+            finally:os.close(fd)
+        finally:os.close(rootfd)
+    return cycle,seals,size
+
+def archive_inventory(root,*,repairs=None,blocked=None,recovered=None):
     """Isolate access-denied generations, without deleting or moving evidence.
 
     Root and lock remain mandatory and owner-bound. Denied generations count
@@ -988,6 +1046,17 @@ def archive_inventory(root,*,repairs=None,blocked=None):
                 for child in known:owned_access(child,0o400,'FILE',repairs)
         except CentralIOError as exc:
             if not denied_access(exc):raise
+            # EPERM from pathname metadata is distinct from a genuine owner
+            # denial. A complete independently verified dirfd read may recover
+            # the generation, but incomplete or corrupt archives stay blocked.
+            if exc.operation=='ENTRY_LSTAT' and exc.errno==errno.EPERM and (legacy or new):
+                try:
+                    _,_,verified_size=read_generation_relative(folder)
+                except ERRORS:pass
+                else:
+                    used+=verified_size;ready.append(folder)
+                    if recovered is not None:recovered.append(folder)
+                    continue
             charge=max(size,BLOCKED_CYCLE_RESERVE)
             used+=charge
             blocked.append(dict(folder=folder,error=exc,charged_bytes=charge))
@@ -1175,12 +1244,15 @@ class PipelineOrchestrator:
             if fd is not None:os.close(fd)
 
     def _render_locked(self):
-        blocked=[]
-        _,_,paths,incomplete=archive_inventory(self.root,blocked=blocked)
+        blocked=[];recovered=[]
+        _,_,paths,incomplete=archive_inventory(self.root,blocked=blocked,recovered=recovered)
         # Skip only access-denied generations, never bypass SHA corruption.
         selected=None
         for folder in reversed(paths):
-            try:selected=read_generation(folder);break
+            try:
+                if folder in recovered:selected=read_generation_relative(folder)[:2]
+                else:selected=read_generation(folder)
+                break
             except CentralIOError as exc:
                 if not denied_access(exc):raise
                 blocked.append(dict(folder=folder,error=exc,charged_bytes=0))
