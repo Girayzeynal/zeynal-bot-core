@@ -141,7 +141,7 @@ def measures(pairs):
     return out
 
 
-def experiment(folder,ledger,*,asof=DEVELOPMENT_ASOF):
+def _experiment_with_inputs(folder,ledger,*,asof=DEVELOPMENT_ASOF):
     folder=local_path(folder);now=int(time.time())
     if not 0<asof<=now:raise ValueError('SHRINK_DEVELOPMENT_CLOCK')
     plan=read_wrapper(folder/'policy.json');pp=plan['payload']
@@ -157,7 +157,8 @@ def experiment(folder,ledger,*,asof=DEVELOPMENT_ASOF):
         if key in labels:raise ValueError('SHRINK_DUPLICATE_LABEL')
         labels[key]=r
     first={}
-    for entry in registry.records():
+    publications=registry.records()
+    for entry in publications:
         p=entry['payload'];t=p['fixture'];q=p['candidate'];pub=entry['publication']['first_archived_at_utc']
         if t['league']!='NBA' or q['model']!=nba_dynamic.VERSION or pub>asof:continue
         key=(t['season'],t['fixture_id']);rank=(pub,p['prediction_generated_at_utc'])
@@ -222,12 +223,18 @@ def experiment(folder,ledger,*,asof=DEVELOPMENT_ASOF):
         row['actual_quarter_totals']=r['actual_quarters'].sum(axis=1).tolist()
         row['actual_team_scores']=r['actual_quarters'].sum(axis=0).tolist()
         rows.append(row)
-    return dict(format=VERSION,policy=POLICY,policy_sha256=digest(POLICY),protocol_sha256=plan['sha256'],
+    result=dict(format=VERSION,policy=POLICY,policy_sha256=digest(POLICY),protocol_sha256=plan['sha256'],
         evaluated_at_utc=now,development_asof_utc=asof,cohort_sha256=digest([(r['fixture_id'],r['original_sha256'],r['v3_sha256']) for r in rows]),
         status='DEVELOPMENT_COHORT_MATCHED' if matches else 'DEVELOPMENT_COHORT_MISMATCH',
         expected_11_matched=matches,metrics=summary,rows=rows,
         improvement_goal_met=bool(matches and summary['candidate']['total_mae']<summary['v1']['total_mae'] and summary['candidate']['total_mae']<summary['v3']['total_mae']),
         prospective_validation=False,forecast_written=False,production_changed=False,automatic_promotion=False)
+    # Internal, request-local evidence. No persistent cache or new publication.
+    return result,publications,report['forecasts']
+
+
+def experiment(folder,ledger,*,asof=DEVELOPMENT_ASOF):
+    return _experiment_with_inputs(folder,ledger,asof=asof)[0]
 
 
 def render(report):
