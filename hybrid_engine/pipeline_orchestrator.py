@@ -1,0 +1,436 @@
+"""Central cache-only audit pipeline for isolated staging.
+Existing prediction, collection, settlement and maintenance owners are NOT
+migrated. Four serial agents own only the new immutable audit generations.
+"""
+import asyncio
+from collections import Counter,defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import threading
+import time
+from zoneinfo import ZoneInfo
+from core.team_identity import digest
+from hybrid_engine.boxes import publish_json,normalize_box,url_for
+from hybrid_engine.data import local_path
+from hybrid_engine.data_agent_live import LiveDataAgent,allowed,MAX_FILES
+from hybrid_engine.runtime_reports import RuntimeLedgerReports,REPORT_ERRORS,failure
+
+VERSION='CENTRAL_AUDIT_PIPELINE_V1'
+TTL=300
+PER_CYCLE=16
+POLL=900
+MAX_BUNDLE=24*1024*1024
+MAX_CYCLES=256
+STAGES=('CollectorGatekeeperAgent','RosterMinutesAuditorAgent','QuantCalibrationCriticAgent','TelegramPresenterAgent')
+FILES=('verified_input_bundle.json','verified_roster_bundle.json','quant_audit_report.json','telegram_card.json')
+LIMITS=(35,15,90,5)
+ERRORS=REPORT_ERRORS+(AttributeError,OverflowError)
+SIDES=('home','away')
+
+def read_json(path,limit=MAX_BUNDLE):
+    path=local_path(path)
+    if not path.is_file() or path.stat().st_size>limit:raise ValueError('AGENT_FILE_OR_SIZE_REFUSED')
+    return json.loads(path.read_text())
+
+def pinned(path,prefix,limit=MAX_BUNDLE,wrapped=False):
+    value=read_json(path,limit)
+    p=value['payload'] if wrapped else value
+    pin=digest(p)
+    if path.stem!=prefix+pin or (wrapped and value['sha256']!=pin):raise ValueError('AGENT_SOURCE_PIN_REFUSED')
+    return p,pin
+
+def bounded(root,pattern,limit=MAX_FILES):
+    paths=sorted(root.glob(pattern))
+    if len(paths)>limit:raise ValueError('AGENT_SCAN_LIMIT')
+    return paths
+
+def time_ok(value,now,ttl):
+    return type(value) is int and 0<value<=now and now-value<ttl
+
+def code(value):
+    return value if isinstance(value,str) and re.fullmatch('[A-Z][A-Z0-9_]{1,120}',value) else 'UNVERIFIED'
+
+def outcome(status,reason,data,count):
+    return dict(status=status,reason=reason,data=data,records=count)
+
+def native_receipt(raw,path,now):
+    env,_=pinned(path,'source-',32768)
+    if env['format']!='AGENT_SOURCE_ENVELOPE_V1':raise ValueError('AGENT_ENVELOPE_FORMAT')
+    pin=env['document_sha256']
+    if not re.fullmatch('[0-9a-f]{64}',pin):raise ValueError('AGENT_DOCUMENT_PIN')
+    doc,_=pinned(raw/('document-'+pin+'.json'),'document-',8*1024*1024)
+    r=dict(env['receipt'],document=doc)
+    if (digest(r)!=env['original_sha256'] or r['document_sha256']!=pin
+        or not allowed(r['provider'],r['source_url']) or r['status']!='DOCUMENT_RECEIVED'
+        or r['http_status']!=200 or r.get('transport_fallback')
+        or not 0<r['observed_at_utc']<=r['ingested_at_utc']<=now):
+        raise ValueError('AGENT_NATIVE_RECEIPT_REFUSED')
+    return r
+
+class NativeCacheReader:
+    """Reuse existing archive read methods, without a live agent constructor."""
+    _index_archive=LiveDataAgent._index_archive
+    _remember_euro=LiveDataAgent._remember_euro
+    _historical_receipt=LiveDataAgent._historical_receipt
+    archived_euro_registration=LiveDataAgent.archived_euro_registration
+    archived_euro_boxes=LiveDataAgent.archived_euro_boxes
+    _participation_receipts=LiveDataAgent._participation_receipts
+    def __init__(self,root):
+        self.raw=local_path(root/'receipts')
+        self.admission_lock=threading.Lock()
+        self.euro_history_index={};self.nba_history_index={}
+        self.history_index_ready=False;self.euro_handoff_hits=0
+        self._index_archive()
+
+def source_failure(rows,now):
+    return [dict(http_status=r['http_status'],next_attempt_utc=r['next_attempt_utc'],status='COOL_DOWN')
+        for r in rows if r.get('http_status') in (403,429) and type(r.get('next_attempt_utc')) is int and now<r['next_attempt_utc']]
+
+def worker_inventory(state,now):
+    base=Path(__file__).parent
+    cycle=state.get('research_cycle')
+    specs=(('adaptive_v2','adaptive_worker.py','AdaptiveWorker.tick','adaptive_v2_worker','serial ResearchCycle'),
+           ('player_shadow','player_shadow.py','readiness',None,'readiness only; no live player fit claim'),
+           ('current_assessment','current_assessment.py','CurrentAssessments.tick','current_assessments','serial + refresh'),
+           ('player_history','player_history_review.py','HistoricalPlayerReview.tick','historical_player_review','historical fit'),
+           ('issue90','issue90_research.py','Research.tick','issue90_research','serial research'),
+           ('data_collector','data_agent_live.py','LiveDataAgent._native / _euro_task','nba_p0_background','P0 and Europe native adapters'))
+    out=[]
+    for name,module,entry,key,scope in specs:
+        obj=state.get(key) if key else None
+        stage=(getattr(cycle,'stages',{}) or {}).get(name) or {}
+        report=state.get('last_'+name+'_poll')
+        if name=='data_collector':report=getattr(obj,'last',None)
+        report=report if isinstance(report,dict) else {}
+        stamp=stage.get('completed_at_utc') or report.get('evaluated_at_utc') or report.get('observed_at_utc')
+        out.append(dict(name=name,module='hybrid_engine/'+module,entry=entry,
+            implementation_sha256=hashlib.sha256((base/module).read_bytes()).hexdigest(),
+            configured=bool(obj or (name=='player_shadow' and cycle)),
+            execution=code(stage.get('status') or report.get('status') or 'NOT_OBSERVED'),
+            last_at_utc=stamp if type(stamp) is int and 0<stamp<=now else None,
+            scope=scope,observed_report=bool(report),
+            record_count=next((report[k] for k in ('prospective_minutes_games','verified_player_box_games','candidate_published_count','eligible') if type(report.get(k)) is int),None)))
+    return out
+
+def nba_cache(state,now):
+    from hybrid_engine.forward_nba_results import read_confirmed
+    from hybrid_engine.p0_automatic_sources import fresh_review
+    p0=state.get('nba_p0_background');root=state.get('nba_p0_archive_root')
+    out=dict(league='NBA',fixture=None,history_coverage=None,review=None,candidate=None,market=None,failures=[],status='UNVERIFIED')
+    if p0 is None or not root:return out
+    root=local_path(root);last=getattr(p0,'last',None) or {}
+    out['failures']=source_failure([last.get(k) or {} for k in ('source_failure','index_failure','alternate_index_failure')],now)
+    rows=[x for x in read_confirmed(p0.ledger.path) if 900<x['snapshot']['fixture_start_utc']-now<=36*3600]
+    counts=Counter(x['snapshot']['fixture_id'] for x in rows)
+    rows=[x for x in rows if counts[x['snapshot']['fixture_id']]==1]
+    if not rows:return dict(out,status='NO_ELIGIBLE_ORIGINAL')
+    item=min(rows,key=lambda x:(x['snapshot']['fixture_id']!=last.get('fixture_id'),x['snapshot']['fixture_start_utc']))
+    p=item['snapshot'];fid=p['fixture_id']
+    out['fixture']=dict(fixture_id=fid,tipoff_utc=p['fixture_start_utc'],season=p['season'],
+        teams=[p[s]['official_name'] for s in SIDES],original_sha256=item['snapshot_sha256'])
+    pin=fresh_review(root,p,now)
+    if pin:
+        review,_=pinned(root/'roster'/('review-'+pin+'.json'),'review-',1024*1024,wrapped=True)
+        pdfpin=review['official_pdf_sha256']
+        if not re.fullmatch('[0-9a-f]{64}',pdfpin):raise ValueError('AGENT_PDF_PIN')
+        pdf=local_path(root/'roster'/('pdf-'+pdfpin+'.pdf'))
+        if pdf.stat().st_size>8*1024*1024:raise ValueError('AGENT_PDF_SIZE')
+        if hashlib.sha256(pdf.read_bytes()).hexdigest()!=pdfpin:raise ValueError('AGENT_PDF_PIN')
+        ex,_=pinned(root/'roster'/('pdf-extraction-'+review['official_extraction_receipt_sha256']+'.json'),'pdf-extraction-')
+        if ex['source_pdf_sha256']!=pdfpin or digest(ex['rows'])!=review['official_rows_sha256']:raise ValueError('AGENT_PDF_EXTRACTION_PIN')
+        out['review']=dict(sha256=pin,pdf_sha256=pdfpin,records=review['records'],
+            valid_until_utc=review['valid_until_utc'],full_report_completeness_verified=review.get('full_report_completeness_verified'),
+            scope='SOURCE_OBSERVATION_NOT_MEDICAL_CONFIRMATION')
+    # An existing P0 candidate is a cache witness, not a new model execution.
+    cpin=last.get('candidate_sha256')
+    if isinstance(cpin,str) and re.fullmatch('[0-9a-f]{64}',cpin):
+        path=local_path(state['_agents_data_root'])/'nba-p0-current-assessments'/('nba-p0-assessment-'+cpin+'.json')
+        c,_=pinned(path,'nba-p0-assessment-',wrapped=True)
+        if (c['fixture_id']==fid and c['original_snapshot_sha256']==item['snapshot_sha256']
+                and c['source_review_sha256']==pin and c['forecast_created'] is False
+                and c['production_changed'] is False and c['status']=='ISOLATED_CURRENT_ASSESSMENT_NOT_ORIGINAL_FORECAST'
+                and time_ok(c['source_cutoff_utc'],now,TTL)):
+            out['history_coverage']=c['historical_team_coverage']
+            out['candidate']=dict(sha256=cpin,paired=c['paired'],gates=c['gate_evidence'],
+                historical_minutes=c['historical_minutes'],conditional_minutes=c['conditional_minutes'])
+            fresh=[r for r in c['p0_market']['rows'] if now<r['valid_until_utc']]
+            out['market']=dict(rows=fresh,settlement_verified=False,scope='EXISTING_ADMITTED_QUOTE_OBSERVATIONS') if fresh else None
+    out['status']='VERIFIED_CACHE' if out['review'] and out['candidate'] else 'COOL_DOWN' if out['failures'] else 'COLLECTING_HISTORY'
+    return out
+
+def euro_cache(state,now):
+    from hybrid_engine.europe_models import catalog
+    from hybrid_engine.europe_prematch import assert_unstarted
+    from hybrid_engine.euroleague_forward_players import target_for
+    from historical_research import historical_rows
+    from hybrid_engine.europe_player_shadow import exact_minutes
+    owner=state.get('euroleague_forward_players')
+    out=dict(league='EUROLEAGUE',fixture=None,registration=None,history=[],participation_receipts=[],failures=[],market=None,status='UNVERIFIED')
+    if owner is None:return out
+    last=getattr(owner,'last',None) or {};fid=last.get('fixture_id')
+    if not fid:return dict(out,status='NO_OBSERVED_TARGET')
+    raw=local_path(owner.agent.raw)
+    out['failures']=source_failure((last.get('collection') or {}).get('news',[]),now)
+    choices=[]
+    for path in bounded(raw,'source-*.json'):
+        e,_=pinned(path,'source-',32768);r=e.get('receipt') or {}
+        if (r.get('provider')=='EUROLEAGUE_LIVE' and re.fullmatch(
+            r'https://api-live.euroleague.net/v2/competitions/E/seasons/E20\d{2}/games',r.get('source_url',''))
+            and time_ok(r.get('observed_at_utc'),now,240)):
+            choices.append((r['observed_at_utc'],path))
+    if not choices:return dict(out,status='COOL_DOWN' if out['failures'] else 'FIXTURE_CACHE_STALE')
+    receipt=native_receipt(raw,max(choices)[1],now)
+    year=int(receipt['source_url'].split('/')[-2][1:])
+    cat=catalog(receipt,'EUROLEAGUE',year)
+    matches=[g for g in cat['payload']['fixtures'] if g['canonical_id']==fid]
+    if len(matches)!=1:raise ValueError('AGENT_EURO_FIXTURE_BINDING')
+    g=matches[0];assert_unstarted(receipt,g)
+    if not 900<g['start_ts_utc']-now<=36*3600:return dict(out,status='WINDOW_LOCKED')
+    target=target_for(g)
+    row=next(x for x in receipt['document']['data'] if x['identifier'] in g['provider_fixture_ids'])
+    ctx=dict(target,league='EUROLEAGUE',native_round=row.get('round'),
+        home=dict(official_name=row['local']['club']['name']),away=dict(official_name=row['road']['club']['name']))
+    out['fixture']=dict(fixture_id=fid,tipoff_utc=g['start_ts_utc'],season=target['season'],
+        teams=[ctx[s]['official_name'] for s in SIDES],source_sha256=digest(receipt),
+        team_ids={s:target[s+'_team_id'] for s in SIDES})
+    cache=NativeCacheReader(raw.parent)
+    registration=cache.archived_euro_registration(target,now)
+    out['registration']=registration;out['context']=ctx
+    boxes=cache.archived_euro_boxes(cat,target,now)
+    by_url={r['source_url']:r for r in boxes}
+    for versions in historical_rows([(cat,cat['sha256'])]):
+        r=versions[-1];rr=by_url.get(url_for(r))
+        if rr is None:continue
+        box=normalize_box(r,rr)
+        try:mins={s:exact_minutes(box,s) for s in SIDES}
+        except ERRORS:continue
+        out['history'].append(dict(fixture_id=r['fixture_id'],start_utc=r['fixture_start_utc'],
+            team_ids={s:r[s+'_team_id'] for s in SIDES},minutes=mins,source_sha256=digest(rr),box_sha256=digest(box)))
+    if registration:out['participation_receipts']=cache._participation_receipts(ctx,now)
+    out['status']='VERIFIED_CACHE' if registration and out['history'] else 'COOL_DOWN' if out['failures'] else 'COLLECTING_HISTORY'
+    return out
+
+class CollectorGatekeeperAgent:
+    def __init__(self,state):self.state=state
+    def collect(self,now):
+        rows={}
+        for league,fn in (('NBA',nba_cache),('EUROLEAGUE',euro_cache)):
+            try:rows[league]=fn(self.state,now)
+            except ERRORS as exc:rows[league]=dict(status='UNVERIFIED',reason=failure(exc),fixture=None,failures=[])
+        ok=all(x['status']=='VERIFIED_CACHE' and not x.get('failures') for x in rows.values())
+        reason='COOL_DOWN' if any(x.get('failures') for x in rows.values()) else 'CACHE_PARTIAL_OR_STALE' if not ok else None
+        return outcome('PASS' if ok else 'FALLBACK',reason,dict(leagues=rows,legacy=worker_inventory(self.state,now),
+            native_requests=0,request_limit=PER_CYCLE,market_api_requests=0,
+            source_policy='EXISTING_PINNED_CACHE_ONLY_NO_NEW_NETWORK'),sum(x.get('fixture') is not None for x in rows.values()))
+
+def conflict_rows(rows):
+    from hybrid_engine.current_roster import status_relationship,STATUS
+    grouped=defaultdict(list)
+    for r in rows:
+        if r.get('player_id') and r.get('status') in STATUS:grouped[(str(r.get('team_id')),r['player_id'])].append(r)
+    return [dict(team_id=k[0],player_id=k[1],status='CONFLICT') for k,v in sorted(grouped.items())
+        if len({x.get('source') for x in v})>1 and status_relationship(v)=='CONFLICTING_STATUS_DESIGNATIONS']
+
+def rotation_valid(rot,total,cap):
+    return (isinstance(rot,dict) and 6<=len(rot)<=30 and all(type(x) in (int,float) and math.isfinite(x) and 0<=x<=cap+1e-8 for x in rot.values())
+        and sum(x>0 for x in rot.values())>=6 and abs(sum(rot.values())-total)<1e-6)
+
+class RosterMinutesAuditorAgent:
+    def audit(self,bundle,now):
+        from hybrid_engine.europe_injury_public_sources import bind_participation
+        from hybrid_engine.europe_player_shadow import euro_rotation
+        rows={}
+        for league,source in bundle.get('leagues',{}).items():
+            fixture=source.get('fixture')
+            result=dict(fixture=fixture,status='COLLECTING_HISTORY',history_coverage=None,conflicts=[],S0='ORIGINAL_UNCHANGED',S1=None,S2=None)
+            if not fixture:rows[league]=dict(result,status='UNVERIFIED');continue
+            near=900<fixture['tipoff_utc']-now<=5400
+            if league=='NBA':
+                review=source.get('review') or {};candidate=source.get('candidate') or {}
+                if now<review.get('valid_until_utc',0):result['conflicts']=conflict_rows(review.get('records',[]))
+                coverage=source.get('history_coverage');result['history_coverage']=coverage
+                if near and coverage and all(coverage.get(s,0)>=6 for s in SIDES) and candidate and now<review.get('valid_until_utc',0):
+                    if all(rotation_valid(candidate['historical_minutes'][s],240,48) for s in SIDES):
+                        result['S1']=dict(status='ARCHIVED_HISTORICAL_ROTATION',minutes=candidate['historical_minutes'],sha256=candidate['sha256'])
+                    if (not result['conflicts'] and result['S1'] and candidate['gates']['full_minute_packet_present']
+                            and all(rotation_valid(candidate['conditional_minutes'][s],240,48) for s in SIDES)):
+                        result['S2']=dict(status='EXISTING_CONDITIONAL_SCENARIO_ONLY',minutes=candidate['conditional_minutes'])
+            else:
+                registration=source.get('registration');history=source.get('history') or []
+                coverage={};rot={}
+                if registration:
+                    packet=bind_participation(source['context'],registration,source.get('participation_receipts',[]),now)
+                    result['participation_status']=packet['status']
+                    result['conflicts']=[dict(player_id=p['player_id'],side=p['side'],status='CONFLICT')
+                        for p in packet['players'] if p['resolved_status']=='CONFLICT']
+                    result['official_out_count']=sum(p.get('official_match_out_candidate') is True and p.get('official_report_verified') is True
+                        and p['resolved_status']=='OUT' for p in packet['players'])
+                    for s in SIDES:
+                        directory=registration['teams'][s];team=directory['team_id']
+                        recent=sorted((r for r in history if team in r['team_ids'].values() and r['start_utc']<now),key=lambda r:r['start_utc'])[-6:]
+                        coverage[s]=len({r['fixture_id'] for r in recent})
+                        if coverage[s]<6 or now-recent[-1]['start_utc']>21*86400 or not time_ok(directory['observed_at_utc'],now,3600):continue
+                        sums=defaultdict(float)
+                        for row in recent:
+                            side=next(k for k,v in row['team_ids'].items() if v==team)
+                            for pid,m in row['minutes'][side].items():sums[pid]+=m/6
+                        ids=sorted(p for p in directory['players'] if sums[p]>0)
+                        if len(ids)>=6 and sum(sums[p] for p in ids)>=.8*sum(sums.values()):
+                            rot[s]=dict(zip(ids,euro_rotation([sums[p] for p in ids])))
+                    result['history_coverage']=coverage
+                    if near and set(rot)==set(SIDES) and all(rotation_valid(rot[s],200,40) for s in SIDES):
+                        result['S1']=dict(status='HISTORICAL_MINUTES_PRIOR_NOT_SCORE',minutes=rot)
+                    # S2 publication stays with the protected existing owner.
+            result['status']='CONFLICT' if result['conflicts'] else 'WINDOW_LOCKED' if not near else 'HISTORICAL_READY' if result['S1'] else 'COLLECTING_HISTORY'
+            rows[league]=result
+        ok=bool(rows) and all(r['status']=='HISTORICAL_READY' and r['S2'] is not None for r in rows.values())
+        return outcome('PASS' if ok else 'FALLBACK',None if ok else 'ROSTER_OR_WINDOW_INCOMPLETE',
+            dict(leagues=rows,network_requests=0,availability_probability=None,production_changed=False),len(rows))
+
+class QuantCalibrationCriticAgent:
+    def __init__(self,state,root):self.state=state;self.root=root
+    def audit(self,now):
+        from hybrid_engine.paired_archive_audit import audit
+        from hybrid_engine.v3_rate_cap_experiment import evaluate
+        reports={};errors={};jobs=[]
+        reader=self.state.get('ledger_reports')
+        worker=self.state.get('nba_p0_background')
+        assessments=self.state.get('current_assessments')
+        europe=self.state.get('euroleague_forward_players')
+        if reader:jobs.append(('paired_archive',lambda:audit(self.root,reader,now=now)))
+        if worker:jobs.append(('nba_original',lambda:RuntimeLedgerReports(worker.ledger.path).read('NBA',settled_only=True)))
+        if worker and assessments:jobs.append(('fixed_v3_experiments',lambda:evaluate(assessments.root,worker.ledger.path)))
+        if europe:jobs.append(('euroleague',lambda:europe.report(probability=False)))
+        for name,fn in jobs:
+            try:
+                value=fn()
+                if name=='nba_original':value={k:value[k] for k in ('status','groups','unique_fixtures') if k in value}
+                elif name=='fixed_v3_experiments':value={k:value[k] for k in ('status','metrics','cohort_sha256','policy_sha256','prospective_validation') if k in value}
+                elif name=='euroleague':value={k:v for k,v in value.items() if k!='last_candidates'}
+                reports[name]=value
+            except ERRORS as exc:errors[name]=failure(exc)
+        paired=reports.get('paired_archive') or {}
+        if any(v.get('status')=='FAILED' for v in paired.get('archives',{}).values()) or any(v.get('status')=='FAILED' for v in paired.get('protocols',[])):
+            errors['paired_archive']='PARTIAL_ARCHIVE_READ'
+        eu=reports.get('euroleague') or {}
+        n=eu.get('original_settled',0)+(reports.get('nba_original') or {}).get('unique_fixtures',0)
+        ok=bool(reports) and not errors and n>0
+        return outcome('PASS' if ok else 'FALLBACK',None if ok else 'ARCHIVE_PARTIAL_OR_UNAVAILABLE',
+            dict(reports=reports,errors=errors,network_requests=0,automatic_promotion=False,
+                calibration_status='NOT_CALIBRATED',read_only=True),n)
+
+def read_seal(path,idx,cycle,parents):
+    w=read_json(path);p=w['payload']
+    if (digest(p)!=w['sha256'] or p['agent']!=STAGES[idx] or p['cycle']!=cycle
+            or p['upstream_sha256']!=parents or p['status'] not in ('PASS','FALLBACK')):
+        raise ValueError('AGENT_STAGE_SEAL_REFUSED')
+    return w
+
+def stamp(t):
+    return datetime.fromtimestamp(t,ZoneInfo('Europe/Istanbul')).strftime('%d.%m %H:%M:%S TSİ') if type(t) is int else '—'
+
+class TelegramPresenterAgent:
+    def present(self,seals):
+        lines=['ZEYNAL | 4 AJAN | İZOLE MERKEZİ DENETİM']
+        for w in seals:
+            p=w['payload']
+            lines.extend([p['agent']+' · '+p['status']+' · '+str(p['records'])+' kayıt',
+                '  '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+w['sha256'][:12],
+                '  '+p['module']+(' · '+p['reason'] if p['reason'] else '')])
+        a,b,c=[w['payload']['data'] for w in seals]
+        for league,row in b.get('leagues',{}).items():
+            fixture=row.get('fixture') or {}
+            lines.append(league+' · '+' – '.join(fixture.get('teams',[]))+' · '+row['status'])
+            lines.append('  6/6 geçmiş: '+str(row.get('history_coverage'))+' · S1 '+('VAR' if row.get('S1') else 'YOK')+' · S2 '+('KOŞULLU' if row.get('S2') else 'YOK'))
+        eu=c.get('reports',{}).get('euroleague',{})
+        original=eu.get('original') or {}
+        if original:
+            lines.append('EuroLeague n='+str(eu['original_settled'])+' · MAE '+format(original['total']['mae'],'.2f')+
+                ' · Brier '+format(original['winner']['brier'],'.4f')+' · ECE '+format(original['winner']['home_or_under_calibration']['ece'],'.4f'))
+        lines.append('Eski işçiler (gerçek modül / son gözlem):')
+        for x in a.get('legacy',[]):
+            lines.append(x['name']+' · '+x['execution']+' · '+stamp(x['last_at_utc'])+' · '+x['module']+' · n='+str(x['record_count']))
+        lines.append('Sıfır yeni kaynak/piyasa isteği. Arşiv gözlemi; kalibre edilmedi. Korunan üreticiler ayrı çalışır.')
+        return outcome('PASS',None,dict(text='\n'.join(lines)),len(seals))
+
+class PipelineOrchestrator:
+    def __init__(self,root,state,*,clock=time.time,monotonic=time.monotonic,limits=LIMITS):
+        self.root=local_path(root/'central-agents');self.root.mkdir(parents=True,exist_ok=True)
+        self.state=state;self.clock=clock;self.monotonic=monotonic;self.limits=limits
+        self.collector=CollectorGatekeeperAgent(state);self.roster=RosterMinutesAuditorAgent()
+        self.quant=QuantCalibrationCriticAgent(state,root);self.presenter=TelegramPresenterAgent()
+        self.running=False;self.last_status='WAITING';self.active_stage=None;self._lock=threading.Lock()
+
+    def _seal(self,folder,cycle,idx,parents,result,start):
+        if result['status'] not in ('PASS','FALLBACK'):raise ValueError('AGENT_INVALID_TERMINAL_STATE')
+        p=dict(format=VERSION,agent=STAGES[idx],module='hybrid_engine/pipeline_orchestrator.py',
+            implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            cycle=cycle,upstream_sha256=list(parents),completed_at_utc=int(self.clock()),
+            seconds=round(self.monotonic()-start,3),**result)
+        w=dict(payload=p,sha256=digest(p))
+        if len(json.dumps(w,allow_nan=False).encode())>MAX_BUNDLE:raise ValueError('AGENT_BUNDLE_SIZE')
+        publish_json(folder/FILES[idx],w)
+
+    def tick(self):
+        if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
+        fd=None;pending=None;self.running=True
+        try:
+            fd=os.open(local_path(self.root/'writer.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return 'WAITING_SINGLE_WRITER'
+            if len(bounded(self.root,'cycle-*',MAX_CYCLES))>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
+            cycle=str(time.time_ns());pending=Path(tempfile.mkdtemp(prefix='.pending-',dir=self.root))
+            parents=[]
+            for idx in range(4):
+                self.active_stage=STAGES[idx];started=self.monotonic()
+                try:
+                    prior=[read_seal(pending/FILES[j],j,cycle,parents[:j]) for j in range(idx)]
+                    if idx==0:r=self.collector.collect(int(self.clock()))
+                    elif idx==1:r=self.roster.audit(prior[0]['payload']['data'],int(self.clock()))
+                    elif idx==2:r=self.quant.audit(int(self.clock()))
+                    else:r=self.presenter.present(prior)
+                    if self.monotonic()-started>self.limits[idx]:r=outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
+                except ERRORS as exc:r=outcome('FALLBACK',failure(exc),{},0)
+                self._seal(pending,cycle,idx,parents,r,started)
+                w=read_seal(pending/FILES[idx],idx,cycle,parents);parents.append(w['sha256'])
+            # Publish only a complete generation. Never overwrite prior JSON.
+            os.rename(pending,self.root/('cycle-'+cycle));pending=None
+            self.last_status='COMPLETE';return self.last_status
+        except ERRORS as exc:
+            self.last_status=failure(exc);return self.last_status
+        finally:
+            if pending is not None:shutil.rmtree(pending)
+            if fd is not None:os.close(fd)
+            self.running=False;self.active_stage=None;self._lock.release()
+
+    async def run(self):
+        # Python threads cannot be killed safely. Observe timeout, discard late
+        # stage output, drain before another cycle. No replacement worker.
+        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='central-audit-agents')
+        try:
+            while True:
+                f=asyncio.get_running_loop().run_in_executor(pool,self.tick)
+                try:await asyncio.wait_for(asyncio.shield(f),timeout=sum(self.limits)+5)
+                except asyncio.TimeoutError:
+                    self.last_status='WAITING_TIMEOUT_DRAIN'
+                    await asyncio.shield(f)
+                await asyncio.sleep(POLL)
+        finally:pool.shutdown(wait=False,cancel_futures=True)
+
+    def render(self):
+        paths=bounded(self.root,'cycle-*',MAX_CYCLES)
+        if not paths:return '4 ajan · WAITING · '+self.last_status+' · '+str(self.active_stage or 'İlk kayıt bekleniyor')+'\nKaynak/piyasa isteği 0.'
+        folder=paths[-1];cycle=folder.name.removeprefix('cycle-');seals=[];parents=[]
+        for idx in range(4):
+            w=read_seal(folder/FILES[idx],idx,cycle,parents);parents.append(w['sha256']);seals.append(w)
+        p=seals[3]['payload'];txt=p['data'].get('text','Sunum FALLBACK')
+        return txt+'\n'+p['agent']+' · '+p['status']+' · '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+seals[3]['sha256'][:12]+' · '+str(p['records'])+' kayıt\n  '+p['module']+'\nÇevrim '+cycle+' · '+self.last_status+(' · '+self.active_stage if self.active_stage else '')

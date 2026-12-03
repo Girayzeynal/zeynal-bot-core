@@ -836,6 +836,15 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 value='EuroLeague aday denetimi doğrulanamadı · '+type(exc).__name__
             for part in split_plain(value,limit=3200):await message.reply_text(part,parse_mode=None)
             raise ApplicationHandlerStop
+        if mode=='agents' and len(args)==2:
+            from hybrid_engine.predictions_command import split_plain
+            orchestrator=app.bot_data.get('pipeline_orchestrator')
+            try:
+                value=await asyncio.to_thread(orchestrator.render) if orchestrator else '4 ajan: WAITING · Staging orkestratörü yüklenmedi.'
+            except (ValueError,KeyError,TypeError,OSError,RuntimeError):
+                value='4 ajan: FALLBACK · AGENT_STAGE_SEAL_REFUSED'
+            for part in split_plain(value,limit=3200):await message.reply_text(part,parse_mode=None)
+            raise ApplicationHandlerStop
         if mode=='eurocalc' and len(args) in (2,3):
             from hybrid_engine.europe_calculation_diagnostics import probe,render_probe
             from hybrid_engine.predictions_command import split_plain
@@ -907,7 +916,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             await message.reply_text(json.dumps(report,ensure_ascii=False,indent=2))
             raise ApplicationHandlerStop
         if mode not in ('all','nba','euroleague','eurocup','roster','research','data','providers','runtime','integrations','engines','predictions','playerimpact'):
-            await message.reply_text('Kullanım: /test, /test nba, /test euroleague, /test eurocup, /test roster, /test research, /test data, /test providers [check], /test runtime, /test integrations, /test predictions, /test acceptance, /test modelaudit, /test overtime NBA 2026, /test all')
+            await message.reply_text('Kullanım: /test, /test nba, /test euroleague, /test eurocup, /test roster, /test research, /test data, /test providers [check], /test runtime, /test integrations, /test predictions, /test acceptance, /test modelaudit, /test agents, /test overtime NBA 2026, /test all')
             raise ApplicationHandlerStop
         lines=['ZEYNAL | İZOLE TEST BOTU | ÜRETİM DEĞİL',
             'Telegram komut alımı: OK',
@@ -1834,6 +1843,12 @@ def build_candidate_application(args, build_app, *, staging=False):
                 app.bot_data['last_result_poll']=await poll_once(jobs,journal)
                 await asyncio.sleep(args.result_poll_seconds)
         if not args.replay_only:tasks.append(background_task(collect()))
+        if staging and not args.replay_only:
+            from hybrid_engine.pipeline_orchestrator import PipelineOrchestrator
+            app.bot_data['_agents_data_root']=str(root)
+            orchestrator=PipelineOrchestrator(root,app.bot_data)
+            app.bot_data['pipeline_orchestrator']=orchestrator
+            tasks.append(asyncio.create_task(orchestrator.run()))
     async def stop(app):
         for task in tasks:task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
