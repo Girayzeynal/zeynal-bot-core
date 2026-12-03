@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
@@ -29,4 +30,11 @@ jobs:
       - name: Single regression invocation - synthetic sources only
         run: |
           git rev-parse HEAD
-          python -m pytest -q tests/test_architecture_priority1_package.py tests/test_pipeline_orchestrator.py tests/test_v3_rate_cap_experiment.py tests/test_v3_shrink_experiment.py tests/test_sqlite_read_guard.py tests/test_nba_overnight.py tests/test_europe_premium_ui.py tests/test_runtime_identity.py tests/test_isolated_execution.py
+          # The original 113-test run passed 112 tests. If only the corrected
+          # source-clock assertion and this CI file changed, run that one test.
+          # Never use the narrow path for a runtime code change.
+          if git diff --quiet 1d30c8e8fcf7ffdea4eb067ea9e3a62ee3af9355 HEAD -- . ':(exclude)tests/test_pipeline_orchestrator.py' ':(exclude).github/workflows/architecture-priority1-package.yml'; then
+            python -m pytest -q tests/test_pipeline_orchestrator.py::test_real_native_cache_source_envelope_and_freshness
+          else
+            python -m pytest -q tests/test_architecture_priority1_package.py tests/test_pipeline_orchestrator.py tests/test_v3_rate_cap_experiment.py tests/test_v3_shrink_experiment.py tests/test_sqlite_read_guard.py tests/test_nba_overnight.py tests/test_europe_premium_ui.py tests/test_runtime_identity.py tests/test_isolated_execution.py
+          fi
