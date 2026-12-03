@@ -42,16 +42,25 @@ class ObservedAnalysis:
         version=p.get('model_version');model=p.get('model_digest');pin=digest(p) if p else report.get('forecast_sha256')
         if report.get('status')=='FROZEN_REPLAY_OK' and p:
             component=p['models']['BAYES_QMC'];version=component['prediction']['model'];model=component['model_digest']
-        if not p and pin:
+        fixture=_label(p.get('fixture_id') or (p.get('fixture') or {}).get('canonical_id'))
+        if not p and _pin(pin,64) and code in ('EUROLEAGUE','EUROCUP'):
+            # Cache entries can coexist across matches and repeated commands.
+            # Bind only to the exact original forecast AND league. Ambiguous
+            # metadata must not be promoted into runtime provenance.
+            matches=set()
             for entry in self.state.get('premium_reports',{}).values():
-                ctx=entry.get('europe_context',{})
-                if ctx.get('original_forecast_sha256')==pin:
-                    version=ctx['model_version'];model=ctx['model_digest'];break
+                ctx=entry.get('europe_context') or {}
+                if ctx.get('original_forecast_sha256')==pin and ctx.get('league')==code:
+                    matches.add((_label(ctx.get('model_version')),
+                                 _pin(ctx.get('model_digest'),64),
+                                 _pin(ctx.get('fixture_id'),64)))
+            if len(matches)==1:
+                version,model,fixture=next(iter(matches))
         identity=dict(
             observed_at_utc=int(time.time()),service_class=_class(self.base),status=_label(report.get('status')),
             model_version=_label(version),model_digest=_pin(model,64),snapshot_sha256=_pin(pin,64),
             reason=_label(report.get('reason') or (report.get('preflight') or {}).get('reason')),
-            fixture_id=_label(p.get('fixture_id') or (p.get('fixture') or {}).get('canonical_id')),
+            fixture_id=fixture,
             new_record=report.get('new_record') is True,
             evidence='LAST_REPORT_RETURNED_TO_HANDLER_NOT_TELEGRAM_DELIVERY',actual_telegram_delivery_verified=False)
         presented=report.get('presented_model')
