@@ -190,6 +190,20 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         self.assertNotIn('OTHER_MODEL_PRICE',self.api.edits[-1])
         self.assertIn('EUROPE_SOURCE_REVIEW_UNAVAILABLE',self.api.edits[-1])
 
+    async def test_eurocup_original_is_bound_in_central_archive_audit_without_live_player_claim(self):
+        from hybrid_engine.pipeline_orchestrator import eurocup_cache,RosterMinutesAuditorAgent
+        report=await self.open('EUROCUP')
+        before=self.files()
+        with patch('socket.socket',side_effect=AssertionError('NO NETWORK')):
+            source=eurocup_cache(self.app.bot_data,self.clock)
+            result=RosterMinutesAuditorAgent().audit({'leagues':{'EUROCUP':source}},self.clock)
+        assert source['status']=='ARCHIVED_ORIGINAL_ONLY' and source['archive_only'] is True
+        assert source['fixture']['original_sha256']==report['forecast_sha256']
+        row=result['data']['leagues']['EUROCUP']
+        assert row['status']=='ARCHIVED_ORIGINAL_ONLY'
+        assert row['S1'] is None and row['S2'] is None
+        assert self.files()==before
+
     async def test_running_application_review_does_not_block_navigation_or_overwrite_visible_card(self):
         import asyncio
         import threading
