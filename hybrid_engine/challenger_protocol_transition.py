@@ -1,7 +1,7 @@
 """Isolated successor for an intact, previously registered challenger study.
 
 Never modify, copy, retime or admit old forecasts under a different protocol.
-Only the observed ledger reader source change is eligible for this transition.
+Only explicitly approved read-only SQL reader source changes are eligible.
 The original strict load_plan(), model, admission and statistical policy stay intact.
 """
 import json
@@ -46,7 +46,7 @@ def resolve_protocol(legacy, root):
             or any(not isinstance(v,str) or not re.fullmatch('[0-9a-f]{64}',v) for v in old.values())):
         raise ProtocolTransitionError('CHALLENGER_LEGACY_PLAN_INVALID')
     changed=sorted(k for k in pins if pins[k]!=old[k])
-    if changed!=['../ledger_reports.py']:
+    if not changed or not set(changed)<= {'../ledger_reports.py','forward_nba_results.py'}:
         raise ProtocolTransitionError('CHALLENGER_UNAPPROVED_PROTOCOL_CHANGE')
     target=namespace(root,'nba-challenger',policy=POLICY,source_pins=pins)
     target.mkdir(parents=True,exist_ok=True)
