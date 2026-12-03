@@ -110,8 +110,8 @@ def test_real_native_cache_source_envelope_and_freshness(tmp_path):
             assert result['fixture']['fixture_id']==fixture['canonical_id']
             assert result['status']=='COLLECTING_HISTORY'
             assert result['registration'] is None and result['market'] is None
-            assert result['fixture']['source_observed_at_utc']==now
-            assert result['fixture']['source_valid_until_utc']==now+240
+            assert result['fixture']['source_observed_at_utc']==receipt['observed_at_utc']
+            assert result['fixture']['source_valid_until_utc']==receipt['observed_at_utc']+240
             with patch('hybrid_engine.pipeline_orchestrator.NativeCacheReader.archived_euro_registration',
                        side_effect=ValueError('NATIVE_ROSTER_CLUB_PAYLOAD_SHAPE')):
                 refused=euro_cache({'euroleague_forward_players':owner},now)
