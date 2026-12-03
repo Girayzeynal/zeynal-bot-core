@@ -523,3 +523,15 @@ def test_duplicate_update_not_duplicate_manual_request(tmp_path):
     assert not o.claim_delivery(123)
     assert o.claim_delivery(124)
     assert o.claim_delivery(None)
+
+
+def test_presenter_collapses_missing_dataset_and_unseen_workers():
+    from hybrid_engine.pipeline_orchestrator import TelegramPresenterAgent
+    def seal(agent,data):return dict(sha256='a'*64,payload=dict(agent=agent,status='FALLBACK',records=0,
+        completed_at_utc=1796300000,seconds=0.1,module='test',reason='MISSING',data=data))
+    a=dict(leagues={'EUROLEAGUE':{'status':'NO_OBSERVED_TARGET','diagnostic':'NO_OBSERVED_TARGET'}},
+        legacy=[dict(name='worker',execution='NOT_OBSERVED',last_at_utc=None,module='test',record_count=None)])
+    b=dict(leagues={'EUROLEAGUE':dict(fixture=None,status='UNVERIFIED',diagnostic='UNVERIFIED · NO_OBSERVED_TARGET',conflicts=[])})
+    r=TelegramPresenterAgent().present([seal('a',a),seal('b',b),seal('c',{})])
+    assert r['data']['text'].count('NO_OBSERVED_TARGET')==1
+    assert 'İşçiler henüz gözlenmedi: worker' in r['data']['text']

@@ -143,3 +143,50 @@ class P0CompactDecisionTests(TestCase):
         self.assertEqual(entry['section_pages']['market'],market)
         self.assertEqual(digest(original),before)
         self.assertEqual(prior,prior_before)
+
+
+class EvidencePeriodTests(TestCase):
+    def test_grade_unknown_high_risk_not_probability(self):
+        from hybrid_engine.production_mobile_ui import evidence_grade,evidence_line
+        g=evidence_grade(now=100,tipoff=10000)
+        self.assertEqual((g['percent'],g['risk']),(0,'Yüksek'))
+        b=dict(p05=90,p25=96,p75=104,p95=110)
+        g=evidence_grade(now=100,tipoff=10000,score_current=True,source_fresh=True,roster_verified=True,band=b,total=100)
+        self.assertEqual((g['percent'],g['risk']),(80,'Orta'))
+        self.assertIn('veri/kanıt endeksi',evidence_line(g))
+        self.assertFalse(g['checks']['calibration'])
+
+    def test_p0_bound_period_and_expiry(self):
+        from hybrid_engine.production_mobile_ui import decision_p0_periods
+        row=dict(period='1Q',market='TOTAL',model=50,line=49.5,bookmaker='Test & Co',
+                 probabilities=dict(under=.4,over=.6,push=0),published_at_utc=100,valid_until_utc=200)
+        e=dict(decision_p0_primary='S1',decision_p0_period_scores={p:[25,25] for p in ('1Q','2Q','3Q','4Q','1H','2H')},
+               p0_candidate_valid_until_utc=250,tipoff_utc=1000,p0_market_rows=[row])
+        before=digest(e);s=decision_p0_periods(e,150)
+        self.assertIn('%60,0',s);self.assertIn('49,50',s);self.assertIn('Test &amp; Co',s)
+        self.assertEqual(s.count('geçerli bağlı barem yok'),5)
+        self.assertNotIn('%60,0',decision_p0_periods(e,201))
+        self.assertEqual(digest(e),before)
+
+    def test_expired_summary_badge(self):
+        from hybrid_engine.production_mobile_ui import decision_expiry_note
+        e=dict(tipoff_utc=1000,p0_candidate_valid_until_utc=200)
+        s='Güven = %80 (veri/kanıt endeksi) · Risk = Orta'
+        self.assertEqual(decision_expiry_note(e,'summary',s,100),s)
+        self.assertNotIn('%80',decision_expiry_note(e,'summary',s,201))
+
+    def test_europe_delivery_missing_bound_quote(self):
+        from hybrid_engine.production_mobile_ui import europe_display_only
+        from hybrid_engine.telegram_premium_ui import keyboard
+        token='123456789abc'
+        summary='Toplam <b>170.2</b> · Ev farkı +2.0\nNOT_CALIBRATED · Güven endeksi: yok'
+        sections=dict(audit='Kaynak',period='<b>1Q</b>: 20.00 – 21.00 | Toplam 41.00',market='original')
+        e=dict(summary=summary,sections=sections,section_pages={k:[v] for k,v in sections.items()},
+            tipoff_utc=1000,europe_context=dict(intervals={'markets':{'TOTAL':dict(p05=145,p25=160,p75=180,p95=195)}}))
+        state={'premium_reports':{token:e}}
+        report=dict(html=summary,html_parts=[summary],reply_markup=keyboard(token))
+        before=digest(e);r=europe_display_only(report,state,100)
+        self.assertIn('Güven = %20',r['html'])
+        self.assertIn('bağlı barem/olasılık yok',state['premium_reports'][token]['sections']['period'])
+        self.assertEqual(digest(e),before)
+        self.assertEqual(state['premium_reports'][token]['sections']['market'],'original')

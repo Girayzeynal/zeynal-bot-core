@@ -170,7 +170,7 @@ def install_decision_callbacks(application):
 
     async def callback(update,context):
         from hybrid_engine.production_mobile_ui import (
-            decision_keyboard,decision_three_market_pages,decision_roster_summary)
+            decision_keyboard,decision_three_market_pages,decision_roster_summary,decision_p0_periods,decision_expiry_note)
         from hybrid_engine.telegram_premium_ui import page_view
         from hybrid_engine.elite_render import split_blocks
         from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
@@ -259,8 +259,12 @@ def install_decision_callbacks(application):
             if entry.get('p0_candidate_sha256') and section in ('summary','period','ranges'):
                 view=dict(view,current_assessment_panels=True,
                     current_assessment_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+            if section=='period' and page==0 and entry.get('decision_p0_period_scores'):
+                view=dict(view,sections=dict(view['sections']),section_pages=dict(view['section_pages']))
+                view['section_pages']['period']=[decision_p0_periods(entry,now),*view['section_pages']['period'][1:]]
             try:body,count=page_view(view,section,page,now=now)
             except (ValueError,KeyError):raise ApplicationHandlerStop
+            body=decision_expiry_note(entry,section,body,now)
             if entry.get('p0_candidate_sha256') and section=='audit' and now>=entry['p0_candidate_valid_until_utc']:
                 body='⚠️ P0 kaynak süresi doldu; arşiv görünümü.\n\n'+body
         if len(body.encode('utf-16-le'))//2>4096:
@@ -288,6 +292,8 @@ async def reply_analysis(update,context,report,service):
     if message is None:raise ValueError('TELEGRAM_REPLY_MESSAGE_REQUIRED')
     if report.get('p0_mobile_card'):install_decision_callbacks(context.application)
     now=int(time.time())
+    from hybrid_engine.production_mobile_ui import europe_display_only
+    report=europe_display_only(report,context.application.bot_data,now)
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)

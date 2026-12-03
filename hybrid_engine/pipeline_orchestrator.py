@@ -593,7 +593,7 @@ class QuantReportCache:
 
 class QuantCalibrationCriticAgent:
     def __init__(self,state,root):
-        self.state=state;self.root=root;self.cache=QuantReportCache()
+        self.state=state;self.root=root;self.cache=QuantReportCache();self.active_job=None
 
     def audit(self,now):
         from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
@@ -629,7 +629,7 @@ class QuantCalibrationCriticAgent:
             jobs.append(('euroleague',lambda:europe.report(probability=False),
                 [europe.service.registry.root,europe.records,europe.assets],lambda v:v.get('status')=='DESCRIPTIVE_NOT_CALIBRATED'))
         for name,fn,paths,accepted in jobs:
-            started=time.monotonic()
+            self.active_job=name;started=time.monotonic()
             try:
                 def compact():
                     value=fn()
@@ -642,6 +642,7 @@ class QuantCalibrationCriticAgent:
             except ERRORS as exc:
                 self.cache.entries.pop(name,None)
                 errors[name]=failure(exc);performance[name]=dict(mode='REFUSED',seconds=round(time.monotonic()-started,3))
+        self.active_job=None
         paired=reports.get('paired_archive') or {}
         if any(v.get('status')=='FAILED' for v in paired.get('archives',{}).values()) or any(v.get('status')=='FAILED' for v in paired.get('protocols',[])):
             errors['paired_archive']='PARTIAL_ARCHIVE_READ'
@@ -649,7 +650,7 @@ class QuantCalibrationCriticAgent:
         n=eu.get('original_settled',0)+(reports.get('nba_original') or {}).get('unique_fixtures',0)
         ok=bool(reports) and not errors and n>0
         return outcome('PASS' if ok else 'FALLBACK',None if ok else 'ARCHIVE_PARTIAL_OR_UNAVAILABLE',
-            dict(reports=reports,errors=errors,performance=performance,network_requests=0,automatic_promotion=False,
+            dict(reports=reports,errors=errors,performance=performance,cache_hits=sum(x.get('mode')=='UNCHANGED_CACHE' for x in performance.values()),network_requests=0,automatic_promotion=False,
                 calibration_status='NOT_CALIBRATED',read_only=True),n)
 
 
@@ -713,8 +714,10 @@ class TelegramPresenterAgent:
         for league,row in b.get('leagues',{}).items():
             fixture=row.get('fixture') or {};source=a.get('leagues',{}).get(league,{})
             lines.append(league+(' · '+' – '.join(fixture['teams']) if fixture.get('teams') else ''))
-            lines.append('  A1: '+source.get('diagnostic',source.get('status','UNVERIFIED')))
-            lines.append('  A2: '+row.get('diagnostic',row['status']))
+            first=source.get('diagnostic',source.get('status','UNVERIFIED'))
+            second=row.get('diagnostic',row['status'])
+            if second=='UNVERIFIED · '+first:lines.append('  A1/A2: '+first+' · kadro doğrulanmadı')
+            else:lines.extend(['  A1: '+first,'  A2: '+second])
             missing=[]
             for key,q in (('S0',row.get('original_score')),('S1',(row.get('S1') or {}).get('score')),('S2',(row.get('S2') or {}).get('score'))):
                 if q and all(k in q for k in ('home','away','total')):
@@ -739,9 +742,12 @@ class TelegramPresenterAgent:
         for k,m in perf.items():
             if k=='paired_preflight':continue
             lines.append('  '+k+' · '+m['mode']+' · '+str(m['seconds'])+' sn'+(' · veri kontrolü '+stamp(m['verified_at_utc']) if m.get('verified_at_utc') else ''))
-        lines.append('Eski işçiler (gerçek modül / son gözlem):')
-        for x in a.get('legacy',[]):
-            lines.append(x['name']+' · '+x['execution']+' · '+stamp(x['last_at_utc'])+' · '+x['module']+' · n='+str(x['record_count']))
+        if perf:lines.append('Quant önbellek: '+str(c.get('cache_hits',0))+' isabet')
+        legacy=a.get('legacy',[])
+        unseen=[x['name'] for x in legacy if x['execution']=='NOT_OBSERVED']
+        if unseen:lines.append('İşçiler henüz gözlenmedi: '+', '.join(unseen))
+        for x in legacy:
+            if x['execution']!='NOT_OBSERVED':lines.append(x['name']+' · '+x['execution']+' · '+stamp(x['last_at_utc'])+' · n='+str(x['record_count']))
         lines.append('Sıfır yeni kaynak/piyasa isteği. Arşiv gözlemi; kalibre edilmedi. Korunan üreticiler ayrı çalışır.')
         return outcome('PASS',None,dict(text='\n'.join(lines)),len(seals))
 
@@ -960,7 +966,8 @@ class PipelineOrchestrator:
                     require_owner(lock,info,'READER_LOCK_OWNER')
                     try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
                     except BlockingIOError:
-                        return '4 ajan · WAITING · SINGLE_WRITER_ACTIVE · '+str(self.active_stage or 'Başka süreç')+'\nKaynak/piyasa isteği 0.'
+                        job=self.quant.active_job if self.active_stage==STAGES[2] else None
+                        return '4 ajan · WAITING · SINGLE_WRITER_ACTIVE · '+str(self.active_stage or 'Başka süreç')+(' / '+job if job else '')+'\nKaynak/piyasa isteği 0.'
             return self._render_locked()
         finally:
             if fd is not None:os.close(fd)
