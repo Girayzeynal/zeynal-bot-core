@@ -160,7 +160,7 @@ async def probe(service,fixture_id=None):
             enter('LOCK')
             result=await asyncio.wait_for(service.analyze('EUROLEAGUE',target['day'],target['home'],target['away']),timeout=45)
             out=dict(status=result['status'],fixture=target,tipoff_tsi=tsi(target['fixture_start_utc']),
-                reason=result.get('reason') or (result.get('preflight') or {}).get('reason'),
+                reason=safe_code(result.get('reason') or (result.get('preflight') or {}).get('reason')) if result['status']=='ABSTAIN' else None,
                 diagnostic=result.get('diagnostic'),trace=details(trace),
                 new_record=bool(result.get('new_record')),market_api_requests=0)
             if result['status']=='EUROPE_HYBRID_OK':

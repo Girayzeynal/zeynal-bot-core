@@ -57,3 +57,31 @@ def test_inference_budget_is_not_reported_as_missing_history():
             assert r['reason']=='RUNTIME_BUDGET_EXCEEDED'
             assert not s.registry.records()
     with TemporaryDirectory() as d:asyncio.run(run(Path(d)))
+
+
+def test_probe_runs_native_service_and_returns_actual_simulation_witness_on_synthetic_source(tmp_path):
+    from datetime import datetime,timezone
+    from tests.test_europe_integration import Source
+    from tests.test_europe_prematch import START
+    from tests.test_season_archive_audit import NOW
+    from hybrid_engine.europe_models import prepare,season_url
+    from hybrid_engine.europe_prematch import AutomaticEuropeanService
+    from hybrid_engine.source_policy import ControlledTransport
+    async def run():
+        now=[NOW]
+        with patch('time.time',side_effect=lambda:now[0]):
+            source=Source('EUROLEAGUE',lambda:now[0])
+            for g in source.raw['data']:
+                if not g['played']:g['utcDate']=datetime.fromtimestamp(START,timezone.utc).isoformat()
+            prepare(tmp_path/'models','EUROLEAGUE',2026,source('EUROLEAGUE_LIVE',season_url('EUROLEAGUE',2026)))
+            now[0]=START-3600
+            with patch('season_archive_collect.fetch_document',source):
+                transport=ControlledTransport(source)
+                service=AutomaticEuropeanService('EUROLEAGUE',tmp_path/'games',tmp_path/'models',transport)
+                r=await probe(service)
+            assert r['status']=='EUROPE_HYBRID_OK',r
+            assert r['new_record'] and r['market_api_requests']==0
+            assert r['components']['BAYES_QMC']['scenarios']==10000
+            assert len(service.registry.records())==1
+            assert r['trace']['stage']=='PUBLICATION'
+    asyncio.run(run())

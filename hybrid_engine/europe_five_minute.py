@@ -19,7 +19,7 @@ from hybrid_engine.europe_models import PreparedEurope,catalog,season_url
 from hybrid_engine.intervals import prediction_intervals
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from universal_analysis import render_preflight
-from hybrid_engine.europe_calculation_diagnostics import enter,rejection,native_receipt_details
+from hybrid_engine.europe_calculation_diagnostics import enter,rejection,native_receipt_details,safe_code
 from hybrid_engine.europe_premium_ui import publication
 
 
@@ -44,7 +44,7 @@ async def analyze(self,league,day,home,away):
             check=await self.preflight.preflight(self.league,day,home,away)
             if check.get('stage')!='MODEL_INPUTS' or check.get('reason')!='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED':
                 return dict(status='ABSTAIN',html=render_preflight(check),preflight=check,stage='PREFLIGHT',
-                    diagnostic=dict(stage='PREFLIGHT',preflight_stage=check.get('stage'),reason=check.get('reason')))
+                    diagnostic=dict(stage='PREFLIGHT',preflight_stage=check.get('stage'),detail_code=safe_code(check.get('reason'))))
             g=check['fixture'];year=g['season_start_year'];now=int(time.time())
             saved=next((v for v in self.registry.independent_records() if v['payload']['fixture']['canonical_id']==g['canonical_id']),None)
             if saved:return self.render(saved)
@@ -91,7 +91,9 @@ async def analyze(self,league,day,home,away):
             # The publisher has already checked cross-version uniqueness under
             # its lock. Revalidate the exact committed asset and receipt, not
             # every unrelated season document again on the event loop.
-            item=await asyncio.to_thread(publication,self.registry,digest(p))
+            # No cancellation point after durable publication: a scheduler
+            # timeout must not report new=False for an already committed slot.
+            item=publication(self.registry,digest(p))
             if not item['publication']['eligible_for_prospective_audit'] or digest(item['payload'])!=digest(p):
                 raise ValueError('EUROPE_PREMATCH_PUBLICATION_REQUIRED')
             return self.render(item,new=new)
