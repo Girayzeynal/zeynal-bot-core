@@ -215,3 +215,41 @@ def test_independent_history_continues_after_pdf_error(tmp_path,monkeypatch):
     assert out['source_failure']['http_status']==403
     assert all(v['history_ready'] for v in out['history'].values())
     assert out['review_sha256'] is None and out['forecast_created'] is False
+
+
+@pytest.mark.parametrize('second_status',[200,403,429])
+def test_scoped_primary_403_preserves_independent_official_index(tmp_path,second_status):
+    from tests.test_current_roster import FixtureSources,snapshot,extraction,PDF,NOW
+    from hybrid_engine.current_roster import context_for,season_index,NBA_COM_INJURY_INDEX
+    import hashlib
+    primary=season_index('2026/2027')
+    url='https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-11-16_11_00AM.pdf'
+    native=FixtureSources(now=NOW);calls=[]
+    def getter(source,*,deadline):
+        calls.append(source)
+        if source==primary:return dict(status='SOURCE_HTTP_ERROR',http_status=403)
+        if source==NBA_COM_INJURY_INDEX and second_status!=200:
+            return dict(status='SOURCE_HTTP_ERROR',http_status=second_status)
+        if source in (NBA_COM_INJURY_INDEX,url):
+            body=('<a href="'+url+'">report</a>').encode() if source==NBA_COM_INJURY_INDEX else PDF
+            return dict(url=source,status='RECEIVED',http_status=200,body=body,body_sha256=hashlib.sha256(body).hexdigest(),started_at_utc=NOW-1,observed_at_utc=NOW)
+        return dict(native(source,deadline=deadline),http_status=200)
+    cache=SharedRosterCache(tmp_path,clock=lambda:NOW)
+    reviewer=SharedRosterReview(cache,getter=getter,clock=lambda:NOW,abort_cycle=True)
+    reviewer.extractor=lambda path,deadline:dict(extraction(),report_titles=['InjuryReport:11/16/2611:00AM'])
+    context=context_for(snapshot())
+    out=reviewer.review(context)
+    assert calls.count(primary)==calls.count(NBA_COM_INJURY_INDEX)==1
+    assert cache.blocked(primary)['http_status']==403
+    assert out['index_failure']['http_status']==403
+    if second_status==200:
+        assert out['official_discovery_mode']=='LIVE_NBA_COM_OFFICIAL_INDEX'
+        assert calls.count(url)==1
+        assert out['official_pdf_clock_verified']
+        assert any(row['source']=='NBA_OFFICIAL_PDF' for row in out['records'])
+    else:
+        assert out['alternate_index_failure']['http_status']==second_status
+        assert not any('ak-static' in source for source in calls)
+        assert not any(row['source']=='NBA_OFFICIAL_PDF' for row in out['records'])
+        assert cache.blocked(NBA_COM_INJURY_INDEX)['http_status']==second_status
+    assert not out['forecast_changed'] and not out['model_adjustment_applied']

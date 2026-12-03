@@ -597,7 +597,7 @@ class CurrentRosterReview:
                 discovery='LIVE_OFFICIAL_INDEX'
                 try:
                     index=self._get(season_index(context['season']),deadline)
-                except ValueError:
+                except (ValueError,SourceDeferred):
                     # Public first-party NBA.com index is an official second
                     # publication path; never enumerate PDF timestamps or
                     # spoof authentication/redirects. A permanent redirect is
@@ -615,7 +615,7 @@ class CurrentRosterReview:
                     if canonical:base['canonical_index_redirect_url']=NBA_COM_INJURY_INDEX
                     try:
                         index=self._get(NBA_COM_INJURY_INDEX,deadline)
-                    except (ValueError,KeyError):
+                    except (ValueError,KeyError,SourceDeferred) as alternate_exc:
                         alternate_failure=self.last_source_failure
                         if (isinstance(alternate_failure,dict) and
                                 alternate_failure.get('url')==NBA_COM_INJURY_INDEX):
@@ -643,6 +643,7 @@ class CurrentRosterReview:
                             base['warnings'].append('INDEX_403_EXPLICIT_LINK_NOT_ASSERTED_LATEST' if not canonical
                                 else 'CANONICAL_INDEX_EXPLICIT_LINK_NOT_ASSERTED_LATEST')
                         elif (self.bounded_public_pdf_fallback and
+                              not isinstance(alternate_exc,SourceDeferred) and
                               primary_failure.get('http_status')==403 and
                               isinstance(alternate_failure,dict) and
                               alternate_failure.get('http_status')==403):
@@ -663,6 +664,12 @@ class CurrentRosterReview:
                                 public_cdn_candidates_maximum=2)
                             base['warnings'].append('DUAL_INDEX_403_PUBLIC_PDF_NOT_ASSERTED_LATEST')
                         else:
+                            # P0 may try the already allowlisted independent official
+                            # publication index once; never probe guessed CDN slots
+                            # after that index is denied by the scoped source guard.
+                            if isinstance(alternate_exc,SourceDeferred):
+                                self.last_source_failure=alternate_failure or primary_failure
+                                raise
                             raise ValueError('ROSTER_SOURCE_UNAVAILABLE')
                     else:
                         discovery='LIVE_NBA_COM_OFFICIAL_INDEX'
