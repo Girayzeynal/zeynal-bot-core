@@ -435,8 +435,9 @@ class EuropeManualPriorityTests(unittest.IsolatedAsyncioTestCase):
         import fcntl
         from hybrid_engine.europe_prematch import open_lock
         with TemporaryDirectory() as tmp:
-            root=Path(tmp);service=AutomaticEuropeanService.__new__(AutomaticEuropeanService)
-            service.registry=SimpleNamespace(root=root);service.manual_waiters=0
+            root=Path(tmp)
+            service=AutomaticEuropeanService('EUROLEAGUE',root,root/'models',
+                Mock(side_effect=AssertionError('LOCK TEST MUST NOT FETCH')))
             service.existing=Mock(return_value=None)
             fd=open_lock(root,'.prematch-inference.lock')
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -452,6 +453,8 @@ class EuropeManualPriorityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await asyncio.wait_for(task,2),expected)
                     service.existing.assert_called_once_with('2026-11-24','H','A')
                     self.assertEqual(service.manual_waiters,0)
+                    self.assertTrue(service.inference_idle.is_set())
+                    self.assertIsNone(service.inference_owner)
             finally:os.close(fd)
 
     async def test_automatic_does_not_enter_when_manual_waiter_exists(self):
