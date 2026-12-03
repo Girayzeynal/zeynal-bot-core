@@ -781,6 +781,11 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
     archive=list(existing('archive'))
     raw_audit=list(existing('audit'))
     archive.extend(['<b>TAM MODEL / KAYNAK İZİ — ARŞİV</b>']+raw_audit)
+    # Existing V1 archives may predate the current V3/native price pages.
+    # Preserve each current raw page once, with its original clock and SHA.
+    raw_market=list(existing('market'))
+    missing=[v for v in dict.fromkeys(raw_market) if v not in archive]
+    if missing:archive.extend(['<b>AYRI PİYASA KAYNAK İZİ — ARŞİV</b>']+missing)
     result=dict(response)
     if candidate is None:
         # Never present a stale review as a fresh candidate or model input.
@@ -979,7 +984,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
     # Preserve canonical P0 page for delivery SHA binding. All raw audit
     # and original market pages remain available in the archive.
     head=list(existing('audit'))[:1] if candidate is not None else []
-    overview=decision_audit_overview([old_summary,*raw_audit,*existing('market')],
+    overview=decision_audit_overview([old_summary,*raw_audit,*raw_market],
         blocked=blocked,original=original,candidate=candidate)
     pages('audit',head+extra(overview))
     if candidate is None:

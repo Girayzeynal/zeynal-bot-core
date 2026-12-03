@@ -20,7 +20,7 @@ jobs:
       - name: Verify exact revision and compile changed files
         run: |
           git rev-parse HEAD
-          python -m py_compile hybrid_engine/current_roster.py hybrid_engine/data_agent_live.py hybrid_engine/p0_automatic_sources.py hybrid_engine/p0_source_guard.py hybrid_engine/auto_nba_evidence.py hybrid_engine/production_mobile_ui.py hybrid_engine/test_bot.py telegram_delivery.py tests/test_p0_source_guard.py
+          python -m py_compile hybrid_engine/current_roster.py hybrid_engine/data_agent_live.py hybrid_engine/p0_automatic_sources.py hybrid_engine/p0_source_guard.py hybrid_engine/auto_nba_evidence.py hybrid_engine/production_mobile_ui.py hybrid_engine/test_bot.py telegram_delivery.py tests/test_p0_source_guard.py tests/test_production_mobile_ui.py
       - name: Install test requirements
         run: python -m pip install -r requirements.txt -r requirements-test.txt
       - name: Focused synthetic source and presentation acceptance

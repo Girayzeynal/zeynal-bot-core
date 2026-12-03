@@ -116,9 +116,9 @@ class P0CompactDecisionTests(TestCase):
         audit=['The Odds API: Gerçek fiyatlar alındı\n'+raw+'\nGözlem SHA: full-proof',
             'The Odds API: Gerçek fiyatlar alındı\n'+raw]
         market=['Oranlar: EV 2.42, DEP 1.6\n'+raw+'\nGözlem SHA: market-proof']
-        sections=dict(period='PERIYOT',ranges='ARALIK',audit='\n\n'.join(audit),market=market[0],roster='KADRO')
+        sections=dict(period='PERIYOT',ranges='ARALIK',audit='\n\n'.join(audit),market=market[0],roster='KADRO',archive='ÖNCEKİ V1 ARŞİVİ')
         prior=dict(chat_id=7,tipoff_utc=original['fixture_start_utc'],summary=old_summary,
-            sections=sections,section_pages=dict(period=['PERIYOT'],ranges=['ARALIK'],audit=audit,market=market,roster=['KADRO']),
+            sections=sections,section_pages=dict(period=['PERIYOT'],ranges=['ARALIK'],audit=audit,market=market,roster=['KADRO'],archive=['ÖNCEKİ V1 ARŞİVİ']),
             market_page_valid_until_utc=[1796268000])
         cache={'abcdefabcdef':prior};state={'premium_reports':cache}
         response=dict(status='ANALYSIS_OK',snapshot=original,html=old_summary,reply_markup=decision_keyboard('abcdefabcdef'))
@@ -137,7 +137,8 @@ class P0CompactDecisionTests(TestCase):
         self.assertEqual(overview.count('The Odds API:'),1)
         self.assertNotIn('full-proof',overview)
         self.assertIn(audit[0],entry['section_pages']['archive'])
-        self.assertIn(market[0],entry['section_pages']['archive'])
+        self.assertEqual(entry['section_pages']['archive'].count(market[0]),1)
+        self.assertIn('ÖNCEKİ V1 ARŞİVİ',entry['section_pages']['archive'])
         self.assertEqual(entry['market_page_valid_until_utc'],prior['market_page_valid_until_utc'])
         self.assertEqual(entry['section_pages']['market'],market)
         self.assertEqual(digest(original),before)
