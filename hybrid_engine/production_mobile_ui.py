@@ -1236,9 +1236,9 @@ def europe_display_only(report,state,now):
 
 
 # Visual rendering is optional and presentation-only. Never fetch or infer data.
-VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V4_WIDE'
-VISUAL_WIDTH=1440
-VISUAL_HEIGHT=1728
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V5_ASPECT'
+VISUAL_WIDTH=1600
+VISUAL_HEIGHT=1500
 
 
 def visual_summary_panel(body, page=0, *, match_name=None):
@@ -1270,9 +1270,9 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
     def font(size,bold=False):
         return ImageFont.truetype(font_paths[int(bold)],size)
-    normal=font(48 if summary else 51);bold=font(50 if summary else 53,True)
-    small=font(40);large=font(84,True);title=font(55,True)
-    tabfont=font(42);tabbold=font(42,True)
+    normal=font(48 if summary else 56);bold=font(50 if summary else 57,True)
+    small=font(40 if summary else 44);large=font(84,True);title=font(55,True)
+    tabfont=font(42 if summary else 46);tabbold=font(42 if summary else 46,True)
     ink='#172437';muted='#4b5b70';blue='#eaf1f9'
     measure=ImageDraw.Draw(Image.new('RGB',(1,1)))
     def wrapped(text,f,width=VISUAL_WIDTH-80):
@@ -1299,7 +1299,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     if header_name and any(x==header_name for x in lines):lines.remove(header_name)
     header_lines=wrapped(header_name,title,VISUAL_WIDTH-56) if header_name else []
     header_height=74+len(header_lines)*64
-    available=VISUAL_HEIGHT-header_height-100
+    available=VISUAL_HEIGHT-header_height-80
     def item(value,height):
         nonlocal used
         if height>available:raise ValueError('VISUAL_ROW_TOO_LONG')
@@ -1309,12 +1309,12 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     def block(text,f=normal,fg=ink,bg=None):
         w=wrapped(text,f)
         pad=(3 if bg else 1) if summary else (5 if bg else 2)
-        step=f.size+5
+        step=f.size+(1 if summary else 6)
         # Long paragraphs flow over subpages; no smaller fonts or ellipses.
         maxlines=max(1,(available-2*pad-8)//step)
         for off in range(0,len(w),maxlines):
             chunk=w[off:off+maxlines]
-            h=len(chunk)*step+2*pad+(2 if summary else 5)
+            h=len(chunk)*step+2*pad+(1 if summary else 5)
             item(('text',chunk,f,fg,bg,pad,step,h),h)
     # Exact table parsers: retain source suffixes, timestamps and warnings.
     # A nonmatching row falls back to the original wrapped text, never guessed.
@@ -1339,20 +1339,20 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     def tabrow(kind,values,suffix=None):
         nonlocal table_kind
         if kind=='range':
-            widths=(250,225,300,300,309);labels=('Bölüm','Medyan','%50','%80','%90')
+            widths=(275,245,340,340,344);labels=('Bölüm','Medyan','%50','%80','%90')
         elif kind=='comparison':
-            widths=(400,328,328,328);labels=('Barem türü','Model','Piyasa','Fark')
+            widths=(445,365,365,369);labels=('Barem türü','Model','Piyasa','Fark')
         elif kind=='period_comparison':
-            widths=(190,210,210,240,240,294);labels=('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')
+            widths=(215,230,230,275,275,319);labels=('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')
         else:
-            widths=(340,348,348,348);labels=('Bölüm','Ev','Dep.','Toplam')
+            widths=(380,388,388,388);labels=('Bölüm','Ev','Dep.','Toplam')
         if (any(measure.textlength(v,font=tabfont)>w-20 for v,w in zip(values,widths))
                 or any(measure.textlength(v,font=tabbold)>w-20 for v,w in zip(labels,widths))):
             return False
         detail=wrapped(suffix,small,VISUAL_WIDTH-80) if suffix else []
-        row_base=52 if summary and kind=='comparison' else 62
-        detail_step=46 if summary and kind=='comparison' else 49
-        head_height=54 if summary and kind=='comparison' else 60
+        row_base=48 if summary and kind=='comparison' else 65
+        detail_step=43 if summary and kind=='comparison' else 52
+        head_height=50 if summary and kind=='comparison' else 65
         height=row_base+len(detail)*detail_step+(3 if summary and detail else 8 if detail else 0)
         if table_kind!=kind or not pages[-1] or used+height>available:
             if used+head_height+height>available and pages[-1]:
@@ -1409,7 +1409,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
             continue
         score=re.fullmatch(score_pattern,line)
         if score:
-            item(('score',score[1],score[2],160),160)
+            item(('score',score[1],score[2],142 if summary else 160),142 if summary else 160)
         elif line.startswith('Güven = ') and not line.startswith('Güven = veri/kanıt endeksi:'):
             risk='Yüksek' if 'Risk = Yüksek' in line else 'Orta' if 'Risk = Orta' in line else 'Düşük' if 'Risk = Düşük' in line else None
             block(line,bold,'#8f2833' if risk=='Yüksek' else ink,
@@ -1442,9 +1442,9 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     for row in pages[page]:
         if row[0]=='score':
             for x,label,value in ((24,'EV',row[1]),(VISUAL_WIDTH//2+8,'DEPLASMAN',row[2])):
-                d.rounded_rectangle((x,y,x+VISUAL_WIDTH//2-32,y+148),radius=18,fill=blue)
-                d.text((x+15,y+8),label,font=small,fill=muted)
-                d.text((x+15,y+50),value,font=large,fill=ink)
+                d.rounded_rectangle((x,y,x+VISUAL_WIDTH//2-32,y+row[-1]-12),radius=18,fill=blue)
+                d.text((x+15,y+5),label,font=small,fill=muted)
+                d.text((x+15,y+42 if summary else y+50),value,font=large,fill=ink)
             y+=row[-1]
         elif row[0]=='table':
             _,values,widths,detail,is_header,h,row_base,detail_step=row
@@ -1467,6 +1467,8 @@ def visual_summary_panel(body, page=0, *, match_name=None):
     footer='Fark = model − piyasa; ham model.' if any(row[0]=='table' and len(row[1]) in (4,6) and (row[1][0]=='Barem türü' or len(row[1])==6) for row in pages[page]) else 'Ham model · sunum anındaki gözlem'
     d.text((28,y+15),footer,font=small,fill=muted)
     canvas=canvas.crop((0,0,VISUAL_WIDTH,y+80))
+    if canvas.height>VISUAL_HEIGHT:
+        raise ValueError('VISUAL_ASPECT_LIMIT')
     stream=io.BytesIO()
     canvas.save(stream,format='PNG',optimize=False)
     data=stream.getvalue()
