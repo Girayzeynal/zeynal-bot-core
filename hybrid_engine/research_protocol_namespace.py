@@ -13,7 +13,7 @@ from pathlib import Path
 import hashlib
 import json
 
-FAMILIES=("adaptive-v2","nba-v3","current-assessment")
+FAMILIES=("adaptive-v2","nba-v3","current-assessment","nba-challenger")
 
 
 def namespace(root, family, *, policy, source_pins):

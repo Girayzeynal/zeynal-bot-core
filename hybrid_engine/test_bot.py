@@ -600,7 +600,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.nba_overnight import NBAOvernightScheduler,LiveNBAHybridService
         if isinstance(nba_service,LiveNBAHybridService):
             app.bot_data['nba_overnight_scheduler']=NBAOvernightScheduler(nba_service,app.bot_data['nba_fixture_loader'],
-                root/'nba-overnight',root/'challenger-research'/'protocol')
+                root/'nba-overnight',root/'challenger-research'/'protocol',
+                protocol_rollover_root=root if staging else None)
     if not replay_only and (europe_services or app.bot_data.get('nba_overnight_scheduler')):
         from hybrid_engine.adaptive_worker import AdaptiveWorker
         from hybrid_engine.research_protocol_namespace import namespace

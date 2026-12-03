@@ -42,6 +42,12 @@ def error_code(exc):
                 3:'SQLITE_ACCESS',8:'SQLITE_ACCESS',23:'SQLITE_ACCESS',
                 10:'SQLITE_IO',13:'SQLITE_FULL',1:'SQLITE_STATEMENT_ERROR'}.get(primary,'SQLITE_OTHER')
     if isinstance(exc,OSError):return 'REPORT_FILE_ACCESS_OR_IO'
+    from hybrid_engine.challenger_protocol_transition import ProtocolTransitionError
+    if isinstance(exc,ProtocolTransitionError) and str(exc) in (
+        'CHALLENGER_EXISTING_REGISTRATION_REQUIRED','CHALLENGER_LEGACY_PLAN_INVALID',
+        'CHALLENGER_UNAPPROVED_PROTOCOL_CHANGE','CHALLENGER_SUCCESSOR_CLOCK_CONFLICT',
+        'CHALLENGER_SUCCESSOR_PIN_CONFLICT'):
+        return str(exc)
     if isinstance(exc,(ValueError,KeyError,TypeError)):return 'REPORT_VALIDATION_FAILED'
     return 'REPORT_RUNTIME_FAILURE'
 
@@ -82,19 +88,32 @@ async def upcoming(loader,now):
 
 
 class NBAOvernightScheduler:
-    def __init__(self,service,loader,directory,protocol_directory,*,clock=time.time,maximum=2):
+    def __init__(self,service,loader,directory,protocol_directory,*,clock=time.time,maximum=2,protocol_rollover_root=None):
         if not isinstance(service,LiveNBAHybridService) or type(maximum) is not int or not 1<=maximum<=4:
             raise ValueError('NBA_AUTO_VERIFIED_SERVICE_AND_BOUNDED_MAXIMUM_REQUIRED')
         self.service=service;self.loader=loader;self.root=local_path(directory);self.protocol=local_path(protocol_directory)
         if not isinstance(service.ledger,PrematchDeadlineLedger):service.ledger=PrematchDeadlineLedger(service.ledger)
         self.clock=clock;self.maximum=maximum;self.running=False;self.last_report=None;self.next_scan=0;self.retry={}
         self.capture_retry_at=0;self.progress_retry_at=0
+        self.protocol_rollover_root=protocol_rollover_root
+        self.protocol_transition=None
         # Reuse bounded append-only journal storage, not European scheduling.
         self.journal=EuropeanPrematchScheduler({},self.root,clock=clock)
 
+    def active_protocol(self):
+        if self.protocol_rollover_root is None:return self.protocol
+        from hybrid_engine.challenger_protocol_transition import resolve_protocol
+        path,meta=resolve_protocol(self.protocol,self.protocol_rollover_root)
+        self.protocol_transition=meta
+        if meta.get('created'):
+            LOG.info('NBA challenger successor registered: old=%s new=%s; separate prospective cohort',
+                meta['previous_protocol_sha256'],meta['protocol_sha256'])
+        return path
+
     def capture(self):
         from hybrid_engine.challenger_forward import capture
-        r=capture(self.service.ledger.path,self.service.assets,self.protocol,maximum=4)
+        r=capture(self.service.ledger.path,self.service.assets,self.active_protocol(),maximum=4)
+        if self.protocol_transition:r['protocol_transition']=dict(self.protocol_transition)
         # The reused legacy function reports its original CLI entry location.
         # Annotate our real execution context without rewriting any forecast.
         r['legacy_entry_location']=r['inference_location']
@@ -103,8 +122,8 @@ class NBAOvernightScheduler:
 
     def progress(self):
         from hybrid_engine.challenger_forward import performance
-        r=performance(self.service.ledger.path,self.protocol)
-        return dict(status='REGISTERED_PROTOCOL_VALID',protocol_sha256=r['protocol_sha256'],
+        r=performance(self.service.ledger.path,self.active_protocol())
+        return dict(status='REGISTERED_PROTOCOL_VALID',protocol_transition=self.protocol_transition,protocol_sha256=r['protocol_sha256'],
             settled=r['settled'],pending=r['pending'],groups=[dict(cohort=g['cohort'],
                 matched=g['preregistered_primary_interval']['n'],day_clusters=g['preregistered_primary_interval']['day_clusters'],
                 gate=g['primary_statistical_gate']) for g in r['groups']],
