@@ -180,6 +180,30 @@ async def prepare_visual_summary(body):
         return None
 
 
+async def prepare_visual_panel(body,page=0):
+    if not visual_summary_enabled():return None
+    try:
+        from hybrid_engine.production_mobile_ui import visual_summary_panel
+        return await asyncio.wait_for(asyncio.to_thread(visual_summary_panel,body,page),timeout=4)
+    except (ImportError,OSError,ValueError,TypeError,AttributeError,RuntimeError,asyncio.TimeoutError):
+        import logging
+        logging.getLogger(__name__).warning('Visual page unavailable; existing card retained')
+        return None
+
+
+def visual_navigation_markup(markup,token,section,logical_page,visual_page,count):
+    from telegram import InlineKeyboardButton,InlineKeyboardMarkup
+    if count<=1:return markup
+    rows=[list(row) for row in markup.inline_keyboard]
+    prefix=f'zdec:{token}:{section}:{logical_page}:'
+    nav=[]
+    if visual_page>0:nav.append(InlineKeyboardButton('‹ Görsel',callback_data=prefix+str(visual_page-1)))
+    nav.append(InlineKeyboardButton(f'Görsel {visual_page+1}/{count}',callback_data=prefix+str(visual_page)))
+    if visual_page+1<count:nav.append(InlineKeyboardButton('Görsel ›',callback_data=prefix+str(visual_page+1)))
+    rows.insert(0,nav)
+    return InlineKeyboardMarkup(rows)
+
+
 def visual_summary_body(entry,now):
     """Apply existing freshness rules at display time, not a new analysis."""
     from hybrid_engine.telegram_premium_ui import page_view
@@ -210,7 +234,7 @@ def install_decision_callbacks(application):
         query=update.callback_query
         if query is None or update.effective_chat is None:return
         fields=(query.data or '').split(':')
-        if len(fields) not in (3,4) or fields[0]!='zdec':return
+        if len(fields) not in (3,4,5) or fields[0]!='zdec':return
         _,token,section=fields[:3]
         state=application.bot_data;cache=state.get('premium_reports',{})
         entry=cache.get(token)
@@ -220,7 +244,9 @@ def install_decision_callbacks(application):
         if entry.get('chat_id')!=update.effective_chat.id:
             await query.answer('Yetkisiz kart.',show_alert=True)
             raise ApplicationHandlerStop
-        page=int(fields[3]) if len(fields)==4 else 0
+        page=int(fields[3]) if len(fields)>=4 else 0
+        visual_page=int(fields[4]) if len(fields)==5 else 0
+        if len(fields)==5 and not getattr(query.message,'photo',None):raise ApplicationHandlerStop
         now=int(time.time())
         if section=='refresh':
             if entry.get('restored_archive_session') or now>=entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
@@ -248,7 +274,13 @@ def install_decision_callbacks(application):
                 # archive admission. The existing analysis service reports
                 # its own P0 abstention in the returned summary.
                 code=str(exc) if isinstance(exc,ValueError) and str(exc).isupper() and len(str(exc))<=100 and str(exc).replace('_','').isalnum() else type(exc).__name__
-                await query.message.reply_text('Yenileme doğrulanamadı; önceki kart ve ilk tahmin korundu. Tanı: '+code)
+                failure_text='Yenileme doğrulanamadı; önceki kart ve ilk tahmin korundu. Tanı: '+code
+                if getattr(query.message,'photo',None):
+                    try:
+                        await query.edit_message_caption(caption=failure_text,reply_markup=query.message.reply_markup)
+                    except Exception:pass
+                else:
+                    await query.message.reply_text(failure_text)
             raise ApplicationHandlerStop
         if section not in ('summary','period','ranges','market','audit','roster','archive'):
             return
@@ -257,7 +289,7 @@ def install_decision_callbacks(application):
         if section=='market':
             # Page 2 uses the existing bulletin reader and same original match
             # context. Raw program only unless already bound pages exist.
-            if page==1 and not entry.get('restored_archive_session') and now<entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
+            if page==1 and len(fields)!=5 and not entry.get('restored_archive_session') and now<entry['tipoff_utc']-PREMATCH_MINIMUM_LEAD_SECONDS:
                 fixture=entry.get('roster_context')
                 bulletin=state.get('iddaa_bulletin')
                 valid=entry.get('iddaa_bulletin_expires_at_utc',0)
@@ -309,22 +341,28 @@ def install_decision_callbacks(application):
             from_photo=bool(getattr(query.message,'photo',None))
             if from_photo and entry.get('p0_candidate_sha256'):
                 raise ValueError('P0_PHOTO_CALLBACK_REFUSED')
-            png=await prepare_visual_summary(body) if section=='summary' and not entry.get('p0_candidate_sha256') else None
-            if png is not None:
+            if from_photo:
+                panel=await prepare_visual_panel(body,visual_page)
+                if panel is None:
+                    # No new messages and no loss of navigation on failure.
+                    try:
+                        await query.edit_message_caption(caption='Görsel sayfa açılamadı; mevcut kart korundu.',reply_markup=query.message.reply_markup)
+                    except Exception:pass
+                    raise ApplicationHandlerStop
+                png,visual_count=panel
+                markup=visual_navigation_markup(markup,token,section,page,visual_page,visual_count)
                 import io
+                from telegram import InputMediaPhoto
                 stream=io.BytesIO(png);stream.name='zeynal-summary.png'
-                if from_photo:
-                    from telegram import InputMediaPhoto
-                    sent=await query.edit_message_media(InputMediaPhoto(stream,caption=VISUAL_CAPTION),reply_markup=markup)
-                else:
-                    sent=await query.message.reply_photo(stream,caption=VISUAL_CAPTION,reply_markup=markup)
-            elif from_photo:
-                sent=await query.message.reply_text(body,parse_mode='HTML',disable_web_page_preview=True,reply_markup=markup)
+                sent=await query.edit_message_media(InputMediaPhoto(stream,caption=VISUAL_CAPTION),reply_markup=markup)
             else:
+                # Native text sessions stay native; P0 exact edit proof intact.
                 sent=await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,reply_markup=markup)
             if section=='audit' and page==0 and entry.get('p0_initial_delivery_key'):
                 await asyncio.to_thread(record_nba_p0_detail_delivery,state['delivery_journal'],entry,token,body,sent,
                     getattr(query.message,'message_id',None),getattr(update,'update_id',None))
+        except ApplicationHandlerStop:
+            raise
         except Exception as exc:
             if 'Message is not modified' not in str(exc):
                 import logging
@@ -332,7 +370,7 @@ def install_decision_callbacks(application):
         raise ApplicationHandlerStop
 
     application.add_handler(CallbackQueryHandler(callback,
-        pattern=r'^zdec:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|refresh)(?::[0-9]{1,3})?$'),group=-50)
+        pattern=r'^zdec:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|refresh)(?::[0-9]{1,3}(?::[0-9]{1,2})?)?$'),group=-50)
     application.bot_data['decision_callback_installed']=True
 
 
@@ -368,7 +406,7 @@ async def reply_analysis(update,context,report,service):
                 has_buttons=report.get('reply_markup') is not None)
     # Only exact, bound mobile summaries qualify. European and P0 paths
     # retain canonical native text delivery; visual companions are separate.
-    visual_entry=None;visual_body=None;primary_png=None;companion=False
+    visual_entry=None;visual_body=None;primary_png=None;primary_markup=None;companion=False
     if visual_summary_enabled() and len(parts)==1 and report.get('reply_markup'):
         try:
             callback_data=report['reply_markup'].inline_keyboard[0][0].callback_data
@@ -378,10 +416,16 @@ async def reply_analysis(update,context,report,service):
                 visual_entry=e
                 if e.get('decision_card') and not p0 and not e.get('p0_candidate_sha256'):
                     visual_body=visual_summary_body(e,int(time.time()))
-                    primary_png=await prepare_visual_summary(visual_body)
+                    panel=await prepare_visual_panel(visual_body)
+                    if panel is not None:
+                        primary_png,visual_count=panel
+                        primary_markup=visual_navigation_markup(report['reply_markup'],token,'summary',0,0,visual_count)
                 else:companion=True
         except (ValueError,KeyError,AttributeError,TypeError,IndexError):
             visual_entry=None
+    refresh_photo=refresh and bool(getattr(message,'photo',None))
+    if refresh_photo and visual_entry is not None and not companion and primary_png is None:
+        raise ValueError('VISUAL_REFRESH_RENDER_UNAVAILABLE')
     for i,text in enumerate(parts):
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
         part_key=key+':part:'+str(i) if journal else None
@@ -404,7 +448,7 @@ async def reply_analysis(update,context,report,service):
             import hashlib
             # Legacy transport evidence is text-specific. Do not claim its
             # acceptance for a photo. Preserve separate exact visual pins.
-            event.update(delivery_kind='TELEGRAM_VISUAL_SUMMARY',
+            event.update(delivery_kind='TELEGRAM_VISUAL_SUMMARY_EDIT' if refresh_photo else 'TELEGRAM_VISUAL_SUMMARY',
                 canonical_summary_sha256=digest(text),rendered_summary_sha256=digest(visual_body),
                 media_sha256=hashlib.sha256(png).hexdigest(),message_sha256=digest(VISUAL_CAPTION))
         elif acceptance:event['release_acceptance']=acceptance
@@ -414,7 +458,11 @@ async def reply_analysis(update,context,report,service):
             if png is not None:
                 import io
                 stream=io.BytesIO(png);stream.name='zeynal-summary.png'
-                sent=await message.reply_photo(stream,caption=VISUAL_CAPTION,reply_markup=report['reply_markup'])
+                if refresh_photo:
+                    from telegram import InputMediaPhoto
+                    sent=await update.callback_query.edit_message_media(InputMediaPhoto(stream,caption=VISUAL_CAPTION),reply_markup=primary_markup)
+                else:
+                    sent=await message.reply_photo(stream,caption=VISUAL_CAPTION,reply_markup=primary_markup)
             else:
                 sent=await message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True,
                     reply_markup=report.get('reply_markup') if i==0 else None)
@@ -422,7 +470,7 @@ async def reply_analysis(update,context,report,service):
             if journal:await asyncio.to_thread(journal.append,part_key+':result',dict(event,status='NOT_CONFIRMED',error_type=type(exc).__name__))
             raise
         if journal:
-            date=getattr(sent,'date',None)
+            date=getattr(sent,'edit_date' if png is not None and refresh_photo else 'date',None)
             stamp=int(date.timestamp()) if isinstance(date,datetime) and date.tzinfo is not None else None
             await asyncio.to_thread(journal.append,part_key+':result',dict(event,
                 status='TELEGRAM_ACCEPTED' if stamp is not None else 'SERVER_DATE_UNAVAILABLE',
