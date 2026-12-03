@@ -1468,7 +1468,7 @@ def visual_summary_panel(body, page=0, *, match_name=None):
                 d.text((36,y+pad+i*step),line,font=f,fill=fg)
             y+=h
     d.line((24,y+3,VISUAL_WIDTH-24,y+3),fill='#dce3eb',width=2)
-    footer='Fark = model − piyasa; ham model.' if any(row[0]=='table' and len(row[1]) in (4,6) and (row[1][0]=='Barem türü' or len(row[1])==6) for row in pages[page]) else 'Ham model · sunum anındaki gözlem'
+    footer='Fark = model − piyasa; ham model · kalibrasyon teyitsiz.' if any(row[0]=='table' and len(row[1]) in (4,6) and (row[1][0]=='Barem türü' or len(row[1])==6) for row in pages[page]) else 'Ham model · kalibrasyon teyitsiz.'
     d.text((28,y+15),footer,font=small,fill=muted)
     canvas=canvas.crop((0,0,VISUAL_WIDTH,y+100))
     if canvas.height>page_height:
