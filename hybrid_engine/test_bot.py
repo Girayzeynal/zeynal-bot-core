@@ -298,7 +298,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 if callable(rotation_reader):
                     rotation_selection=await rotation_reader(snapshot)
                 assessments=app.bot_data.get('current_assessments')
-                selection=await select_assessment(assessments,snapshot) if assessments is not None and rotation_selection is None else None
+                # P0 staging gets a bounded 5-second archive-read allowance;
+                # producer, asset validation, expiry and prematch gates unchanged.
+                selection=await select_assessment(assessments,snapshot,**({'timeout':5.0} if shared_p0_root else {})) if assessments is not None and rotation_selection is None else None
                 try:
                     evidence=observed_market_evidence(
                         nba_service.assets,
@@ -698,7 +700,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     def prepare(force=False):
                         observed=p0_sources.prepare(stored,force=force)
                         response['p0_auto_source']={k:observed.get(k) for k in
-                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason','fallback_review_sha256','fallback_display_only','source_failure','source_status_counts')}
+                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason','fallback_review_sha256','fallback_display_only','source_failure','source_status_counts','display_review_sha256','display_directory_sha256')}
                         pin=observed.get('review_sha256')
                         if not pin:
                             retry=observed.get('next_attempt_utc')

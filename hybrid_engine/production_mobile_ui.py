@@ -516,10 +516,13 @@ def decision_roster_groups(entry,now):
 def decision_roster_summary(entry,now):
     groups,excluded,bound=decision_roster_groups(entry,now)
     result=[decision_roster_header(entry,now)]
+    if entry.get('decision_roster_partial_at_utc'):
+        stamp=entry['decision_roster_partial_at_utc']
+        result.append('KISMİ KAYNAK GÖZLEMİ · '+tsi(stamp)+' · yaş '+str(max(0,(now-stamp)//60))+' dk · P0 kabulü/katılım teyidi değildir.')
     if entry.get('decision_roster_fallback_missing'):
         result.append('FALLBACK — bu maç için doğrulanabilir önceki kadro kaydı bulunamadı; veri uydurulmadı.')
     if entry.get('decision_roster_fallback_at_utc'):
-        result.append('FALLBACK — son arşiv gözlemi: '+tsi(entry['decision_roster_fallback_at_utc'])+'; güncel katılım veya skor girdisi değildir.')
+        result.append('FALLBACK — son arşiv gözlemi: '+tsi(entry['decision_roster_fallback_at_utc'])+' · yaş '+str(max(0,(now-entry['decision_roster_fallback_at_utc'])//60))+' dk; güncel katılım veya skor girdisi değildir.')
     if not bound:
         return '\n'.join(result+['Kimlik bağlı kısa liste yok; mevcut kanıtlar Model / Kaynak bölümünde.'])
     teams=entry['decision_roster_teams']
@@ -564,10 +567,10 @@ def decision_roster_summary(entry,now):
             result.append('Eski/belirsiz: '+html.escape('; '.join(sorted(older[tid]))))
         if not recent[tid] and not older[tid]:result.append('Eşleşmiş durum satırı yok; tam kadro kanıtı değildir.')
     if excluded:result.append('Kimliği/kadrosu eşleşmeyen '+str(excluded)+' ham satır kısa listede gösterilmedi.')
-    result.append('Tekil oyuncu: '+str(len(groups))+' · Ayrıntılı kaynak saatleri ve S1/S2 dakikaları sonraki sayfalarda.')
+    result.append('Tekil oyuncu: '+str(len(groups))+' · Ayrıntılı kaynak ve varsa S1/S2 kanıtları Model / Kaynak bölümünde.')
     value='\n'.join(result)
     if len(value.encode('utf-16-le'))//2>3500:
-        return decision_roster_header(entry,now)+'\nKısa liste mesaj sınırını aştı; ayrıntılı kanıtlar sonraki sayfalarda.'
+        return decision_roster_header(entry,now)+'\nKısa liste mesaj sınırını aştı; ayrıntılı kanıtlar Model / Kaynak bölümünde.'
     return value
 
 
@@ -731,6 +734,28 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                     entry['decision_roster_teams']={str(original[s]['provider_id']):original[s]['official_name'] for s in ('home','away')}
                     entry['decision_roster_directories']=v.get('directory_witnesses',{})
                     entry['decision_roster_fallback_at_utc']=v['observed_at_utc']
+        # Independently collected directory evidence can support a partial
+        # source display, not the P0 model. Bind both immutable receipts.
+        if not entry.get('decision_roster_fallback_at_utc'):
+            rp_pin=auto.get('display_review_sha256');dp_pin=auto.get('display_directory_sha256')
+            def valid_pin(pin):return isinstance(pin,str) and len(pin)==64 and all(c in '0123456789abcdef' for c in pin)
+            if valid_pin(rp_pin) and valid_pin(dp_pin):
+                root=Path(state['nba_p0_archive_root'])
+                rp=root/'roster'/('review-'+rp_pin+'.json');dp=root/'receipts'/('nba-p0-directory-'+dp_pin+'.json')
+                if all(not f.is_symlink() and f.is_file() and f.stat().st_size<=1024*1024 for f in (rp,dp)):
+                    w=json.loads(rp.read_text());v=w['payload'];d=json.loads(dp.read_text())
+                    from hybrid_engine.p0_automatic_sources import matches_original
+                    if (w['sha256']==rp_pin==digest(v) and matches_original(v,original)
+                        and digest(d)==dp_pin and d.get('format')=='NBA_P0_DIRECTORY_EVIDENCE_V1'
+                        and d.get('source_review_sha256')==rp_pin and d.get('fixture_id')==original['fixture_id']
+                        and type(v.get('observed_at_utc')) is int and 0<v['observed_at_utc']<=d.get('observed_at_utc',0)<=int(time.time())):
+                        entry['decision_roster_records']=v.get('records',[])
+                        entry['decision_roster_teams']={str(original[s]['provider_id']):original[s]['official_name'] for s in ('home','away')}
+                        entry['decision_roster_directories']=d.get('directories',{})
+                        _,_,bound=decision_roster_groups(entry,int(time.time()))
+                        if bound:
+                            entry['decision_roster_partial_at_utc']=v['observed_at_utc']
+                            entry.pop('decision_roster_fallback_missing',None)
         note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:240])
         summary=old_summary+'\n\n'+note+'\n'+clock
         if len(summary.encode('utf-16-le'))//2>3500:

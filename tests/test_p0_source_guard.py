@@ -137,3 +137,81 @@ def test_scoped_circuit_does_not_block_independent_source(tmp_path,http,status):
     assert review._get(espn,time.monotonic()+5)['body']==body
     with pytest.raises(SourceDeferred):review._get(URL,time.monotonic()+5)
     assert calls==[espn]
+
+
+def test_legacy_scope_recovered_only_from_exact_native_receipt(tmp_path):
+    import json
+    from hybrid_engine.current_roster import PREFIX
+    now=int(time.time());root=tmp_path/'roster';root.mkdir()
+    old=dict(observed_at_utc=now,next_attempt_utc=now+1800,http_status=429,status='SOURCE_HTTP_ERROR')
+    old_path=root/('p0-auto-failure-'+digest(old)+'.json');old_path.write_text(json.dumps(old))
+    cache=SharedRosterCache(root,clock=lambda:now)
+    espn=PREFIX+'summary?event=123'
+    assert cache.blocked(espn)['scope']=='LEGACY_UNKNOWN'
+    native=dict(format='NBA_SOURCE_FAILURE_V1',url=URL,scope='HOST',status='SOURCE_HTTP_ERROR',
+        http_status=429,observed_at_utc=now,next_attempt_utc=now+1800)
+    (root/('nba-source-failure-'+digest(native)+'.json')).write_text(json.dumps(native))
+    assert cache.blocked(URL)['legacy_scope_recovered']
+    assert cache.blocked(espn) is None
+    assert json.loads(old_path.read_text())==old
+
+
+def test_304_followed_by_fresh_200_after_quiet_window(tmp_path):
+    import json
+    now=[int(time.time())];body=b'%PDF-1.4 fixture';pin=hashlib.sha256(body).hexdigest()
+    meta=dict(url=URL,status='RECEIVED',http_status=200,started_at_utc=now[0]-302,
+              observed_at_utc=now[0]-301,body_sha256=pin,etag='"old"')
+    (tmp_path/('source-'+digest(meta)+'.json')).write_text(json.dumps(dict(meta,body_hex=body.hex())))
+    calls=[]
+    def getter(url,*,deadline,headers=None):
+        calls.append(headers)
+        if headers:return dict(url=url,status='SOURCE_NOT_MODIFIED',http_status=304)
+        return dict(url=url,status='RECEIVED',http_status=200,started_at_utc=now[0],
+            observed_at_utc=now[0],body_sha256=pin,body=body,etag='"old"')
+    cache=SharedRosterCache(tmp_path,clock=lambda:now[0])
+    with pytest.raises(SourceDeferred):SharedRosterReview(cache,getter=getter,clock=lambda:now[0],abort_cycle=True)._get(URL,time.monotonic()+5)
+    now[0]+=300
+    fresh=SharedRosterReview(cache,getter=getter,clock=lambda:now[0],abort_cycle=True)._get(URL,time.monotonic()+5)
+    assert calls==[{'If-None-Match':'"old"'},None]
+    assert fresh['observed_at_utc']==now[0] and fresh['http_status']==200
+    assert len(list(tmp_path.glob('source-*.json')))==2
+
+
+def test_p0_card_does_not_start_second_legacy_source_pipeline():
+    from types import SimpleNamespace
+    from hybrid_engine.auto_nba_evidence import schedule_auto
+    app=SimpleNamespace(bot_data={'auto_nba_player_pipeline':{'chat_id':123}})
+    assert schedule_auto(app,'NBA',{'status':'ANALYSIS_OK','p0_mobile_card':True},123) is False
+    assert 'auto_nba_last_attempt' not in app.bot_data
+
+
+def test_independent_history_continues_after_pdf_error(tmp_path,monkeypatch):
+    from collections import Counter
+    from hybrid_engine import p0_automatic_sources as auto
+    now=int(time.time())
+    original=dict(league='NBA',fixture_id='game-1',season='2026/2027',fixture_start_utc=now+3600,
+        provider_fixture_ids=['123'],home=dict(provider_id='1',official_name='Home'),away=dict(provider_id='2',official_name='Away'))
+    cache=SharedRosterCache(tmp_path/'roster',clock=lambda:now)
+    monkeypatch.setattr(auto,'history_due',lambda *a:['1','2'])
+    monkeypatch.setattr(auto,'fresh_review',lambda *a:None)
+    class Agent:
+        calls=0;counts=Counter();storage_limited=False
+        def __init__(self,*a,**kw):pass
+        def _disk(self):pass
+        def _index_archive(self):pass
+        def _roster_get(self,*a,**kw):raise AssertionError('no network')
+        def nba_p0_targets(self,*a):
+            self.calls+=2
+            return 2026,[dict(canonical_id='game-1',start_ts_utc=now+3600,provider_fixture_ids=['123'],home_team_id='1',away_team_id='2')]
+        def nba_p0_rosters(self,*a):
+            self.calls+=1
+            cache.note_failure(dict(http_status=403,status='SOURCE_HTTP_ERROR'),url=URL)
+            raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK',cache.blocked(URL))
+        def nba_p0_history(self,*a,**kw):
+            self.calls+=13
+            return {'1':{'history_ready':True},'2':{'history_ready':True}}
+    out=P0AutomaticSources(tmp_path,cache,clock=lambda:now,agent_factory=Agent).prepare(original)
+    assert out['status']=='P0_AUTO_SOURCE_FALLBACK' and out['actual_cycle_requests']==16
+    assert out['source_failure']['http_status']==403
+    assert all(v['history_ready'] for v in out['history'].values())
+    assert out['review_sha256'] is None and out['forecast_created'] is False

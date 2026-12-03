@@ -46,6 +46,29 @@ class SharedRosterCache:
         self.receipts = {}
         self.extractions = {}
 
+    def _legacy_scope(self,row):
+        # Recover only an unambiguous hash-verified native failure with
+        # the exact original event clock. Never rewrite old evidence.
+        candidates=[]
+        for root,prefix in ((self.directory,'nba-source-failure-'),(self.directory.parent/'receipts','nba-p0-native-failure-')):
+            paths=list(root.glob(prefix+'*.json'))
+            if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_FAILURE_SCAN_BUDGET')
+            for path in paths:
+                v=read_pinned(path,prefix,8192)
+                if (v.get('observed_at_utc')!=row['observed_at_utc'] or v.get('http_status')!=row.get('http_status')
+                    or type(v.get('next_attempt_utc')) is not int or max(row['observed_at_utc']+COOLDOWN,v['next_attempt_utc'])!=row['next_attempt_utc']):continue
+                url=v.get('url','')
+                if not (allowed_url(url) or native_allowed('ESPN',url)):continue
+                scope='HOST' if row.get('http_status') in (401,403,429) else 'URL'
+                if prefix=='nba-source-failure-' and (v.get('format')!='NBA_SOURCE_FAILURE_V1' or v.get('scope')!=scope or v.get('status')!=row.get('status')):continue
+                if prefix=='nba-p0-native-failure-' and v.get('format')!='NBA_P0_NATIVE_FAILURE_V1':continue
+                candidates.append((scope,url))
+        keys={(scope,urlsplit(url).hostname if scope=='HOST' else url) for scope,url in candidates}
+        if len(keys)==1:
+            scope,url=sorted(candidates)[0]
+            return dict(row,scope=scope,url=url,legacy_scope_recovered=True)
+        return dict(row,scope='LEGACY_UNKNOWN',url=None)
+
     def active_failures(self):
         now=int(self.clock()); rows=[]
         paths=list(self.directory.glob('p0-auto-failure-*.json'))
@@ -59,7 +82,7 @@ class SharedRosterCache:
             if 'url' not in row:
                 # V1 receipts omitted source identity. Preserve their remaining
                 # cooldown conservatively; never delete/rewrite old evidence.
-                row=dict(row,scope='LEGACY_UNKNOWN',url=None)
+                row=self._legacy_scope(row)
             elif (not (allowed_url(row['url']) or native_allowed('ESPN',row['url']))
                     or row.get('scope') not in ('HOST','URL')
                     or row['scope']!=('HOST' if row.get('http_status') in (401,403,429) else 'URL')):
@@ -93,18 +116,22 @@ class SharedRosterCache:
         publish_json(self.directory/('p0-auto-failure-'+digest(row)+'.json'),row)
         return True
 
-    def recently_validated(self,url,prior):
-        now=int(self.clock())
+    def last_validation(self,url,prior):
+        now=int(self.clock());latest=0
         paths=list(self.directory.glob('p0-pdf-validation-*.json'))
         if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_VALIDATION_SCAN_BUDGET')
         for path in paths:
-            if path.stat().st_mtime<now-TTL:continue
+            if path.stat().st_mtime<now-1800:continue
             row=read_pinned(path,'p0-pdf-validation-',8192)
             stamp=row.get('checked_at_utc')
             if (row.get('url')==url and row.get('pdf_sha256')==prior['body_sha256']
                     and row.get('original_observed_at_utc')==prior['observed_at_utc'] and row.get('http_status')==304
-                    and type(stamp) is int and 0<=now-stamp<TTL):return True
-        return False
+                    and type(stamp) is int and 0<=now-stamp<=1800):latest=max(latest,stamp)
+        return latest
+
+    def recently_validated(self,url,prior):
+        stamp=self.last_validation(url,prior)
+        return bool(stamp and int(self.clock())-stamp<TTL)
 
     def last_pdf(self,url):
         now=int(self.clock()); best=None
@@ -234,10 +261,14 @@ class SharedRosterReview(CurrentRosterReview):
                 self.sources[url] = cached
             prior=self.shared.last_pdf(url) if url.endswith('.pdf') and cached is None else None
             headers={}
-            if prior and self.shared.recently_validated(url,prior):
-                self.last_source_failure=dict(status='SOURCE_NOT_MODIFIED',http_status=304,actual_http_attempted=False)
-                raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT') if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
-            if prior:
+            validation=self.shared.last_validation(url,prior) if prior else 0
+            if validation and int(self.clock())-validation<TTL:
+                self.last_source_failure=dict(url=url,status='SOURCE_NOT_MODIFIED',http_status=304,actual_http_attempted=False,next_attempt_utc=validation+TTL)
+                raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT',self.last_source_failure) if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
+            # The unchanged gate requires a real recent 200. After one 304
+            # and its quiet window, permit the normal bounded GET instead
+            # of starving acceptance with repeated 304 responses.
+            if prior and not validation:
                 for field,header in (('etag','If-None-Match'),('last_modified','If-Modified-Since')):
                     value=prior.get(field)
                     if isinstance(value,str) and 0<len(value)<=512 and '\r' not in value and '\n' not in value:headers[header]=value
@@ -252,10 +283,13 @@ class SharedRosterReview(CurrentRosterReview):
                     row=dict(url=url,pdf_sha256=prior['body_sha256'],original_observed_at_utc=prior['observed_at_utc'],checked_at_utc=int(self.clock()),http_status=304)
                     publish_json(self.shared.directory/('p0-pdf-validation-'+digest(row)+'.json'),row)
                     # Original 200 and 5-minute acceptance clock are unchanged.
-                    raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT') if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
+                    self.last_source_failure=dict(url=url,status='SOURCE_NOT_MODIFIED',http_status=304,actual_http_attempted=True,next_attempt_utc=row['checked_at_utc']+TTL)
+                    raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT',self.last_source_failure) if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
                 if self.shared.note_failure(failure,url=url) or failure.get('status') in ('NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST','P0_AUTO_COOLDOWN_NO_REQUEST','ROSTER_SOURCE_COOLDOWN'):
                     blocked=self.shared.blocked(url)
-                    self.last_source_failure=dict(failure,url=url,**({'scope':blocked['scope'],'next_attempt_utc':blocked['next_attempt_utc']} if blocked else {})) if 'url' not in failure else dict(failure,**({'scope':blocked['scope'],'next_attempt_utc':blocked['next_attempt_utc']} if blocked else {}))
+                    self.last_source_failure=dict(failure,url=url)
+                    if blocked:
+                        self.last_source_failure.update(scope=blocked['scope'],next_attempt_utc=blocked['next_attempt_utc'],observed_at_utc=blocked['observed_at_utc'])
                     raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK',self.last_source_failure) if self.abort_cycle else ValueError('P0_AUTO_SOURCE_FALLBACK')
                 raise
             finally:
@@ -408,6 +442,11 @@ class P0AutomaticSources:
                     fallback_review_sha256=fallback_review(self.root,original,int(self.clock())),
                     fallback_display_only=True,
                     next_attempt_utc=max(until if type(until) is int else 0,result.get('next_attempt_utc') or 0))
+        if result.get('review_sha256') is None:
+            reports=result.get('roster') or []
+            if reports and isinstance(reports[0],dict):
+                result['display_review_sha256']=reports[0].get('source_review_sha256')
+                result['display_directory_sha256']=reports[0].get('directory_receipt_sha256')
         return result
 
     def _prepare(self, original, *, force=False):

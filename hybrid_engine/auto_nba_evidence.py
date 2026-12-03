@@ -177,6 +177,10 @@ def schedule_auto(app,league,report,chat_id,*,clock=time.time):
     The 5-minute value is a duplicate-work cooldown, NOT an archive or model
     expiry. Future user commands can still display the stored forecast.
     """
+    # An explicit P0 card already collected (or safely deferred) its source
+    # evidence under the common 16-request budget. No second legacy pipeline.
+    if report.get('p0_mobile_card'):
+        return False
     config=app.bot_data.get('auto_nba_player_pipeline')
     if (league.upper()!='NBA' or not isinstance(config,dict) or
             chat_id!=config.get('chat_id') or report.get('status')!='ANALYSIS_OK'):
