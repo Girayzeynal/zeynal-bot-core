@@ -42,5 +42,41 @@ def test_no_rate_or_revision_gate_for_invalid_data():
     with pytest.raises(ValueError):exp.adjust(a,a,bad)
 
 def test_mismatch_old_cohort_fails_closed(tmp_path,monkeypatch):
-    monkeypatch.setattr(exp.prior,'experiment',lambda *args:dict(expected_11_matched=False,status='DEVELOPMENT_COHORT_MISMATCH'))
+    monkeypatch.setattr(exp.prior,'_experiment_with_inputs',lambda *args:(dict(expected_11_matched=False,status='DEVELOPMENT_COHORT_MISMATCH'),[],[]))
     with pytest.raises(ValueError,match='EXACT_11_REQUIRED'):exp.evaluate(tmp_path,tmp_path/'ledger')
+
+
+def test_rate_cap_reuses_same_authenticated_inputs_without_second_scan(tmp_path,monkeypatch):
+    from core.team_identity import digest
+    from unittest.mock import Mock
+    a=np.full((4,2),25.);b=np.full((4,2),24.);actual=np.full((4,2),26.)
+    t=terms();s=exp.prior.shrink(a,b,high_pace=t['high_pace'])
+    pubs=[];originals=[];old=[];pairs=[]
+    for i in range(11):
+        fid=str(i);pin=digest(dict(original=fid))
+        p=dict(fixture=dict(fixture_id=fid),original_snapshot_sha256=pin,protocol_sha256='protocol',
+            candidate=dict(quarters=b.tolist(),home=96.,away=96.))
+        pubs.append(dict(payload=p))
+        originals.append(dict(fixture_id=fid,snapshot_sha256=pin,label_available_utc=1,
+            predicted_quarters=a.tolist(),prediction=[100.,100.],actual=[104.,104.],
+            actual_periods={'home':[26.]*4,'away':[26.]*4}))
+        old.append(dict(fixture_id=fid,home='A',away='B',original_sha256=pin,v3_sha256=digest(p),
+            terms=t,candidate_team_scores=s.sum(axis=0).tolist(),
+            candidate_quarter_totals=s.sum(axis=1).tolist(),actual_team_scores=[104.,104.],
+            actual_quarter_totals=[52.]*4,v1_team_scores=[100.,100.],v3_team_scores=[96.,96.],
+            actual_total=208.,v1_total=200.,v3_total=192.,candidate_total=float(s.sum())))
+        pairs.append(dict(v1=a,v3=b,candidate=s,v1_scores=a.sum(axis=0),v3_scores=b.sum(axis=0),
+            candidate_scores=s.sum(axis=0),actual_quarters=actual))
+    base=dict(expected_11_matched=True,status='DEVELOPMENT_COHORT_MATCHED',rows=old,
+        development_asof_utc=2,protocol_sha256='protocol',cohort_sha256='cohort',
+        policy_sha256='prior',metrics=exp.prior.measures(pairs))
+    read=Mock(return_value=(base,pubs,originals))
+    monkeypatch.setattr(exp.prior,'_experiment_with_inputs',read)
+    result=exp.evaluate(tmp_path,tmp_path/'unused.sqlite')
+    read.assert_called_once()
+    assert result['metrics']['v1']==base['metrics']['v1']
+    assert result['metrics']['v3']==base['metrics']['v3']
+    assert result['metrics']['shrink_2h']==base['metrics']['candidate']
+    assert result['metrics']['rate_cap_v2']['n']==11
+    assert result['prospective_validation'] is False and result['forecast_written'] is False
+    assert not (tmp_path/'unused.sqlite').exists()
