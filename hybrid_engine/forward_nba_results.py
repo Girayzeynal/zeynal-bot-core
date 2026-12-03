@@ -14,11 +14,17 @@ from season_archive_collect import fetch_document
 
 def read_confirmed(path):
     path=local_path(path)
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=3.)) as db:
         db.execute('PRAGMA query_only=ON')
-        deadline=time.monotonic()+2
+        deadline=time.monotonic()+10
         db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
-        rows=db.execute('SELECT CASE WHEN length(CAST(s.payload AS BLOB))<=524288 THEN s.payload END,s.sha256,r.snapshot_sha256,r.completed_utc FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest) LIMIT 1001').fetchall()
+        rows=[];total_bytes=0
+        for row in db.execute('SELECT CASE WHEN length(CAST(s.payload AS BLOB))<=524288 THEN s.payload END,s.sha256,r.snapshot_sha256,r.completed_utc FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest) LIMIT 1001'):
+            if row[0] is None:raise ValueError('NBA_FORWARD_PAYLOAD_LIMIT')
+            total_bytes+=len(row[0].encode('utf-8'))
+            if total_bytes>48*1024*1024:raise ValueError('NBA_FORWARD_READ_BYTES_LIMIT')
+            rows.append(row)
+        db.set_progress_handler(None,0)
     if len(rows)>1000:raise ValueError('NBA_FORWARD_SCAN_LIMIT')
     output=[]
     for raw,pin,receipt_pin,archived in rows:
