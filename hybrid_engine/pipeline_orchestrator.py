@@ -372,13 +372,47 @@ class QuantCalibrationCriticAgent:
             dict(reports=reports,errors=errors,network_requests=0,automatic_promotion=False,
                 calibration_status='NOT_CALIBRATED',read_only=True),n)
 
+class StageSealError(ValueError):
+    """Safe structured diagnosis: no raw payload, secret or arbitrary path."""
+    def __init__(self,idx,detail,*,expected=None,observed=None):
+        super().__init__('AGENT_STAGE_SEAL_REFUSED')
+        self.idx=idx;self.detail=detail;self.expected=expected;self.observed=observed
+
+    def render(self):
+        lines=[STAGES[self.idx]+' · '+FILES[self.idx]+' · '+self.detail]
+        if self.expected is not None:lines.append('Beklenen SHA: '+self.expected)
+        if self.observed is not None:lines.append('Okunan SHA: '+self.observed)
+        return '\n'.join(lines)
+
+
 def read_seal(path,idx,cycle,parents):
-    w=read_json(path);p=w['payload']
-    if (digest(p)!=w['sha256'] or p['agent']!=STAGES[idx] or p['cycle']!=cycle or p['format']!=VERSION
-            or p['module']!='hybrid_engine/pipeline_orchestrator.py' or type(p['records']) is not int or p['records']<0
-            or p['upstream_sha256']!=parents or p['status'] not in ('PASS','FALLBACK')):
-        raise ValueError('AGENT_STAGE_SEAL_REFUSED')
+    def refuse(detail,**kw):raise StageSealError(idx,detail,**kw)
+    try:
+        path=local_path(path)
+        if not path.is_file():refuse('FILE_MISSING_OR_NOT_REGULAR')
+        if path.stat().st_size>MAX_BUNDLE:refuse('FILE_SIZE_LIMIT')
+        w=json.loads(path.read_text())
+    except StageSealError:raise
+    except OSError:refuse('FILE_ACCESS_OR_IO')
+    except (UnicodeError,json.JSONDecodeError):refuse('JSON_DECODE_FAILED')
+    except ValueError:refuse('LOCAL_PATH_REFUSED')
+    if not isinstance(w,dict) or not isinstance(w.get('payload'),dict):refuse('ENVELOPE_SCHEMA')
+    p=w['payload'];pin=w.get('sha256')
+    if not isinstance(pin,str) or not re.fullmatch('[0-9a-f]{64}',pin):refuse('SHA_FORMAT')
+    try:actual=digest(p)
+    except (TypeError,ValueError,OverflowError):refuse('CANONICAL_JSON_INVALID')
+    if actual!=pin:refuse('SHA_MISMATCH',expected=pin[:12],observed=actual[:12])
+    for key,expected in (('agent',STAGES[idx]),('cycle',cycle),('format',VERSION),
+            ('module','hybrid_engine/pipeline_orchestrator.py'),('upstream_sha256',parents)):
+        if p.get(key)!=expected:refuse('FIELD_'+key.upper())
+    if type(p.get('records')) is not int or p['records']<0:refuse('FIELD_RECORDS')
+    if p.get('status') not in ('PASS','FALLBACK'):refuse('FIELD_STATUS')
+    if not isinstance(p.get('data'),dict):refuse('FIELD_DATA')
+    if (type(p.get('completed_at_utc')) is not int or p['completed_at_utc']<=0
+            or type(p.get('seconds')) not in (int,float) or not math.isfinite(p['seconds'])
+            or p['seconds']<0):refuse('FIELD_TIMING')
     return w
+
 
 def stamp(t):
     return datetime.fromtimestamp(t,ZoneInfo('Europe/Istanbul')).strftime('%d.%m %H:%M:%S TSİ') if type(t) is int else '—'
@@ -426,6 +460,7 @@ class PipelineOrchestrator:
         self.collector=CollectorGatekeeperAgent(state);self.roster=RosterMinutesAuditorAgent()
         self.quant=QuantCalibrationCriticAgent(state,root);self.presenter=TelegramPresenterAgent()
         self.running=False;self.last_status='WAITING';self.active_stage=None;self._lock=threading.Lock()
+        self.last_failure=None;self.last_verified_stages=()
 
     def _seal(self,folder,cycle,idx,parents,result,start):
         if result['status'] not in ('PASS','FALLBACK'):raise ValueError('AGENT_INVALID_TERMINAL_STATE')
@@ -440,6 +475,7 @@ class PipelineOrchestrator:
     def tick(self):
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
         fd=None;pending=None;self.running=True
+        self.last_failure=None;self.last_verified_stages=()
         try:
             fd=os.open(local_path(self.root/'writer.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -462,6 +498,7 @@ class PipelineOrchestrator:
                 except ERRORS as exc:r=outcome('FALLBACK',failure(exc),{},0)
                 self._seal(pending,cycle,idx,parents,r,started)
                 w=read_seal(pending/FILES[idx],idx,cycle,parents);parents.append(w['sha256'])
+                self.last_verified_stages=(*self.last_verified_stages,(STAGES[idx],w['payload']['status'],w['sha256'][:12]))
             # Publish only a complete generation. Never overwrite prior JSON.
             if used+sum((pending/name).stat().st_size for name in FILES)>MAX_ARCHIVE_BYTES:
                 raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
@@ -471,7 +508,9 @@ class PipelineOrchestrator:
             finally:os.close(dfd)
             self.last_status='COMPLETE';return self.last_status
         except ERRORS as exc:
-            self.last_status=failure(exc);return self.last_status
+            self.last_status=failure(exc)
+            self.last_failure=exc.render() if isinstance(exc,StageSealError) else type(exc).__name__+' · '+self.last_status
+            return self.last_status
         finally:
             if pending is not None:shutil.rmtree(pending)
             if fd is not None:os.close(fd)
@@ -493,9 +532,29 @@ class PipelineOrchestrator:
 
     def render(self):
         paths=bounded(self.root,'cycle-*',MAX_CYCLES)
-        if not paths:return '4 ajan · WAITING · '+self.last_status+' · '+str(self.active_stage or 'İlk kayıt bekleniyor')+'\nKaynak/piyasa isteği 0.'
+        if not paths:
+            status='WAITING' if self.running or self.last_status=='WAITING' else 'FALLBACK'
+            lines=['4 ajan · '+status+' · '+self.last_status+' · '+str(self.active_stage or 'İlk kayıt bekleniyor')]
+            for agent,seal,pin in self.last_verified_stages:lines.append(agent+' · '+seal+' · '+pin+' · HENÜZ YAYIMLANMADI')
+            if self.last_failure:lines.append(self.last_failure)
+            return '\n'.join(lines)+'\nKaynak/piyasa isteği 0.'
         folder=paths[-1];cycle=folder.name.removeprefix('cycle-');seals=[];parents=[]
         for idx in range(4):
             w=read_seal(folder/FILES[idx],idx,cycle,parents);parents.append(w['sha256']);seals.append(w)
         p=seals[3]['payload'];txt=p['data'].get('text','Sunum FALLBACK')
-        return txt+'\n'+p['agent']+' · '+p['status']+' · '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+seals[3]['sha256'][:12]+' · '+str(p['records'])+' kayıt\n  '+p['module']+'\nÇevrim '+cycle+' · '+self.last_status+(' · '+self.active_stage if self.active_stage else '')
+        if not isinstance(txt,str):raise StageSealError(3,'PRESENTATION_TEXT_SCHEMA')
+        # Never interpret an absent or failed Presenter as a successful card.
+        if p['status']=='FALLBACK':
+            txt='ZEYNAL | 4 AJAN | Sunum FALLBACK'
+            for w in seals[:3]:
+                q=w['payload'];txt+='\n'+q['agent']+' · '+q['status']+' · '+str(q['records'])+' kayıt · '+w['sha256'][:12]+' · '+str(q.get('reason') or '')
+        return txt+'\n'+p['agent']+' · '+p['status']+' · '+stamp(p['completed_at_utc'])+' · '+str(p['seconds'])+' sn · '+seals[3]['sha256'][:12]+' · '+str(p['records'])+' kayıt · '+str(p.get('reason') or '')+'\n  '+p['module']+'\nÇevrim '+cycle+' · '+self.last_status+(' · '+self.active_stage if self.active_stage else '')
+
+
+    def render_safe(self):
+        """Report precise refusal without opening unverified downstream data."""
+        try:return self.render()
+        except StageSealError as exc:
+            return '4 ajan · FALLBACK · AGENT_STAGE_SEAL_REFUSED\n'+exc.render()+'\nGeçersiz çevrim kullanılmadı. Arşiv değişmedi. Kaynak/piyasa isteği 0.'
+        except ERRORS as exc:
+            return '4 ajan · FALLBACK · AGENT_READ_FAILED\n'+type(exc).__name__+' · '+failure(exc)+'\nArşiv değişmedi. Kaynak/piyasa isteği 0.'

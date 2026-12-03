@@ -139,3 +139,52 @@ def test_archive_byte_budget_no_old_record_deleted(tmp_path):
         assert o.tick()=='AGENT_ARCHIVE_BYTE_LIMIT'
     assert len(list(o.root.glob('cycle-*')))==1
     assert all(p.read_bytes()==v for p,v in before.items())
+
+
+def test_seal_failure_reports_exact_agent_and_keeps_original_bytes(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    folder=next(o.root.glob('cycle-*'))
+    path=folder/FILES[2];w=json.loads(path.read_text());w['payload']['records']+=1
+    path.write_text(json.dumps(w));before={p:p.read_bytes() for p in folder.iterdir()}
+    report=o.render_safe()
+    assert 'QuantCalibrationCriticAgent' in report and 'quant_audit_report.json' in report
+    assert 'SHA_MISMATCH' in report and 'TelegramPresenterAgent' not in report
+    assert all(p.read_bytes()==raw for p,raw in before.items())
+
+
+def test_missing_stage_is_not_reported_as_bad_digest(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    folder=next(o.root.glob('cycle-*'));(folder/FILES[3]).unlink()
+    report=o.render_safe()
+    assert 'TelegramPresenterAgent' in report and 'FILE_MISSING_OR_NOT_REGULAR' in report
+    assert 'SHA_MISMATCH' not in report
+
+
+def test_valid_hash_with_wrong_upstream_ref_is_refused(tmp_path):
+    from core.team_identity import digest
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.tick()=='COMPLETE'
+    path=next(o.root.glob('cycle-*'))/FILES[1];w=json.loads(path.read_text())
+    w['payload']['upstream_sha256']=['a'*64];w['sha256']=digest(w['payload'])
+    path.write_text(json.dumps(w))
+    assert 'FIELD_UPSTREAM_SHA256' in o.render_safe()
+
+
+def test_presenter_fallback_keeps_verified_prefix_visible(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    with patch.object(o.presenter,'present',side_effect=ValueError('PRESENTATION_FAILED')):
+        assert o.tick()=='COMPLETE'
+    report=o.render_safe()
+    assert 'Sunum FALLBACK' in report and 'PRESENTATION_FAILED' in report
+    assert 'CollectorGatekeeperAgent' in report and 'QuantCalibrationCriticAgent' in report
+
+
+def test_unpublished_stage_progress_not_success(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    o.running=True;o.active_stage='QuantCalibrationCriticAgent'
+    o.last_verified_stages=(('CollectorGatekeeperAgent','FALLBACK','a'*12),)
+    report=o.render_safe()
+    assert 'HENÜZ YAYIMLANMADI' in report and 'WAITING' in report
+    assert 'QuantCalibrationCriticAgent' in report and not list(o.root.glob('cycle-*'))

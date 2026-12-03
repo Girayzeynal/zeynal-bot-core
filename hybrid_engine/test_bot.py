@@ -840,9 +840,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             from hybrid_engine.predictions_command import split_plain
             orchestrator=app.bot_data.get('pipeline_orchestrator')
             try:
-                value=await asyncio.to_thread(orchestrator.render) if orchestrator else '4 ajan: WAITING · Staging orkestratörü yüklenmedi.'
-            except (ValueError,KeyError,TypeError,OSError,RuntimeError):
-                value='4 ajan: FALLBACK · AGENT_STAGE_SEAL_REFUSED'
+                value=await asyncio.to_thread(orchestrator.render_safe) if orchestrator else '4 ajan: WAITING · Staging orkestratörü yüklenmedi.'
+            except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
+                value='4 ajan: FALLBACK · AGENT_COMMAND_READ_FAILED · '+type(exc).__name__
             for part in split_plain(value,limit=3200):await message.reply_text(part,parse_mode=None)
             raise ApplicationHandlerStop
         if mode=='eurocalc' and len(args) in (2,3):
