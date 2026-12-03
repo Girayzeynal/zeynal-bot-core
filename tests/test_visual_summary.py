@@ -109,7 +109,7 @@ class VisualNavigationTests(unittest.IsolatedAsyncioTestCase):
                 return_value=(b'test',3)) as render:
             with self.assertRaises(ApplicationHandlerStop):
                 await handlers[0].callback(update,None)
-        render.assert_awaited_once_with('test',1)
+        render.assert_awaited_once_with('test',1,match_name=None)
         query.edit_message_media.assert_awaited_once()
         query.edit_message_text.assert_not_awaited()
         message.reply_text.assert_not_awaited()
@@ -140,3 +140,52 @@ class VisualNavigationTests(unittest.IsolatedAsyncioTestCase):
         query.edit_message_media.assert_not_awaited()
         message.reply_text.assert_not_awaited()
         message.reply_photo.assert_not_awaited()
+
+
+class VisualV3Tests(unittest.TestCase):
+    def capture(self, body, **kwargs):
+        from PIL import Image, ImageDraw
+        from pathlib import Path
+        if not Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf').exists():
+            self.skipTest('DejaVu staging font missing')
+        rendered=[]
+        original=ImageDraw.ImageDraw.text
+        def capture(draw,xy,text,*a,**kw):
+            rendered.append((xy,text))
+            return original(draw,xy,text,*a,**kw)
+        with patch.object(ImageDraw.ImageDraw,'text',capture):
+            png,count=visual_summary_panel(body,**kwargs)
+            for i in range(1,count):
+                visual_summary_panel(body,i,**kwargs)
+        return rendered,count,Image.open(io.BytesIO(png))
+
+    def test_v3_summary_keeps_values_and_translates_status(self):
+        body=SUMMARY.replace('S2: BEKLEMEDE · 02:00–03:15 TSİ',
+            'S2: BEKLEMEDE · 02:00–03:15 TSİ\nNeden: P0_AUTO_HISTORY_READY_WAITING_WINDOW')
+        rows,count,img=self.capture(body,match_name='Miami Heat – Washington Wizards')
+        flat=' '.join(v for _,v in rows)
+        for value in ('117,6','108,7','226,3','ALT 232,5 %64,5',
+                      'Geçmiş veriler hazır; kadro kontrol penceresi bekleniyor'):
+            self.assertIn(value,flat)
+        self.assertNotIn('P0_AUTO_HISTORY_READY_WAITING_WINDOW',flat)
+        self.assertLessEqual(img.height,VISUAL_HEIGHT)
+        self.assertEqual(count,1)
+
+    def test_v3_range_and_period_tables(self):
+        ranges='Sayı aralıkları — V3\nMedyan · %50 / %80 / %90\n• Maç toplamı 226 · 215–238 · 205–248 · 199–255\n• 3. çeyrek 60 · 54–65 · 49–70 · 46–73,05'
+        rows,_,_=self.capture(ranges)
+        values=[v for _,v in rows]
+        for field in ('Medyan','%50','%80','%90','226','215–238','46–73,05'):
+            self.assertIn(field,values)
+        period='Periyotlar — V3\nEv – Dep · Toplam / barem\n• 2. çeyrek 27,3 – 24,0 · 51,3 | 58,50 (DraftKings) → ALT 58,5 %81,2'
+        rows,_,_=self.capture(period)
+        values=[v for _,v in rows]
+        for field in ('2Ç','Ev','Dep.','Toplam','27,3','24,0','51,3'):
+            self.assertIn(field,values)
+        self.assertIn('58,50 (DraftKings) → ALT 58,5 %81,2',' '.join(values))
+
+    def test_iddaa_scope_and_odds_are_retained(self):
+        rows,_,_=self.capture('• Toplam Sayı Alt/Üst (Uzt. Dahil) 231.5 · Alt 1.61 / Üst 1.65 · Uzatma dahil · İddaa oyun kuralı · #91030747')
+        text=' '.join(v for _,v in rows)
+        for value in ('231.5','Alt 1.61 / Üst 1.65','Uzatma dahil','#91030747'):
+            self.assertIn(value,text)
