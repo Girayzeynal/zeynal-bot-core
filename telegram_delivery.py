@@ -180,15 +180,23 @@ async def prepare_visual_summary(body):
         return None
 
 
-async def prepare_visual_panel(body,page=0):
+async def prepare_visual_panel(body,page=0,*,match_name=None):
     if not visual_summary_enabled():return None
     try:
         from hybrid_engine.production_mobile_ui import visual_summary_panel
-        return await asyncio.wait_for(asyncio.to_thread(visual_summary_panel,body,page),timeout=4)
+        return await asyncio.wait_for(asyncio.to_thread(visual_summary_panel,body,page,match_name=match_name),timeout=4)
     except (ImportError,OSError,ValueError,TypeError,AttributeError,RuntimeError,asyncio.TimeoutError):
         import logging
         logging.getLogger(__name__).warning('Visual page unavailable; existing card retained')
         return None
+
+
+def visual_match_name(entry):
+    fixture=entry.get('decision_fixture') or {}
+    home=fixture.get('home');away=fixture.get('away')
+    if isinstance(home,str) and isinstance(away,str) and home.strip() and away.strip():
+        return home+' – '+away
+    return None
 
 
 def visual_navigation_markup(markup,token,section,logical_page,visual_page,count):
@@ -197,9 +205,9 @@ def visual_navigation_markup(markup,token,section,logical_page,visual_page,count
     rows=[list(row) for row in markup.inline_keyboard]
     prefix=f'zdec:{token}:{section}:{logical_page}:'
     nav=[]
-    if visual_page>0:nav.append(InlineKeyboardButton('‹ Görsel',callback_data=prefix+str(visual_page-1)))
-    nav.append(InlineKeyboardButton(f'Görsel {visual_page+1}/{count}',callback_data=prefix+str(visual_page)))
-    if visual_page+1<count:nav.append(InlineKeyboardButton('Görsel ›',callback_data=prefix+str(visual_page+1)))
+    if visual_page>0:nav.append(InlineKeyboardButton('‹ Sayfa',callback_data=prefix+str(visual_page-1)))
+    nav.append(InlineKeyboardButton(f'Sayfa {visual_page+1}/{count}',callback_data=prefix+str(visual_page)))
+    if visual_page+1<count:nav.append(InlineKeyboardButton('Sayfa ›',callback_data=prefix+str(visual_page+1)))
     rows.insert(0,nav)
     return InlineKeyboardMarkup(rows)
 
@@ -216,7 +224,7 @@ def visual_summary_body(entry,now):
     return decision_expiry_note(entry,'summary',body,now) if entry.get('decision_card') else body
 
 
-VISUAL_CAPTION='Görsel özet · sunum anındaki gözlem; ham model, kalibre başarı değil.'
+VISUAL_CAPTION='Ham model · kalibrasyon teyitsiz.'
 VISUAL_COMPANION_CAPTION='Görsel kopya · ayrıntılar ve düğmeler önceki metin kartında.'
 
 
@@ -342,7 +350,7 @@ def install_decision_callbacks(application):
             if from_photo and entry.get('p0_candidate_sha256'):
                 raise ValueError('P0_PHOTO_CALLBACK_REFUSED')
             if from_photo:
-                panel=await prepare_visual_panel(body,visual_page)
+                panel=await prepare_visual_panel(body,visual_page,match_name=visual_match_name(entry))
                 if panel is None:
                     # No new messages and no loss of navigation on failure.
                     try:
@@ -416,7 +424,7 @@ async def reply_analysis(update,context,report,service):
                 visual_entry=e
                 if e.get('decision_card') and not p0 and not e.get('p0_candidate_sha256'):
                     visual_body=visual_summary_body(e,int(time.time()))
-                    panel=await prepare_visual_panel(visual_body)
+                    panel=await prepare_visual_panel(visual_body,match_name=visual_match_name(e))
                     if panel is not None:
                         primary_png,visual_count=panel
                         primary_markup=visual_navigation_markup(report['reply_markup'],token,'summary',0,0,visual_count)
