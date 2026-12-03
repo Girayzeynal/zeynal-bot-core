@@ -1236,12 +1236,12 @@ def europe_display_only(report,state,now):
 
 
 # Visual rendering is optional and presentation-only. Never fetch or infer data.
-VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V2'
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V3'
 VISUAL_WIDTH=1000
-VISUAL_HEIGHT=1850
+VISUAL_HEIGHT=1600
 
 
-def visual_summary_panel(body, page=0):
+def visual_summary_panel(body, page=0, *, match_name=None):
     """Return one readable PNG and page count, preserving all display lines.
 
     The underlying logical page, source clocks and numerical values remain
@@ -1255,12 +1255,24 @@ def visual_summary_panel(body, page=0):
     plain=re.sub('[\U0001F000-\U0001FAFF\uFE0F\u200D]','',plain)
     plain=plain.replace('\u26a0','').replace('\u26d4','').replace('\u2696','')
     lines=[x.strip() for x in plain.splitlines() if x.strip()]
+    # Only known, exact technical status tokens are translated. Unknown codes
+    # remain visible, and the original audit text and source bindings stay intact.
+    lines=[x.replace('P0_AUTO_HISTORY_READY_WAITING_WINDOW',
+        'Geçmiş veriler hazır; kadro kontrol penceresi bekleniyor') for x in lines]
+    # Keep audit methodology legible instead of highlighting a full paragraph.
+    audit_note=next((i for i,x in enumerate(lines) if x.startswith('Güven = veri/kanıt endeksi:')),None)
+    if audit_note is not None:
+        note=lines.pop(audit_note)
+        lines.extend(['Güven / Risk — yöntem',note])
+    summary=any(x.startswith('Beklenen toplam') for x in lines) and any('Model katmanları' in x for x in lines)
     score_pattern=r'^Ev ([\d,.]+)\s+·\s+(?:Dep\.?|Deplasman) ([\d,.]+)$'
     font_paths=('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
                 '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
     def font(size,bold=False):
         return ImageFont.truetype(font_paths[int(bold)],size)
-    normal=font(40);bold=font(42,True);small=font(33);large=font(64,True);title=font(48,True)
+    normal=font(35 if summary else 38);bold=font(37 if summary else 40,True)
+    small=font(30);large=font(64,True);title=font(43,True)
+    tabfont=font(32);tabbold=font(32,True)
     ink='#172437';muted='#4b5b70';blue='#eaf1f9'
     measure=ImageDraw.Draw(Image.new('RGB',(1,1)))
     def wrapped(text,f,width=920):
@@ -1282,7 +1294,12 @@ def visual_summary_panel(body, page=0):
         if line:out.append(line)
         return out or ['']
     pages=[[]];used=0
-    available=VISUAL_HEIGHT-150
+    header_name=str(match_name or '').strip()
+    if len(header_name)>200:raise ValueError('VISUAL_MATCH_NAME_LIMIT')
+    if header_name and any(x==header_name for x in lines):lines.remove(header_name)
+    header_lines=wrapped(header_name,title,944) if header_name else []
+    header_height=72+len(header_lines)*50
+    available=VISUAL_HEIGHT-header_height-88
     def item(value,height):
         nonlocal used
         if height>available:raise ValueError('VISUAL_ROW_TOO_LONG')
@@ -1291,31 +1308,64 @@ def visual_summary_panel(body, page=0):
         pages[-1].append(value);used+=height
     def block(text,f=normal,fg=ink,bg=None):
         w=wrapped(text,f)
-        pad=7 if bg else 4
-        step=f.size+7
+        pad=5 if bg else 2
+        step=f.size+5
         # Long paragraphs flow over subpages; no smaller fonts or ellipses.
         maxlines=max(1,(available-2*pad-8)//step)
         for off in range(0,len(w),maxlines):
             chunk=w[off:off+maxlines]
-            h=len(chunk)*step+2*pad+8
+            h=len(chunk)*step+2*pad+5
             item(('text',chunk,f,fg,bg,pad,step,h),h)
+    # Exact table parsers: retain source suffixes, timestamps and warnings.
+    # A nonmatching row falls back to the original wrapped text, never guessed.
+    num=r'[+-]?\d+(?:[,.]\d+)?'
+    period_re=re.compile(r'^•\s+(1\. çeyrek|2\. çeyrek|3\. çeyrek|4\. çeyrek|İlk yarı|İkinci yarı)\s+('+num+r')\s+–\s+('+num+r')\s+·\s+('+num+r')\s*\|\s*(.+)$')
+    range_re=re.compile(r'^•\s+(Maç toplamı|Ev sahibi|Deplasman|Ev farkı|1\. çeyrek|2\. çeyrek|3\. çeyrek|4\. çeyrek|İlk yarı|İkinci yarı)\s+('+num+r')\s+·\s+([^·]+)\s+·\s+([^·]+)\s+·\s+([^·]+)$')
+    short={'Maç toplamı':'MS','Ev sahibi':'Ev','Deplasman':'Dep.','Ev farkı':'Ev farkı','1. çeyrek':'1Ç','2. çeyrek':'2Ç','3. çeyrek':'3Ç','4. çeyrek':'4Ç','İlk yarı':'İY','İkinci yarı':'2Y'}
+    table_kind=None
+    def tabrow(kind,values,suffix=None):
+        nonlocal table_kind
+        widths=(208,128,200,200,208) if kind=='range' else (244,230,230,240)
+        if any(measure.textlength(v,font=tabfont)>w-14 for v,w in zip(values,widths)):
+            return False
+        detail=wrapped(suffix,small,920) if suffix else []
+        height=51+len(detail)*36+(8 if detail else 0)
+        labels=('Bölüm','Medyan','%50','%80','%90') if kind=='range' else ('Bölüm','Ev','Dep.','Toplam')
+        if table_kind!=kind or not pages[-1] or used+height>available:
+            if used+46+height>available and pages[-1]:
+                # Reserve space for a repeated table header on continuation.
+                pages.append([]);reset_used()
+            item(('table',labels,widths,[],True,46),46)
+            table_kind=kind
+        item(('table',values,widths,detail,False,height),height)
+        return True
+    def reset_used():
+        nonlocal used
+        used=0
     for i,line in enumerate(lines):
+        period=period_re.fullmatch(line)
+        ranges=range_re.fullmatch(line)
+        if period and tabrow('period',(short[period[1]],period[2],period[3],period[4]),period[5]):
+            continue
+        if ranges and tabrow('range',(short[ranges[1]],*(x.strip() for x in ranges.groups()[1:]))):
+            continue
+        table_kind=None
         score=re.fullmatch(score_pattern,line)
         if score:
             item(('score',score[1],score[2],130),130)
-        elif line.startswith('Güven = '):
+        elif line.startswith('Güven = ') and not line.startswith('Güven = veri/kanıt endeksi:'):
             risk='Yüksek' if 'Risk = Yüksek' in line else 'Orta' if 'Risk = Orta' in line else 'Düşük' if 'Risk = Düşük' in line else None
             block(line,bold,'#8f2833' if risk=='Yüksek' else ink,
                   '#fce8ea' if risk=='Yüksek' else '#fff4d7' if risk=='Orta' else '#e9f3ed' if risk=='Düşük' else blue)
         elif any(k in line.upper() for k in ('ARŞİV PİYASA','GÜNCEL ORAN DEĞİL','GÜNCELLİK YENİDEN DOĞRULANMADI','ARTIK GÜNCEL DEĞİL','GÜNCEL TAHMİN YAYIMLANMADI','ÖNCEKİ SKOR/FİYAT')):
             block(line,bold,'#8f2833','#fce8ea')
-        elif line.startswith(('S2:','Neden:','P0:')) and any(k in line for k in ('BEKLEMEDE','WAITING','KAPALI','Kaynak','P0_AUTO')):
-            block(line,normal,'#76521a','#fff4d7')
+        elif line.startswith(('S2:','Neden:','P0:')) and any(k in line for k in ('BEKLEMEDE','WAITING','KAPALI','Kaynak','P0_AUTO','penceresi bekleniyor')):
+            block(line,small if summary else normal,'#76521a','#fff4d7')
         elif line.startswith(('Beklenen toplam','Toplam ')):
             block(line,bold,ink,blue)
         elif line.startswith(('Model katmanları','Model Katmanları','Öne çıkan','Ayrı V3','P0 — hesap','İLK KAYITLI SKOR','TOPLAM SAYI ARALIKLARI','Sayı aralıkları','Periyotlar','Piyasa —','Model / Kaynak','Kadro / Sakatlık')):
             block(line,bold,ink,'#e8ecf7')
-        elif line.startswith(('V1 ilk:','V3 kayıt:','Ham model','Kaynak kesiti:','Güncel hesap:')):
+        elif line.startswith(('V1 ilk:','V3 kayıt:','Ham model','Kaynak kesiti:','Güncel hesap:','Neden:')):
             block(line,small,muted)
         elif ' – ' in line and not re.search(r'\d',line) and i<10:
             block(line,title)
@@ -1328,7 +1378,10 @@ def visual_summary_panel(body, page=0):
     d.text((26,20),'ZEYNAL | ANALİZ',font=small,fill='#365879')
     label=f'{page+1}/{len(pages)}'
     d.text((974-d.textlength(label,font=small),20),label,font=small,fill=muted)
-    y=70
+    y=62
+    for line in header_lines:
+        d.text((26,y),line,font=title,fill=ink);y+=50
+    y=header_height
     for row in pages[page]:
         if row[0]=='score':
             for x,label,value in ((24,'EV',row[1]),(508,'DEPLASMAN',row[2])):
@@ -1336,6 +1389,17 @@ def visual_summary_panel(body, page=0):
                 d.text((x+15,y+8),label,font=small,fill=muted)
                 d.text((x+15,y+43),value,font=large,fill=ink)
             y+=row[-1]
+        elif row[0]=='table':
+            _,values,widths,detail,is_header,h=row
+            d.rectangle((26,y,974,y+h-2),fill='#e8ecf7' if is_header else '#f2f6fa')
+            x=28
+            for value,width in zip(values,widths):
+                f=tabbold if is_header else tabfont
+                d.text((x+6,y+6),value,font=f,fill=ink)
+                x+=width
+            for i,line in enumerate(detail):
+                d.text((36,y+50+i*36),line,font=small,fill=muted)
+            y+=h
         else:
             _,w,f,fg,bg,pad,step,h=row
             if bg:d.rounded_rectangle((24,y,976,y+h-5),radius=14,fill=bg)
