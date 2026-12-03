@@ -13,6 +13,11 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 HOST="https://api-live.euroleague.net"
 MAX_BYTES=256*1024
+MAX_PERSON_ROWS=128
+MAX_PLAYER_ROWS=50
+# Official /people includes staff roles as well as J (player). The long
+# mixed-role envelope is admitted only when all roles are known.
+MIXED_PERSON_ROLES=frozenset(('A','D','E','F','J','U','Z'))
 _TIMEOUT=4.0
 _CODE=re.compile(r"^[A-Z0-9]{2,5}$")
 _YEAR=re.compile(r"^20[0-9]{2}$")
@@ -63,8 +68,13 @@ def parse_native(receipt,league,season,club,*,now=None):
         raise ValueError("NATIVE_ROSTER_SOURCE_CLOCK_OR_SIZE")
     try:raw=json.loads(body)
     except (ValueError,UnicodeError) as exc:raise ValueError("NATIVE_ROSTER_JSON_UNVERIFIED") from exc
-    if not isinstance(raw,list) or len(raw)>50:
+    if not isinstance(raw,list) or len(raw)>MAX_PERSON_ROWS:
         raise ValueError("NATIVE_ROSTER_CLUB_PAYLOAD_SHAPE")
+    if len(raw)>MAX_PLAYER_ROWS and any(not isinstance(r,dict) or
+            type(r.get("type")) is not str or r["type"] not in MIXED_PERSON_ROLES for r in raw):
+        raise ValueError("NATIVE_ROSTER_CLUB_PAYLOAD_SHAPE")
+    if sum(isinstance(r,dict) and r.get("type")=="J" for r in raw)>MAX_PLAYER_ROWS:
+        raise ValueError("NATIVE_ROSTER_PLAYER_COUNT_LIMIT")
     season_code=("E" if league=="EUROLEAGUE" else "U")+season[:4]
     players=[]
     ids=set()
