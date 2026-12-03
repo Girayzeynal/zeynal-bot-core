@@ -1281,6 +1281,7 @@ class PipelineOrchestrator:
             for w in seals[:3]:
                 q=w['payload'];txt+='\n'+q['agent']+' · '+q['status']+' · '+str(q['records'])+' kayıt · '+w['sha256'][:12]+' · '+str(q.get('reason') or '')
         if blocked:txt=blocked_report(blocked)+'\nSon erişilebilir mühürlü çevrim (güncel engel ayrı):\n'+txt
+        if recovered:txt+='\nDIRFD_RECOVERED_VERIFIED_GENERATION · '+str(len(recovered))+' çevrim · erişilemeyen '+str(len(blocked))+' · arşiv baytları değişmedi.'
         if incomplete:txt+='\nYayımlanmamış/eksik çevrim: '+str(len(incomplete))+' · Korundu; kullanılmadı.'
         if self.last_failure:txt+='\nSon çevrim hatası: '+self.last_failure+' · Gösterilen kayıt önceki çevrim olabilir.'
         for repair in self.permission_repairs[:6]:txt+='\nİzin onarımı: '+repair['path']+' · '+repair['before']+' → '+repair['after']
