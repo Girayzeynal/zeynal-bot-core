@@ -41,12 +41,33 @@ class RuntimeIdentityTests(IsolatedAsyncioTestCase):
     async def test_european_context_observed_and_public_values_do_not_export_arbitrary_text(self):
         report={'status':'OK','forecast_sha256':'c'*64};base=SimpleNamespace(analyze=AsyncMock(return_value=report))
         state={'premium_reports':{'token':{'europe_context':{'original_forecast_sha256':'c'*64,
+            'league':'EUROCUP','fixture_id':'f'*64,
             'model_version':'BAYES_TEAM_ATTACK_DEFENSE_V1','model_digest':'d'*64}}}}
         await ObservedAnalysis(base,state).analyze('EUROCUP')
         self.assertEqual(state['last_analysis_identity']['EUROCUP']['model_digest'],'d'*64)
+        self.assertEqual(state['last_analysis_identity']['EUROCUP']['fixture_id'],'f'*64)
         base.analyze.return_value={'status':'private value /secret','snapshot':{'model_version':'token=secret','model_digest':'not-a-pin'}}
         await ObservedAnalysis(base,state).analyze('NBA');out=json.dumps(describe(state))
         self.assertNotIn('/secret',out);self.assertNotIn('token=secret',out)
+
+    async def test_european_runtime_identity_does_not_leak_between_fixtures_or_leagues(self):
+        def ctx(pin,fid,league='EUROLEAGUE'):
+            return dict(europe_context=dict(league=league,original_forecast_sha256=pin,
+                fixture_id=fid,model_version='MODEL',model_digest='d'*64))
+        state={'premium_reports':{'a':ctx('a'*64,'1'*64),
+            'b':ctx('b'*64,'2'*64),'foreign':ctx('a'*64,'3'*64,'EUROCUP')}}
+        base=SimpleNamespace(analyze=AsyncMock())
+        proxy=ObservedAnalysis(base,state)
+        for pin,fid in [('a'*64,'1'*64),('b'*64,'2'*64),('a'*64,'1'*64)]:
+            report=dict(status='OK',forecast_sha256=pin)
+            base.analyze.return_value=report
+            self.assertIs(await proxy.analyze('EUROLEAGUE'),report)
+            self.assertEqual(state['last_analysis_identity']['EUROLEAGUE']['fixture_id'],fid)
+        state['premium_reports']['conflict']=ctx('a'*64,'4'*64)
+        await proxy.analyze('EUROLEAGUE')
+        self.assertIsNone(state['last_analysis_identity']['EUROLEAGUE']['fixture_id'])
+        self.assertIsNone(state['last_analysis_identity']['EUROLEAGUE']['model_digest'])
+        self.assertFalse(state['last_analysis_identity']['EUROLEAGUE']['actual_telegram_delivery_verified'])
 
     async def test_score_inputs_belong_to_the_presented_receipt_and_expire(self):
         from hybrid_engine.active_engine_status import describe as engine_status
