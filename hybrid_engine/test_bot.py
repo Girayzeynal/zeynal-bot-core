@@ -675,12 +675,21 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 if league.upper()!='NBA':return await p0_base.analyze(league,*args)
                 from hybrid_engine.current_roster import team_key
                 key=(league.upper(),str(args[0]),*(team_key(str(v)) for v in args[1:])) if len(args)==3 else (league.upper(),*map(str,args))
-                return await p0_flight.run(key,lambda:self._analyze(league,*args))
+                response,candidate,blocked=await p0_flight.run(key,lambda:self._analyze(league,*args))
+                response=dict(response)
+                if response.get('status')!='ANALYSIS_OK' or not response.get('snapshot'):return response
+                try:
+                    result=nba_p0_mobile_report(response,app.bot_data,chat_id,candidate=candidate,blocked=blocked)
+                    if candidate is not None:
+                        result['nba_p0_assessment_path']=str(p0_output/('nba-p0-assessment-'+candidate['sha256']+'.json'))
+                    return result
+                except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
+                    return nba_p0_mobile_report(response,app.bot_data,chat_id,blocked=str(exc))
             async def _analyze(self,league,*args):
                 response=await p0_base.analyze(league,*args)
                 original=response.get('snapshot')
                 if league.upper()!='NBA' or response.get('status')!='ANALYSIS_OK' or not original:
-                    return response
+                    return response,None,None
                 def assess():
                     from hybrid_engine.data import Abstain
                     stored=nba_service.ledger.get('NBA',original['fixture_id'],original['model_digest'])
@@ -749,11 +758,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     return candidate
                 try:
                     candidate=await asyncio.to_thread(assess)
-                    result=nba_p0_mobile_report(response,app.bot_data,chat_id,candidate=candidate)
-                    result['nba_p0_assessment_path']=str(p0_output/('nba-p0-assessment-'+candidate['sha256']+'.json'))
-                    return result
+                    return response,candidate,None
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
-                    return nba_p0_mobile_report(response,app.bot_data,chat_id,blocked=str(exc))
+                    return response,None,str(exc)
         app.bot_data['verified_analysis_service']=P0CurrentDisplay()
         app.bot_data['nba_p0_archive_root']=str(p0_root)
 

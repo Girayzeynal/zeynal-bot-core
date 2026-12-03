@@ -47,6 +47,9 @@ def test_304_preserves_old_receipt_and_does_not_fake_200(tmp_path):
     assert cache.find(URL) is None
     assert len(list(tmp_path.glob('source-*.json')))==1
     assert len(list(tmp_path.glob('p0-pdf-validation-*.json')))==1
+    again=SharedRosterReview(SharedRosterCache(tmp_path,clock=lambda:now),getter=getter,clock=lambda:now,abort_cycle=True)
+    with pytest.raises(SourceDeferred,match='NOT_MODIFIED'):again._get(URL,time.monotonic()+5)
+    assert len(calls)==1
 
 
 def test_sync_singleflight_shares_first_result():
@@ -90,3 +93,24 @@ def test_roster_only_two_teams_and_one_player_row():
     assert value.count('Joel Embiid')==1 and value.count('Nikola Jokic')==1
     assert 'Foreign Player' not in value and 'Boston Celtics' not in value
     assert 'PDF/ESPN' in value and 'Tekil oyuncu: 2' in value
+
+
+def test_fallback_is_separate_from_admitted_model_pin(tmp_path):
+    import json
+    now=int(time.time());root=tmp_path/'roster';root.mkdir()
+    original=dict(league='NBA',fixture_id='game-1',fixture_start_utc=now+3600,
+        season='2026/2027',provider_fixture_ids=['123'])
+    review=dict({k:original[k] for k in ('fixture_id','fixture_start_utc','season','provider_fixture_ids')},
+        observed_at_utc=now-600,valid_until_utc=now-300,
+        record_class='SOURCE_ACCESS_PROBE_NOT_FORECAST_LINKED',status='CURRENT_SOURCE_OBSERVATIONS',
+        official_pdf_http_status=200,official_pdf_clock_verified=True,
+        official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED')
+    pin=digest(review);(root/('review-'+pin+'.json')).write_text(json.dumps(dict(payload=review,sha256=pin)))
+    cache=SharedRosterCache(root,clock=lambda:now);cache.note_failure(dict(status='SOURCE_HTTP_ERROR',http_status=429))
+    def forbidden(*args,**kwargs):pytest.fail('network agent constructed during cooldown')
+    source=P0AutomaticSources(tmp_path,cache,clock=lambda:now,agent_factory=forbidden)
+    out=source.prepare(original)
+    assert out['status']=='P0_AUTO_SOURCE_FALLBACK'
+    assert out['fallback_review_sha256']==pin and out['review_sha256'] is None
+    assert out['fallback_display_only'] and out['actual_cycle_requests']==0
+    assert out['request_limit']==16 and out['forecast_created'] is False and out['production_changed'] is False

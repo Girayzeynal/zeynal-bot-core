@@ -457,7 +457,7 @@ def decision_roster_header(entry,now):
     window='AÇIK' if 900<lead<=5400 else 'BEKLEMEDE' if lead>5400 else 'KAPALI'
     span='–'.join(datetime.fromtimestamp(start-x,IST).strftime('%H:%M') for x in (5400,900))
     valid=entry.get('p0_candidate_valid_until_utc',0)
-    current=type(valid) is int and now<valid and not entry.get('restored_archive_session')
+    current=type(valid) is int and now<valid and not entry.get('restored_archive_session') and not entry.get('decision_roster_fallback_at_utc') and not entry.get('decision_roster_fallback_missing')
     return ('🏥 <b>Kadro / Sakatlık</b>\n'+span+' TSİ (son hariç) · '+window+
             ' · '+('P0 kaynak geçerli' if current else 'P0 kaynak güncel değil')+' · Katılım teyitsiz.')
 
@@ -516,6 +516,8 @@ def decision_roster_groups(entry,now):
 def decision_roster_summary(entry,now):
     groups,excluded,bound=decision_roster_groups(entry,now)
     result=[decision_roster_header(entry,now)]
+    if entry.get('decision_roster_fallback_missing'):
+        result.append('FALLBACK — bu maç için doğrulanabilir önceki kadro kaydı bulunamadı; veri uydurulmadı.')
     if entry.get('decision_roster_fallback_at_utc'):
         result.append('FALLBACK — son arşiv gözlemi: '+tsi(entry['decision_roster_fallback_at_utc'])+'; güncel katılım veya skor girdisi değildir.')
     if not bound:
@@ -716,6 +718,8 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         # Never present a stale review as a fresh candidate or model input.
         auto=response.get('p0_auto_source') or {}
         fallback=auto.get('fallback_review_sha256')
+        if auto.get('fallback_display_only') and not fallback:
+            entry['decision_roster_fallback_missing']=True
         if auto.get('fallback_display_only') and isinstance(fallback,str) and len(fallback)==64 and all(c in '0123456789abcdef' for c in fallback):
             rp=Path(state['nba_p0_archive_root'])/'roster'/('review-'+fallback+'.json')
             if not rp.is_symlink() and rp.is_file() and rp.stat().st_size<=1024*1024:

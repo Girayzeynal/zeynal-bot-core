@@ -67,6 +67,19 @@ class SharedRosterCache:
         publish_json(self.directory/('p0-auto-failure-'+digest(row)+'.json'),row)
         return True
 
+    def recently_validated(self,url,prior):
+        now=int(self.clock())
+        paths=list(self.directory.glob('p0-pdf-validation-*.json'))
+        if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_VALIDATION_SCAN_BUDGET')
+        for path in paths:
+            if path.stat().st_mtime<now-TTL:continue
+            row=read_pinned(path,'p0-pdf-validation-',8192)
+            stamp=row.get('checked_at_utc')
+            if (row.get('url')==url and row.get('pdf_sha256')==prior['body_sha256']
+                    and row.get('original_observed_at_utc')==prior['observed_at_utc'] and row.get('http_status')==304
+                    and type(stamp) is int and 0<=now-stamp<TTL):return True
+        return False
+
     def last_pdf(self,url):
         now=int(self.clock()); best=None
         paths=list(self.directory.glob('source-*.json'))
@@ -193,6 +206,9 @@ class SharedRosterReview(CurrentRosterReview):
                 self.sources[url] = cached
             prior=self.shared.last_pdf(url) if url.endswith('.pdf') and cached is None else None
             headers={}
+            if prior and self.shared.recently_validated(url,prior):
+                self.last_source_failure=dict(status='SOURCE_NOT_MODIFIED',http_status=304,actual_http_attempted=False)
+                raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT') if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
             if prior:
                 for field,header in (('etag','If-None-Match'),('last_modified','If-Modified-Since')):
                     value=prior.get(field)

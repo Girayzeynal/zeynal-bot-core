@@ -247,8 +247,6 @@ def install_decision_callbacks(application):
             body=pages[page];count=3
         else:
             if section=='roster':
-                base=entry.get('section_pages',{}).get('roster',[])
-                fixed=entry.get('section_pages',{}).get('p0_roster',[])
                 view=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
                 # Only the exact two-team, ID-deduplicated view is exposed here.
                 # Unfiltered source pages remain archived, never in the roster UI.
