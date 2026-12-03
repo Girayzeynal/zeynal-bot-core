@@ -1144,6 +1144,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     if d.get('model_findings'):lines.append('Model: '+', '.join(d['model_findings']))
                     if trace:lines.append('Aşama süresi: '+str(trace['stage_seconds'])+' sn · toplam '+str(trace['elapsed_seconds'])+' sn')
             if mode=='euroleague':lines.append('Piyasa API kullanmadan tek maç gerçek hesaplama: /test eurocalc')
+        if mode in ('all','euroleague','research'):
+            maintenance=app.bot_data.get('euroleague_model_renewal')
+            if maintenance:lines.extend(maintenance.render())
         if mode in ('all','euroleague'):
             try:
                 count=len(archive.records)
@@ -1747,6 +1750,11 @@ def build_candidate_application(args, build_app, *, staging=False):
         auto_europe=os.getenv('ZEYNAL_TEST_EUROPE_AUTO_ENABLED','1')=='1'
         app.bot_data['europe_auto_scheduler_enabled']=bool(scheduler and not args.replay_only and auto_europe)
         if app.bot_data['europe_auto_scheduler_enabled']:tasks.append(background_task(scheduler.run(app)))
+        if staging and not args.replay_only and app.bot_data.get('europe_services',{}).get('EUROLEAGUE') is not None:
+            from hybrid_engine.euroleague_model_renewal import EuroLeagueModelRenewal
+            maintenance=EuroLeagueModelRenewal(app.bot_data['europe_services']['EUROLEAGUE'].models)
+            app.bot_data['euroleague_model_renewal']=maintenance
+            tasks.append(asyncio.create_task(maintenance.run()))
         bulletin=app.bot_data.get('iddaa_bulletin')
         if bulletin and os.getenv('ZEYNAL_TEST_IDDAA_AUTO_ENABLED','1')=='1':
             from hybrid_engine.iddaa_bulletin import collect_bulletins

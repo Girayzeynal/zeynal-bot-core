@@ -54,6 +54,9 @@ async def analyze(self,league,day,home,away):
             if g['completed'] or g['start_ts_utc']<=now+PREMATCH_MINIMUM_LEAD_SECONDS:raise Abstain('EUROPE_SAFE_PRETIPOFF_WINDOW_CLOSED')
             stage='MODEL_LOAD';enter(stage)
             prepared=await asyncio.to_thread(PreparedEurope,self.models,self.league,year)
+            if self.league=='EUROLEAGUE':
+                from hybrid_engine.euroleague_model_renewal import require_current_model
+                require_current_model(prepared)
             stage='NATIVE_HISTORY';enter(stage)
             receipt=await asyncio.to_thread(self.fetcher,'EUROLEAGUE_LIVE',season_url(self.league,year))
             native_detail=native_receipt_details(receipt)
@@ -80,6 +83,7 @@ async def analyze(self,league,day,home,away):
             generated=int(time.time())
             if generated>=g['start_ts_utc']:raise Abstain('EUROPE_TIPOFF_DURING_SIMULATION')
             stage='PUBLICATION';enter(stage)
+            if self.league=='EUROLEAGUE':require_current_model(prepared)
             source=self.registry.asset('source',receipt);recheck=self.registry.asset('source',latest)
             model_ref=self.registry.asset('prepared',prepared.wrapper);training=self.registry.asset('training',prepared.receipt)
             cut_ref=self.registry.asset('cut',asdict(cut))
