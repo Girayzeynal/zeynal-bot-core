@@ -733,7 +733,7 @@ class LiveDataAgent:
         return year,list(found.values())
 
     def nba_p0_rosters(self,targets,year,*,preview=False):
-        from hybrid_engine.current_roster import CurrentRosterReview,PREFIX,roster_ids,player_key
+        from hybrid_engine.current_roster import CurrentRosterReview,PREFIX,roster_ids,player_key,NBA_COM_INJURY_INDEX
         if self.roster_reviewer is None:
             self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
                 report_archive=self.root/'roster',bounded_public_pdf_fallback=False)
@@ -828,7 +828,7 @@ class LiveDataAgent:
                 espn_directory_unmatched=review.get('espn_directory_unmatched'),
                 index_failure=review.get('index_failure'),alternate_index_failure=review.get('alternate_index_failure'),
                 official_discovery_mode=review.get('official_discovery_mode'),official_pdf_http_status=review.get('official_pdf_http_status'),
-                official_index_http_status=next((s.get('http_status') for s in review.get('sources',[]) if s.get('url')=='https://www.nba.com/news/nba-injury-report'),None),
+                official_index_http_status=next((s.get('http_status') for s in review.get('sources',[]) if s.get('url')==NBA_COM_INJURY_INDEX),None),
                 status_conflicts=review.get('official_target_status_conflicts'),
                 records=review.get('records',[]),forecast_created=False))
         return reports
