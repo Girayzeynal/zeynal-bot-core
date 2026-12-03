@@ -348,9 +348,18 @@ def euro_cache(state,now):
         home=dict(official_name=row['local']['club']['name']),away=dict(official_name=row['road']['club']['name']))
     out['fixture']=dict(fixture_id=fid,tipoff_utc=g['start_ts_utc'],season=target['season'],
         teams=[ctx[s]['official_name'] for s in SIDES],source_sha256=digest(receipt),
+        source_observed_at_utc=receipt['observed_at_utc'],
+        source_valid_until_utc=receipt['observed_at_utc']+240,
         team_ids={s:target[s+'_team_id'] for s in SIDES})
     cache=NativeCacheReader(raw.parent)
-    registration=cache.archived_euro_registration(target,now)
+    # A validated fixture is independent of roster admission. Preserve its
+    # original witness even when one club's registration is refused.
+    try:
+        registration=cache.archived_euro_registration(target,now)
+    except ERRORS as exc:
+        out['reason']=failure(exc)
+        out['registration_diagnostics']=euro_registration_diagnostics(cache,target,now)
+        return out
     out['registration']=registration;out['context']=ctx
     boxes=cache.archived_euro_boxes(cat,target,now)
     by_url={r['source_url']:r for r in boxes}
@@ -381,6 +390,34 @@ def euro_cache(state,now):
         q=original['payload']['components']['BAYES_QMC']['prediction']
         out['original_score']={k:q[k] for k in ('home','away','total')}
     out['status']='VERIFIED_CACHE' if registration and out['history'] else 'COOL_DOWN' if out['failures'] else 'COLLECTING_HISTORY'
+    return out
+
+def euro_registration_diagnostics(cache,target,now):
+    """Inspect only the two existing pinned receipts; never relax admission."""
+    from hybrid_engine.europe_native_roster_source import endpoint,parse_native
+    out={}
+    for side in SIDES:
+        detail=dict(status='UNVERIFIED')
+        try:
+            url=endpoint(target['league'].upper(),target['season'],target[side+'_team_id'])
+            entry=cache.euro_history_index.get(url)
+            if entry is None:
+                detail['reason']='REGISTRATION_RECEIPT_MISSING'
+            else:
+                r=cache._historical_receipt(entry[1],url,now,registration=True)
+                doc=r['document']
+                detail.update(document_sha256=r['document_sha256'],
+                    source_observed_at_utc=r['observed_at_utc'],
+                    payload_type=type(doc).__name__,
+                    payload_count=len(doc) if isinstance(doc,(list,dict)) else None)
+                parsed=parse_native(dict(status='RECEIVED',
+                    body=json.dumps(doc,sort_keys=True,allow_nan=False).encode(),
+                    observed_at_utc=r['observed_at_utc']),target['league'].upper(),
+                    target['season'],target[side+'_team_id'],now=r['observed_at_utc'])
+                detail['status']=parsed['status']
+        except ERRORS as exc:
+            detail['reason']=failure(exc)
+        out[side]=detail
     return out
 
 def collector_diagnostic(league,row):
@@ -423,12 +460,21 @@ def roster_diagnostic(row,source,now):
 
 
 class CollectorGatekeeperAgent:
-    def __init__(self,state):self.state=state
+    def __init__(self,state):
+        self.state=state;self.last_verified_euro_fixture=None
     def collect(self,now):
         rows={}
         for league,fn in (('NBA',nba_cache),('EUROLEAGUE',euro_cache)):
             try:rows[league]=fn(self.state,now)
             except ERRORS as exc:rows[league]=dict(status='UNVERIFIED',reason=failure(exc),fixture=None,failures=[])
+        euro=rows['EUROLEAGUE'];fixture=euro.get('fixture')
+        if fixture and type(fixture.get('source_observed_at_utc')) is int:
+            self.last_verified_euro_fixture=dict(fixture)
+        # Historical provenance is never assigned to the active fixture slot.
+        # In particular cooldown does not renew a source timestamp.
+        if not fixture and self.last_verified_euro_fixture is not None:
+            euro['last_verified_fixture']=dict(self.last_verified_euro_fixture)
+            euro['last_verified_fixture_scope']='HISTORICAL_IDENTITY_ONLY'
         for league,row in rows.items():row['diagnostic']=collector_diagnostic(league,row)
         ok=all(x['status']=='VERIFIED_CACHE' and not x.get('failures') for x in rows.values())
         reason='COOL_DOWN' if any(x.get('failures') for x in rows.values()) else 'CACHE_PARTIAL_OR_STALE' if not ok else None
@@ -766,6 +812,14 @@ class TelegramPresenterAgent:
             lines.append(league+(' · '+' – '.join(fixture['teams']) if fixture.get('teams') else ''))
             first=source.get('diagnostic',source.get('status','UNVERIFIED'))
             second=row.get('diagnostic',row['status'])
+            prior=source.get('last_verified_fixture') or {}
+            if prior:
+                lines.append('  Son doğrulanmış fikstür (arşiv kimliği): '+prior['fixture_id']+
+                    ' · '+stamp(prior['source_observed_at_utc']))
+            for side,d in source.get('registration_diagnostics',{}).items():
+                lines.append('  Kadro '+side+' · '+d['status']+' · '+d.get('reason','-')+
+                    ' · '+str(d.get('payload_type','?'))+' / '+str(d.get('payload_count','?'))+
+                    ' · SHA '+str(d.get('document_sha256','-'))[:12])
             if second=='UNVERIFIED · '+first:lines.append('  A1/A2: '+first+' · kadro doğrulanmadı')
             else:lines.extend(['  A1: '+first,'  A2: '+second])
             missing=[]
