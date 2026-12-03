@@ -15,6 +15,30 @@ from season_archive_inventory import archive_catalog
 
 MAX_ROWS = 1000
 MAX_PAYLOAD_BYTES = 512*1024
+SQL_EXECUTION_SECONDS = 10.
+MAX_READ_BYTES = 48*1024*1024
+
+
+def _bounded_rows(db,sql,args=()):
+    # Only SQLite execute/fetch time consumes the query budget. Canonical
+    # snapshot/final validation is not SQL and cannot interrupt the next row.
+    remaining=SQL_EXECUTION_SECONDS
+    def step(fn):
+        nonlocal remaining
+        if remaining<=0:raise sqlite3.OperationalError('interrupted')
+        started=time.monotonic();deadline=started+remaining
+        db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
+        try:return fn()
+        finally:
+            db.set_progress_handler(None,0)
+            remaining-=time.monotonic()-started
+    cursor=step(lambda:db.execute(sql,args))
+    try:
+        while True:
+            row=step(cursor.fetchone)
+            if row is None:break
+            yield row
+    finally:cursor.close()
 
 
 class LedgerReports:
@@ -51,11 +75,9 @@ class LedgerReports:
             raise ValueError('REPORT_FIXTURE_ID_REQUIRED')
         if not self.path.is_file():return dict(status='ARCHIVE_UNAVAILABLE',groups=[],forecasts=[])
         if self.path.resolve()!=self.path:raise ValueError('REPORT_SYMLINK_REFUSED')
-        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=3.)) as db:
             db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
-            deadline=time.monotonic()+1
-            db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
-            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            tables={r[0] for r in _bounded_rows(db,"SELECT name FROM sqlite_master WHERE type='table'")}
             if not {'live_analysis_snapshots','live_analysis_commit_receipts','verified_analysis_results'}<=tables:
                 return dict(status='NO_VERIFIED_LIVE_SCHEMA',groups=[],forecasts=[])
             where=[];args=[]
@@ -70,50 +92,60 @@ class LedgerReports:
                 LEFT JOIN verified_analysis_results o ON o.league=s.league AND o.fixture_id=s.fixture_id AND o.scope='REGULATION_ONLY' '''
             if where:sql+=' WHERE '+' AND '.join(where)
             sql+=' ORDER BY s.league,s.fixture_id,s.model_digest LIMIT ?';args.append(MAX_ROWS+1)
-            forecasts=[];groups=defaultdict(list);identities=set()
-            for row in db.execute(sql,args):
-                league,fixture,model,raw,pin,receipt,completed,outcome,opin,size,osize=row
-                if len(forecasts)>=MAX_ROWS:raise ValueError('REPORT_SCAN_LIMIT')
-                if size>MAX_PAYLOAD_BYTES or (osize or 0)>MAX_PAYLOAD_BYTES:raise ValueError('REPORT_PAYLOAD_LIMIT')
-                p=LiveAnalysisLedger._decode(raw,pin,expected=(league,fixture,model))
-                if receipt!=pin or not p['created_at_utc']<=completed<p.get('record_deadline_utc',p['fixture_start_utc']):
-                    raise ValueError('REPORT_COMMIT_PROOF_CONFLICT')
-                if p.get('scope')!='REGULATION_ONLY':raise ValueError('REPORT_FORECAST_SCOPE')
-                if league=='NBA':
-                    ids=p['provider_fixture_ids']
-                    identity=dict(provider='ESPN',league='NBA',season_start_year=int(p['season'].split('/')[0]),
-                        start_ts_utc=p['fixture_start_utc'],home_team_id=p['home']['provider_id'],away_team_id=p['away']['provider_id'])
-                    if digest(identity)!=fixture or not ids or any(not isinstance(v,str) or not v.isascii() or not v.isdigit() for v in ids):
-                        raise ValueError('REPORT_NATIVE_FIXTURE_IDENTITY')
+            # Fully read one bounded transaction, then release it before
+            # hashing/normalizing every result. Never use a partial query.
+            rows=[];total_bytes=0
+            for row in _bounded_rows(db,sql,args):
+                if len(rows)>=MAX_ROWS:raise ValueError('REPORT_SCAN_LIMIT')
+                if row[-2]>MAX_PAYLOAD_BYTES or (row[-1] or 0)>MAX_PAYLOAD_BYTES:
+                    raise ValueError('REPORT_PAYLOAD_LIMIT')
+                total_bytes+=row[-2]+(row[-1] or 0)
+                if total_bytes>MAX_READ_BYTES:raise ValueError('REPORT_READ_BYTES_LIMIT')
+                rows.append(row)
+        forecasts=[];groups=defaultdict(list);identities=set()
+        for row in rows:
+            league,fixture,model,raw,pin,receipt,completed,outcome,opin,size,osize=row
+            if len(forecasts)>=MAX_ROWS:raise ValueError('REPORT_SCAN_LIMIT')
+            if size>MAX_PAYLOAD_BYTES or (osize or 0)>MAX_PAYLOAD_BYTES:raise ValueError('REPORT_PAYLOAD_LIMIT')
+            p=LiveAnalysisLedger._decode(raw,pin,expected=(league,fixture,model))
+            if receipt!=pin or not p['created_at_utc']<=completed<p.get('record_deadline_utc',p['fixture_start_utc']):
+                raise ValueError('REPORT_COMMIT_PROOF_CONFLICT')
+            if p.get('scope')!='REGULATION_ONLY':raise ValueError('REPORT_FORECAST_SCOPE')
+            if league=='NBA':
+                ids=p['provider_fixture_ids']
+                identity=dict(provider='ESPN',league='NBA',season_start_year=int(p['season'].split('/')[0]),
+                    start_ts_utc=p['fixture_start_utc'],home_team_id=p['home']['provider_id'],away_team_id=p['away']['provider_id'])
+                if digest(identity)!=fixture or not ids or any(not isinstance(v,str) or not v.isascii() or not v.isdigit() for v in ids):
+                    raise ValueError('REPORT_NATIVE_FIXTURE_IDENTITY')
 
-                generated=p.get('prediction_generated_at_utc')
-                if generated is not None and (type(generated) is not int or not 0<generated<=p['created_at_utc']):
-                    raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
-                scores=[p['prediction'][s] for s in ('home','away')]
-                if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in scores):raise ValueError('REPORT_SCORE_REQUIRED')
-                # Verified score service stores side-keyed periods; the older
-                # prepared model stores period-major pairs. Normalize only the
-                # report view, never mutate the pinned snapshot.
-                quarters=p['prediction'].get('quarters');halves=p['prediction'].get('halves')
-                if isinstance(quarters,dict):
-                    quarters=[[quarters['home'][i],quarters['away'][i]] for i in range(4)]
-                if isinstance(halves,dict):
-                    halves=[[halves['home'][i],halves['away'][i]] for i in range(2)]
-                item=dict(fixture_id=fixture,league=league,season=p['season'],model_version=p['model_version'],model_digest=model,
-                    provider_fixture_ids=list(p['provider_fixture_ids']),prediction=scores,created_utc=p['created_at_utc'],snapshot_sha256=pin,actual=None,
-                    fixture_start_utc=p['fixture_start_utc'],predicted_quarters=quarters,
-                    winner=p['prediction'].get('winner'),intervals=p.get('intervals'),
-                    predicted_halves=halves,
-                    uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
-                    prediction_generated_at_utc=p.get('prediction_generated_at_utc'),
-                    parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),first_archived_at_utc=completed,
-                    home=p['home'].get('official_name',p['home']['provider_id']),away=p['away'].get('official_name',p['away']['provider_id']))
-                if outcome:
-                    result=self._result(outcome,opin,p);item['actual']=result['actual']
-                    item['actual_periods']=result['periods'];item['final_with_ot']=result['final_with_ot'];item['label_available_utc']=result['ingested_at_utc']
-                    if result['observed_at_utc']<=p['fixture_start_utc']:raise ValueError('REPORT_FINAL_BEFORE_TIPOFF')
-                    groups[(league,p['season'],model,p['model_version'])].append(item)
-                forecasts.append(item);identities.add((league,fixture))
+            generated=p.get('prediction_generated_at_utc')
+            if generated is not None and (type(generated) is not int or not 0<generated<=p['created_at_utc']):
+                raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
+            scores=[p['prediction'][s] for s in ('home','away')]
+            if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in scores):raise ValueError('REPORT_SCORE_REQUIRED')
+            # Verified score service stores side-keyed periods; the older
+            # prepared model stores period-major pairs. Normalize only the
+            # report view, never mutate the pinned snapshot.
+            quarters=p['prediction'].get('quarters');halves=p['prediction'].get('halves')
+            if isinstance(quarters,dict):
+                quarters=[[quarters['home'][i],quarters['away'][i]] for i in range(4)]
+            if isinstance(halves,dict):
+                halves=[[halves['home'][i],halves['away'][i]] for i in range(2)]
+            item=dict(fixture_id=fixture,league=league,season=p['season'],model_version=p['model_version'],model_digest=model,
+                provider_fixture_ids=list(p['provider_fixture_ids']),prediction=scores,created_utc=p['created_at_utc'],snapshot_sha256=pin,actual=None,
+                fixture_start_utc=p['fixture_start_utc'],predicted_quarters=quarters,
+                winner=p['prediction'].get('winner'),intervals=p.get('intervals'),
+                predicted_halves=halves,
+                uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
+                prediction_generated_at_utc=p.get('prediction_generated_at_utc'),
+                parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),first_archived_at_utc=completed,
+                home=p['home'].get('official_name',p['home']['provider_id']),away=p['away'].get('official_name',p['away']['provider_id']))
+            if outcome:
+                result=self._result(outcome,opin,p);item['actual']=result['actual']
+                item['actual_periods']=result['periods'];item['final_with_ot']=result['final_with_ot'];item['label_available_utc']=result['ingested_at_utc']
+                if result['observed_at_utc']<=p['fixture_start_utc']:raise ValueError('REPORT_FINAL_BEFORE_TIPOFF')
+                groups[(league,p['season'],model,p['model_version'])].append(item)
+            forecasts.append(item);identities.add((league,fixture))
         metrics=[]
         for (league,season,model,version),rows in sorted(groups.items()):
             errors=[p-a for r in rows for p,a in zip(r['prediction'],r['actual'])]
