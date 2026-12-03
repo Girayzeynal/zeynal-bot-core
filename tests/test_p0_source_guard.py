@@ -106,11 +106,34 @@ def test_fallback_is_separate_from_admitted_model_pin(tmp_path):
         official_pdf_http_status=200,official_pdf_clock_verified=True,
         official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED')
     pin=digest(review);(root/('review-'+pin+'.json')).write_text(json.dumps(dict(payload=review,sha256=pin)))
-    cache=SharedRosterCache(root,clock=lambda:now);cache.note_failure(dict(status='SOURCE_HTTP_ERROR',http_status=429))
-    def forbidden(*args,**kwargs):pytest.fail('network agent constructed during cooldown')
-    source=P0AutomaticSources(tmp_path,cache,clock=lambda:now,agent_factory=forbidden)
+    cache=SharedRosterCache(root,clock=lambda:now);cache.note_failure(dict(status='SOURCE_HTTP_ERROR',http_status=429),url=URL)
+    source=P0AutomaticSources(tmp_path,cache,clock=lambda:now)
+    source._prepare=lambda *a,**kw:dict(status='P0_AUTO_SOURCE_OR_ARCHIVE_BLOCKED',source_failure=cache.blocked(URL),review_sha256=None,actual_cycle_requests=0,request_limit=16,forecast_created=False,production_changed=False)
     out=source.prepare(original)
     assert out['status']=='P0_AUTO_SOURCE_FALLBACK'
     assert out['fallback_review_sha256']==pin and out['review_sha256'] is None
     assert out['fallback_display_only'] and out['actual_cycle_requests']==0
     assert out['request_limit']==16 and out['forecast_created'] is False and out['production_changed'] is False
+
+
+@pytest.mark.parametrize('http,status',[(403,'SOURCE_HTTP_ERROR'),(429,'SOURCE_HTTP_ERROR'),(None,'SOURCE_TIMEOUT')])
+def test_scoped_circuit_does_not_block_independent_source(tmp_path,http,status):
+    now=int(time.time());cache=SharedRosterCache(tmp_path,clock=lambda:now)
+    cache.note_failure(dict(http_status=http,status=status),url=URL)
+    from hybrid_engine.current_roster import PREFIX
+    espn=PREFIX+'summary?event=123'
+    other=URL.replace('06_15PM','06_30PM')
+    restarted=SharedRosterCache(tmp_path,clock=lambda:now)
+    assert restarted.blocked(URL)
+    assert restarted.blocked(espn) is None
+    assert bool(restarted.blocked(other))==(http in (403,429))
+    calls=[]
+    body=b'{}'
+    def getter(url,*,deadline):
+        calls.append(url)
+        return dict(url=url,status='RECEIVED',http_status=200,started_at_utc=now,
+            observed_at_utc=now,body_sha256=hashlib.sha256(body).hexdigest(),body=body)
+    review=SharedRosterReview(restarted,getter=getter,clock=lambda:now,abort_cycle=True)
+    assert review._get(espn,time.monotonic()+5)['body']==body
+    with pytest.raises(SourceDeferred):review._get(URL,time.monotonic()+5)
+    assert calls==[espn]

@@ -5,6 +5,7 @@ medical/eligibility fact. ESPN IDs and publication/actual retrieval clocks stay
 explicit. No player effect, lineup, model adjustment or calibration occurs.
 """
 from copy import deepcopy
+from hybrid_engine.p0_source_guard import SourceDeferred
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 import hashlib
@@ -761,10 +762,10 @@ class CurrentRosterReview:
                                 base['official_target_status_conflicts'].append(dict(team_id=tid,player_id=pid))
                         base.update(official_stage=stage,official_fixture_rows=len(official),
                             official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' if official else 'NO_MATCHING_OFFICIAL_ROWS')
-            except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
+            except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired, SourceDeferred) as exc:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
-                    base['official_http_status']=self.last_source_failure['http_status']
+                    base['official_http_status']=self.last_source_failure.get('http_status')
                     base['official_source_failure']=deepcopy(self.last_source_failure)
                 base['warnings'].append('OFFICIAL_REPORT_UNAVAILABLE_OR_UNVERIFIED')
             now = int(self.clock()); base['observed_at_utc'] = now

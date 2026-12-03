@@ -8,6 +8,8 @@ import os
 import threading
 import time
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
+from hybrid_engine.data_agent_live import allowed as native_allowed
 
 from core.team_identity import digest
 from hybrid_engine.current_roster import CurrentRosterReview, TTL, MAX_BYTES, allowed_url, pdf_extract
@@ -44,8 +46,8 @@ class SharedRosterCache:
         self.receipts = {}
         self.extractions = {}
 
-    def cooldown_until(self):
-        now=int(self.clock()); latest=0
+    def active_failures(self):
+        now=int(self.clock()); rows=[]
         paths=list(self.directory.glob('p0-auto-failure-*.json'))
         if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_FAILURE_SCAN_BUDGET')
         for path in paths:
@@ -53,17 +55,41 @@ class SharedRosterCache:
             observed=row['observed_at_utc'];until=row['next_attempt_utc']
             if type(observed) is not int or type(until) is not int or not 0<observed<=now or until<observed+COOLDOWN:
                 raise ValueError('P0_AUTO_FAILURE_CLOCK')
-            latest=max(latest,until)
-        return latest
+            if now>=until:continue
+            if 'url' not in row:
+                # V1 receipts omitted source identity. Preserve their remaining
+                # cooldown conservatively; never delete/rewrite old evidence.
+                row=dict(row,scope='LEGACY_UNKNOWN',url=None)
+            elif (not (allowed_url(row['url']) or native_allowed('ESPN',row['url']))
+                    or row.get('scope') not in ('HOST','URL')
+                    or row['scope']!=('HOST' if row.get('http_status') in (401,403,429) else 'URL')):
+                raise ValueError('P0_AUTO_FAILURE_SCOPE')
+            rows.append(row)
+        return rows
 
-    def note_failure(self, receipt):
+    def blocked(self,url):
+        host=urlsplit(url).hostname
+        matches=[r for r in self.active_failures() if r['scope']=='LEGACY_UNKNOWN'
+            or r['url']==url or (r['scope']=='HOST' and urlsplit(r['url']).hostname==host)]
+        return max(matches,key=lambda r:r['next_attempt_utc'],default=None)
+
+    def cooldown_until(self,url=None):
+        # No unscoped aggregate is used to control network access.
+        if url is None:
+            return max((r['next_attempt_utc'] for r in self.active_failures()),default=0)
+        return (self.blocked(url) or {}).get('next_attempt_utc',0)
+
+    def note_failure(self,receipt,*,url):
         if not is_failure(receipt):return False
-        now=int(self.clock()); prior=receipt.get('next_attempt_utc')
-        # Do not extend a pre-existing lock just because it was observed again.
+        if not (allowed_url(url) or native_allowed('ESPN',url)):raise ValueError('P0_AUTO_FAILURE_URL')
+        now=int(self.clock());prior=receipt.get('next_attempt_utc')
         if receipt.get('actual_http_attempted') is False or receipt.get('status')=='ROSTER_SOURCE_COOLDOWN':
-            if self.cooldown_until()>now:return True
-        until=max(now+COOLDOWN,prior if type(prior) is int else 0)
-        row=dict(observed_at_utc=now,next_attempt_utc=until,http_status=receipt.get('http_status'),status=receipt.get('status'))
+            return True
+        http=receipt.get('http_status')
+        floor=21600 if http in (401,403) else 1800 if http==429 else COOLDOWN
+        until=max(now+floor,prior if type(prior) is int else 0)
+        row=dict(url=url,scope='HOST' if http in (401,403,429) else 'URL',
+            observed_at_utc=now,next_attempt_utc=until,http_status=http,status=receipt.get('status'))
         publish_json(self.directory/('p0-auto-failure-'+digest(row)+'.json'),row)
         return True
 
@@ -194,10 +220,12 @@ class SharedRosterReview(CurrentRosterReview):
         if not self.shared.lock.acquire(timeout=max(0., deadline-time.monotonic())):
             raise TimeoutError('P0_AUTO_SHARED_CACHE_BUSY')
         try:
-            if self.shared.cooldown_until()>int(self.clock()):
-                self.last_source_failure=dict(status='P0_AUTO_COOLDOWN_NO_REQUEST',http_status=None,next_attempt_utc=self.shared.cooldown_until(),actual_http_attempted=False)
-                raise SourceDeferred('P0_AUTO_SOURCE_COOLDOWN') if self.abort_cycle else ValueError('P0_AUTO_SOURCE_COOLDOWN')
             cached = self.shared.find(url)
+            if cached is None:
+                blocked=self.shared.blocked(url)
+                if blocked:
+                    self.last_source_failure=dict(blocked,prior_failure_url=blocked.get('url'),url=url,actual_http_attempted=False)
+                    raise SourceDeferred('P0_AUTO_SOURCE_COOLDOWN',self.last_source_failure) if self.abort_cycle else ValueError('P0_AUTO_SOURCE_COOLDOWN')
             old = self.sources.get(url)
             if cached is not None and (old is None or cached['observed_at_utc'] >= old['observed_at_utc']):
                 self.sources.pop(url,None)
@@ -225,8 +253,10 @@ class SharedRosterReview(CurrentRosterReview):
                     publish_json(self.shared.directory/('p0-pdf-validation-'+digest(row)+'.json'),row)
                     # Original 200 and 5-minute acceptance clock are unchanged.
                     raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT') if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
-                if self.shared.note_failure(failure):
-                    raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK') if self.abort_cycle else ValueError('P0_AUTO_SOURCE_FALLBACK')
+                if self.shared.note_failure(failure,url=url) or failure.get('status') in ('NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST','P0_AUTO_COOLDOWN_NO_REQUEST','ROSTER_SOURCE_COOLDOWN'):
+                    blocked=self.shared.blocked(url)
+                    self.last_source_failure=dict(failure,url=url,**({'scope':blocked['scope'],'next_attempt_utc':blocked['next_attempt_utc']} if blocked else {})) if 'url' not in failure else dict(failure,**({'scope':blocked['scope'],'next_attempt_utc':blocked['next_attempt_utc']} if blocked else {}))
+                    raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK',self.last_source_failure) if self.abort_cycle else ValueError('P0_AUTO_SOURCE_FALLBACK')
                 raise
             finally:
                 self.getter=getter
@@ -369,16 +399,15 @@ class P0AutomaticSources:
         now=int(self.clock())
         if original.get('league')!='NBA' or not 900<original['fixture_start_utc']-now<=36*3600:
             return self._prepare(original,force=force)
-        until=self.shared.cooldown_until()
-        if until>now:
-            result=dict(status='P0_AUTO_SOURCE_FALLBACK',review_sha256=None,actual_cycle_requests=0,request_limit=PER_CYCLE,next_attempt_utc=until,forecast_created=False,production_changed=False)
-        else:
-            result=self._prepare(original,force=force)
-            until=self.shared.cooldown_until()
-        if until>int(self.clock()) or result.get('reason')=='P0_PDF_NOT_MODIFIED_STALE_RECEIPT':
-            result=dict(result,status='P0_AUTO_SOURCE_FALLBACK',review_sha256=None,
-                fallback_review_sha256=fallback_review(self.root,original,int(self.clock())),
-                next_attempt_utc=max(until,result.get('next_attempt_utc') or 0),fallback_display_only=True)
+        result=self._prepare(original,force=force)
+        if result.get('source_failure') or result.get('reason')=='P0_PDF_NOT_MODIFIED_STALE_RECEIPT':
+            failure=result.get('source_failure') or {}
+            until=failure.get('next_attempt_utc')
+            if result.get('review_sha256') is None:
+                result=dict(result,status='P0_AUTO_SOURCE_FALLBACK',
+                    fallback_review_sha256=fallback_review(self.root,original,int(self.clock())),
+                    fallback_display_only=True,
+                    next_attempt_utc=max(until if type(until) is int else 0,result.get('next_attempt_utc') or 0))
         return result
 
     def _prepare(self, original, *, force=False):
@@ -437,8 +466,13 @@ class P0AutomaticSources:
                     # Prioritize near-tip source evidence. Both phases share the
                     # original CLI's 16-request budget and persistent cooldown.
                     if 900 < original['fixture_start_utc']-int(self.clock()) <= 5400 and (not cached or force):
-                        result['roster'] = agent.nba_p0_rosters(targets,year)
-                    if self.shared.cooldown_until()>int(self.clock()):raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK')
+                        try:
+                            result['roster'] = agent.nba_p0_rosters(targets,year)
+                        except SourceDeferred as exc:
+                            result['source_failure']=exc.failure
+                            result['reason']=str(exc)
+                    # A PDF/roster failure must not prevent independent ESPN history.
+                    # Every actual request still passes the same per-cycle cap.
                     if (due or force) and original['fixture_start_utc']-int(self.clock()) > 900 and agent.calls < PER_CYCLE:
                         teams = due or [original[s]['provider_id'] for s in ('home','away')]
                         result['history'] = agent.nba_p0_history(teams,year,target_ids=[g['canonical_id']])
@@ -451,13 +485,13 @@ class P0AutomaticSources:
                 if original['fixture_start_utc']-now <= 900:
                     return dict(result,status='P0_AUTO_WINDOW_CLOSED_OR_TOO_EARLY')
                 if original['fixture_start_utc']-now > 5400:
-                    ready=all(v.get('history_ready') for v in result['history'].values())
+                    ready=bool(result['history']) and all(v.get('history_ready') for v in result['history'].values())
                     return dict(result,status='P0_AUTO_HISTORY_READY_WAITING_WINDOW' if ready else 'P0_AUTO_HISTORY_INCOMPLETE')
                 pin=fresh_review(self.root,original,now)
                 if pin:
                     return dict(result,status='P0_AUTO_REVIEW_READY',review_sha256=pin)
                 reports=result['roster']
-                failure=reports[0].get('official_source_failure') or {} if reports else {}
+                failure=(reports[0].get('official_source_failure') or {} if reports else {}) or result.get('source_failure') or getattr(agent,'p0_last_failure',None) or {}
                 http=failure.get('http_status')
                 code='P0_AUTO_SOURCE_HTTP_'+str(http) if http in (401,403,429) else 'P0_AUTO_ROSTER_EVIDENCE_INCOMPLETE'
                 if reports and not failure:
@@ -467,6 +501,8 @@ class P0AutomaticSources:
                     result['next_attempt_utc']=max(result['next_attempt_utc'],retry)
                 return dict(result,status=code,source_failure=failure)
         except ERRORS as exc:
+            failure=getattr(exc,'failure',None) or (getattr(agent,'p0_last_failure',None) if 'agent' in locals() else None)
+            if failure:result['source_failure']=failure
             reason=str(exc)
             if not (reason.isupper() and len(reason)<=100 and reason.replace('_','').isalnum()):
                 reason=type(exc).__name__.upper()

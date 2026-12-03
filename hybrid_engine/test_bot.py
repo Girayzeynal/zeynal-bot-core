@@ -698,14 +698,21 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     def prepare(force=False):
                         observed=p0_sources.prepare(stored,force=force)
                         response['p0_auto_source']={k:observed.get(k) for k in
-                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason','fallback_review_sha256','fallback_display_only')}
+                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason','fallback_review_sha256','fallback_display_only','source_failure','source_status_counts')}
                         pin=observed.get('review_sha256')
                         if not pin:
                             retry=observed.get('next_attempt_utc')
                             label=observed['status']
-                            if observed.get('reason'):label+=': '+observed['reason']
+                            if observed.get('reason') and observed['reason']!=label:label+=': '+observed['reason']
+                            failure=observed.get('source_failure') or {}
+                            if failure:
+                                from urllib.parse import urlsplit
+                                host=urlsplit(failure.get('url') or '').hostname or 'kaynak belirsiz'
+                                code='HTTP '+str(failure['http_status']) if type(failure.get('http_status')) is int else str(failure.get('status') or 'hata kodu belirsiz')
+                                label+=' · '+host+' · '+code
                             if type(retry) is int and retry>int(time.time()):
-                                label+=' · Sonraki kaynak döngüsü: '+str(retry)+' UTC epoch'
+                                from hybrid_engine.current_roster import tsi
+                                label+=' · Sonraki kaynak döngüsü: '+tsi(retry)
                             raise Abstain(label)
                         if not 900<stored['fixture_start_utc']-int(time.time())<=5400:
                             raise Abstain('P0_LIVE_90_TO_15_MINUTE_WINDOW_REQUIRED')

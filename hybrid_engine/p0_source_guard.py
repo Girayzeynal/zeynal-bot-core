@@ -6,11 +6,14 @@ import threading
 
 COOLDOWN=900
 FAILURE_STATUSES=frozenset(('SOURCE_TIMEOUT','SOURCE_TOTAL_TIMEOUT','SOURCE_NETWORK_ERROR',
-    'SOURCE_UNAVAILABLE','ROSTER_REQUEST_BUDGET','SOURCE_ACCESS_DENIED','SOURCE_RATE_LIMITED'))
+    'SOURCE_UNAVAILABLE','SOURCE_ACCESS_DENIED','SOURCE_RATE_LIMITED'))
 
 
 class SourceDeferred(RuntimeError):
-    """Abort this optional source cycle; never convert a stale receipt to 200."""
+    """Stop this source operation; never convert a stale receipt to 200."""
+    def __init__(self,message,failure=None):
+        super().__init__(message)
+        self.failure=dict(failure or {})
 
 
 def is_failure(receipt):

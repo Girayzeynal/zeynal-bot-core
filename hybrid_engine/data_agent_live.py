@@ -117,11 +117,16 @@ class LiveDataAgent:
         if self.calls>=PER_CYCLE:return dict(provider=provider,source_url=url,status='AGENT_CYCLE_BUDGET')
         guarded=self.nba_p0_strict and provider=='ESPN'
         auto_guard=getattr(self,'p0_auto_guard',None) if guarded else None
-        if auto_guard is not None and auto_guard.cooldown_until()>int(self.clock()):
-            return dict(provider=provider,source_url=url,status='P0_AUTO_COOLDOWN_NO_REQUEST',next_attempt_utc=auto_guard.cooldown_until())
+        if auto_guard is not None:
+            blocked=auto_guard.blocked(url)
+            if blocked:
+                self.p0_last_failure=blocked
+                return dict(provider=provider,source_url=url,status='P0_AUTO_COOLDOWN_NO_REQUEST',next_attempt_utc=blocked['next_attempt_utc'],actual_http_attempted=False)
         if guarded:
             until=self._nba_p0_native_block()
-            if int(self.clock())<until:return dict(provider=provider,source_url=url,status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until)
+            if int(self.clock())<until:
+                if auto_guard is not None:self.p0_last_failure=dict(url=url,scope='HOST',status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until,actual_http_attempted=False)
+                return dict(provider=provider,source_url=url,status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until)
             if self.storage_limited or self.bytes+8192>DISK_CAP or self.files>=MAX_FILES:
                 return dict(provider=provider,source_url=url,status='NBA_P0_STORAGE_RESERVE_NO_REQUEST')
         self.calls+=1
@@ -142,8 +147,8 @@ class LiveDataAgent:
             if self._save(self.raw,'nba-p0-native-failure',row) is None:
                 raise ValueError('NBA_P0_NATIVE_FAILURE_NOT_DURABLE')
             result=dict(result,next_attempt_utc=row['next_attempt_utc'])
-        if auto_guard is not None:
-            auto_guard.note_failure(result)
+        if auto_guard is not None and auto_guard.note_failure(result,url=url):
+            self.p0_last_failure=auto_guard.blocked(url)
         return result
 
     def _disk(self):

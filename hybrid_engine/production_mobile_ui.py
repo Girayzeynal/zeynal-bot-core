@@ -521,7 +521,7 @@ def decision_roster_summary(entry,now):
     if entry.get('decision_roster_fallback_at_utc'):
         result.append('FALLBACK — son arşiv gözlemi: '+tsi(entry['decision_roster_fallback_at_utc'])+'; güncel katılım veya skor girdisi değildir.')
     if not bound:
-        return '\n'.join(result+['Kimlik bağlı kısa liste yok; ham gözlem ve kanıtlar sonraki sayfalarda.'])
+        return '\n'.join(result+['Kimlik bağlı kısa liste yok; mevcut kanıtlar Model / Kaynak bölümünde.'])
     teams=entry['decision_roster_teams']
     status={'Out':'OUT','Day-To-Day':'Day-to-Day'}
     labels={'NBA_OFFICIAL_PDF':'PDF','ESPN':'ESPN'}
@@ -620,12 +620,13 @@ def decision_compact_summary(summary,entry,original,candidate,blocked):
             'S0/S1: canlı P0 adayı yayımlanmadı.',
             'S2: '+window+' · '+datetime.fromtimestamp(original['fixture_start_utc']-5400,IST).strftime('%H:%M')+'–'+
                 datetime.fromtimestamp(original['fixture_start_utc']-900,IST).strftime('%H:%M')+' TSİ',
-            'Neden: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:160]),
+            'Neden: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:240]),
             'V3 kayıt: '+html.escape(model[1])]
         title='📈 Öne çıkan V3 sayısal farkları'
     else:
         # No relabelling of a V1 or fallback score as V3/S1.
-        return summary.split('\n📊 <b>Periyot / piyasa · normal süre</b>',1)[0]+'\nP0 yayımlanmadı: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:160])
+        value=summary.split('\n📊 <b>Periyot / piyasa · normal süre</b>',1)[0]
+        return value if 'P0 güncel aday: yayımlanmadı' in value else value+'\nP0 yayımlanmadı: '+html.escape(str(blocked or 'Kaynak bekleniyor')[:240])
     if 'Model eğitim kesiti 6 saatten eski' in raw:lines.append('⚠️ Model eğitim kesiti 6 saatten eski.')
     if title is not None:
         lines+=['','<b>'+title+'</b>']
@@ -730,7 +731,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                     entry['decision_roster_teams']={str(original[s]['provider_id']):original[s]['official_name'] for s in ('home','away')}
                     entry['decision_roster_directories']=v.get('directory_witnesses',{})
                     entry['decision_roster_fallback_at_utc']=v['observed_at_utc']
-        note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:160])
+        note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:240])
         summary=old_summary+'\n\n'+note+'\n'+clock
         if len(summary.encode('utf-16-le'))//2>3500:
             summary=('🏀 <b>'+html.escape(original['home']['official_name'])+' – '+
