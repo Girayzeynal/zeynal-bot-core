@@ -116,7 +116,7 @@ def allowed_url(url):
     return bool(re.fullmatch(r'https://ak-static\.cms\.nba\.com/referee/injury/Injury-Report_20[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}(AM|PM)\.pdf', url))
 
 
-def native_get(url, *, deadline):
+def native_get(url, *, deadline, headers=None):
     """Free fixed public origins; no keys, redirects, unbounded body or retries."""
     import requests
     if not allowed_url(url):
@@ -127,7 +127,9 @@ def native_get(url, *, deadline):
         raise TimeoutError('ROSTER_REQUEST_BUDGET')
     try:
         with requests.get(url, timeout=(min(2, remaining), min(4, remaining)),
-                          stream=True, allow_redirects=False) as response:
+                          stream=True, allow_redirects=False, **({'headers':headers} if headers else {})) as response:
+            if response.status_code == 304 and headers:
+                return dict(url=url,status='SOURCE_NOT_MODIFIED',http_status=304)
             if response.status_code != 200:
                 retry = response.headers.get('Retry-After', '')
                 result=dict(url=url, status='SOURCE_HTTP_ERROR', http_status=response.status_code,
@@ -136,6 +138,12 @@ def native_get(url, *, deadline):
                         and response.headers.get('Location')==NBA_COM_INJURY_INDEX):
                     result['canonical_index_redirect_url']=NBA_COM_INJURY_INDEX
                 return result
+            validators={}
+            if url.endswith('.pdf'):
+                for field,header in (('etag','ETag'),('last_modified','Last-Modified')):
+                    value=response.headers.get(header)
+                    if isinstance(value,str) and 0<len(value)<=512 and '\r' not in value and '\n' not in value:
+                        validators[field]=value
             chunks = bytearray()
             for block in response.iter_content(65536):
                 chunks.extend(block)
@@ -146,7 +154,7 @@ def native_get(url, *, deadline):
     completed = int(time.time())
     body = bytes(chunks)
     return dict(url=url, status='RECEIVED', http_status=200, started_at_utc=began, observed_at_utc=completed,
-                body_sha256=hashlib.sha256(body).hexdigest(), body=body)
+                body_sha256=hashlib.sha256(body).hexdigest(), body=body, **validators)
 
 
 def roster_source_backoff(directory,now):

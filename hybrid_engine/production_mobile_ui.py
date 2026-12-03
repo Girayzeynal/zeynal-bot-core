@@ -516,6 +516,8 @@ def decision_roster_groups(entry,now):
 def decision_roster_summary(entry,now):
     groups,excluded,bound=decision_roster_groups(entry,now)
     result=[decision_roster_header(entry,now)]
+    if entry.get('decision_roster_fallback_at_utc'):
+        result.append('FALLBACK — son arşiv gözlemi: '+tsi(entry['decision_roster_fallback_at_utc'])+'; güncel katılım veya skor girdisi değildir.')
     if not bound:
         return '\n'.join(result+['Kimlik bağlı kısa liste yok; ham gözlem ve kanıtlar sonraki sayfalarda.'])
     teams=entry['decision_roster_teams']
@@ -711,6 +713,19 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
     archive=list(existing('archive'))
     result=dict(response)
     if candidate is None:
+        # Never present a stale review as a fresh candidate or model input.
+        auto=response.get('p0_auto_source') or {}
+        fallback=auto.get('fallback_review_sha256')
+        if auto.get('fallback_display_only') and isinstance(fallback,str) and len(fallback)==64 and all(c in '0123456789abcdef' for c in fallback):
+            rp=Path(state['nba_p0_archive_root'])/'roster'/('review-'+fallback+'.json')
+            if not rp.is_symlink() and rp.is_file() and rp.stat().st_size<=1024*1024:
+                w=json.loads(rp.read_text());v=w['payload']
+                from hybrid_engine.p0_automatic_sources import matches_original
+                if w['sha256']==fallback==digest(v) and matches_original(v,original):
+                    entry['decision_roster_records']=v['records']
+                    entry['decision_roster_teams']={str(original[s]['provider_id']):original[s]['official_name'] for s in ('home','away')}
+                    entry['decision_roster_directories']=v.get('directory_witnesses',{})
+                    entry['decision_roster_fallback_at_utc']=v['observed_at_utc']
         note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:160])
         summary=old_summary+'\n\n'+note+'\n'+clock
         if len(summary.encode('utf-16-le'))//2>3500:
@@ -794,10 +809,8 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
         entry['decision_roster_teams']={str(original[side]['provider_id']):original[side]['official_name']
             for side in ('home','away')}
         entry['decision_roster_directories']=review['payload'].get('directory_witnesses',{})
-        observations={}
-        for row in review['payload']['records']:
-            if row.get('player_id'):
-                observations.setdefault(row['player_id'],[]).append(row)
+        groups,_,bound=decision_roster_groups(entry,int(time.time()))
+        observations=groups if bound else {}
         roster=['🏥 <b>P0 KADRO / SAKATLIK — AYRI SENARYO</b>',
             clock,'Güncel hesap: '+computed,'Kaynak kesiti: '+source,
             'S0 takım · S1 tarihsel rotasyon · S2 koşullu güncel rotasyon',
@@ -810,7 +823,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
             roster.append('\n<b>'+html.escape(original[side]['official_name'])+'</b> · S1 '+n(sum(hist.values()))+
                 ' → S2 '+n(sum(cur.values()))+' dk')
             for pid in sorted(set(hist)|set(cur)):
-                rr=observations.get(pid,[])
+                rr=observations.get((str(original[side]['provider_id']),pid),[])
                 label=html.escape(decision_roster_name(p.get('directory_player_labels',{}).get(side,{}).get(pid) or (rr[0]['player_name'] if rr else pid)))
                 statuses=' / '.join(html.escape(str(v['source'])+': '+str(v['status'])) for v in rr)
                 notes=[]
@@ -825,7 +838,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
             if flags:
                 roster.append('\n<b>'+html.escape(original[side]['official_name'])+' — koşullu dakika aşımı</b>')
                 for flag in flags:
-                    pid=flag['player_id'];rr=observations.get(pid,[])
+                    pid=flag['player_id'];rr=observations.get((str(original[side]['provider_id']),pid),[])
                     label=decision_roster_name(p.get('directory_player_labels',{}).get(side,{}).get(pid) or (rr[0]['player_name'] if rr else pid))
                     old=flag.get('historical_max')
                     roster.append(html.escape(label+': '+('gözlenen en yüksek '+n(old) if old is not None else 'geçmiş rol yok')+

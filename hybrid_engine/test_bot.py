@@ -666,10 +666,17 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.p0_automatic_sources import P0AutomaticSources
         p0_sources=P0AutomaticSources(p0_root,p0_shared_cache)
         p0_base=app.bot_data['verified_analysis_service']
+        from hybrid_engine.p0_source_guard import AsyncSingleFlight
+        p0_flight=AsyncSingleFlight()
         class P0CurrentDisplay:
             ledger=getattr(p0_base,'ledger',None)
             base=p0_base
             async def analyze(self,league,*args):
+                if league.upper()!='NBA':return await p0_base.analyze(league,*args)
+                from hybrid_engine.current_roster import team_key
+                key=(league.upper(),str(args[0]),*(team_key(str(v)) for v in args[1:])) if len(args)==3 else (league.upper(),*map(str,args))
+                return await p0_flight.run(key,lambda:self._analyze(league,*args))
+            async def _analyze(self,league,*args):
                 response=await p0_base.analyze(league,*args)
                 original=response.get('snapshot')
                 if league.upper()!='NBA' or response.get('status')!='ANALYSIS_OK' or not original:
@@ -682,7 +689,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     def prepare(force=False):
                         observed=p0_sources.prepare(stored,force=force)
                         response['p0_auto_source']={k:observed.get(k) for k in
-                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason')}
+                            ('status','actual_cycle_requests','request_limit','next_attempt_utc','review_sha256','reason','fallback_review_sha256','fallback_display_only')}
                         pin=observed.get('review_sha256')
                         if not pin:
                             retry=observed.get('next_attempt_utc')

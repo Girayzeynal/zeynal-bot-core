@@ -100,7 +100,7 @@ class LiveDataAgent:
         other=roster_source_backoff(self.root/'roster',now).get('site.api.espn.com',{})
         return max(self.nba_p0_native_next,other.get('next_attempt_utc',0))
 
-    def _roster_get(self,url,*,deadline):
+    def _roster_get(self,url,*,deadline,headers=None):
         from hybrid_engine.current_roster import native_get
         if self.nba_p0_strict and urlsplit(url).hostname=='site.api.espn.com' and int(self.clock())<self._nba_p0_native_block():
             return dict(status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=self._nba_p0_native_block())
@@ -108,7 +108,7 @@ class LiveDataAgent:
             return dict(status='AGENT_CYCLE_BUDGET')
         self.calls+=1
         self._progress('NBA_ROSTER','REQUEST_IN_PROGRESS')
-        result=native_get(url,deadline=deadline)
+        result=native_get(url,deadline=deadline,**({'headers':headers} if headers else {}))
         self.counts['ROSTER_'+str(result.get('status','UNKNOWN'))]+=1
         self._progress('NBA_ROSTER','RESPONSE_OBSERVED')
         return result
@@ -116,6 +116,9 @@ class LiveDataAgent:
     def _native(self,provider,url):
         if self.calls>=PER_CYCLE:return dict(provider=provider,source_url=url,status='AGENT_CYCLE_BUDGET')
         guarded=self.nba_p0_strict and provider=='ESPN'
+        auto_guard=getattr(self,'p0_auto_guard',None) if guarded else None
+        if auto_guard is not None and auto_guard.cooldown_until()>int(self.clock()):
+            return dict(provider=provider,source_url=url,status='P0_AUTO_COOLDOWN_NO_REQUEST',next_attempt_utc=auto_guard.cooldown_until())
         if guarded:
             until=self._nba_p0_native_block()
             if int(self.clock())<until:return dict(provider=provider,source_url=url,status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until)
@@ -123,7 +126,11 @@ class LiveDataAgent:
                 return dict(provider=provider,source_url=url,status='NBA_P0_STORAGE_RESERVE_NO_REQUEST')
         self.calls+=1
         self._progress(provider,'REQUEST_IN_PROGRESS')
-        result=self.fetcher(provider,url)
+        try:
+            result=self.fetcher(provider,url)
+        except TimeoutError:
+            if auto_guard is None:raise
+            result=dict(status='SOURCE_TIMEOUT',provider=provider,source_url=url)
         if guarded and result.get('http_status') in (401,403,429):
             from hybrid_engine.provider_access import retry_delay
             observed=int(self.clock());http=result['http_status']
@@ -135,6 +142,8 @@ class LiveDataAgent:
             if self._save(self.raw,'nba-p0-native-failure',row) is None:
                 raise ValueError('NBA_P0_NATIVE_FAILURE_NOT_DURABLE')
             result=dict(result,next_attempt_utc=row['next_attempt_utc'])
+        if auto_guard is not None:
+            auto_guard.note_failure(result)
         return result
 
     def _disk(self):

@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from hybrid_engine.current_roster import CurrentRosterReview, TTL, MAX_BYTES, allowed_url, pdf_extract
 from hybrid_engine.data import local_path
+from hybrid_engine.boxes import publish_json
+from hybrid_engine.p0_source_guard import COOLDOWN, SourceDeferred, SingleFlight, is_failure
 from hybrid_engine.data_agent_live import LiveDataAgent, INTERVAL, PER_CYCLE, HISTORY_REFRESH, MAX_FILES
 
 IST = ZoneInfo('Europe/Istanbul')
@@ -41,6 +43,45 @@ class SharedRosterCache:
         self.lock = threading.RLock()
         self.receipts = {}
         self.extractions = {}
+
+    def cooldown_until(self):
+        now=int(self.clock()); latest=0
+        paths=list(self.directory.glob('p0-auto-failure-*.json'))
+        if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_FAILURE_SCAN_BUDGET')
+        for path in paths:
+            row=read_pinned(path,'p0-auto-failure-',8192)
+            observed=row['observed_at_utc'];until=row['next_attempt_utc']
+            if type(observed) is not int or type(until) is not int or not 0<observed<=now or until<observed+COOLDOWN:
+                raise ValueError('P0_AUTO_FAILURE_CLOCK')
+            latest=max(latest,until)
+        return latest
+
+    def note_failure(self, receipt):
+        if not is_failure(receipt):return False
+        now=int(self.clock()); prior=receipt.get('next_attempt_utc')
+        # Do not extend a pre-existing lock just because it was observed again.
+        if receipt.get('actual_http_attempted') is False or receipt.get('status')=='ROSTER_SOURCE_COOLDOWN':
+            if self.cooldown_until()>now:return True
+        until=max(now+COOLDOWN,prior if type(prior) is int else 0)
+        row=dict(observed_at_utc=now,next_attempt_utc=until,http_status=receipt.get('http_status'),status=receipt.get('status'))
+        publish_json(self.directory/('p0-auto-failure-'+digest(row)+'.json'),row)
+        return True
+
+    def last_pdf(self,url):
+        now=int(self.clock()); best=None
+        paths=list(self.directory.glob('source-*.json'))
+        if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_SOURCE_SCAN_BUDGET')
+        for path in paths:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size>17*1024*1024 or path.stat().st_mtime<now-1800:continue
+            value=json.loads(path.read_text())
+            if value.get('url')!=url:continue
+            meta={k:v for k,v in value.items() if k!='body_hex'}
+            if path.stem!='source-'+digest(meta):raise ValueError('P0_AUTO_NATIVE_RECEIPT_PIN')
+            r=dict(meta,body=bytes.fromhex(value['body_hex']))
+            stamp=r.get('observed_at_utc')
+            if type(stamp) is int and 0<=now-stamp<=1800 and self._valid(r,url,stamp) and (best is None or stamp>best['observed_at_utc']):
+                best=r
+        return best
 
     def _valid(self, r, url, now):
         return (isinstance(r, dict) and r.get('url') == url and allowed_url(url)
@@ -130,8 +171,9 @@ class SharedRosterCache:
 
 class SharedRosterReview(CurrentRosterReview):
     """Keep each fixture review separate while sharing actual native bytes."""
-    def __init__(self, shared, **kwargs):
+    def __init__(self, shared, *, abort_cycle=False, **kwargs):
         self.shared = shared
+        self.abort_cycle=abort_cycle
         super().__init__(shared.directory, report_archive=shared.directory,
                          extractor=shared.extract, bounded_public_pdf_fallback=True, **kwargs)
 
@@ -139,6 +181,9 @@ class SharedRosterReview(CurrentRosterReview):
         if not self.shared.lock.acquire(timeout=max(0., deadline-time.monotonic())):
             raise TimeoutError('P0_AUTO_SHARED_CACHE_BUSY')
         try:
+            if self.shared.cooldown_until()>int(self.clock()):
+                self.last_source_failure=dict(status='P0_AUTO_COOLDOWN_NO_REQUEST',http_status=None,next_attempt_utc=self.shared.cooldown_until(),actual_http_attempted=False)
+                raise SourceDeferred('P0_AUTO_SOURCE_COOLDOWN') if self.abort_cycle else ValueError('P0_AUTO_SOURCE_COOLDOWN')
             cached = self.shared.find(url)
             old = self.sources.get(url)
             if cached is not None and (old is None or cached['observed_at_utc'] >= old['observed_at_utc']):
@@ -146,7 +191,29 @@ class SharedRosterReview(CurrentRosterReview):
                 while self.sources and (len(self.sources)>=16 or sum(len(v['body']) for v in self.sources.values())+len(cached['body'])>MAX_BYTES):
                     self.sources.pop(next(iter(self.sources)))
                 self.sources[url] = cached
-            receipt = super()._get(url, deadline)
+            prior=self.shared.last_pdf(url) if url.endswith('.pdf') and cached is None else None
+            headers={}
+            if prior:
+                for field,header in (('etag','If-None-Match'),('last_modified','If-Modified-Since')):
+                    value=prior.get(field)
+                    if isinstance(value,str) and 0<len(value)<=512 and '\r' not in value and '\n' not in value:headers[header]=value
+            getter=self.getter
+            if headers:
+                self.getter=lambda source,*,deadline: getter(source,deadline=deadline,headers=headers)
+            try:
+                receipt=super()._get(url,deadline)
+            except (ValueError,TimeoutError) as exc:
+                failure=self.last_source_failure or dict(status='SOURCE_TIMEOUT' if isinstance(exc,TimeoutError) else '')
+                if failure.get('http_status')==304 and prior:
+                    row=dict(url=url,pdf_sha256=prior['body_sha256'],original_observed_at_utc=prior['observed_at_utc'],checked_at_utc=int(self.clock()),http_status=304)
+                    publish_json(self.shared.directory/('p0-pdf-validation-'+digest(row)+'.json'),row)
+                    # Original 200 and 5-minute acceptance clock are unchanged.
+                    raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT') if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
+                if self.shared.note_failure(failure):
+                    raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK') if self.abort_cycle else ValueError('P0_AUTO_SOURCE_FALLBACK')
+                raise
+            finally:
+                self.getter=getter
             self.shared.remember(receipt)
             return receipt
         finally:
@@ -208,6 +275,24 @@ def fresh_review(root, original, now):
     return max((v for v in eligible if v[0] >= newest), default=(0,0,None))[2]
 
 
+def fallback_review(root,original,now):
+    """Previously admitted source observations, display only; never a model pin."""
+    best=(0,None)
+    paths=list((root/'roster').glob('review-*.json'))
+    if len(paths)>MAX_FILES:raise ValueError('P0_AUTO_REVIEW_SCAN_BUDGET')
+    for path in paths:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size>1024*1024:continue
+        w=json.loads(path.read_text());r=w['payload'];stamp=r.get('observed_at_utc')
+        if not matches_original(r,original):continue
+        if w['sha256']!=digest(r) or path.stem!='review-'+w['sha256']:raise ValueError('P0_AUTO_REVIEW_PIN')
+        if (type(stamp) is int and 0<stamp<=now and stamp<r.get('valid_until_utc',0)
+                and r.get('record_class')=='SOURCE_ACCESS_PROBE_NOT_FORECAST_LINKED'
+                and r.get('status')=='CURRENT_SOURCE_OBSERVATIONS' and r.get('official_pdf_http_status')==200
+                and r.get('official_pdf_clock_verified') is True and r.get('official_code')=='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED'
+                and stamp>best[0]):best=(stamp,w['sha256'])
+    return best[1]
+
+
 def history_due(root, original, now):
     """Collection hint only; final assessment replays every native box receipt."""
     raw = root/'receipts'
@@ -258,9 +343,29 @@ class P0AutomaticSources:
         self.shared = shared
         self.clock = clock
         self.agent_factory = agent_factory
+        self.flight=SingleFlight()
         self.root.mkdir(parents=True, exist_ok=True)
 
     def prepare(self, original, *, force=False):
+        return self.flight.run(digest(original),lambda:self._guarded_prepare(original,force=force))
+
+    def _guarded_prepare(self,original,*,force=False):
+        now=int(self.clock())
+        if original.get('league')!='NBA' or not 900<original['fixture_start_utc']-now<=36*3600:
+            return self._prepare(original,force=force)
+        until=self.shared.cooldown_until()
+        if until>now:
+            result=dict(status='P0_AUTO_SOURCE_FALLBACK',review_sha256=None,actual_cycle_requests=0,request_limit=PER_CYCLE,next_attempt_utc=until,forecast_created=False,production_changed=False)
+        else:
+            result=self._prepare(original,force=force)
+            until=self.shared.cooldown_until()
+        if until>int(self.clock()) or result.get('reason')=='P0_PDF_NOT_MODIFIED_STALE_RECEIPT':
+            result=dict(result,status='P0_AUTO_SOURCE_FALLBACK',review_sha256=None,
+                fallback_review_sha256=fallback_review(self.root,original,int(self.clock())),
+                next_attempt_utc=max(until,result.get('next_attempt_utc') or 0),fallback_display_only=True)
+        return result
+
+    def _prepare(self, original, *, force=False):
         now = int(self.clock())
         lead = original['fixture_start_utc']-now
         result = dict(status='P0_AUTO_NOT_STARTED', review_sha256=None, actual_cycle_requests=0,
@@ -295,6 +400,7 @@ class P0AutomaticSources:
                                 next_attempt_utc=int(last)+INTERVAL)
                 agent = self.agent_factory(self.root, clock=self.clock)
                 agent.nba_p0_strict = True
+                agent.p0_auto_guard=self.shared
                 agent._disk(); agent._index_archive()
                 if agent.storage_limited:
                     raise ValueError('NBA_P0_STORAGE_LIMIT')
@@ -311,11 +417,12 @@ class P0AutomaticSources:
                             or g['provider_fixture_ids']!=original['provider_fixture_ids'] or f'{year}/{year+1}'!=original['season']
                             or any(g[s+'_team_id']!=original[s]['provider_id'] for s in ('home','away'))):
                         raise ValueError('P0_AUTO_ORIGINAL_FIXTURE_MISMATCH')
-                    agent.roster_reviewer = SharedRosterReview(self.shared, getter=agent._roster_get, clock=self.clock)
+                    agent.roster_reviewer = SharedRosterReview(self.shared, getter=agent._roster_get, clock=self.clock,abort_cycle=True)
                     # Prioritize near-tip source evidence. Both phases share the
                     # original CLI's 16-request budget and persistent cooldown.
                     if 900 < original['fixture_start_utc']-int(self.clock()) <= 5400 and (not cached or force):
                         result['roster'] = agent.nba_p0_rosters(targets,year)
+                    if self.shared.cooldown_until()>int(self.clock()):raise SourceDeferred('P0_AUTO_SOURCE_FALLBACK')
                     if (due or force) and original['fixture_start_utc']-int(self.clock()) > 900 and agent.calls < PER_CYCLE:
                         teams = due or [original[s]['provider_id'] for s in ('home','away')]
                         result['history'] = agent.nba_p0_history(teams,year,target_ids=[g['canonical_id']])

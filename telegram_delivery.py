@@ -195,12 +195,8 @@ def install_decision_callbacks(application):
                 raise ApplicationHandlerStop
             # Use the actual selected analysis service, not a new engine or
             # fabricated /analyze update. Existing admission remains unchanged.
-            locks=state.setdefault('decision_refresh_locks',{})
             fid=entry['decision_fixture']['fixture_id']
-            if locks.get(fid):
-                await query.answer('Bu maçın yenilemesi zaten sürüyor.')
-                raise ApplicationHandlerStop
-            locks[fid]=True
+            # The NBA P0 service joins the in-flight /analyze task as well as refresh.
             try:
                 await query.answer('Mevcut maç ve geçerli kaynak kayıtları kontrol ediliyor…')
                 f=entry['decision_fixture'];service=state['verified_analysis_service']
@@ -220,8 +216,6 @@ def install_decision_callbacks(application):
                 # its own P0 abstention in the returned summary.
                 code=str(exc) if isinstance(exc,ValueError) and str(exc).isupper() and len(str(exc))<=100 and str(exc).replace('_','').isalnum() else type(exc).__name__
                 await query.message.reply_text('Yenileme doğrulanamadı; önceki kart ve ilk tahmin korundu. Tanı: '+code)
-            finally:
-                locks.pop(fid,None)
             raise ApplicationHandlerStop
         if section not in ('summary','period','ranges','market','audit','roster','archive'):
             return
@@ -256,11 +250,14 @@ def install_decision_callbacks(application):
                 base=entry.get('section_pages',{}).get('roster',[])
                 fixed=entry.get('section_pages',{}).get('p0_roster',[])
                 view=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
-                view['section_pages']['roster']=[decision_roster_summary(entry,now),*fixed,*base]
+                # Only the exact two-team, ID-deduplicated view is exposed here.
+                # Unfiltered source pages remain archived, never in the roster UI.
+                view['section_pages']['roster']=[decision_roster_summary(entry,now)]
                 view['sections']['roster']='\n\n'.join(view['section_pages']['roster'])
-                if fixed and 0<page<=len(fixed):
-                    view.update(roster_review_at_utc=entry['p0_candidate_source_cutoff_utc'],
-                                roster_valid_until_utc=entry['p0_candidate_valid_until_utc'])
+            if section=='audit' and entry.get('section_pages',{}).get('p0_roster'):
+                view=dict(entry,sections=dict(entry['sections']),section_pages=dict(entry['section_pages']))
+                view['section_pages']['audit']=[*entry['section_pages']['audit'],*entry['section_pages']['p0_roster']]
+                view['sections']['audit']='\n\n'.join(view['section_pages']['audit'])
             if entry.get('p0_candidate_sha256') and section in ('summary','period','ranges'):
                 view=dict(view,current_assessment_panels=True,
                     current_assessment_valid_until_utc=entry['p0_candidate_valid_until_utc'])
