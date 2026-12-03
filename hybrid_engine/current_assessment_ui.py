@@ -743,6 +743,19 @@ def install_dual_clock_display(state,assessments,*,provider_bridge=None):
                 entry['sections']['audit']+='\n\n'+extra
                 if panels['fresh']:
                     entry['sections']['audit']+='\n'+model_inputs(selected)
+                if context.get('league')=='EUROLEAGUE':
+                    owner=state.get('euroleague_forward_players')
+                    if owner is not None:
+                        from hybrid_engine.euroleague_candidate_display import render_candidates
+                        try:
+                            brief,details=await asyncio.wait_for(
+                                asyncio.to_thread(render_candidates,owner,context,int(time.time())),timeout=4)
+                        except (asyncio.TimeoutError,TimeoutError,ValueError,KeyError,TypeError,OSError,RuntimeError):
+                            brief=details='EuroLeague araştırma arşivi bu okumada doğrulanamadı; aktif skor korunuyor.'
+                        entry['sections']['audit']+='\n\n'+details
+                        appended=parts[0]+'\n\n'+brief
+                        if len(appended.encode('utf-16-le'))//2<=3500:
+                            parts[0]=appended;entry['summary']=appended
                 entry['section_pages']['audit']=split_blocks(entry['sections']['audit'].splitlines(),limit=3200)
                 try:
                     from hybrid_engine.telegram_premium_ui import cache_report
