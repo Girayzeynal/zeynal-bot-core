@@ -1350,6 +1350,18 @@ def visual_summary_panel(body, page=0, *, match_name=None):
         if ranges and tabrow('range',(short[ranges[1]],*(x.strip() for x in ranges.groups()[1:]))):
             continue
         table_kind=None
+        if line.startswith('• ') and re.search(r'#\d+(?:\s|$)',line):
+            # Iddaa rows: separate market, odds and scope/evidence; preserve
+            # the complete original values and any following bound model line.
+            fields=line[2:].split(' · ')
+            if len(fields)>=3:
+                block(fields[0],bold,ink,'#e8ecf7')
+                block(fields[1],normal,ink,'#f2f6fa')
+                block(' · '.join(fields[2:]),small,muted)
+                continue
+        if line=='Güven / Risk — yöntem':
+            block(line,bold,ink,'#e8ecf7')
+            continue
         score=re.fullmatch(score_pattern,line)
         if score:
             item(('score',score[1],score[2],130),130)
