@@ -205,7 +205,8 @@ class VisualV3Tests(unittest.TestCase):
         with patch.object(ImageDraw.ImageDraw,'text',capture):
             png,count=visual_summary_panel('Sayı aralıkları — V3\n• Maç toplamı 226 · 215–238 · 205–248 · 199–255')
         self.assertEqual(count,1)
-        self.assertEqual(VISUAL_WIDTH,1200)
+        self.assertEqual(VISUAL_WIDTH,1440)
+        self.assertEqual(VISUAL_HEIGHT,1728)
         self.assertLessEqual(VISUAL_HEIGHT/VISUAL_WIDTH,1.2)
         labels=('Bölüm','Medyan','%50','%80','%90')
         for a,b in zip(labels,labels[1:]):
@@ -247,6 +248,11 @@ class VisualV3Tests(unittest.TestCase):
         values=[v for _,v in rows]
         for field in ('Toplam','Piyasa','Fark','51,3','58,50','−7,20','59,7','—','geçerli bağlı barem yok'):
             self.assertIn(field,values)
+        # Reject silent fallback to the narrower four-column table.
+        positions={v:xy[0] for xy,v in rows if v in ('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')}
+        headers=('Bölüm','Ev','Dep.','Toplam','Piyasa','Fark')
+        self.assertEqual(set(positions),set(headers))
+        self.assertTrue(all(positions[a]<positions[b] for a,b in zip(headers,headers[1:])))
 
     def test_unmatched_and_p0_rows_not_reinterpreted(self):
         for body in (
