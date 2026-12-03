@@ -1233,3 +1233,101 @@ def europe_display_only(report,state,now):
     if len(summary.encode('utf-16-le'))//2>3500:return report
     cache[token]=entry
     return dict(report,html=summary,html_parts=[summary],compact_candidate_summary=True)
+
+
+# Visual rendering is optional and presentation-only. Never fetch or infer data.
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V1'
+
+
+def visual_summary_png(body):
+    """Render the already prepared display text, without changing its meaning.
+
+    A missing font/Pillow, unsupported markup or overflow must leave the text
+    delivery path available. No source, forecast, archive or file writes.
+    """
+    import io,re
+    from PIL import Image,ImageDraw,ImageFont
+    plain=decision_plain(body)
+    if not plain.strip() or len(plain)>6000:
+        raise ValueError('VISUAL_SUMMARY_INPUT_LIMIT')
+    # Remove decorative emoji only; retain mathematical signs and all data.
+    plain=re.sub('[\U0001F000-\U0001FAFF\uFE0F\u200D]','',plain)
+    plain=plain.replace('\u26a0','').replace('\u26d4','').replace('\u2696','')
+    lines=[x.strip() for x in plain.splitlines() if x.strip()]
+    score_pattern=r'^Ev ([\d,.]+)\s+·\s+(?:Dep\.?|Deplasman) ([\d,.]+)$'
+    canvas=Image.new('RGB',(1000,3000),'#ffffff')
+    d=ImageDraw.Draw(canvas)
+    font_paths=('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+                '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
+    def font(size,bold=False):
+        return ImageFont.truetype(font_paths[int(bold)],size)
+    normal=font(29);bold=font(30,True);small=font(24);large=font(54,True)
+    title=font(39,True)
+    ink='#172437';muted='#4b5b70';blue='#eaf1f9'
+    y=34
+    def wrapped(text,f,width):
+        out=[];line=''
+        for word in text.split():
+            if d.textlength(word,font=f)>width:
+                if line:out.append(line);line=''
+                piece=''
+                for char in word:
+                    if piece and d.textlength(piece+char,font=f)>width:
+                        out.append(piece);piece=''
+                    piece+=char
+                line=piece
+                continue
+            trial=(line+' '+word).strip()
+            if line and d.textlength(trial,font=f)>width:
+                out.append(line);line=word
+            else:line=trial
+        if line:out.append(line)
+        return out or ['']
+    def block(text,f=normal,fg=ink,bg=None,pad=12):
+        nonlocal y
+        w=wrapped(text,f,920-2*pad)
+        h=len(w)*(f.size+11)+2*pad
+        if y+h>2920:raise ValueError('VISUAL_SUMMARY_HEIGHT_LIMIT')
+        if bg:d.rounded_rectangle((40,y,960,y+h),radius=18,fill=bg)
+        for i,line in enumerate(w):
+            d.text((40+pad,y+pad+i*(f.size+11)),line,font=f,fill=fg)
+        y+=h+8
+    block('ZEYNAL | ANALİZ',small,'#365879')
+    # Display every substantive line in its existing order. Recognize only
+    # exact display fields. Never derive a betting direction from score gaps.
+    for i,line in enumerate(lines):
+        score=re.fullmatch(score_pattern,line)
+        if score:
+            if y+148>2920:raise ValueError('VISUAL_SUMMARY_HEIGHT_LIMIT')
+            for x,label,value in ((40,'EV',score[1]),(510,'DEPLASMAN',score[2])):
+                d.rounded_rectangle((x,y,x+450,y+148),radius=20,fill=blue)
+                d.text((x+22,y+15),label,font=small,fill=muted)
+                d.text((x+22,y+49),value,font=large,fill=ink)
+            y+=164
+        elif line.startswith('Güven = '):
+            # Preserve the complete original evidence label, including archive
+            # abstention; the color reflects risk only, not probability.
+            risk='Yüksek' if 'Risk = Yüksek' in line else 'Orta' if 'Risk = Orta' in line else 'Düşük' if 'Risk = Düşük' in line else None
+            block(line,bold,'#8f2833' if risk=='Yüksek' else ink,
+                  '#fce8ea' if risk=='Yüksek' else '#fff4d7' if risk=='Orta' else '#e9f3ed' if risk=='Düşük' else blue)
+        elif any(k in line.upper() for k in ('ARŞİV PİYASA','GÜNCEL ORAN DEĞİL','GÜNCELLİK YENİDEN DOĞRULANMADI','ARTIK GÜNCEL DEĞİL','GÜNCEL TAHMİN YAYIMLANMADI','ÖNCEKİ SKOR/FİYAT')):
+            block(line,bold,'#8f2833','#fce8ea')
+        elif line.startswith(('S2:','Neden:','P0:')) and any(k in line for k in ('BEKLEMEDE','WAITING','KAPALI','Kaynak','P0_AUTO')):
+            block(line,normal,'#76521a','#fff4d7')
+        elif line.startswith(('Beklenen toplam','Toplam ')):
+            block(line,bold,ink,blue)
+        elif line.startswith(('Model katmanları','Model Katmanları','Öne çıkan','Ayrı V3','P0 — hesap','İLK KAYITLI SKOR','TOPLAM SAYI ARALIKLARI')):
+            block(line,bold,ink,'#e8ecf7')
+        elif line.startswith(('V1 ilk:','V3 kayıt:','Ham model','Kaynak kesiti:','Güncel hesap:')):
+            block(line,small,muted)
+        elif ' – ' in line and not re.search(r'\d',line) and i<10:
+            block(line,title)
+        else:
+            block(line,normal)
+    block('Sunum anındaki gözlem · güncellik değişebilir. Ham model; kalibre başarı değildir.',small,muted)
+    canvas=canvas.crop((0,0,1000,y+24))
+    stream=io.BytesIO()
+    canvas.save(stream,format='PNG',optimize=False)
+    data=stream.getvalue()
+    if len(data)>5*1024*1024:raise ValueError('VISUAL_SUMMARY_BYTES_LIMIT')
+    return data
