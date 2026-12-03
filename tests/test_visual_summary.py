@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 
-from hybrid_engine.production_mobile_ui import visual_summary_png, visual_summary_panel, VISUAL_HEIGHT
+from hybrid_engine.production_mobile_ui import visual_summary_png, visual_summary_panel, VISUAL_HEIGHT, VISUAL_WIDTH
 from telegram_delivery import prepare_visual_summary, visual_summary_body, install_decision_callbacks
 
 SUMMARY = """🏀 <b>Miami Heat – Washington Wizards</b>
@@ -41,7 +41,7 @@ class VisualSummaryTests(unittest.TestCase):
         for png in images:
             im=Image.open(io.BytesIO(png))
             self.assertEqual(im.format,'PNG')
-            self.assertEqual(im.width,1000)
+            self.assertEqual(im.width,VISUAL_WIDTH)
             self.assertLessEqual(im.height,VISUAL_HEIGHT)
         display=' '.join(seen)
         for field in ('117,6','108,7','226,3','Risk = Yüksek','ALT 232,5 %64,5','S0/S1: canlı P0 adayı yayımlanmadı.'):
@@ -189,3 +189,36 @@ class VisualV3Tests(unittest.TestCase):
         text=' '.join(v for _,v in rows)
         for value in ('231.5','Alt 1.61 / Üst 1.65','Uzatma dahil','#91030747'):
             self.assertIn(value,text)
+
+
+    def test_wide_range_header_has_clear_gaps(self):
+        from PIL import ImageDraw
+        from pathlib import Path
+        if not Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf').exists():
+            self.skipTest('DejaVu staging font missing')
+        seen={}
+        original=ImageDraw.ImageDraw.text
+        def capture(draw,xy,text,*a,**kw):
+            if text in ('Bölüm','Medyan','%50','%80','%90'):
+                seen[text]=(xy[0],draw.textbbox(xy,text,font=kw['font'])[2])
+            return original(draw,xy,text,*a,**kw)
+        with patch.object(ImageDraw.ImageDraw,'text',capture):
+            png,count=visual_summary_panel('Sayı aralıkları — V3\n• Maç toplamı 226 · 215–238 · 205–248 · 199–255')
+        self.assertEqual(count,1)
+        self.assertEqual(VISUAL_WIDTH,1200)
+        self.assertLessEqual(VISUAL_HEIGHT/VISUAL_WIDTH,1.2)
+        labels=('Bölüm','Medyan','%50','%80','%90')
+        for a,b in zip(labels,labels[1:]):
+            self.assertGreaterEqual(seen[b][0]-seen[a][1],20)
+
+    def test_realistic_three_row_summary_fits_wide_card(self):
+        body=SUMMARY.replace('S2: BEKLEMEDE · 02:00–03:15 TSİ',
+            'S2: BEKLEMEDE · 02:00–03:15 TSİ\nNeden: P0_AUTO_HISTORY_READY_WAITING_WINDOW\nV3 kayıt: 03.12.2026 17:37:34 TSİ')
+        body=body.replace('• MS Toplam:', '• 2Ç Toplam: 51,30 vs 58,50 (DraftKings) → ALT 58,5 %81,2\n• İY Toplam: 112,20 vs 119,00 (BetOnline.ag) → ALT 119 %70,0 · İade/Eşit %2,9\n• MS Toplam:')
+        rows,count,img=self.capture(body,match_name='Miami Heat – Washington Wizards')
+        self.assertEqual(count,1)
+        self.assertEqual(img.width,VISUAL_WIDTH)
+        self.assertLessEqual(img.height,VISUAL_HEIGHT)
+        text=' '.join(v for _,v in rows)
+        for field in ('ALT 58,5 %81,2','ALT 119 %70,0','ALT 232,5 %64,5'):
+            self.assertIn(field,text)
