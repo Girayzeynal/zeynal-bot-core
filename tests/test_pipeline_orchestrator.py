@@ -437,3 +437,89 @@ def test_nonpermission_io_error_stays_fail_closed(tmp_path):
         assert not list(o.root.glob('generation-*'))
         assert 'AGENT_READ_FAILED' in o.render_safe()
     assert child.read_bytes()==b'legacy'
+
+
+def test_paired_budget_preflight_skips_expensive_labels(tmp_path):
+    from hybrid_engine.paired_archive_audit import MAX_PROTOCOLS
+    root=tmp_path/'research-protocols'/'nba-v3'
+    for i in range(MAX_PROTOCOLS+1):
+        p=root/('protocol-'+str(i));p.mkdir(parents=True);(p/'plan.json').write_text('{}')
+    class Reader:
+        def read(self,*args):raise AssertionError('LABEL_SCAN_NOT_ALLOWED')
+    with patch('hybrid_engine.paired_archive_audit.audit',side_effect=AssertionError('OVER_BUDGET_SCAN')):
+        r=QuantCalibrationCriticAgent({'ledger_reports':Reader()},tmp_path).audit(int(time.time()))
+    assert r['status']=='FALLBACK'
+    assert r['data']['errors']['paired_archive']=='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET'
+    assert r['data']['performance']['paired_preflight']['observed_at_least']==MAX_PROTOCOLS+1
+
+
+def test_quant_cache_reuses_unchanged_report_invalidates_on_db_wal_and_asset(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import QuantReportCache,ledger_inputs
+    from unittest.mock import Mock
+    db=tmp_path/'ledger.sqlite';db.write_bytes(b'original')
+    records=tmp_path/'records';records.mkdir();asset=records/'asset.json';asset.write_bytes(b'one')
+    c=QuantReportCache();fn=Mock(return_value={'status':'VERIFIED_LIVE_REPORT','n':11})
+    paths=ledger_inputs(db)+[records];accept=lambda r:r['status']=='VERIFIED_LIVE_REPORT'
+    a,m=c.run('fixed',fn,paths,100,accept)
+    b,n=c.run('fixed',fn,paths,101,accept)
+    assert a==b and fn.call_count==1 and n['mode']=='UNCHANGED_CACHE'
+    assert n['verified_at_utc']==100 and n['report_sha256']==m['report_sha256']
+    b['n']=999
+    assert c.run('fixed',fn,paths,102,accept)[0]['n']==11
+    (tmp_path/'ledger.sqlite-wal').write_bytes(b'new transaction')
+    assert c.run('fixed',fn,paths,103,accept)[1]['mode']=='FRESH_READ'
+    asset.write_bytes(b'two')
+    assert c.run('fixed',fn,paths,104,accept)[1]['mode']=='FRESH_READ'
+    assert fn.call_count==3 and db.read_bytes()==b'original'
+
+
+def test_cache_changed_during_read_or_refused_not_reused(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import QuantReportCache,QUANT_CACHE_TTL
+    from unittest.mock import Mock
+    p=tmp_path/'data.json';p.write_bytes(b'one');c=QuantReportCache()
+    def changed():
+        p.write_bytes(b'longer');return {'status':'OK'}
+    assert c.run('a',changed,[p],100,lambda v:True)[1]['mode']=='FRESH_READ_NOT_CACHED'
+    assert 'a' not in c.entries
+    fn=Mock(return_value={'status':'FAILED'})
+    c.run('a',fn,[p],101,lambda v:False);c.run('a',fn,[p],102,lambda v:False)
+    assert fn.call_count==2 and 'a' not in c.entries
+    fn=Mock(return_value={'status':'OK'})
+    c.run('a',fn,[p],103,lambda v:True)
+    c.run('a',fn,[p],103+QUANT_CACHE_TTL,lambda v:True)
+    assert fn.call_count==2
+
+
+def test_quant_signature_budget_disables_reuse_not_validation(tmp_path):
+    from hybrid_engine.pipeline_orchestrator import QuantReportCache
+    from unittest.mock import Mock
+    p=tmp_path/'file.json';p.write_bytes(b'one')
+    c=QuantReportCache();fn=Mock(return_value={'status':'OK'})
+    with patch('hybrid_engine.pipeline_orchestrator.QUANT_SIGNATURE_MAX_ENTRIES',0):
+        for now in (100,101):
+            assert c.run('a',fn,[p],now,lambda v:True)[1]['mode']=='FRESH_READ_NOT_CACHED'
+    assert fn.call_count==2
+
+
+def test_compact_collector_and_roster_reasons_preserve_unknowns():
+    from hybrid_engine.pipeline_orchestrator import RosterMinutesAuditorAgent
+    now=int(time.time())
+    nba=dict(status='COLLECTING_HISTORY',fixture=dict(tipoff_utc=now+7200,teams=['A','B']),
+        review=None,candidate=None,market=None,failures=[])
+    el=dict(status='UNVERIFIED',reason='AGENT_SOURCE_PIN_REFUSED',fixture=None,failures=[])
+    with patch('hybrid_engine.pipeline_orchestrator.nba_cache',return_value=nba),patch('hybrid_engine.pipeline_orchestrator.euro_cache',return_value=el):
+        c=CollectorGatekeeperAgent({}).collect(now)
+    assert 'PDF_REVIEW_UNAVAILABLE' in c['data']['leagues']['NBA']['diagnostic']
+    assert 'AGENT_SOURCE_PIN_REFUSED' in c['data']['leagues']['EUROLEAGUE']['diagnostic']
+    r=RosterMinutesAuditorAgent().audit(c['data'],now)
+    assert 'WINDOW_LOCKED · Açılış' in r['data']['leagues']['NBA']['diagnostic']
+    assert 'AGENT_SOURCE_PIN_REFUSED' in r['data']['leagues']['EUROLEAGUE']['diagnostic']
+    assert r['data']['leagues']['NBA']['S1'] is None
+
+
+def test_duplicate_update_not_duplicate_manual_request(tmp_path):
+    o=PipelineOrchestrator(tmp_path,{})
+    assert o.claim_delivery(123)
+    assert not o.claim_delivery(123)
+    assert o.claim_delivery(124)
+    assert o.claim_delivery(None)

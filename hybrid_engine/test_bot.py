@@ -839,6 +839,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         if mode=='agents' and len(args)==2:
             from hybrid_engine.predictions_command import split_plain
             orchestrator=app.bot_data.get('pipeline_orchestrator')
+            if orchestrator is not None and not orchestrator.claim_delivery(update.update_id):raise ApplicationHandlerStop
             try:
                 value=await asyncio.to_thread(orchestrator.render_safe) if orchestrator else '4 ajan: WAITING · Staging orkestratörü yüklenmedi.'
             except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
