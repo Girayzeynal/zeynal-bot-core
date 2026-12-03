@@ -13,8 +13,6 @@ import numpy as np
 
 from core.team_identity import digest
 from hybrid_engine import v3_shrink_experiment as prior
-from hybrid_engine.paired_archive_audit import ReadOnlyAssessments
-from hybrid_engine.runtime_reports import RuntimeLedgerReports
 from hybrid_engine.data import local_path
 
 VERSION='V3-RATE-CAP-V2'
@@ -72,24 +70,21 @@ def evaluate(folder,ledger):
     folder=local_path(folder)
     # Reuse the unchanged earlier experiment's exact timeline, source pin,
     # first publication and metric fingerprint validator. No subset selection.
-    base=prior.experiment(folder,ledger)
+    base,publications,original_rows=prior._experiment_with_inputs(folder,ledger)
     if not base['expected_11_matched'] or base['status']!='DEVELOPMENT_COHORT_MATCHED':
         raise ValueError('RATE_CAP_EXACT_11_REQUIRED')
     if len(base['rows'])!=11 or len({r['fixture_id'] for r in base['rows']})!=11:
         raise ValueError('RATE_CAP_EXACT_11_REQUIRED')
-    registry=ReadOnlyAssessments(folder/'records')
     wanted={r['v3_sha256'] for r in base['rows']}
     candidates={}
-    for entry in registry.records():
+    for entry in publications:
         p=entry['payload'];pin=digest(p)
         if pin in wanted:
             if pin in candidates:raise ValueError('RATE_CAP_DUPLICATE_PUBLICATION')
             candidates[pin]=p
     if set(candidates)!=wanted:raise ValueError('RATE_CAP_PUBLICATION_MISSING')
-    report=RuntimeLedgerReports(ledger).read('NBA',archived_by=base['development_asof_utc'],settled_only=True,summarize=False)
-    if report['status']!='VERIFIED_LIVE_REPORT':raise ValueError('RATE_CAP_ARCHIVE_UNVERIFIED')
     originals={}
-    for r in report['forecasts']:
+    for r in original_rows:
         key=(r['fixture_id'],r['snapshot_sha256'])
         if key in originals:raise ValueError('RATE_CAP_ORIGINAL_DUPLICATE')
         originals[key]=r
