@@ -311,7 +311,11 @@ def euro_cache(state,now):
     out=dict(league='EUROLEAGUE',fixture=None,registration=None,history=[],participation_receipts=[],failures=[],market=None,status='UNVERIFIED')
     if owner is None:return dict(out,reason='EUROLEAGUE_CACHE_OWNER_UNAVAILABLE')
     last=getattr(owner,'last',None) or {};fid=last.get('fixture_id')
-    if not fid:return dict(out,status='NO_OBSERVED_TARGET',owner_status=code(last.get('status')))
+    # Cooldown is a scheduler state, not a new fixture observation. Keep
+    # owner status separate; never refresh an old receipt's source clock.
+    cooldown=last.get('status') in ('CYCLE_COOLDOWN','CYCLE_BUSY')
+    if cooldown:out['owner_status']=code(last.get('status'))
+    if not fid and not cooldown:return dict(out,status='NO_OBSERVED_TARGET',owner_status=code(last.get('status')))
     raw=local_path(owner.agent.raw)
     out['failures']=source_failure((last.get('collection') or {}).get('news',[]),now)
     choices=[]
@@ -325,6 +329,15 @@ def euro_cache(state,now):
     receipt=native_receipt(raw,max(choices)[1],now)
     year=int(receipt['source_url'].split('/')[-2][1:])
     cat=catalog(receipt,'EUROLEAGUE',year)
+    if not fid and cooldown:
+        # Recover a target from the fresh official catalog and exact existing
+        # candidate filenames. The original/SHA/clock gates below still apply.
+        eligible=[g for g in cat['payload']['fixtures']
+            if 900<g['start_ts_utc']-now<=5400
+            and any((owner.records/(k+'-'+g['canonical_id']+'.json')).is_file() for k in ('S1','S2'))]
+        if not eligible:return dict(out,status='NO_OBSERVED_TARGET',reason='COOLDOWN_NO_MATCHED_CANDIDATE')
+        fid=min(eligible,key=lambda g:(g['start_ts_utc'],g['canonical_id']))['canonical_id']
+        out['target_selection']='CATALOG_MATCHED_ARCHIVED_CANDIDATE'
     matches=[g for g in cat['payload']['fixtures'] if g['canonical_id']==fid]
     if len(matches)!=1:raise ValueError('AGENT_EURO_FIXTURE_BINDING')
     g=matches[0];assert_unstarted(receipt,g)
