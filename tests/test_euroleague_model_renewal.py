@@ -109,3 +109,42 @@ def test_corrupt_existing_envelope_blocks_without_network(setup):
         r=EuroLeagueModelRenewal(root).tick()
         assert r['status']=='RENEWAL_BLOCKED' and r['native_requests']==0 and not source.calls
     finally:path.write_bytes(raw)
+
+
+
+def test_real_inference_adapter_replays_original_after_expiry_and_uses_renewed_model(tmp_path):
+    import asyncio
+    from datetime import datetime,timezone
+    from hybrid_engine.europe_prematch import AutomaticEuropeanService,candidates
+
+    async def run():
+        now=[NOW];root=tmp_path/'models'
+        source=Source('EUROLEAGUE',lambda:now[0])
+        pending=[g for g in source.raw['data'] if not g['played']]
+        assert len(pending)==2
+        pending[1]['utcDate']=datetime.fromtimestamp(NOW+EXPIRE_AT+3600,timezone.utc).isoformat()
+        with patch('time.time',side_effect=lambda:now[0]),patch('hybrid_engine.euroleague_model_renewal.fetch_document',source):
+            old=prepare(root,'EUROLEAGUE',2026,source('EUROLEAGUE_LIVE',season_url('EUROLEAGUE',2026)))
+            service=AutomaticEuropeanService('EUROLEAGUE',tmp_path/'games',root,source)
+            target=candidates(service,now[0])['selected'][0]
+            async def analyze(t):return await service.analyze('EUROLEAGUE',t['day'],t['home'],t['away'])
+            first=await analyze(target)
+            assert first['new_record'] and first['status']=='EUROPE_HYBRID_OK',first
+            original={p:p.read_bytes() for p in service.registry.root.glob('*.json')}
+            now[0]=NOW+EXPIRE_AT
+            later=candidates(service,now[0])['selected'][0]
+            refused=await analyze(later)
+            assert refused['status']=='ABSTAIN' and refused['stage']=='MODEL_LOAD',refused
+            assert refused['reason']=='EUROPE_MODEL_SCOPE_SOURCE_OR_AGE'
+            replay=await analyze(target)
+            assert replay['status']=='EUROPE_HYBRID_OK' and not replay['new_record']
+            assert replay['forecast_sha256']==first['forecast_sha256']
+            renewed=EuroLeagueModelRenewal(root).tick()
+            assert renewed['status']=='RENEWED',renewed
+            second=await analyze(later)
+            assert second['new_record'] and second['status']=='EUROPE_HYBRID_OK',second
+            records=service.registry.records()
+            assert len(records)==2
+            assert {r['payload']['version'] for r in records}=={old['sha256'],renewed['new_model_sha256']}
+            for path,raw in original.items():assert path.read_bytes()==raw
+    asyncio.run(run())

@@ -98,6 +98,7 @@ def model_scope_details(directory,league,year):
         p=w['payload'];a=p['model'];now=int(time.time());findings=[]
         age=now-p['prepared_at_utc']
         if age>3*86400:findings.append('MODEL_AGE_EXCEEDS_72_HOURS')
+        elif league=='EUROLEAGUE' and age==3*86400:findings.append('MODEL_AGE_REACHES_72_HOUR_GATE')
         if p['source_pins']!=pins():findings.append('MODEL_IMPLEMENTATION_PIN_MISMATCH')
         if digest(a)!=p['model_sha256']:findings.append('MODEL_PARAMETERS_PIN_MISMATCH')
         if not 0<a['training_available_max']<=a['cutoff_utc']<=p['prepared_at_utc']<=now:
