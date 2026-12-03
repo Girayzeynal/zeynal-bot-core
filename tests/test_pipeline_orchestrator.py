@@ -110,8 +110,54 @@ def test_real_native_cache_source_envelope_and_freshness(tmp_path):
             assert result['fixture']['fixture_id']==fixture['canonical_id']
             assert result['status']=='COLLECTING_HISTORY'
             assert result['registration'] is None and result['market'] is None
+            assert result['fixture']['source_observed_at_utc']==now
+            assert result['fixture']['source_valid_until_utc']==now+240
+            with patch('hybrid_engine.pipeline_orchestrator.NativeCacheReader.archived_euro_registration',
+                       side_effect=ValueError('NATIVE_ROSTER_CLUB_PAYLOAD_SHAPE')):
+                refused=euro_cache({'euroleague_forward_players':owner},now)
+            assert refused['status']=='UNVERIFIED'
+            assert refused['reason']=='NATIVE_ROSTER_CLUB_PAYLOAD_SHAPE'
+            assert refused['fixture']==result['fixture']
+            assert refused['registration'] is None and refused['history']==[]
+            assert refused['registration_diagnostics']['away']['reason']=='REGISTRATION_RECEIPT_MISSING'
             assert euro_cache({'euroleague_forward_players':owner},now+241)['status']=='FIXTURE_CACHE_STALE'
         assert all(p.read_bytes()==v for p,v in before.items())
+
+def test_cooldown_keeps_historical_identity_but_not_active_evidence():
+    now=int(time.time())
+    fixture=dict(fixture_id='a'*64,tipoff_utc=now+3600,
+        source_sha256='b'*64,source_observed_at_utc=now,
+        source_valid_until_utc=now+240)
+    good=dict(fixture=fixture,status='UNVERIFIED',registration=None,history=[],failures=[])
+    stale=dict(fixture=None,status='COOL_DOWN',failures=[])
+    collector=CollectorGatekeeperAgent({})
+    with patch('hybrid_engine.pipeline_orchestrator.nba_cache',return_value=stale),patch(
+            'hybrid_engine.pipeline_orchestrator.euro_cache',side_effect=[good,dict(stale)]):
+        collector.collect(now)
+        row=collector.collect(now+300)['data']['leagues']['EUROLEAGUE']
+    assert row['fixture'] is None
+    assert row['last_verified_fixture']==fixture
+    assert row['last_verified_fixture_scope']=='HISTORICAL_IDENTITY_ONLY'
+    assert row['last_verified_fixture']['source_valid_until_utc']<now+300
+
+def test_roster_shape_diagnostic_never_admits_oversized_or_wrapped_document():
+    from types import SimpleNamespace
+    from hybrid_engine.europe_native_roster_source import endpoint
+    from hybrid_engine.pipeline_orchestrator import euro_registration_diagnostics
+    now=int(time.time())
+    target=dict(league='EuroLeague',season='2026/2027',home_team_id='BAS',away_team_id='TEL')
+    urls=[endpoint('EUROLEAGUE',target['season'],target[s+'_team_id']) for s in ('home','away')]
+    docs=[dict(data=[]),[{}]*51]
+    def read(path,url,cutoff,registration=False):
+        assert registration and cutoff==now
+        return dict(document=docs[path],document_sha256=str(path+1)*64,observed_at_utc=now-10)
+    cache=SimpleNamespace(euro_history_index={u:(now,i) for i,u in enumerate(urls)},_historical_receipt=read)
+    result=euro_registration_diagnostics(cache,target,now)
+    assert result['home']['payload_type']=='dict'
+    assert result['away']['payload_type']=='list' and result['away']['payload_count']==51
+    for row in result.values():
+        assert row['status']=='UNVERIFIED' and row['reason']=='NATIVE_ROSTER_CLUB_PAYLOAD_SHAPE'
+        assert row['source_observed_at_utc']==now-10
 
 def test_roster_offline_passes_six_pinned_minute_rows_without_guessing_out():
     from hybrid_engine.pipeline_orchestrator import RosterMinutesAuditorAgent
