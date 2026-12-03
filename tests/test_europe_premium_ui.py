@@ -78,7 +78,11 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
             with patch('hybrid_engine.models.HierarchicalStrength.predict',side_effect=AssertionError('NO BUTTON INFERENCE')):
                 for section,text in expected.items():
                     n=len(self.api.edits);await self.click(token,section)
-                    self.assertEqual(len(self.api.edits),n+1);self.assertIn(text,self.api.edits[-1])
+                    if section in ('market','roster'):
+                        self.assertIn(len(self.api.edits)-n,(1,2))
+                        self.assertTrue(any(text in v for v in self.api.edits[n:]))
+                    else:
+                        self.assertEqual(len(self.api.edits),n+1);self.assertIn(text,self.api.edits[-1])
                     self.assertLessEqual(len(self.api.edits[-1].encode('utf-16-le'))//2,4096)
             self.assertEqual(calls,len(self.sources[code].calls));self.assertEqual(before,self.files())
             self.assertIsNone(entry['roster_context']);self.assertIn('NOT_CALIBRATED',entry['summary'])
@@ -169,6 +173,8 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         with patch.object(reviewer,'review',side_effect=TimeoutError('synthetic')):
             await self.click(token,'roster')
         self.assertIn('EUROPE_SOURCE_REVIEW_UNAVAILABLE',self.api.edits[-1])
+        self.assertIn('KADRO / SAKATLIK',self.api.edits[-1])
+        self.assertTrue(any('kaynak kontrolü sürüyor' in t for t in self.api.edits))
         with patch.object(reviewer,'review',return_value=dict(original_forecast_sha256='0'*64,section='market',html='UNTRUSTED')):
             await self.click(token,'market')
         self.assertNotIn('UNTRUSTED',self.api.edits[-1]);self.assertEqual(before,self.files())
@@ -189,6 +195,45 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         read.assert_called_once_with(entry['europe_context'],'market',assessment_reference=reference)
         self.assertNotIn('OTHER_MODEL_PRICE',self.api.edits[-1])
         self.assertIn('EUROPE_SOURCE_REVIEW_UNAVAILABLE',self.api.edits[-1])
+
+    async def test_running_application_returns_before_source_finishes_and_does_not_overwrite_new_tab(self):
+        import asyncio
+        import threading
+        report=await self.open()
+        token=report['reply_markup'].inline_keyboard[0][0].callback_data.split(':')[1]
+        entry=self.app.bot_data['premium_reports'][token]
+        self.assertLess(self.clock,entry['europe_context']['fixture_start_utc']-300)
+        reviewer=self.app.bot_data['europe_data_review']
+        entered=threading.Event();release=threading.Event()
+        def slow(*args,**kwargs):
+            entered.set()
+            if not release.wait(5):raise TimeoutError('synthetic test gate')
+            return dict(original_forecast_sha256=entry['europe_forecast_sha256'],
+                fixture_id=entry['europe_context']['fixture_id'],section='roster',
+                observed_at_utc=self.clock,valid_until_utc=self.clock+120,
+                html='SYNTHETIC_BOUND_ROSTER',details={})
+        await self.app.start()
+        try:
+            with patch.object(reviewer,'review',side_effect=slow) as read:
+                await asyncio.wait_for(self.click(token,'roster'),timeout=2)
+                self.assertIn('kaynak kontrolü sürüyor',self.api.edits[-1])
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                await asyncio.wait_for(self.click(token,'market'),timeout=2)
+                self.assertIn('meşgul',self.api.edits[-1])
+                await asyncio.wait_for(self.click(token,'period'),timeout=2)
+                period=self.api.edits[-1]
+                release.set()
+                for _ in range(100):
+                    if 'SYNTHETIC_BOUND_ROSTER' in self.app.bot_data['premium_reports'][token]['sections']['roster']:break
+                    await asyncio.sleep(.02)
+                self.assertIn('SYNTHETIC_BOUND_ROSTER',self.app.bot_data['premium_reports'][token]['sections']['roster'])
+                self.assertEqual(self.api.edits[-1],period)
+                await self.click(token,'roster')
+                self.assertIn('SYNTHETIC_BOUND_ROSTER',self.api.edits[-1])
+                read.assert_called_once()
+        finally:
+            release.set()
+            await self.app.stop()
 
     async def test_nba_dispatch_output_is_unchanged(self):
         r=await self.app.bot_data['verified_analysis_service'].analyze('NBA','2026-11-11','A','B')
