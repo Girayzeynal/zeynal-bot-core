@@ -30,12 +30,14 @@ class MultiSourceTelegramTests(IsolatedAsyncioTestCase):
                    side_effect=AssertionError("NO_BUTTON_RESIMULATION")):
             await self.click(token,"roster")
         entry=self.app.bot_data["premium_reports"][token]
-        self.assertIn("Maç başladı",entry["sections"]["roster"])
+        self.assertIn("Maç başladı",self.api.edits[-1])
+        self.assertEqual(entry["sections"]["roster"],entry["europe_original_sections"]["roster"])
         self.assertEqual(hub.public_status()["last_statuses"],[])
         self.assertEqual(before,self.files())
 
     async def test_actual_ptb_callback_renders_separately_tested_synthetic_source_receipts(self):
-        report=await self.open("EUROLEAGUE")
+        # Use the separate synthetic forward fixture, not the frozen replay.
+        report=await self.open("EUROCUP")
         token=report["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
         entry=self.app.bot_data["premium_reports"][token]
         before=self.files()
@@ -47,6 +49,8 @@ class MultiSourceTelegramTests(IsolatedAsyncioTestCase):
         # Exercise the REAL public-source reviewer on a separate synthetic
         # future fixture, then ONLY inject its text into the PTB handler.
         # Do not forge the archived fixture's original first-prediction clock.
+        self.assertLess(self.clock,entry["europe_context"]["fixture_start_utc"]-300)
+        self.assertIsNotNone(entry["europe_context"]["prediction_generated_at_utc"])
         body,details=reviewer.roster(CTX)
         self.assertEqual(details["verified_player_records"],[])
         self.assertFalse(details["public_news_model_input"])
