@@ -825,6 +825,17 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except (REPORT_ERRORS + (asyncio.TimeoutError,)) as exc:
                     await message.reply_text('Uzatma arşivi denetlenemedi · '+failure(exc),parse_mode=None)
             raise ApplicationHandlerStop
+        if mode in ('europlayer','eurocalibration') and len(args)==2:
+            from hybrid_engine.predictions_command import split_plain
+            worker=app.bot_data.get('euroleague_forward_players')
+            try:
+                if worker is None:raise ValueError('EURO_FORWARD_SERVICE_UNAVAILABLE')
+                report=await optional_source_thread(worker.report,probability=mode=='eurocalibration')
+                value=json.dumps(dict(report,latest_cycle=worker.last),ensure_ascii=False,indent=2,allow_nan=False)
+            except (ValueError,KeyError,TypeError,OSError,RuntimeError) as exc:
+                value='EuroLeague aday denetimi doğrulanamadı · '+type(exc).__name__
+            for part in split_plain(value,limit=3200):await message.reply_text(part,parse_mode=None)
+            raise ApplicationHandlerStop
         if mode=='eurocalc' and len(args) in (2,3):
             from hybrid_engine.europe_calculation_diagnostics import probe,render_probe
             from hybrid_engine.predictions_command import split_plain
@@ -1147,6 +1158,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         if mode in ('all','euroleague','research'):
             maintenance=app.bot_data.get('euroleague_model_renewal')
             if maintenance:lines.extend(maintenance.render())
+            euro_player=app.bot_data.get('euroleague_forward_players')
+            if euro_player:lines.extend(euro_player.render())
         if mode in ('all','euroleague'):
             try:
                 count=len(archive.records)
@@ -1755,6 +1768,10 @@ def build_candidate_application(args, build_app, *, staging=False):
             maintenance=EuroLeagueModelRenewal(app.bot_data['europe_services']['EUROLEAGUE'].models)
             app.bot_data['euroleague_model_renewal']=maintenance
             tasks.append(asyncio.create_task(maintenance.run()))
+            from hybrid_engine.euroleague_forward_players import EuroLeagueForwardPlayers
+            euro_player=EuroLeagueForwardPlayers(app.bot_data['europe_services']['EUROLEAGUE'],root/'euroleague-player-forward')
+            app.bot_data['euroleague_forward_players']=euro_player
+            tasks.append(asyncio.create_task(euro_player.run()))
         bulletin=app.bot_data.get('iddaa_bulletin')
         if bulletin and os.getenv('ZEYNAL_TEST_IDDAA_AUTO_ENABLED','1')=='1':
             from hybrid_engine.iddaa_bulletin import collect_bulletins
