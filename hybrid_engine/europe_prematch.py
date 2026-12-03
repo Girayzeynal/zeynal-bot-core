@@ -24,6 +24,7 @@ from hybrid_engine.europe_five_minute import analyze as five_minute_analyze
 from hybrid_engine.europe_models import catalog,season_url
 from hybrid_engine.live_euroleague import names
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
+from hybrid_engine.europe_calculation_diagnostics import trace_attempt,details
 
 VERSION='EUROPE_AUTO_PREMATCH_V2'
 MINIMUM_LEAD=PREMATCH_MINIMUM_LEAD_SECONDS
@@ -286,13 +287,16 @@ class EuropeanPrematchScheduler:
                             self.next_scan[code]=int(self.clock())+60
                             break
                         token=_AUTO_INFERENCE.set(True)
-                        try:result=await asyncio.wait_for(service.analyze(code,target['day'],target['home'],target['away']),timeout=45)
+                        trace=None
+                        try:
+                            with trace_attempt() as trace:
+                                result=await asyncio.wait_for(service.analyze(code,target['day'],target['home'],target['away']),timeout=45)
                         except (TimeoutError,asyncio.TimeoutError) as exc:
                             self.retry_after[(code,target['fixture_id'])]=int(self.clock())+300
-                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_DEADLINE',error_type=type(exc).__name__,new_record=False,forecast_sha256=None));continue
+                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_DEADLINE',error_type=type(exc).__name__,stage=(trace or {}).get('stage'),trace=details(trace),new_record=False,forecast_sha256=None));continue
                         except (ValueError,KeyError,TypeError,OSError) as exc:
                             self.retry_after[(code,target['fixture_id'])]=int(self.clock())+300
-                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_VALIDATION_FAILED',error_type=type(exc).__name__,new_record=False,forecast_sha256=None));continue
+                            rows.append(dict(**target,status='ABSTAIN',reason='EUROPE_AUTO_VALIDATION_FAILED',error_type=type(exc).__name__,stage=(trace or {}).get('stage'),trace=details(trace),new_record=False,forecast_sha256=None));continue
                         finally:_AUTO_INFERENCE.reset(token)
                         reason=result.get('reason') or result.get('preflight',{}).get('reason')
                         if result['status']=='ABSTAIN' and reason is None:
@@ -301,7 +305,8 @@ class EuropeanPrematchScheduler:
                             code_text=line.removeprefix('Analiz durduruldu: ')
                             reason=code_text if code_text.startswith('EUROPE_') and code_text.replace('_','').isalnum() else 'VERIFIED_MODEL_HISTORY_OR_ARCHIVE_REQUIRED'
                         rows.append(dict(**target,status=result['status'],reason=reason,new_record=result.get('new_record',False),
-                                         forecast_sha256=result.get('forecast_sha256'),error_type=result.get('error_type'),stage=result.get('stage')))
+                                         forecast_sha256=result.get('forecast_sha256'),error_type=result.get('error_type'),stage=result.get('stage') or (trace or {}).get('stage'),
+                                         diagnostic=result.get('diagnostic'),trace=details(trace)))
                         if result['status']=='ABSTAIN':self.retry_after[(code,target['fixture_id'])]=int(self.clock())+300
                     if len(ready)>len(rows):self.next_scan[code]=int(self.clock())+60
                     if not ready and scan['selected']:
@@ -321,8 +326,9 @@ class EuropeanPrematchScheduler:
                     report['status']='PARTIAL_ABSTAIN'
                     LOG.error('European automatic prematch journal unavailable; original prediction archives retained')
                 for code,v in report['leagues'].items():
-                    for r in v.get('results',[]):LOG.info('European automatic prematch: league=%s fixture=%s status=%s new=%s reason=%s',
-                        code,r['fixture_id'],r['status'],r.get('new_record',False),r['reason'])
+                    for r in v.get('results',[]):LOG.info('European automatic prematch: league=%s fixture=%s status=%s new=%s reason=%s stage=%s detail=%s elapsed=%s',
+                        code,r['fixture_id'],r['status'],r.get('new_record',False),r['reason'],r.get('stage'),
+                        (r.get('diagnostic') or {}).get('detail_code'),(r.get('trace') or {}).get('elapsed_seconds'))
             self.last_report=report;return report
         finally:self.running=False
 

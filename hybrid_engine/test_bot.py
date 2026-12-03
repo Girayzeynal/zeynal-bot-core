@@ -825,6 +825,20 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except (REPORT_ERRORS + (asyncio.TimeoutError,)) as exc:
                     await message.reply_text('Uzatma arşivi denetlenemedi · '+failure(exc),parse_mode=None)
             raise ApplicationHandlerStop
+        if mode=='eurocalc' and len(args) in (2,3):
+            from hybrid_engine.europe_calculation_diagnostics import probe,render_probe
+            from hybrid_engine.predictions_command import split_plain
+            from hybrid_engine.runtime_reports import REPORT_ERRORS
+            try:
+                service=europe_services.get('EUROLEAGUE')
+                if service is None:raise ValueError('EUROPE_AUDIT_SERVICE_UNAVAILABLE')
+                result=await probe(service,args[2] if len(args)==3 else None)
+                value=render_probe(result)
+            except REPORT_ERRORS as exc:
+                value='EuroLeague hesaplama denetimi doğrulanamadı · '+failure(exc)
+            for part in split_plain(value,limit=3200):
+                await message.reply_text(part,parse_mode=None)
+            raise ApplicationHandlerStop
         if mode=='v3ratecap' and len(args)==2:
             from hybrid_engine.v3_rate_cap_experiment import evaluate,render
             from hybrid_engine.predictions_command import split_plain
@@ -1121,6 +1135,15 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             lines.append('EuroLeague / EuroCup için maç saatinde ek komut gerekmiyor.')
             last=app.bot_data.get('last_europe_prematch_poll',{})
             lines.append('Son otomatik kontrol: '+str(last.get('status','HENÜZ_ÇALIŞMADI')))
+            for code,data in (last.get('leagues') or {}).items():
+                if mode not in ('all',code.lower()):continue
+                for row in data.get('results',[])[:4]:
+                    d=row.get('diagnostic') or {};trace=row.get('trace') or {}
+                    lines.append(code+' · '+row['fixture_id'][:12]+' · '+str(row['status'])+' · '+str(row.get('stage'))+' · '+str(row.get('reason')))
+                    if d.get('detail_code'):lines.append('Ayrıntı: '+d['detail_code'])
+                    if d.get('model_findings'):lines.append('Model: '+', '.join(d['model_findings']))
+                    if trace:lines.append('Aşama süresi: '+str(trace['stage_seconds'])+' sn · toplam '+str(trace['elapsed_seconds'])+' sn')
+            if mode=='euroleague':lines.append('Piyasa API kullanmadan tek maç gerçek hesaplama: /test eurocalc')
         if mode in ('all','euroleague'):
             try:
                 count=len(archive.records)
