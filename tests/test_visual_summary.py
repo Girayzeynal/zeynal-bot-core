@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 
-from hybrid_engine.production_mobile_ui import visual_summary_png, visual_summary_panel, VISUAL_HEIGHT, VISUAL_WIDTH
+from hybrid_engine.production_mobile_ui import visual_summary_png, visual_summary_panel, VISUAL_HEIGHT, VISUAL_WIDTH, VISUAL_DETAIL_HEIGHT
 from telegram_delivery import prepare_visual_summary, visual_summary_body, install_decision_callbacks
 
 SUMMARY = """🏀 <b>Miami Heat – Washington Wizards</b>
@@ -206,8 +206,8 @@ class VisualV3Tests(unittest.TestCase):
             png,count=visual_summary_panel('Sayı aralıkları — V3\n• Maç toplamı 226 · 215–238 · 205–248 · 199–255')
         self.assertEqual(count,1)
         self.assertEqual(VISUAL_WIDTH,1600)
-        self.assertEqual(VISUAL_HEIGHT,1500)
-        self.assertLessEqual(VISUAL_HEIGHT/VISUAL_WIDTH,0.9375)
+        self.assertEqual(VISUAL_HEIGHT,2400)
+        self.assertEqual(VISUAL_DETAIL_HEIGHT,1800)
         labels=('Bölüm','Medyan','%50','%80','%90')
         for a,b in zip(labels,labels[1:]):
             self.assertGreaterEqual(seen[b][0]-seen[a][1],20)
@@ -220,7 +220,7 @@ class VisualV3Tests(unittest.TestCase):
         self.assertEqual(count,1)
         self.assertEqual(img.width,VISUAL_WIDTH)
         self.assertLessEqual(img.height,VISUAL_HEIGHT)
-        self.assertLessEqual(img.height/img.width,0.9375)
+        self.assertLessEqual(img.height/img.width,1.5)
         text=' '.join(v for _,v in rows)
         for field in ('ALT 58,5 %81,2','ALT 119 %70,0','ALT 232,5 %64,5'):
             self.assertIn(field,text)
@@ -275,4 +275,31 @@ class VisualV3Tests(unittest.TestCase):
             data,_=visual_summary_panel(body,i,match_name='Miami Heat – Washington Wizards')
             image=Image.open(io.BytesIO(data))
             self.assertEqual(image.width,1600)
-            self.assertLessEqual(image.height/image.width,0.9375)
+            self.assertLessEqual(image.height,VISUAL_DETAIL_HEIGHT)
+
+
+    def test_short_summary_grows_by_content_not_blank_padding(self):
+        from PIL import ImageDraw
+        body=SUMMARY.replace('48 dk: DEP %27,8 · EV %70,1 · Normal süre eşitliği: %2,1',
+            '48 dk olasılık: geçerli bağlı kayıt yok.')
+        body=body.replace('• MS Toplam: 226,30 vs 232,50 (DraftKings) → ALT 232,5 %64,5',
+            'Geçerli bağlı fiyat yok; arşiv Piyasa sekmesinde.')
+        body=body.replace('S2: BEKLEMEDE · 02:00–03:15 TSİ',
+            'S2: BEKLEMEDE · 02:00–03:15 TSİ\nNeden: P0_AUTO_HISTORY_READY_WAITING_WINDOW\nV3 kayıt: 03.12.2026 18:50:23 TSİ')
+        seen=[]
+        original=ImageDraw.ImageDraw.text
+        def capture(draw,xy,text,*a,**kw):
+            seen.append((xy,text,kw['font'].size))
+            return original(draw,xy,text,*a,**kw)
+        with patch.object(ImageDraw.ImageDraw,'text',capture):
+            png,count=visual_summary_panel(body,match_name='Miami Heat – Washington Wizards')
+        from PIL import Image
+        im=Image.open(io.BytesIO(png))
+        self.assertEqual(count,1)
+        self.assertEqual(im.width,1600)
+        self.assertGreater(im.height,1300)
+        self.assertLessEqual(im.height,VISUAL_HEIGHT)
+        self.assertTrue(any('Geçerli bağlı fiyat yok' in text and size>=60
+                            for xy,text,size in seen))
+        self.assertTrue(any('kalibrasyon teyitsiz' in text and im.height-xy[1]<=100
+                            for xy,text,size in seen))
