@@ -1236,77 +1236,74 @@ def europe_display_only(report,state,now):
 
 
 # Visual rendering is optional and presentation-only. Never fetch or infer data.
-VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V1'
+VISUAL_SUMMARY_VERSION='ZEYNAL_VISUAL_SUMMARY_V2'
+VISUAL_WIDTH=1000
+VISUAL_HEIGHT=1850
 
 
-def visual_summary_png(body):
-    """Render the already prepared display text, without changing its meaning.
+def visual_summary_panel(body, page=0):
+    """Return one readable PNG and page count, preserving all display lines.
 
-    A missing font/Pillow, unsupported markup or overflow must leave the text
-    delivery path available. No source, forecast, archive or file writes.
+    The underlying logical page, source clocks and numerical values remain
+    untouched. The additional visual pages are presentation only.
     """
     import io,re
     from PIL import Image,ImageDraw,ImageFont
     plain=decision_plain(body)
     if not plain.strip() or len(plain)>6000:
         raise ValueError('VISUAL_SUMMARY_INPUT_LIMIT')
-    # Remove decorative emoji only; retain mathematical signs and all data.
     plain=re.sub('[\U0001F000-\U0001FAFF\uFE0F\u200D]','',plain)
     plain=plain.replace('\u26a0','').replace('\u26d4','').replace('\u2696','')
     lines=[x.strip() for x in plain.splitlines() if x.strip()]
     score_pattern=r'^Ev ([\d,.]+)\s+·\s+(?:Dep\.?|Deplasman) ([\d,.]+)$'
-    canvas=Image.new('RGB',(1000,3000),'#ffffff')
-    d=ImageDraw.Draw(canvas)
     font_paths=('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
                 '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
     def font(size,bold=False):
         return ImageFont.truetype(font_paths[int(bold)],size)
-    normal=font(29);bold=font(30,True);small=font(24);large=font(54,True)
-    title=font(39,True)
+    normal=font(40);bold=font(42,True);small=font(33);large=font(64,True);title=font(48,True)
     ink='#172437';muted='#4b5b70';blue='#eaf1f9'
-    y=34
-    def wrapped(text,f,width):
+    measure=ImageDraw.Draw(Image.new('RGB',(1,1)))
+    def wrapped(text,f,width=920):
         out=[];line=''
         for word in text.split():
-            if d.textlength(word,font=f)>width:
+            if measure.textlength(word,font=f)>width:
                 if line:out.append(line);line=''
                 piece=''
                 for char in word:
-                    if piece and d.textlength(piece+char,font=f)>width:
+                    if piece and measure.textlength(piece+char,font=f)>width:
                         out.append(piece);piece=''
                     piece+=char
                 line=piece
                 continue
             trial=(line+' '+word).strip()
-            if line and d.textlength(trial,font=f)>width:
+            if line and measure.textlength(trial,font=f)>width:
                 out.append(line);line=word
             else:line=trial
         if line:out.append(line)
         return out or ['']
-    def block(text,f=normal,fg=ink,bg=None,pad=12):
-        nonlocal y
-        w=wrapped(text,f,920-2*pad)
-        h=len(w)*(f.size+11)+2*pad
-        if y+h>2920:raise ValueError('VISUAL_SUMMARY_HEIGHT_LIMIT')
-        if bg:d.rounded_rectangle((40,y,960,y+h),radius=18,fill=bg)
-        for i,line in enumerate(w):
-            d.text((40+pad,y+pad+i*(f.size+11)),line,font=f,fill=fg)
-        y+=h+8
-    block('ZEYNAL | ANALİZ',small,'#365879')
-    # Display every substantive line in its existing order. Recognize only
-    # exact display fields. Never derive a betting direction from score gaps.
+    pages=[[]];used=0
+    available=VISUAL_HEIGHT-150
+    def item(value,height):
+        nonlocal used
+        if height>available:raise ValueError('VISUAL_ROW_TOO_LONG')
+        if used+height>available and pages[-1]:
+            pages.append([]);used=0
+        pages[-1].append(value);used+=height
+    def block(text,f=normal,fg=ink,bg=None):
+        w=wrapped(text,f)
+        pad=7 if bg else 4
+        step=f.size+7
+        # Long paragraphs flow over subpages; no smaller fonts or ellipses.
+        maxlines=max(1,(available-2*pad-8)//step)
+        for off in range(0,len(w),maxlines):
+            chunk=w[off:off+maxlines]
+            h=len(chunk)*step+2*pad+8
+            item(('text',chunk,f,fg,bg,pad,step,h),h)
     for i,line in enumerate(lines):
         score=re.fullmatch(score_pattern,line)
         if score:
-            if y+148>2920:raise ValueError('VISUAL_SUMMARY_HEIGHT_LIMIT')
-            for x,label,value in ((40,'EV',score[1]),(510,'DEPLASMAN',score[2])):
-                d.rounded_rectangle((x,y,x+450,y+148),radius=20,fill=blue)
-                d.text((x+22,y+15),label,font=small,fill=muted)
-                d.text((x+22,y+49),value,font=large,fill=ink)
-            y+=164
+            item(('score',score[1],score[2],130),130)
         elif line.startswith('Güven = '):
-            # Preserve the complete original evidence label, including archive
-            # abstention; the color reflects risk only, not probability.
             risk='Yüksek' if 'Risk = Yüksek' in line else 'Orta' if 'Risk = Orta' in line else 'Düşük' if 'Risk = Düşük' in line else None
             block(line,bold,'#8f2833' if risk=='Yüksek' else ink,
                   '#fce8ea' if risk=='Yüksek' else '#fff4d7' if risk=='Orta' else '#e9f3ed' if risk=='Düşük' else blue)
@@ -1316,7 +1313,7 @@ def visual_summary_png(body):
             block(line,normal,'#76521a','#fff4d7')
         elif line.startswith(('Beklenen toplam','Toplam ')):
             block(line,bold,ink,blue)
-        elif line.startswith(('Model katmanları','Model Katmanları','Öne çıkan','Ayrı V3','P0 — hesap','İLK KAYITLI SKOR','TOPLAM SAYI ARALIKLARI')):
+        elif line.startswith(('Model katmanları','Model Katmanları','Öne çıkan','Ayrı V3','P0 — hesap','İLK KAYITLI SKOR','TOPLAM SAYI ARALIKLARI','Sayı aralıkları','Periyotlar','Piyasa —','Model / Kaynak','Kadro / Sakatlık')):
             block(line,bold,ink,'#e8ecf7')
         elif line.startswith(('V1 ilk:','V3 kayıt:','Ham model','Kaynak kesiti:','Güncel hesap:')):
             block(line,small,muted)
@@ -1324,10 +1321,36 @@ def visual_summary_png(body):
             block(line,title)
         else:
             block(line,normal)
-    block('Sunum anındaki gözlem · güncellik değişebilir. Ham model; kalibre başarı değildir.',small,muted)
-    canvas=canvas.crop((0,0,1000,y+24))
+    if type(page) is not int or not 0<=page<len(pages) or len(pages)>99:
+        raise ValueError('VISUAL_PAGE_NOT_FOUND')
+    canvas=Image.new('RGB',(VISUAL_WIDTH,VISUAL_HEIGHT),'#ffffff')
+    d=ImageDraw.Draw(canvas)
+    d.text((26,20),'ZEYNAL | ANALİZ',font=small,fill='#365879')
+    label=f'{page+1}/{len(pages)}'
+    d.text((974-d.textlength(label,font=small),20),label,font=small,fill=muted)
+    y=70
+    for row in pages[page]:
+        if row[0]=='score':
+            for x,label,value in ((24,'EV',row[1]),(508,'DEPLASMAN',row[2])):
+                d.rounded_rectangle((x,y,x+468,y+118),radius=18,fill=blue)
+                d.text((x+15,y+8),label,font=small,fill=muted)
+                d.text((x+15,y+43),value,font=large,fill=ink)
+            y+=row[-1]
+        else:
+            _,w,f,fg,bg,pad,step,h=row
+            if bg:d.rounded_rectangle((24,y,976,y+h-5),radius=14,fill=bg)
+            for i,line in enumerate(w):
+                d.text((36,y+pad+i*step),line,font=f,fill=fg)
+            y+=h
+    d.line((24,y+3,976,y+3),fill='#dce3eb',width=2)
+    d.text((28,y+15),'Ham model · sunum anındaki gözlem',font=small,fill=muted)
+    canvas=canvas.crop((0,0,VISUAL_WIDTH,y+68))
     stream=io.BytesIO()
     canvas.save(stream,format='PNG',optimize=False)
     data=stream.getvalue()
     if len(data)>5*1024*1024:raise ValueError('VISUAL_SUMMARY_BYTES_LIMIT')
-    return data
+    return data,len(pages)
+
+
+def visual_summary_png(body):
+    return visual_summary_panel(body)[0]
