@@ -825,6 +825,20 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 except (REPORT_ERRORS + (asyncio.TimeoutError,)) as exc:
                     await message.reply_text('Uzatma arşivi denetlenemedi · '+failure(exc),parse_mode=None)
             raise ApplicationHandlerStop
+        if mode=='v3shrink' and len(args)==2:
+            from hybrid_engine.v3_shrink_experiment import experiment,render
+            from hybrid_engine.predictions_command import split_plain
+            from hybrid_engine.runtime_reports import REPORT_ERRORS
+            assessments=app.bot_data.get('current_assessments')
+            try:
+                if assessments is None or nba_service is None:raise ValueError('SHRINK_ACTIVE_PROTOCOL_REQUIRED')
+                result=await optional_source_thread(experiment,assessments.root,nba_service.ledger.path)
+                value=render(result)
+            except REPORT_ERRORS as exc:
+                value='V3 shrinkage deneyi doğrulanamadı · '+failure(exc)
+            for part in split_plain(value,limit=3200):
+                await message.reply_text(part,parse_mode=None)
+            raise ApplicationHandlerStop
         if mode=='modelaudit' and len(args)==2:
             from hybrid_engine.paired_archive_audit import audit, render
             from hybrid_engine.predictions_command import split_plain
