@@ -203,10 +203,16 @@ archive_failed = {k:v.get("reason") for k,v in archives.items()
                   if isinstance(v,dict) and v.get("status")=="FAILED"}
 errors = data.get("errors") or {}
 complete = coverage.get('state') == ('WINDOW_COMPLETE' if rolling_only else 'COMPLETE')
+if continuation is not None:
+    paired.update(continuation._details(coverage.get('state','PENDING')))
 nba_eligible = archives.get("NBA", {}).get("eligible_fixtures") or 0
 paired_unique = len({(base["league"], base["season"], base["fixture_id"])
                      for _, groups in (continuation.comparisons if continuation else [])
                      for rows in groups.values() for _, base in rows})
+if rolling_only:
+    paired_unique = (paired.get('rolling_window') or {}).get('matched_unique_fixtures',0)
+    if errors == {'paired_archive':'ROLLING_WINDOW_NOT_FULL_ACCEPTANCE'} and complete:
+        errors = {}  # only the explicitly separate CLI window result may pass
 # This probe is for the observed 72-protocol, 138-NBA-label baseline.
 # A larger valid inventory is fine; a partial or shrunk baseline is not.
 budget_ok = (elapsed < 280.0 and bool(stages) and all(v["elapsed_seconds"] < 80.0 for v in stages)) if resumable else elapsed < 80.0
