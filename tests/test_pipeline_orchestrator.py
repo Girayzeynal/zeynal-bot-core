@@ -598,3 +598,45 @@ def test_paired_overflow_witness_reuse_and_invalidation(tmp_path):
     (root/'protocol-0'/'plan.json').unlink()
     assert witness.count(tmp_path,discover,MAX_PROTOCOLS)==(MAX_PROTOCOLS,False)
     assert discover.call_count==2
+
+
+def test_paired_overflow_continuation_stays_partial_until_all_protocols(tmp_path):
+    from hybrid_engine.paired_archive_audit import MAX_PROTOCOLS
+    from hybrid_engine.paired_archive_continuation import PAGE_SIZE
+    root=tmp_path/'research-protocols'/'nba-v3'
+    for i in range(MAX_PROTOCOLS+1):
+        p=root/('protocol-'+str(i));p.mkdir(parents=True);(p/'plan.json').write_text('{}')
+    before={p:p.read_bytes() for p in root.rglob('*.json')}
+    now=int(time.time())
+    agent=QuantCalibrationCriticAgent({'ledger_reports':object()},tmp_path)
+    def report(family,folder,labels,cutoff):
+        assert cutoff==now+900
+        return dict(family=family,status='NO_MATCHED_PUBLICATIONS',groups=[]),{}
+    with patch('socket.socket',side_effect=AssertionError('NETWORK')), patch(
+        'hybrid_engine.paired_archive_continuation.lookup_labels',
+        return_value=({},{})) as read, patch(
+        'hybrid_engine.paired_archive_continuation.report_protocol',side_effect=report
+    ) as audited:
+        first=agent.audit(now)
+        assert first['data']['errors']['paired_archive']=='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET'
+        assert read.call_count==0
+        for i in range(1,10):
+            previous=audited.call_count
+            result=agent.audit(now+900*i)
+            data=result['data']
+            coverage=data['reports']['paired_archive']['coverage']
+            assert audited.call_count-previous<=PAGE_SIZE
+            assert data['network_requests']==0 and not data['automatic_promotion']
+            if i<9:
+                assert coverage['state']=='PENDING'
+                assert data['errors']['paired_archive']=='PAIRED_CONTINUATION_PENDING'
+                assert result['status']=='FALLBACK'
+                assert not data['reports']['paired_archive']['common_fixtures']
+            else:
+                assert coverage['state']=='COMPLETE'
+                assert coverage['scanned']==MAX_PROTOCOLS+1
+                assert 'paired_archive' not in data['errors']
+                assert result['status']=='FALLBACK'  # zero verified sample size
+        assert read.call_count==1
+        assert audited.call_count==MAX_PROTOCOLS+1
+    assert all(p.read_bytes()==raw for p,raw in before.items())
