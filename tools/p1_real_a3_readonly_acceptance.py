@@ -7,6 +7,9 @@ import sys
 import time
 from pathlib import Path
 
+started = time.monotonic()
+soft_deadline = started + 80.0
+
 def deny(*args, **kwargs):
     raise PermissionError("P1_NETWORK_OR_WRITE_DENIED")
 
@@ -81,14 +84,12 @@ def timed_protocol(family, folder, labels, cutoff):
 pac.report_protocol = timed_protocol
 
 agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db)}, root)
-started = time.monotonic()
-soft_deadline = started + 80.0
 now = int(time.time())
 attempts = 0
 result = None
 error = None
 signal.signal(signal.SIGALRM, stop_at_deadline)
-signal.setitimer(signal.ITIMER_REAL, 80.0)
+signal.setitimer(signal.ITIMER_REAL, max(0.001, soft_deadline - time.monotonic()))
 try:
     while time.monotonic() < soft_deadline:
         attempts += 1
@@ -140,9 +141,18 @@ archive_failed = {k:v.get("reason") for k,v in archives.items()
                   if isinstance(v,dict) and v.get("status")=="FAILED"}
 errors = data.get("errors") or {}
 complete = coverage.get("state") == "COMPLETE"
+nba_eligible = archives.get("NBA", {}).get("eligible_fixtures") or 0
+paired_unique = len({(base["league"], base["season"], base["fixture_id"])
+                     for _, groups in (continuation.comparisons if continuation else [])
+                     for rows in groups.values() for _, base in rows})
+# This probe is for the observed 72-protocol, 138-NBA-label baseline.
+# A larger valid inventory is fine; a partial or shrunk baseline is not.
 accepted = (error is None and elapsed < 80.0 and complete and not errors
-            and coverage.get("scanned") == coverage.get("total") and eligible > 0)
-print(json.dumps(dict(candidate="P1_A3_FAILURE_BREAKDOWN_80S", elapsed_seconds=round(elapsed, 3),
+            and not archive_failed and not protocol_failed
+            and coverage.get("scanned") == coverage.get("total") == len(reviews)
+            and len(reviews) >= 72 and nba_eligible >= 138
+            and paired_groups > 0 and paired_unique > 0)
+print(json.dumps(dict(candidate="P1_A3_FULL_PAIRED_BASELINE_80S", elapsed_seconds=round(elapsed, 3),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
@@ -156,6 +166,11 @@ print(json.dumps(dict(candidate="P1_A3_FAILURE_BREAKDOWN_80S", elapsed_seconds=r
     protocol_failures=protocol_failed,
     protocol_exclusions=protocol_exclusions,
     paired_groups=paired_groups,
+    paired_unique_fixtures=paired_unique,
+    nba_eligible_fixtures=nba_eligible,
+    baseline_protocols=72, baseline_nba_eligible=138,
+    paired_status='COMPLETE' if accepted else coverage.get('state', 'UNAVAILABLE'),
+    acceptance_scope='PAIRED_ARCHIVE_ONLY',
     paired_group_fixtures=paired_group_fixtures,
     archive_failures=archive_failed,
     archive_statuses={k:dict(status=v.get("status"), reason=v.get("reason"),
