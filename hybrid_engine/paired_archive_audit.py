@@ -17,6 +17,7 @@ from hybrid_engine.current_assessment import AssessmentRegistry, VERSION as CURR
 from hybrid_engine.data import local_path, Abstain
 from hybrid_engine.assessment_storage import restore_native
 from hybrid_engine.paired_incremental_index import INACCESSIBLE_ERRNOS
+from hybrid_engine.paired_detail_policy import collect_fixture_details
 from hybrid_engine.europe_premium_ui import publication as verify_publication
 from hybrid_engine.forward_validation import ForwardRegistry
 from hybrid_engine.live_metrics import metrics
@@ -239,7 +240,7 @@ class ReadOnlyAssessments(AssessmentRegistry, ReadOnlyRegistry):
             self.verify_asset(ref, native=True)
 
 
-def verify_forward_indexed(registry, ref, p, pub):
+def verify_forward_steps(registry, ref, p, pub):
     # Mirrors the existing forward verifier without reloading its two
     # already authenticated objects. The underlying research code is untouched.
     if PERSISTENT_INDEX.get() is None:
@@ -254,7 +255,13 @@ def verify_forward_indexed(registry, ref, p, pub):
             or pub['classification']!=('PREMATCH' if clocks[3]<clocks[4] else 'LATE_COMMIT_EXCLUDED')):
         raise ValueError('EUROPE_UI_PUBLICATION_CLOCK')
     for asset in p['assets']:
+        yield
         registry.verify_asset(asset)
+
+
+def verify_forward_indexed(registry, ref, p, pub):
+    for _ in verify_forward_steps(registry, ref, p, pub):
+        pass
 
 
 def verify_current_indexed(registry, slot, ref, p, pub):
@@ -364,7 +371,10 @@ def components(family,p):
     return [(q['model'],q,p.get('intervals'))]
 
 
-def report_protocol(family, folder, labels, now):
+def report_protocol_steps(family, folder, labels, now, *, collect_details=False):
+    # Each yield is before an atomic validation unit. The caller may suspend
+    # without dropping a publication, proof or first-candidate decision.
+    yield
     plan = plan_for(family, folder, now)
     pin = plan['sha256']
     if family=='current-assessment':
@@ -374,9 +384,11 @@ def report_protocol(family, folder, labels, now):
     else:
         registries = (ReadOnlyRegistry(folder/'forecasts'),)
     first, excluded = {}, Counter()
+    density = defaultdict(Counter)
     scanned = 0
     for registry in registries:
         for slot in strict_glob(registry.root, 'first-', '.json'):
+            yield
             scanned += 1
             if scanned > MAX_SLOTS or slot.stat().st_size > 65536:
                 raise ValueError('PAIRED_AUDIT_PUBLICATION_BUDGET')
@@ -392,6 +404,10 @@ def report_protocol(family, folder, labels, now):
             if label is None:
                 excluded['ORIGINAL_FINAL_NOT_PAIRED'] += 1
                 continue
+            if collect_details:
+                item = density[(league,g['season'],g['canonical_id'])]
+                item['publications'] += 1
+                item['evidence_refs'] += len(p['assets'])
             if slot.stem!='first-'+digest(dict(fixture=g['canonical_id'],version=p['version'])):
                 raise ValueError('PAIRED_AUDIT_PUBLICATION_IDENTITY')
             if family=='current-assessment':
@@ -405,7 +421,7 @@ def report_protocol(family, folder, labels, now):
                         or (family=='nba-v3' and (p['protocol_sha256']!=pin or p['version']!=plan['payload']['policy']['version']))):
                     raise ValueError('PAIRED_AUDIT_PROTOCOL_CONFLICT')
                 check_admission(family,folder,plan,p)
-                verify_forward_indexed(registry,ref,p,pub)
+                yield from verify_forward_steps(registry,ref,p,pub)
             tip, generated = g['start_ts_utc'], p['prediction_generated_at_utc']
             archived = pub['first_archived_at_utc']
             if (p['actual'] is not None or p.get('production_enabled') is not False or not p['assets'] or
@@ -435,11 +451,17 @@ def report_protocol(family, folder, labels, now):
     pairs = defaultdict(list)
     fits = {}
     for key,(_,candidate_sha,p,q,bands,label,registry) in first.items():
+        yield
         metadata = q.get('metadata', {})
         if candidate_sha not in fits:
             fit = p.get('parameter_fit_cutoff_utc', metadata.get('fit_cutoff_utc'))
             if family == 'current-assessment':
-                registry.validate_assets(p)
+                if PERSISTENT_INDEX.get() is None:
+                    registry.validate_assets(p)
+                else:
+                    for ref in p['assets']:
+                        yield
+                        registry.verify_asset(ref, native=True)
             if family == 'adaptive-v2' and p.get('model_artifact_sha256'):
                 model_refs = [ref for ref in p['assets'] if ref['file'].startswith('model-')]
                 if len(model_refs) != 1:
@@ -461,6 +483,7 @@ def report_protocol(family, folder, labels, now):
         pairs[key[:-1]].append((candidate,label))
     groups = []
     for (league,season,original,model,name), rows in sorted(pairs.items()):
+        yield
         shared = PAIRED_READ_CACHE.get()
         original_rows = [v[1] for v in rows]
         left = shared.original(original_rows) if shared is not None else metrics(original_rows)
@@ -473,8 +496,21 @@ def report_protocol(family, folder, labels, now):
                            original_half_totals=left.get('half_totals'),candidate_half_totals=right.get('half_totals'),
                            original_total_coverage=left['coverage']['markets'].get('TOTAL'),
                            candidate_total_coverage=right['coverage']['markets'].get('TOTAL'),diagnostics=axes))
-    return (dict(family=family,protocol_sha256=pin,publications=scanned,groups=groups,
-                 exclusions=dict(excluded),status='PAIRED' if groups else 'NO_MATCHED_PUBLICATIONS'),pairs)
+    result = dict(family=family,protocol_sha256=pin,publications=scanned,groups=groups,
+                  exclusions=dict(excluded),status='PAIRED' if groups else 'NO_MATCHED_PUBLICATIONS')
+    if collect_details:
+        result['_fixture_details'] = collect_fixture_details(pairs, density)
+    return result,pairs
+
+
+def report_protocol(family, folder, labels, now):
+    # Preserve the original synchronous entry point and its complete result.
+    steps = report_protocol_steps(family, folder, labels, now)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
 
 
 def common_fixture_comparisons(protocols):
