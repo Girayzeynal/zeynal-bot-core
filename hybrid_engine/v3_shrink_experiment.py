@@ -141,7 +141,8 @@ def measures(pairs):
     return out
 
 
-def _experiment_with_inputs(folder,ledger,*,asof=DEVELOPMENT_ASOF):
+def validate_fixed_protocol(folder,*,asof=DEVELOPMENT_ASOF):
+    """Read only the policy; refuse before scanning archive or ledger inputs."""
     folder=local_path(folder);now=int(time.time())
     if not 0<asof<=now:raise ValueError('SHRINK_DEVELOPMENT_CLOCK')
     plan=read_wrapper(folder/'policy.json');pp=plan['payload']
@@ -153,6 +154,12 @@ def _experiment_with_inputs(folder,ledger,*,asof=DEVELOPMENT_ASOF):
         raise ValueError('SHRINK_ACTIVE_PROTOCOL_PIN_SOURCE')
     if not 0<pp['registered_at_utc']<=asof:
         raise ValueError('SHRINK_ACTIVE_PROTOCOL_PIN_CLOCK')
+    return plan
+
+
+def _experiment_with_inputs(folder,ledger,*,asof=DEVELOPMENT_ASOF):
+    folder=local_path(folder)
+    plan=validate_fixed_protocol(folder,asof=asof);pp=plan['payload']
     registry=ReadOnlyAssessments(folder/'records')
     report=RuntimeLedgerReports(ledger).read('NBA',archived_by=asof,settled_only=True,summarize=False)
     if report['status']!='VERIFIED_LIVE_REPORT':raise ValueError('SHRINK_VERIFIED_LEDGER_REQUIRED')
