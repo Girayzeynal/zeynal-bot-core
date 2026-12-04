@@ -798,7 +798,13 @@ class QuantCalibrationCriticAgent:
             # the protected MAX_PROTOCOLS or silently evaluate a partial cohort.
             started=time.monotonic()
             try:
-                count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
+                if self.paired_continuation is not None:
+                    # The frozen inventory is already admitted. Finalization
+                    # rechecks membership and plan pins; don't rescan the
+                    # witness's 33 paths for every four-protocol page.
+                    count,reused=len(self.paired_continuation.members),True
+                else:
+                    count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
                 if count>MAX_PROTOCOLS:
                     # An over-budget witness is not a failed audit: start the
                     # existing bounded continuation immediately. The continuation
