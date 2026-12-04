@@ -124,12 +124,14 @@ class ReadOnlyRegistry(ForwardRegistry):
             size, payload = cache.pop(key)
             cache[key] = (size, payload)
             return payload
+        # Read only the admitted file size, not a 32 MiB allocation for
+        # every small forecast/receipt. Reject truncation or growth on read.
         with path.open('rb') as stream:
-            raw = stream.read(MAX_ASSET_BYTES + 1)
-        if len(raw) > MAX_ASSET_BYTES:
-            raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
+            raw = stream.read(info.st_size + 1)
+        if len(raw) != info.st_size:
+            raise ValueError('PAIRED_AUDIT_ASSET_CHANGED_DURING_READ')
         shared = PAIRED_READ_CACHE.get()
-        if shared is not None:
+        if shared is not None and len(raw) <= 4 * 1024 * 1024:
             payload = shared.payload(raw, ref['sha256'])
         else:
             payload = json.loads(raw)
@@ -367,13 +369,15 @@ def common_fixture_comparisons(protocols):
     for meta, v2 in protocols:
         if meta['family']!='adaptive-v2':
             continue
+        # Build each V2 fixture index once per protocol, not once for
+        # every newer protocol. Keep the original comparison ordering.
+        indexes = {identity: {(base['fixture_id'],base['snapshot_sha256']):(score,base)
+                              for score,base in rows}
+                   for identity,rows in v2.items() if identity[-1]=='PACE_EFFICIENCY'}
         for other, newer in protocols:
             if other['family']=='adaptive-v2':
                 continue
-            for identity, rows in v2.items():
-                if identity[-1]!='PACE_EFFICIENCY':
-                    continue
-                by_id={(base['fixture_id'],base['snapshot_sha256']):(score,base) for score,base in rows}
+            for identity, by_id in indexes.items():
                 for key, candidates in newer.items():
                     if key[:-1]!=identity[:-1]:
                         continue
