@@ -88,6 +88,9 @@ class PairedArchiveContinuation:
         if self.window_only:
             self.labels = {key: row for key, row in self.labels.items() if key[:3] in self.window}
         self.limit_reasons = set()
+        self.window_matches = set()
+        self.window_groups = 0
+        self.window_occurrences = 0
 
     def _details(self, state):
         reasons = set(getattr(self, 'limit_reasons', ()))
@@ -108,6 +111,10 @@ class PairedArchiveContinuation:
                            warnings=sorted({item['warning'] for item in index_stats if item.get('warning')})),
                        rolling_window=window_summary(getattr(self,'window',set()), self.comparisons,
                            scanned=self.position,total=len(self.members),state=state,limit_reasons=reasons))
+        if getattr(self,'window_only',False):
+            details['rolling_window'].update(matched_unique_fixtures=len(self.window_matches),
+                paired_groups=self.window_groups,paired_group_fixtures=self.window_occurrences)
+        details['rolling_window']['archive_failures'] = {k:v.get('reason') for k,v in self.archives.items() if v.get('status')=='FAILED'}
         return details
 
     def check(self, now):
@@ -194,10 +201,23 @@ class PairedArchiveContinuation:
                     result, pairs = item
                     if pairs is not None:
                         size = sum(len(rows) for rows in pairs.values())
-                        if self.retained_pairs + size > MAX_RETAINED_PAIRS:
-                            raise ValueError('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
-                        self.retained_pairs += size
-                        self.comparisons.append((result, pairs))
+                        if getattr(self,'window_only',False):
+                            # Counts are sufficient for this descriptive view.
+                            # Do not retain thousands of duplicate model rows.
+                            for rows in pairs.values():
+                                fixtures = {(base['league'],base['season'],base['fixture_id'])
+                                            for _,base in rows} & self.window
+                                if fixtures:
+                                    self.window_matches.update(fixtures)
+                                    self.window_groups += 1
+                                    self.window_occurrences += sum(
+                                        (base['league'],base['season'],base['fixture_id']) in self.window
+                                        for _,base in rows)
+                        else:
+                            if self.retained_pairs + size > MAX_RETAINED_PAIRS:
+                                raise ValueError('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
+                            self.retained_pairs += size
+                            self.comparisons.append((result, pairs))
                     self.reviews.append(result)
                     self.position += 1
                 interrupted = False
