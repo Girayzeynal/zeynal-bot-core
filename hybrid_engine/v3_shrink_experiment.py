@@ -145,8 +145,14 @@ def _experiment_with_inputs(folder,ledger,*,asof=DEVELOPMENT_ASOF):
     folder=local_path(folder);now=int(time.time())
     if not 0<asof<=now:raise ValueError('SHRINK_DEVELOPMENT_CLOCK')
     plan=read_wrapper(folder/'policy.json');pp=plan['payload']
-    if pp['policy']!=CURRENT_POLICY or pp['source_pins']!=current_pins() or not 0<pp['registered_at_utc']<=asof:
-        raise ValueError('SHRINK_ACTIVE_PROTOCOL_PIN')
+    # Preserve the original fail-closed checks and their short-circuit order.
+    # Distinguish the failed predicate without exposing policy content or paths.
+    if pp['policy']!=CURRENT_POLICY:
+        raise ValueError('SHRINK_ACTIVE_PROTOCOL_PIN_POLICY')
+    if pp['source_pins']!=current_pins():
+        raise ValueError('SHRINK_ACTIVE_PROTOCOL_PIN_SOURCE')
+    if not 0<pp['registered_at_utc']<=asof:
+        raise ValueError('SHRINK_ACTIVE_PROTOCOL_PIN_CLOCK')
     registry=ReadOnlyAssessments(folder/'records')
     report=RuntimeLedgerReports(ledger).read('NBA',archived_by=asof,settled_only=True,summarize=False)
     if report['status']!='VERIFIED_LIVE_REPORT':raise ValueError('SHRINK_VERIFIED_LEDGER_REQUIRED')
