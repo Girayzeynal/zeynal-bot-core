@@ -121,3 +121,53 @@ def test_deadline_and_previous_worker_drain_remain_fail_closed(tmp_path):
     finally:
         o._quant_pool.shutdown(wait=True)
         o._roster_pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("state,reason",[
+    ("PENDING","PAIRED_CONTINUATION_PENDING"),
+    ("PARTIAL","PARTIAL_ARCHIVE_READ"),
+    ("NEEDS_SLICE","A3_TIME_BUDGET"),
+])
+def test_nonterminal_coverage_and_diagnostics_survive_quarantine(tmp_path,state,reason):
+    """Transport contract for nonterminal coverage; not new production states."""
+    from copy import deepcopy
+    o=PipelineOrchestrator(tmp_path,{})
+    folder=o.root/"cycle-1796294466971926737"
+    o.blocked_cycles=[dict(folder=folder,charged_bytes=BLOCKED_CYCLE_RESERVE,
+        error=CentralIOError("ENTRY_LSTAT",folder,PermissionError(errno.EPERM,"denied")))]
+    scan=SimpleNamespace(members=tuple(range(72)),cutoff=1796412226,
+                         membership_sha256="a"*64,labels_sha256="b"*64,window_only=False)
+    o.quant.paired_continuation=scan
+    expected=report(scan,state,48,31,"FALLBACK",reason)
+    paired=expected["data"]["reports"]["paired_archive"]
+    paired["common_fixtures"]=[]
+    paired["coverage"]["page_scanned"]=4
+    paired["detail_density"]={"pending_protocols":2,"checkpoints":48}
+    expected["data"]["errors"]={"paired_archive":reason}
+    expected["data"]["limit_reasons"]=[reason]
+    snapshot=deepcopy(expected)
+    try:
+        with patch("socket.socket",side_effect=AssertionError("NETWORK")), \
+             patch.object(o.quant,"audit",return_value=expected):
+            actual=o._bounded_quant(1796412226,10)
+        assert expected==snapshot
+        assert actual["status"]=="FALLBACK"
+        assert actual["reason"]==reason
+        assert actual["records"]==31
+        assert all(actual["data"][key]==value for key,value in snapshot["data"].items())
+        assert actual["data"]["central_archive_quarantine"]["overall_archive_complete"] is False
+        o.quant.acknowledge_committed(actual)
+        assert o.quant.paired_continuation is scan
+        from hybrid_engine.pipeline_orchestrator import TelegramPresenterAgent
+        payloads=[{"payload":dict(agent=name,status="FALLBACK",records=0,seconds=1,
+                   completed_at_utc=1796412226,module="test",reason=None,data={}),"sha256":"c"*64}
+                  for name in ("Collector","Roster","Quant")]
+        payloads[2]["payload"].update(actual)
+        text=TelegramPresenterAgent().present(payloads)["data"]["text"]
+        assert "48/72 protokol · "+state in text
+        assert "Kalan protokol: 24" in text
+        assert "AGENT_ARCHIVE_ACCESS_PARTIAL" in text
+        assert reason in text
+    finally:
+        o._quant_pool.shutdown(wait=True)
+        o._roster_pool.shutdown(wait=True)
