@@ -985,10 +985,23 @@ class TelegramPresenterAgent:
             lines.append('NBA sabit geliştirme kohortu (ileriye dönük kanıt değil):')
             for k,v in fixed['metrics'].items():
                 lines.append('  '+k+' · n='+str(v['n'])+' · MAE '+format(v['total_mae'],'.2f')+' · bias '+format(v['total_bias'],'+.2f'))
-        coverage=(c.get('reports',{}).get('paired_archive') or {}).get('coverage') or {}
+        quarantine=c.get('central_archive_quarantine') or {}
+        if quarantine:
+            lines.append('Merkezi arşiv · '+quarantine['status']+' · '+str(quarantine['inaccessible_cycles'])+
+                ' INACCESSIBLE · Korundu; kullanılmadı · A3 erişilebilir kapsam ayrı.')
+        paired=c.get('reports',{}).get('paired_archive') or {}
+        coverage=paired.get('coverage') or {}
         if coverage:
             lines.append('Eşleştirilmiş arşiv · '+str(coverage['scanned'])+'/'+str(coverage['total'])+
                 ' protokol · '+coverage['state']+' · kesit '+stamp(coverage['cutoff_utc']))
+            lines.append('  Kalan protokol: '+str(coverage['total']-coverage['scanned']))
+        for code in ('NBA','EUROLEAGUE','EUROCUP'):
+            archive=paired.get('archives',{}).get(code)
+            if archive is not None:
+                eligible=archive.get('eligible_fixtures')
+                lines.append('  '+code+' · '+str(archive.get('status','UNKNOWN'))+
+                    ' · uygun maç: '+(str(eligible) if eligible is not None else 'doğrulanmadı')+
+                    (' · '+str(archive['reason']) if archive.get('reason') else ''))
         perf=c.get('performance',{})
         for k,v in c.get('errors',{}).items():
             budget=perf.get('paired_preflight',{}) if k=='paired_archive' else {}
@@ -1227,15 +1240,33 @@ class PipelineOrchestrator:
             self._roster_future.cancel()
             return outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
 
+    def _quant_quarantine_context(self,result):
+        # The blocked generations are already excluded by archive_inventory.
+        # Keep the central archive's partial state separate from A3's own
+        # authenticated accessible-scope result, including its continuation
+        # pins. Do not promote a partial report or admit a blocked generation.
+        if not self.blocked_cycles:return result
+        data=dict(result['data'])
+        data['inaccessible_cycles']=len(self.blocked_cycles)
+        data['central_archive_quarantine']=dict(
+            status='AGENT_ARCHIVE_ACCESS_PARTIAL',
+            state='INACCESSIBLE_PRESERVED_EXCLUDED',
+            blocked_cycles=[v['folder'].name for v in self.blocked_cycles],
+            inaccessible_cycles=len(self.blocked_cycles),
+            reserved_bytes=sum(v['charged_bytes'] for v in self.blocked_cycles),
+            overall_archive_complete=False,
+            physical_repair_performed=False)
+        return dict(result,data=data)
+
     def _bounded_quant(self,now,remaining):
         # A timed-out Python thread cannot be killed. Never overlap audits:
         # discard its late result, and defer new work until it has drained.
         if self._quant_future is not None and not self._quant_future.done():
-            return outcome('FALLBACK','A3_PREVIOUS_DEADLINE_DRAIN',
-                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0)
+            return self._quant_quarantine_context(outcome('FALLBACK','A3_PREVIOUS_DEADLINE_DRAIN',
+                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0))
         if remaining<=0:
-            return outcome('FALLBACK','A3_TIME_BUDGET_EXCEEDED',
-                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0)
+            return self._quant_quarantine_context(outcome('FALLBACK','A3_TIME_BUDGET_EXCEEDED',
+                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0))
         def work():
             self.quant.deadline=time.monotonic()+remaining
             try:return self.quant.audit(now)
@@ -1245,16 +1276,9 @@ class PipelineOrchestrator:
             result=self._quant_future.result(timeout=remaining)
         except FutureTimeout:
             self._quant_future.cancel()
-            return outcome('FALLBACK','A3_TIME_BUDGET_EXCEEDED',
-                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0)
-        if self.blocked_cycles:
-            result=dict(result)
-            result['status']='FALLBACK'
-            result['reason']='AGENT_ARCHIVE_ACCESS_PARTIAL'
-            result['records']=0
-            result['data']=dict(time_budget_exceeded=False,inaccessible_cycles=len(self.blocked_cycles),
-                calibration_status='NOT_CALIBRATED',read_only=True,network_requests=0)
-        return result
+            return self._quant_quarantine_context(outcome('FALLBACK','A3_TIME_BUDGET_EXCEEDED',
+                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0))
+        return self._quant_quarantine_context(result)
 
     def tick(self):
         if self._stop_requested.is_set():return 'STOP_REQUESTED_UNCOMMITTED'
