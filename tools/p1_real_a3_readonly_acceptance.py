@@ -8,7 +8,9 @@ import time
 from pathlib import Path
 
 started = time.monotonic()
-soft_deadline = started + 80.0
+resumable = '--resume-in-memory' in sys.argv[1:]
+# Separate multi-slice research acceptance; never a cold staging A3 PASS.
+soft_deadline = started + (280.0 if resumable else 80.0)
 
 def deny(*args, **kwargs):
     raise PermissionError("P1_NETWORK_OR_WRITE_DENIED")
@@ -90,26 +92,76 @@ result = None
 error = None
 signal.signal(signal.SIGALRM, stop_at_deadline)
 signal.setitimer(signal.ITIMER_REAL, max(0.001, soft_deadline - time.monotonic()))
+stages = []
 try:
-    while time.monotonic() < soft_deadline:
-        attempts += 1
-        agent.deadline = soft_deadline
-        result = agent.audit(now)
-        data = result.get("data") or {}
-        paired = (data.get("reports") or {}).get("paired_archive") or {}
-        coverage = paired.get("coverage") or {}
-        if coverage.get("state") in ("COMPLETE", "COMPLETE_WITH_FAILURES"):
-            break
-        if not agent.paired_continuation_requested:
-            break
-        if not agent.paired_continuation:
-            break
-        if coverage.get("page_scanned", 0) == 0:
-            break
+    if resumable:
+        # Retain authenticated labels, cursor, reviews and pairs in memory.
+        # No archive or checkpoint files are written.
+        scan = pac.PairedArchiveContinuation(root, LedgerReports(db), now)
+        agent.paired_continuation = scan
+        agent.paired_continuation_requested = True
+        stage_start = started
+        while time.monotonic() < soft_deadline and len(stages) < 8:
+            before = scan.position
+            stage_deadline = min(stage_start + 60.0, soft_deadline)
+            if before == len(scan.members):
+                # Finalize in a fresh slice; never restart completed protocols.
+                stage_deadline = min(stage_start + 75.0, soft_deadline)
+                attempts += 1
+                paired = scan.advance(int(time.time()), deadline=stage_deadline)
+            else:
+                paired = scan._pending_coverage()
+                while time.monotonic() < stage_deadline and scan.position < len(scan.members):
+                    if scan.position > before and stage_deadline-time.monotonic() < 18.0:
+                        break
+                    prev = scan.position
+                    attempts += 1
+                    paired = scan.advance(int(time.time()), deadline=stage_deadline,
+                                          page_size=4, finalize=False)
+                    if scan.position == prev:
+                        break
+            stage = dict(index=len(stages)+1, scanned_from=before, scanned_to=scan.position,
+                         total=len(scan.members), elapsed_seconds=round(time.monotonic()-stage_start, 3),
+                         state=paired['coverage']['state'])
+            stages.append(stage)
+            print(json.dumps(dict(checkpoint=stage), ensure_ascii=False), flush=True)
+            state = paired['coverage']['state']
+            errs = {}
+            if state == 'PENDING':
+                errs['paired_archive'] = 'PAIRED_CONTINUATION_PENDING'
+            elif state == 'COMPLETE_WITH_FAILURES':
+                errs['paired_archive'] = 'PARTIAL_ARCHIVE_READ'
+            result = dict(status='PAIRED_ONLY', records=scan.retained_pairs,
+                          data=dict(reports=dict(paired_archive=paired), errors=errs))
+            if state in ('COMPLETE', 'COMPLETE_WITH_FAILURES'):
+                break
+            if stage['elapsed_seconds'] >= 80.0:
+                error = 'RESUME_SLICE_BUDGET_EXCEEDED'
+                break
+            if before == scan.position:
+                error = 'RESUME_NO_PROGRESS'
+                break
+            stage_start = time.monotonic()
+    else:
+        while time.monotonic() < soft_deadline:
+            attempts += 1
+            agent.deadline = soft_deadline
+            result = agent.audit(now)
+            data = result.get("data") or {}
+            paired = (data.get("reports") or {}).get("paired_archive") or {}
+            coverage = paired.get("coverage") or {}
+            if coverage.get("state") in ("COMPLETE", "COMPLETE_WITH_FAILURES"):
+                break
+            if not agent.paired_continuation_requested:
+                break
+            if not agent.paired_continuation:
+                break
+            if coverage.get("page_scanned", 0) == 0:
+                break
 except SoftDeadline:
-    error = "SOFT_DEADLINE_80S"
+    error = "RESUMABLE_TOTAL_DEADLINE" if resumable else "SOFT_DEADLINE_80S"
 except Exception as exc:
-    error = type(exc).__name__
+    error = type(exc).__name__ + ': ' + str(exc)
 finally:
     signal.setitimer(signal.ITIMER_REAL, 0)
 
@@ -147,12 +199,14 @@ paired_unique = len({(base["league"], base["season"], base["fixture_id"])
                      for rows in groups.values() for _, base in rows})
 # This probe is for the observed 72-protocol, 138-NBA-label baseline.
 # A larger valid inventory is fine; a partial or shrunk baseline is not.
-accepted = (error is None and elapsed < 80.0 and complete and not errors
+budget_ok = (elapsed < 280.0 and bool(stages) and all(v["elapsed_seconds"] < 80.0 for v in stages)) if resumable else elapsed < 80.0
+accepted = (error is None and budget_ok and complete and not errors
             and not archive_failed and not protocol_failed
             and coverage.get("scanned") == coverage.get("total") == len(reviews)
             and len(reviews) >= 72 and nba_eligible >= 138
             and paired_groups > 0 and paired_unique > 0)
-print(json.dumps(dict(candidate="P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round(elapsed, 3),
+print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round(elapsed, 3),
+    stages=stages, cold_80s_pass=bool(accepted and elapsed < 80.0 and not resumable),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
@@ -170,7 +224,7 @@ print(json.dumps(dict(candidate="P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round
     nba_eligible_fixtures=nba_eligible,
     baseline_protocols=72, baseline_nba_eligible=138,
     paired_status='COMPLETE' if accepted else coverage.get('state', 'UNAVAILABLE'),
-    acceptance_scope='PAIRED_ARCHIVE_ONLY',
+    acceptance_scope='RESUMABLE_PAIRED_ARCHIVE_ONLY' if resumable else 'PAIRED_ARCHIVE_ONLY',
     paired_group_fixtures=paired_group_fixtures,
     archive_failures=archive_failed,
     archive_statuses={k:dict(status=v.get("status"), reason=v.get("reason"),
@@ -179,11 +233,11 @@ print(json.dumps(dict(candidate="P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round
     incomplete_reasons=[dict(family=v.get("family"),reason=v.get("reason"))
                         for v in (continuation.reviews if continuation else [])
                         if v.get("status")=="FAILED"][:10],
-    acceptance="PAIRED_A3_PASS_ONLY" if accepted else "NOT_ACCEPTED"),
+    acceptance=("PAIRED_RESUMABLE_PASS_ONLY" if resumable else "PAIRED_A3_PASS_ONLY") if accepted else "NOT_ACCEPTED"),
     ensure_ascii=False, default=str), flush=True)
 sys.stdout.flush()
 # The isolated process owns only read-only workers. On SIGALRM do not let
 # Python's executor atexit join turn a reported deadline into exit 124.
-if error == "SOFT_DEADLINE_80S":
+if error in ("SOFT_DEADLINE_80S", "RESUMABLE_TOTAL_DEADLINE"):
     os._exit(1)
 sys.exit(0 if accepted else 1)
