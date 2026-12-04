@@ -1,9 +1,10 @@
 """In-memory continuation for over-budget published-candidate audits.
 
 No archive writes, fitting, promotion, source requests or partial comparison
-claims. Each advance reads at most four protocols, below MAX_PROTOCOLS.
+claims. Each advance reads at most four protocols in parallel, below MAX_PROTOCOLS.
 The original one-shot audit remains unchanged.
 """
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import islice
 import json
@@ -17,6 +18,7 @@ from hybrid_engine.paired_archive_audit import (
 )
 
 PAGE_SIZE = 4
+MAX_PARALLEL_READERS = 4
 MAX_MEMBERS = 4 * MAX_PROTOCOLS  # separate bounded metadata inventory
 MAX_RETAINED_PAIRS = 8192
 MAX_LABELS = 32768
@@ -99,22 +101,42 @@ class PairedArchiveContinuation:
             return self._pending_coverage()
         start = self.position
         end = min(start + min(PAGE_SIZE, MAX_PROTOCOLS), len(self.members))
-        for family, folder in self.members[start:end]:
-            # Soft admission boundary: never start another protocol once due.
-            # An already running filesystem read cannot be interrupted here.
-            if deadline is not None and time.monotonic()>=deadline:break
+        # Independent protocol directories share only the frozen label map.
+        # Workers never mutate the cursor; the main thread commits results in
+        # the original inventory order, preserving first-publication semantics.
+        def read_one(family, folder):
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             try:
-                result, pairs = report_protocol(family, folder, self.labels, self.cutoff)
+                return report_protocol(family, folder, self.labels, self.cutoff)
             except REPORT_ERRORS as exc:
-                self.reviews.append(dict(family=family, status='FAILED', reason=failure(exc)))
-            else:
-                size = sum(len(rows) for rows in pairs.values())
-                if self.retained_pairs + size > MAX_RETAINED_PAIRS:
-                    raise ValueError('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
-                self.retained_pairs += size
-                self.reviews.append(result)
-                self.comparisons.append((result, pairs))
-            self.position += 1
+                return (dict(family=family, status='FAILED', reason=failure(exc)), None)
+
+        if end > start:
+            pool = ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_READERS, end-start),
+                                      thread_name_prefix='paired-read')
+            interrupted = True
+            try:
+                futures = [pool.submit(read_one, family, folder)
+                           for family, folder in self.members[start:end]]
+                for future in futures:
+                    item = future.result()
+                    if item is None:
+                        break
+                    result, pairs = item
+                    if pairs is not None:
+                        size = sum(len(rows) for rows in pairs.values())
+                        if self.retained_pairs + size > MAX_RETAINED_PAIRS:
+                            raise ValueError('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
+                        self.retained_pairs += size
+                        self.comparisons.append((result, pairs))
+                    self.reviews.append(result)
+                    self.position += 1
+                interrupted = False
+            finally:
+                # Normal pages join all readers; interrupted pages never
+                # admit a late result. The isolated CLI owns process teardown.
+                pool.shutdown(wait=not interrupted, cancel_futures=True)
         complete = (self.position == len(self.members) and
                     (deadline is None or time.monotonic()<deadline))
         if complete:
