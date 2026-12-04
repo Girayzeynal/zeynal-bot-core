@@ -11,7 +11,7 @@ import sqlite3
 import time
 
 from core.team_identity import digest
-from hybrid_engine.forward_nba_results import read_confirmed
+from hybrid_engine.runtime_confirmed_nba import read_confirmed_runtime as read_confirmed
 from hybrid_engine.isolated_execution import optional_source_thread
 
 
