@@ -7,6 +7,9 @@ on:
       - hybrid_engine/paired_incremental_index.py
       - hybrid_engine/paired_detail_policy.py
       - tests/test_p1_detail_density.py
+      - tools/p1_integrated_evidence.py
+      - tests/test_p1_integrated_evidence.py
+      - tools/p1_europe_central_readonly_acceptance.py
       - hybrid_engine/paired_archive_audit.py
       - hybrid_engine/paired_archive_continuation.py
       - hybrid_engine/pipeline_orchestrator.py
@@ -26,6 +29,6 @@ jobs:
           python-version: '3.10'
       - run: python -m pip install -r requirements.txt -r requirements-test.txt
       - name: Compile changed Python files
-        run: python -m py_compile hybrid_engine/paired_detail_policy.py tests/test_p1_detail_density.py hybrid_engine/paired_incremental_index.py hybrid_engine/paired_archive_audit.py hybrid_engine/paired_archive_continuation.py hybrid_engine/pipeline_orchestrator.py tools/p1_real_a3_readonly_acceptance.py tests/test_p1_incremental_index.py
+        run: python -m py_compile tools/p1_integrated_evidence.py tools/p1_europe_central_readonly_acceptance.py tests/test_p1_integrated_evidence.py hybrid_engine/paired_detail_policy.py tests/test_p1_detail_density.py hybrid_engine/paired_incremental_index.py hybrid_engine/paired_archive_audit.py hybrid_engine/paired_archive_continuation.py hybrid_engine/pipeline_orchestrator.py tools/p1_real_a3_readonly_acceptance.py tests/test_p1_incremental_index.py
       - name: Changed-scope regression
-        run: python -m pytest -q tests/test_p1_detail_density.py tests/test_p1_incremental_index.py tests/test_p1_parallel_paired_page.py tests/test_p1_paired_asset_reuse.py
+        run: python -m pytest -q tests/test_p1_integrated_evidence.py tests/test_p1_detail_density.py tests/test_p1_incremental_index.py tests/test_p1_parallel_paired_page.py tests/test_p1_paired_asset_reuse.py
