@@ -774,7 +774,8 @@ class QuantCalibrationCriticAgent:
         # reopened and committed, never merely because a late job returned.
         scan=self.paired_continuation
         coverage=((result or {}).get('data',{}).get('reports',{}).get('paired_archive') or {}).get('coverage',{})
-        if (scan is not None and coverage.get('state') in ('COMPLETE','COMPLETE_WITH_FAILURES')
+        terminal_states = ('WINDOW_COMPLETE','WINDOW_COMPLETE_WITH_FAILURES') if getattr(scan,'window_only',False) else ('COMPLETE','COMPLETE_WITH_FAILURES')
+        if (scan is not None and coverage.get('state') in terminal_states
                 and coverage.get('scanned')==coverage.get('total')==len(scan.members)
                 and coverage.get('cutoff_utc')==scan.cutoff
                 and coverage.get('inventory_sha256')==scan.membership_sha256
@@ -785,7 +786,7 @@ class QuantCalibrationCriticAgent:
         # Never extend a caller's earlier deadline; cap each A3 invocation.
         local_soft_deadline=time.monotonic()+25.0
         self.deadline=min(self.deadline,local_soft_deadline) if self.deadline is not None else local_soft_deadline
-        from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
+        from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS,archive_failure
         from hybrid_engine.v3_rate_cap_experiment import evaluate
         from hybrid_engine.v3_shrink_experiment import validate_fixed_protocol
         reports={};errors={};jobs=[];performance={}
@@ -822,7 +823,7 @@ class QuantCalibrationCriticAgent:
                     seconds=round(time.monotonic()-started,3))
                     jobs.append(('paired_archive',lambda:audit(self.root,reader,now=now),[],lambda v:False))
             except ERRORS as exc:
-                errors['paired_archive']=failure(exc)
+                errors['paired_archive']=archive_failure(exc)
                 performance['paired_preflight']=dict(mode='REFUSED_BEFORE_LABEL_SCAN',observed_at_least=MAX_PROTOCOLS+1 if errors['paired_archive']=='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET' else None,
                     limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
         if worker:
@@ -861,7 +862,7 @@ class QuantCalibrationCriticAgent:
                 reports[name]=value;performance[name]=meta
             except ERRORS as exc:
                 self.cache.entries.pop(name,None)
-                errors[name]=failure(exc);performance[name]=dict(mode='REFUSED',seconds=round(time.monotonic()-started,3))
+                errors[name]=(archive_failure(exc) if name=='paired_archive' else failure(exc));performance[name]=dict(mode='REFUSED',seconds=round(time.monotonic()-started,3))
         self.active_job=None
         paired=reports.get('paired_archive') or {}
         if any(v.get('status')=='FAILED' for v in paired.get('archives',{}).values()) or any(v.get('status')=='FAILED' for v in paired.get('protocols',[])):
