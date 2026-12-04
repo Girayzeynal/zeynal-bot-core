@@ -781,6 +781,9 @@ class QuantCalibrationCriticAgent:
             self.paired_continuation=None
 
     def audit(self,now):
+        # Never extend a caller's earlier deadline; cap each A3 invocation.
+        local_soft_deadline=time.monotonic()+25.0
+        self.deadline=min(self.deadline,local_soft_deadline) if self.deadline is not None else local_soft_deadline
         from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
         from hybrid_engine.v3_rate_cap_experiment import evaluate
         from hybrid_engine.v3_shrink_experiment import validate_fixed_protocol
