@@ -267,7 +267,7 @@ def worker_inventory(state,now):
     return out
 
 def nba_cache(state,now):
-    from hybrid_engine.forward_nba_results import read_confirmed
+    from hybrid_engine.runtime_confirmed_nba import read_confirmed_runtime as read_confirmed
     from hybrid_engine.p0_automatic_sources import fresh_review
     p0=state.get('nba_p0_background');root=state.get('nba_p0_archive_root')
     out=dict(league='NBA',fixture=None,history_coverage=None,review=None,candidate=None,market=None,failures=[],status='UNVERIFIED')
