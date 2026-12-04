@@ -83,8 +83,20 @@ class PairedArchiveContinuation:
         if plan_metadata(self.members) != self.plan_pins:
             raise ValueError('PAIRED_CONTINUATION_PLAN_METADATA_CHANGED')
 
+    def _pending_coverage(self):
+        return dict(format='PAIRED_PUBLISHED_CANDIDATE_AUDIT_V1', archives=self.archives,
+                    protocols=[], common_fixtures=[],
+                    coverage=dict(state='PENDING', scanned=self.position, total=len(self.members),
+                                  page_scanned=0, cutoff_utc=self.cutoff,
+                                  inventory_sha256=self.membership_sha256,
+                                  labels_sha256=self.labels_sha256),
+                    read_only=True, automatic_promotion=False, fit_performed=False)
+
     def advance(self, now, *, deadline=None):
-        self.check(now)
+        # Immutable member snapshot and plan pins are verified at finalization;
+        # do not rescan all members before and after every four-item page.
+        if deadline is not None and time.monotonic() >= deadline:
+            return self._pending_coverage()
         start = self.position
         end = min(start + min(PAGE_SIZE, MAX_PROTOCOLS), len(self.members))
         for family, folder in self.members[start:end]:
@@ -103,9 +115,10 @@ class PairedArchiveContinuation:
                 self.reviews.append(result)
                 self.comparisons.append((result, pairs))
             self.position += 1
-        self.check(now)
         complete = (self.position == len(self.members) and
                     (deadline is None or time.monotonic()<deadline))
+        if complete:
+            self.check(now)
         failed = (any(v['status'] == 'FAILED' for v in self.archives.values())
                   or any(v['status'] == 'FAILED' for v in self.reviews))
         coverage = dict(state=('COMPLETE_WITH_FAILURES' if failed else 'COMPLETE') if complete else 'PENDING',
