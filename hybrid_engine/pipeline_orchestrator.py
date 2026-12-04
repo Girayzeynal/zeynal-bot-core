@@ -19,6 +19,7 @@ import re
 import stat
 import threading
 import time
+import uuid
 from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from hybrid_engine.boxes import normalize_box,url_for
@@ -145,33 +146,36 @@ def open_writer_lock(path,repairs):
 
 
 def publish_json(path,value):
-    """Central-only immutable exclusive write; no hard link or rename.
+    """Single-writer atomic JSON seal in the final generation directory.
 
-    The writer holds the archive lock. Readers only open committed generations
-    with a shared lock. A crash may leave incomplete bytes, which are retained
-    and never used as a verified report. Do not modify boxes.publish_json.
+    Never replace an existing immutable archive entry. The temporary file is
+    owner-only and remains in place on failure for forensic inspection.
     """
     path=Path(path)
     body=(json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode()
-    with central_io('EXCLUSIVE_JSON_CREATE',path):
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    tmp=path.parent/('.tmp.'+str(os.getpid())+'.'+uuid.uuid4().hex+'.json')
+    with central_io('ATOMIC_JSON_EXCLUSIVE_CHECK',path):
+        if os.path.lexists(path):raise FileExistsError(errno.EEXIST,'IMMUTABLE_SEAL_EXISTS',str(path))
+    with central_io('ATOMIC_JSON_TEMP_CREATE',tmp):
+        fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     try:
-        with central_io('JSON_MODE',path):
-            info=os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid():
-                raise PermissionError(errno.EACCES,'JSON_OWNER_OR_TYPE_REFUSED',str(path))
-            if stat.S_IMODE(info.st_mode)!=0o600:os.fchmod(fd,0o600)
-            if stat.S_IMODE(os.fstat(fd).st_mode)!=0o600:
-                raise PermissionError(errno.EACCES,'JSON_MODE_NOT_EFFECTIVE',str(path))
-        with central_io('JSON_WRITE_FSYNC',path):
-            view=memoryview(body)
-            while view:
-                n=os.write(fd,view)
-                if n<=0:raise OSError(errno.EIO,'JSON_SHORT_WRITE')
-                view=view[n:]
-            os.fsync(fd)
-    finally:os.close(fd)
-    sync_directory(path.parent)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with central_io('ATOMIC_JSON_REPLACE',path):
+            if os.path.lexists(path):raise FileExistsError(errno.EEXIST,'IMMUTABLE_SEAL_EXISTS',str(path))
+            os.replace(tmp,path)
+        sync_directory(path.parent)
+        with central_io('ATOMIC_JSON_READBACK',path):
+            info=os.stat(path,follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600:
+                raise PermissionError(errno.EACCES,'ATOMIC_JSON_MODE_REFUSED',str(path))
+            with open(path,'rb') as stream:
+                if json.load(stream)!=value:raise ValueError('ATOMIC_JSON_READBACK_MISMATCH')
+    except BaseException:
+        # No unlink: failed evidence and pre-existing archives remain untouched.
+        raise
 
 
 def sync_directory(path):
@@ -1097,7 +1101,7 @@ def archive_inventory(root,*,repairs=None,blocked=None,recovered=None):
             if repairs is not None:
                 for child in known:owned_access(child,0o400,'FILE',repairs)
         except CentralIOError as exc:
-            if not denied_access(exc):raise
+            if exc.errno not in (errno.EPERM,errno.EACCES,errno.ENOENT):raise
             # EPERM from pathname metadata is distinct from a genuine owner
             # denial. A complete independently verified dirfd read may recover
             # the generation, but incomplete or corrupt archives stay blocked.
@@ -1130,7 +1134,7 @@ def archive_inventory(root,*,repairs=None,blocked=None,recovered=None):
 def blocked_report(blocked):
     if not blocked:return ''
     lines=['4 ajan · FALLBACK · AGENT_ARCHIVE_ACCESS_PARTIAL',
-        'Erişilemeyen çevrim: '+str(len(blocked))+' · Korundu; kullanılmadı.',
+        'INACCESSIBLE · inaccessible_cycles='+str(len(blocked))+' · Korundu; kullanılmadı.',
         'Arşiv boyutu tam ölçülemedi; erişilemeyen kayıtlar için kota rezervi uygulanır.']
     for item in blocked[:3]:
         lines.append(item['error'].report())
@@ -1171,6 +1175,8 @@ class PipelineOrchestrator:
         self._delivery_ids=deque(maxlen=128);self._delivery_lock=threading.Lock()
         self._roster_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='central-roster-readonly')
         self._roster_future=None
+        self._quant_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='central-quant-readonly')
+        self._quant_future=None
         self._stop_requested=threading.Event()
         # Do not let an audit-directory access error crash the protected bot.
         try:
@@ -1209,6 +1215,35 @@ class PipelineOrchestrator:
             self._roster_future.cancel()
             return outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
 
+    def _bounded_quant(self,now,remaining):
+        # A timed-out Python thread cannot be killed. Never overlap audits:
+        # discard its late result, and defer new work until it has drained.
+        if self._quant_future is not None and not self._quant_future.done():
+            return outcome('FALLBACK','A3_PREVIOUS_DEADLINE_DRAIN',
+                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0)
+        if remaining<=0:
+            return outcome('FALLBACK','A3_TIME_BUDGET_EXCEEDED',
+                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0)
+        def work():
+            self.quant.deadline=time.monotonic()+remaining
+            try:return self.quant.audit(now)
+            finally:self.quant.deadline=None
+        self._quant_future=self._quant_pool.submit(work)
+        try:
+            result=self._quant_future.result(timeout=remaining)
+        except FutureTimeout:
+            self._quant_future.cancel()
+            return outcome('FALLBACK','A3_TIME_BUDGET_EXCEEDED',
+                dict(time_budget_exceeded=True,inaccessible_cycles=len(self.blocked_cycles)),0)
+        if self.blocked_cycles:
+            result=dict(result)
+            result['status']='FALLBACK'
+            result['reason']='AGENT_ARCHIVE_ACCESS_PARTIAL'
+            result['records']=0
+            result['data']=dict(time_budget_exceeded=False,inaccessible_cycles=len(self.blocked_cycles),
+                calibration_status='NOT_CALIBRATED',read_only=True,network_requests=0)
+        return result
+
     def tick(self):
         if self._stop_requested.is_set():return 'STOP_REQUESTED_UNCOMMITTED'
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
@@ -1240,11 +1275,10 @@ class PipelineOrchestrator:
                     if idx==0:r=self.collector.collect(int(self.clock()))
                     elif idx==1:r=self._bounded_roster(prior[0]['payload']['data'],int(self.clock()),self.limits[idx]-(self.monotonic()-started))
                     elif idx==2:
-                        # Keep the 90s hard acceptance boundary. Reserve two
-                        # seconds for report assembly; this is admission only.
-                        self.quant.deadline=time.monotonic()+max(0,self.limits[idx]-(self.monotonic()-started)-2)
-                        try:r=self.quant.audit(int(self.clock()))
-                        finally:self.quant.deadline=None
+                        # 80s cooperative/worker budget, leaving 10s for
+                        # sealing and readback. Never admit late worker output.
+                        remaining=max(0,min(80,self.limits[idx]-10-(self.monotonic()-started)))
+                        r=self._bounded_quant(int(self.clock()),remaining)
                     else:r=self.presenter.present(prior)
                     if self.monotonic()-started>self.limits[idx]:
                         # Late results remain inadmissible. Retain only fixed
