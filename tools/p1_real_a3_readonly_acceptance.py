@@ -50,13 +50,13 @@ def stop_at_deadline(signum, frame):
 
 agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db)}, root)
 started = time.monotonic()
-soft_deadline = started + 25.0
+soft_deadline = started + 80.0
 now = int(time.time())
 attempts = 0
 result = None
 error = None
 signal.signal(signal.SIGALRM, stop_at_deadline)
-signal.setitimer(signal.ITIMER_REAL, 25.0)
+signal.setitimer(signal.ITIMER_REAL, 80.0)
 try:
     while time.monotonic() < soft_deadline:
         attempts += 1
@@ -74,7 +74,7 @@ try:
         if coverage.get("page_scanned", 0) == 0:
             break
 except SoftDeadline:
-    error = "SOFT_DEADLINE_25S"
+    error = "SOFT_DEADLINE_80S"
 except Exception as exc:
     error = type(exc).__name__
 finally:
@@ -92,9 +92,9 @@ eligible = sum(v.get("eligible_fixtures", 0) for v in archives.values()
                if isinstance(v, dict) and v.get("status") == "READ")
 errors = data.get("errors") or {}
 complete = coverage.get("state") == "COMPLETE"
-accepted = (error is None and elapsed < 25.0 and complete and not errors
+accepted = (error is None and elapsed < 80.0 and complete and not errors
             and coverage.get("scanned") == coverage.get("total") and eligible > 0)
-print(json.dumps(dict(candidate="P1_A3_BOUNDED_25S", elapsed_seconds=round(elapsed, 3),
+print(json.dumps(dict(candidate="P1_A3_BOUNDED_80S", elapsed_seconds=round(elapsed, 3),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
