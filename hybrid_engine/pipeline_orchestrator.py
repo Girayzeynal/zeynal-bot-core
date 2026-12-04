@@ -762,7 +762,8 @@ class QuantCalibrationCriticAgent:
         from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
         try:
             if self.paired_continuation is None:
-                self.paired_continuation=PairedArchiveContinuation(self.root,reader,now)
+                self.paired_continuation=PairedArchiveContinuation(self.root,reader,now,
+                    index_dir=self.state.get('a3_index_dir'),window_only=self.state.get('a3_rolling_only',False))
             return self.paired_continuation.advance(now,deadline=self.deadline)
         except ERRORS:
             self.paired_continuation=None
@@ -805,7 +806,7 @@ class QuantCalibrationCriticAgent:
                     count,reused=len(self.paired_continuation.members),True
                 else:
                     count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
-                if count>MAX_PROTOCOLS:
+                if count>MAX_PROTOCOLS or self.state.get('a3_index_dir') or os.environ.get('ZEYNAL_A3_INDEX_DIR') or self.state.get('a3_rolling_only'):
                     # An over-budget witness is not a failed audit: start the
                     # existing bounded continuation immediately. The continuation
                     # reads at most PAGE_SIZE protocols per advance and never
@@ -865,14 +866,18 @@ class QuantCalibrationCriticAgent:
         paired=reports.get('paired_archive') or {}
         if any(v.get('status')=='FAILED' for v in paired.get('archives',{}).values()) or any(v.get('status')=='FAILED' for v in paired.get('protocols',[])):
             errors['paired_archive']='PARTIAL_ARCHIVE_READ'
+        elif paired.get('coverage',{}).get('state','').startswith('WINDOW_'):
+            errors['paired_archive']='ROLLING_WINDOW_NOT_FULL_ACCEPTANCE'
         elif paired.get('coverage',{}).get('state')=='PENDING':
             errors['paired_archive']='PAIRED_CONTINUATION_PENDING'
+        # Limits remain explicit, including failures before a report could be constructed.
+        limits=sorted(set(paired.get('limit_reasons',[])) | {v for v in errors.values() if any(k in v for k in ('LIMIT','BUDGET','DEADLINE','TIMEOUT','INTERRUPT'))})
         eu=reports.get('euroleague') or {}
         n=eu.get('original_settled',0)+(reports.get('nba_original') or {}).get('unique_fixtures',0)
         n+=(reports.get('eurocup_original') or {}).get('unique_fixtures',0)
         ok=bool(reports) and not errors and n>0
         return outcome('PASS' if ok else 'FALLBACK',None if ok else 'ARCHIVE_PARTIAL_OR_UNAVAILABLE',
-            dict(reports=reports,errors=errors,performance=performance,cache_hits=sum(x.get('mode')=='UNCHANGED_CACHE' for x in performance.values()),network_requests=0,automatic_promotion=False,
+            dict(reports=reports,errors=errors,limit_reasons=limits,performance=performance,cache_hits=sum(x.get('mode')=='UNCHANGED_CACHE' for x in performance.values()),network_requests=0,automatic_promotion=False,
                 calibration_status='NOT_CALIBRATED',read_only=True),n)
 
 
