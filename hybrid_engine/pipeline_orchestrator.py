@@ -750,6 +750,21 @@ class PairedBudgetWitness:
 class QuantCalibrationCriticAgent:
     def __init__(self,state,root):
         self.state=state;self.root=root;self.cache=QuantReportCache();self.active_job=None;self.paired_budget=PairedBudgetWitness()
+        self.paired_continuation=None
+        self.paired_continuation_requested=False
+
+    def _advance_paired(self,reader,now):
+        from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
+        try:
+            if self.paired_continuation is None:
+                self.paired_continuation=PairedArchiveContinuation(self.root,reader,now)
+            result=self.paired_continuation.advance(now)
+            if result['coverage']['state']!='PENDING':
+                self.paired_continuation=None
+            return result
+        except ERRORS:
+            self.paired_continuation=None
+            raise
 
     def audit(self,now):
         from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
@@ -767,10 +782,20 @@ class QuantCalibrationCriticAgent:
             try:
                 count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
                 if count>MAX_PROTOCOLS:
-                    errors['paired_archive']='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET'
-                    performance['paired_preflight']=dict(mode='BUDGET_WITNESS_REUSED' if reused else 'REFUSED_BEFORE_LABEL_SCAN',
-                        observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
+                    if self.paired_continuation_requested:
+                        performance['paired_preflight']=dict(mode='BOUNDED_CONTINUATION',
+                            observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
+                        jobs.append(('paired_archive',lambda:self._advance_paired(reader,now),[],lambda v:False))
+                    else:
+                        # First overflow cycle keeps the cheap preflight and schedules
+                        # bounded archive continuation for the next central cycle.
+                        self.paired_continuation_requested=True
+                        errors['paired_archive']='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET'
+                        performance['paired_preflight']=dict(mode='BUDGET_WITNESS_REUSED' if reused else 'REFUSED_BEFORE_LABEL_SCAN',
+                            observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
                 else:
+                    self.paired_continuation=None
+                    self.paired_continuation_requested=False
                     performance['paired_preflight']=dict(mode='PROTOCOL_COUNT',observed=count,limit=MAX_PROTOCOLS,
                     seconds=round(time.monotonic()-started,3))
                     jobs.append(('paired_archive',lambda:audit(self.root,reader,now=now),[],lambda v:False))
@@ -811,6 +836,8 @@ class QuantCalibrationCriticAgent:
         paired=reports.get('paired_archive') or {}
         if any(v.get('status')=='FAILED' for v in paired.get('archives',{}).values()) or any(v.get('status')=='FAILED' for v in paired.get('protocols',[])):
             errors['paired_archive']='PARTIAL_ARCHIVE_READ'
+        elif paired.get('coverage',{}).get('state')=='PENDING':
+            errors['paired_archive']='PAIRED_CONTINUATION_PENDING'
         eu=reports.get('euroleague') or {}
         n=eu.get('original_settled',0)+(reports.get('nba_original') or {}).get('unique_fixtures',0)
         n+=(reports.get('eurocup_original') or {}).get('unique_fixtures',0)
@@ -923,10 +950,14 @@ class TelegramPresenterAgent:
             lines.append('NBA sabit geliştirme kohortu (ileriye dönük kanıt değil):')
             for k,v in fixed['metrics'].items():
                 lines.append('  '+k+' · n='+str(v['n'])+' · MAE '+format(v['total_mae'],'.2f')+' · bias '+format(v['total_bias'],'+.2f'))
+        coverage=(c.get('reports',{}).get('paired_archive') or {}).get('coverage') or {}
+        if coverage:
+            lines.append('Eşleştirilmiş arşiv · '+str(coverage['scanned'])+'/'+str(coverage['total'])+
+                ' protokol · '+coverage['state']+' · kesit '+stamp(coverage['cutoff_utc']))
         perf=c.get('performance',{})
         for k,v in c.get('errors',{}).items():
             budget=perf.get('paired_preflight',{}) if k=='paired_archive' else {}
-            suffix=' · ≥'+str(budget['observed_at_least'])+'/'+str(budget['limit'])+' protokol; etiket taraması yapılmadı' if budget.get('observed_at_least') is not None else ''
+            suffix=' · ≥'+str(budget['observed_at_least'])+'/'+str(budget['limit'])+' protokol; etiket taraması yapılmadı' if budget.get('observed_at_least') is not None and budget.get('mode')!='BOUNDED_CONTINUATION' else ''
             if budget.get('mode')=='BUDGET_WITNESS_REUSED':suffix+=' · bütçe kanıtı tekrar kullanıldı'
             lines.append('Arşiv engeli: '+k+' · '+v+suffix)
         for k,m in perf.items():
