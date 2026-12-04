@@ -752,19 +752,29 @@ class QuantCalibrationCriticAgent:
         self.state=state;self.root=root;self.cache=QuantReportCache();self.active_job=None;self.paired_budget=PairedBudgetWitness()
         self.paired_continuation=None
         self.paired_continuation_requested=False
+        self.deadline=None
 
     def _advance_paired(self,reader,now):
         from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
         try:
             if self.paired_continuation is None:
                 self.paired_continuation=PairedArchiveContinuation(self.root,reader,now)
-            result=self.paired_continuation.advance(now)
-            if result['coverage']['state']!='PENDING':
-                self.paired_continuation=None
-            return result
+            return self.paired_continuation.advance(now,deadline=self.deadline)
         except ERRORS:
             self.paired_continuation=None
             raise
+
+    def acknowledge_committed(self,result):
+        # The cursor is retired only after the complete generation has been
+        # reopened and committed, never merely because a late job returned.
+        scan=self.paired_continuation
+        coverage=((result or {}).get('data',{}).get('reports',{}).get('paired_archive') or {}).get('coverage',{})
+        if (scan is not None and coverage.get('state') in ('COMPLETE','COMPLETE_WITH_FAILURES')
+                and coverage.get('scanned')==coverage.get('total')==len(scan.members)
+                and coverage.get('cutoff_utc')==scan.cutoff
+                and coverage.get('inventory_sha256')==scan.membership_sha256
+                and coverage.get('labels_sha256')==scan.labels_sha256):
+            self.paired_continuation=None
 
     def audit(self,now):
         from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
@@ -820,6 +830,10 @@ class QuantCalibrationCriticAgent:
             jobs.append(('eurocup_original',lambda:cup_reader.read('EUROCUP'),
                 [cup.registry.root],lambda v:v.get('status')=='VERIFIED_LIVE_REPORT' and v.get('league')=='EUROCUP'))
         for name,fn,paths,accepted in jobs:
+            if self.deadline is not None and time.monotonic()>=self.deadline:
+                errors[name]='A3_JOB_DEFERRED_DEADLINE'
+                performance[name]=dict(mode='DEFERRED_DEADLINE',seconds=0)
+                continue
             self.active_job=name;started=time.monotonic()
             try:
                 if name=='fixed_v3_experiments':
@@ -1216,7 +1230,7 @@ class PipelineOrchestrator:
             # Write in the final directory; no directory rename. Only the last
             # immutable commit marker makes this generation visible to readers.
             ensure_directory(pending,self.permission_repairs,new=True)
-            parents=[]
+            parents=[];quant_result=None
             for idx in range(4):
                 if self._stop_requested.is_set():
                     self.last_status='STOP_REQUESTED_UNCOMMITTED';return self.last_status
@@ -1225,10 +1239,27 @@ class PipelineOrchestrator:
                     prior=[read_seal(pending/FILES[j],j,cycle,parents[:j]) for j in range(idx)]
                     if idx==0:r=self.collector.collect(int(self.clock()))
                     elif idx==1:r=self._bounded_roster(prior[0]['payload']['data'],int(self.clock()),self.limits[idx]-(self.monotonic()-started))
-                    elif idx==2:r=self.quant.audit(int(self.clock()))
+                    elif idx==2:
+                        # Keep the 90s hard acceptance boundary. Reserve two
+                        # seconds for report assembly; this is admission only.
+                        self.quant.deadline=time.monotonic()+max(0,self.limits[idx]-(self.monotonic()-started)-2)
+                        try:r=self.quant.audit(int(self.clock()))
+                        finally:self.quant.deadline=None
                     else:r=self.presenter.present(prior)
-                    if self.monotonic()-started>self.limits[idx]:r=outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
+                    if self.monotonic()-started>self.limits[idx]:
+                        # Late results remain inadmissible. Retain only fixed
+                        # per-job timings as diagnosis, never score/coverage.
+                        diagnostic={}
+                        if idx==2:
+                            timings={}
+                            for name in ('paired_preflight','paired_archive','nba_original','fixed_v3_experiments','euroleague','eurocup_original'):
+                                seconds=(r.get('data',{}).get('performance',{}).get(name) or {}).get('seconds')
+                                if type(seconds) in (int,float) and math.isfinite(seconds) and 0<=seconds<=86400:
+                                    timings[name]=dict(mode='DISCARDED_DEADLINE',seconds=seconds)
+                            diagnostic=dict(performance=timings)
+                        r=outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',diagnostic,0)
                 except ERRORS as exc:r=outcome('FALLBACK',failure(exc),{},0)
+                if idx==2:quant_result=r
                 # Bound even a failed/incomplete generation's disk footprint.
                 with central_io('STAGE_PUBLISH',pending/FILES[idx]):self._seal(pending,cycle,idx,parents,r,started)
                 with central_io('GENERATION_BYTE_ACCOUNTING',pending):size=sum(q.stat().st_size for q in pending.iterdir())
@@ -1254,6 +1285,7 @@ class PipelineOrchestrator:
             with central_io('COMMIT_PUBLISH',pending/COMMIT_FILE):publish_json(pending/COMMIT_FILE,marker)
             read_generation(pending)
             sync_directory(self.root)
+            self.quant.acknowledge_committed(quant_result)
             self.last_status='COMPLETE';return self.last_status
         except ERRORS as exc:
             self.last_status=failure(exc)
