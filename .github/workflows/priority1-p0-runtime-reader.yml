@@ -1,0 +1,31 @@
+name: Priority 1 P0 runtime reader - single changed-scope regression
+on:
+  push:
+    branches:
+      - fix/priority1-p0-runtime-reader-20261204
+    paths:
+      - '.github/workflows/priority1-p0-runtime-reader.yml'
+      - 'hybrid_engine/p0_background.py'
+      - 'tests/test_priority1_p0_runtime_reader.py'
+permissions:
+  contents: read
+jobs:
+  offline-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TZ: Europe/Istanbul
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-test.txt
+      - name: Single changed-scope regression
+        run: |
+          git rev-parse HEAD
+          python -m pytest -q tests/test_priority1_p0_runtime_reader.py
