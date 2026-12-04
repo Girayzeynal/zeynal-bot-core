@@ -69,3 +69,64 @@ def test_larger_page_keeps_four_workers_and_protocol_limit():
     assert pac.PAGE_SIZE == 16
     assert pac.MAX_PARALLEL_READERS == 4
     assert pac.PAGE_SIZE <= pac.MAX_PROTOCOLS
+
+
+def test_scan_only_pages_resume_without_reopening_completed_protocols(monkeypatch):
+    scan = pac.PairedArchiveContinuation.__new__(pac.PairedArchiveContinuation)
+    scan.members = tuple(("nba-v3", Path(str(i))) for i in range(6))
+    scan.cutoff = 100
+    scan.labels = {}
+    scan.archives = {"NBA": {"status": "READ", "eligible_fixtures": 1}}
+    scan.membership_sha256 = "inventory"
+    scan.labels_sha256 = "labels"
+    scan.position = 0
+    scan.reviews = []
+    scan.comparisons = []
+    scan.retained_pairs = 0
+    reads = []
+    checks = []
+
+    def report(family, folder, labels, cutoff):
+        reads.append(int(folder.name))
+        return ({"family": family, "status": "PAIRED", "index": int(folder.name)}, {})
+
+    monkeypatch.setattr(pac, "report_protocol", report)
+    monkeypatch.setattr(scan, "check", lambda now: checks.append(now))
+    one = scan.advance(100, page_size=4, finalize=False)
+    assert one["coverage"]["scanned"] == 4
+    assert one["coverage"]["state"] == "PENDING"
+    two = scan.advance(100, page_size=4, finalize=False)
+    assert two["coverage"]["scanned"] == 6
+    assert two["coverage"]["state"] == "PENDING"
+    assert checks == []
+    three = scan.advance(100, page_size=4)
+    assert three["coverage"]["state"] == "COMPLETE"
+    assert sorted(reads) == list(range(6))
+    assert [r["index"] for r in three["protocols"]] == list(range(6))
+    assert checks == [100]
+
+
+def test_pending_coverage_reports_actual_progress(monkeypatch):
+    scan = pac.PairedArchiveContinuation.__new__(pac.PairedArchiveContinuation)
+    scan.members = (("nba-v3", Path("a")),)
+    scan.cutoff = 100
+    scan.labels = {}
+    scan.archives = {}
+    scan.membership_sha256 = "inventory"
+    scan.labels_sha256 = "labels"
+    scan.position = 0
+    scan.reviews = []
+    scan.comparisons = []
+    scan.retained_pairs = 0
+    clock = [0.0]
+    monkeypatch.setattr(pac.time, "monotonic", lambda: clock[0])
+
+    def report(*args):
+        clock[0] = 2.0
+        return ({"family": "nba-v3", "status": "PAIRED"}, {})
+
+    monkeypatch.setattr(pac, "report_protocol", report)
+    result = scan.advance(100, deadline=1.0, finalize=False)
+    assert result["coverage"]["state"] == "PENDING"
+    assert result["coverage"]["scanned"] == 1
+    assert result["coverage"]["page_scanned"] == 1
