@@ -40,43 +40,65 @@ if not db.is_file():
     print("ACCEPTANCE=BLOCKED_LEDGER_MISSING")
     sys.exit(2)
 
+import signal
+
+class SoftDeadline(Exception):
+    pass
+
+def stop_at_deadline(signum, frame):
+    raise SoftDeadline("P1_A3_SOFT_DEADLINE")
+
 agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db)}, root)
 started = time.monotonic()
-deadline = started + 80
+soft_deadline = started + 25.0
 now = int(time.time())
 attempts = 0
-last_scanned = -1
 result = None
-while time.monotonic() < deadline:
-    attempts += 1
-    agent.deadline = deadline
-    result = agent.audit(now)
-    data = result.get("data") or {}
-    paired = (data.get("reports") or {}).get("paired_archive") or {}
-    coverage = paired.get("coverage") or {}
-    scanned = coverage.get("scanned", 0)
-    if coverage.get("state") in ("COMPLETE", "COMPLETE_WITH_FAILURES"):
-        break
-    if not agent.paired_continuation_requested or scanned <= last_scanned:
-        break
-    last_scanned = scanned
+error = None
+signal.signal(signal.SIGALRM, stop_at_deadline)
+signal.setitimer(signal.ITIMER_REAL, 25.0)
+try:
+    while time.monotonic() < soft_deadline:
+        attempts += 1
+        agent.deadline = soft_deadline
+        result = agent.audit(now)
+        data = result.get("data") or {}
+        paired = (data.get("reports") or {}).get("paired_archive") or {}
+        coverage = paired.get("coverage") or {}
+        if coverage.get("state") in ("COMPLETE", "COMPLETE_WITH_FAILURES"):
+            break
+        if not agent.paired_continuation_requested:
+            break
+        if not agent.paired_continuation:
+            break
+        if coverage.get("page_scanned", 0) == 0:
+            break
+except SoftDeadline:
+    error = "SOFT_DEADLINE_25S"
+except Exception as exc:
+    error = type(exc).__name__
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
 
 elapsed = time.monotonic() - started
 data = (result or {}).get("data") or {}
 paired = (data.get("reports") or {}).get("paired_archive") or {}
 coverage = paired.get("coverage") or {}
-errors = data.get("errors") or {}
-archives = paired.get("archives") or {}
+continuation = agent.paired_continuation
+if continuation is not None:
+    coverage = dict(coverage, scanned=continuation.position, total=len(continuation.members))
+archives = paired.get("archives") or (continuation.archives if continuation else {})
 eligible = sum(v.get("eligible_fixtures", 0) for v in archives.values()
                if isinstance(v, dict) and v.get("status") == "READ")
-accepted = (elapsed < 90
-            and coverage.get("state") == "COMPLETE" and not errors
-            and coverage.get("scanned") == coverage.get("total")
-            and eligible > 0)
-print(json.dumps(dict(candidate="4fcf2c5a094071f4ed0275e6b9849427995b20f3",
-    elapsed_seconds=round(elapsed, 3), attempts=attempts,
-    status=(result or {}).get("status"), records=(result or {}).get("records"),
-    eligible_fixtures=eligible, coverage=coverage, errors=errors,
+errors = data.get("errors") or {}
+complete = coverage.get("state") == "COMPLETE"
+accepted = (error is None and elapsed < 25.0 and complete and not errors
+            and coverage.get("scanned") == coverage.get("total") and eligible > 0)
+print(json.dumps(dict(candidate="P1_A3_BOUNDED_25S", elapsed_seconds=round(elapsed, 3),
+    attempts=attempts, status=(result or {}).get("status"),
+    records=(result or {}).get("records"), eligible_fixtures=eligible,
+    coverage=coverage, errors=errors, interruption=error,
     report_names=sorted((data.get("reports") or {}).keys()),
-    acceptance="PAIRED_A3_PASS_ONLY" if accepted else "NOT_ACCEPTED"), ensure_ascii=False, default=str))
+    acceptance="PAIRED_A3_PASS_ONLY" if accepted else "NOT_ACCEPTED"),
+    ensure_ascii=False, default=str), flush=True)
 sys.exit(0 if accepted else 1)
