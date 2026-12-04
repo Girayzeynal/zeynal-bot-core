@@ -1,6 +1,6 @@
 """Read-only paired error audit of original and published candidate forecasts."""
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, OrderedDict
 import json
 from pathlib import Path
 import time
@@ -29,12 +29,43 @@ MAX_ASSET_BYTES = 32 * 1024 * 1024
 class ReadOnlyRegistry(ForwardRegistry):
     def __init__(self, directory):
         self.root = local_path(directory)
+        self._asset_cache = OrderedDict()
+        self._asset_cache_bytes = 0
 
     def read_asset(self, ref):
+        # Resolve once rather than resolving the same path again in ForwardRegistry.
+        if Path(ref['file']).name != ref['file']:
+            raise ValueError('FORWARD_ASSET_PATH')
         path = local_path(self.root/ref['file'])
-        if path.parent != self.root or path.stat().st_size > MAX_ASSET_BYTES:
+        if path.parent != self.root:
             raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
-        return super().read_asset(ref)
+        info = path.stat()
+        if info.st_size > MAX_ASSET_BYTES:
+            raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
+        # Per-registry, bounded cache of already authenticated bytes/objects.
+        # Never reuse across paths, pins, or changed filesystem metadata.
+        key = (path, ref['sha256'], info.st_dev, info.st_ino, info.st_mode,
+               info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        cache = self._asset_cache
+        if key in cache:
+            size, payload = cache.pop(key)
+            cache[key] = (size, payload)
+            return payload
+        with path.open('rb') as stream:
+            raw = stream.read(MAX_ASSET_BYTES + 1)
+        if len(raw) > MAX_ASSET_BYTES:
+            raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
+        payload = json.loads(raw)
+        if digest(payload) != ref['sha256']:
+            raise ValueError('FORWARD_ASSET_PIN')
+        # The paired reader only inspects payloads; nothing is written.
+        if len(raw) <= 8 * 1024 * 1024:
+            while cache and (len(cache) >= 32 or self._asset_cache_bytes + len(raw) > 8 * 1024 * 1024):
+                _, (size, _) = cache.popitem(last=False)
+                self._asset_cache_bytes -= size
+            cache[key] = (len(raw), payload)
+            self._asset_cache_bytes += len(raw)
+        return payload
 
 
 class ReadOnlyAssessments(AssessmentRegistry, ReadOnlyRegistry):
