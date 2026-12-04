@@ -1,7 +1,7 @@
 name: UserLAnd staging bridge V2 - offline authorization check
 on:
   push:
-    branches: [feat/userland-staging-bridge-v2-20261204]
+    branches: [fix/bridge-v2-local-allowlist-20261204]
     paths: ['.github/workflows/userland-staging-bridge-v2.yml']
 permissions:
   contents: read
