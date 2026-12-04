@@ -58,6 +58,7 @@ def sqlite_reader_origin(exc):
     allowed={
         ('ledger_reports','read'):'PINNED_LEDGER_REPORTS_READ',
         ('hybrid_engine.forward_nba_results','read_confirmed'):'PINNED_CONFIRMED_READ',
+        ('hybrid_engine.confirmed_nba','read_confirmed_nba'):'PINNED_NBA_CONFIRMED_READ',
         ('hybrid_engine.runtime_confirmed_nba','read_confirmed_runtime'):'RUNTIME_CONFIRMED_READ',
         ('hybrid_engine.runtime_reports','_read_rows_once'):'RUNTIME_LEDGER_READ'}
     origin='SQLITE_ORIGIN_UNOBSERVED';tb=exc.__traceback__
