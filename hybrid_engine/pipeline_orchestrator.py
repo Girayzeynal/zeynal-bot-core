@@ -797,17 +797,14 @@ class QuantCalibrationCriticAgent:
             try:
                 count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
                 if count>MAX_PROTOCOLS:
-                    if self.paired_continuation_requested:
-                        performance['paired_preflight']=dict(mode='BOUNDED_CONTINUATION',
-                            observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
-                        jobs.append(('paired_archive',lambda:self._advance_paired(reader,now),[],lambda v:False))
-                    else:
-                        # First overflow cycle keeps the cheap preflight and schedules
-                        # bounded archive continuation for the next central cycle.
-                        self.paired_continuation_requested=True
-                        errors['paired_archive']='PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET'
-                        performance['paired_preflight']=dict(mode='BUDGET_WITNESS_REUSED' if reused else 'REFUSED_BEFORE_LABEL_SCAN',
-                            observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
+                    # An over-budget witness is not a failed audit: start the
+                    # existing bounded continuation immediately. The continuation
+                    # reads at most PAGE_SIZE protocols per advance and never
+                    # publishes partial cohorts as a complete result.
+                    self.paired_continuation_requested=True
+                    performance['paired_preflight']=dict(mode='BOUNDED_CONTINUATION',
+                        observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
+                    jobs.append(('paired_archive',lambda:self._advance_paired(reader,now),[],lambda v:False))
                 else:
                     self.paired_continuation=None
                     self.paired_continuation_requested=False
