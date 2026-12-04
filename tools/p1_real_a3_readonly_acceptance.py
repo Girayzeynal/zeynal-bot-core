@@ -65,7 +65,7 @@ except sqlite3.Error as exc:
 
 import signal
 
-class SoftDeadline(Exception):
+class SoftDeadline(BaseException):
     pass
 
 def stop_at_deadline(signum, frame):
@@ -152,7 +152,7 @@ accepted = (error is None and elapsed < 80.0 and complete and not errors
             and coverage.get("scanned") == coverage.get("total") == len(reviews)
             and len(reviews) >= 72 and nba_eligible >= 138
             and paired_groups > 0 and paired_unique > 0)
-print(json.dumps(dict(candidate="P1_A3_FULL_PAIRED_BASELINE_80S", elapsed_seconds=round(elapsed, 3),
+print(json.dumps(dict(candidate="P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round(elapsed, 3),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
@@ -181,4 +181,9 @@ print(json.dumps(dict(candidate="P1_A3_FULL_PAIRED_BASELINE_80S", elapsed_second
                         if v.get("status")=="FAILED"][:10],
     acceptance="PAIRED_A3_PASS_ONLY" if accepted else "NOT_ACCEPTED"),
     ensure_ascii=False, default=str), flush=True)
+sys.stdout.flush()
+# The isolated process owns only read-only workers. On SIGALRM do not let
+# Python's executor atexit join turn a reported deadline into exit 124.
+if error == "SOFT_DEADLINE_80S":
+    os._exit(1)
 sys.exit(0 if accepted else 1)
