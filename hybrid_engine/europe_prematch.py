@@ -327,7 +327,7 @@ class EuropeanPrematchScheduler:
                     if not ready and scan['selected']:
                         self.next_scan[code]=min(self.next_scan[code],min(self.retry_after[(code,t['fixture_id'])] for t in scan['selected']))
                     while len(self.retry_after)>512:self.retry_after.pop(next(iter(self.retry_after)))
-                except (ValueError,KeyError,TypeError,OSError,TimeoutError):
+                except (ValueError,KeyError,TypeError,OSError,TimeoutError,asyncio.TimeoutError):
                     report['leagues'][code]=dict(status='ABSTAIN',reason='OFFICIAL_FIXTURE_MODEL_OR_ARCHIVE_UNAVAILABLE')
                     self.next_scan[code]=int(self.clock())+300
                     LOG.warning('European automatic prematch blocked: league=%s reason=OFFICIAL_FIXTURE_MODEL_OR_ARCHIVE_UNAVAILABLE',code)
