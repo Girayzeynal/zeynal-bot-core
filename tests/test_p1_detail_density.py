@@ -79,3 +79,41 @@ def test_missing_optional_fields_do_not_turn_verified_pairs_into_failure():
     assert report["fixture_counts"]["MINIMAL_DETAIL"] == 1
     assert report["coverage_state"] == "COMPLETE"
     assert report["limit_reasons"] == []
+
+
+def test_pair_limit_preserves_pending_and_releases_uncommitted_tasks(tmp_path, monkeypatch):
+    scan = pac.PairedArchiveContinuation.__new__(pac.PairedArchiveContinuation)
+    scan.root = tmp_path
+    scan.members = (("nba-v3",tmp_path/"p"),)
+    scan.cutoff = 100
+    scan.labels = {}
+    scan.archives = {}
+    scan.membership_sha256 = "inventory"
+    scan.labels_sha256 = "labels"
+    scan.position = 0
+    scan.reviews = []
+    scan.comparisons = []
+    scan.retained_pairs = 0
+    scan.index_dir = str(tmp_path/"index")
+    scan.detail_tasks = {}
+    scan.detail_hard_blocked = False
+    scan.detail_budget_events = set()
+    scan.detail_checkpoints = 0
+    scan.detail_timings = []
+    scan.fixture_details = {}
+    scan.limit_reasons = set()
+    p = row("a")
+
+    def finished(i, deadline):
+        scan.detail_tasks[i] = {"steps":3,"result":True}
+        return ({"family":"nba-v3","status":"PAIRED"}, {"group":[(p,p),(p,p)]})
+
+    monkeypatch.setattr(pac,"MAX_RETAINED_PAIRS",1)
+    monkeypatch.setattr(scan,"_indexed_detail_step",finished)
+    result = scan.advance(100)
+    assert result["coverage"]["state"] == "PENDING"
+    assert result["coverage"]["scanned"] == 0
+    assert "PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT" in result["limit_reasons"]
+    assert result["detail_density"]["hard_blocked"] is True
+    assert scan.retained_pairs == 0 and scan.detail_tasks == {}
+    assert scan.advance(100)["coverage"]["state"] == "PENDING"
