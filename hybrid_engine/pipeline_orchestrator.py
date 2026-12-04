@@ -769,6 +769,7 @@ class QuantCalibrationCriticAgent:
     def audit(self,now):
         from hybrid_engine.paired_archive_audit import audit,protocols,MAX_PROTOCOLS
         from hybrid_engine.v3_rate_cap_experiment import evaluate
+        from hybrid_engine.v3_shrink_experiment import validate_fixed_protocol
         reports={};errors={};jobs=[];performance={}
         reader=self.state.get('ledger_reports')
         worker=self.state.get('nba_p0_background')
@@ -821,6 +822,10 @@ class QuantCalibrationCriticAgent:
         for name,fn,paths,accepted in jobs:
             self.active_job=name;started=time.monotonic()
             try:
+                if name=='fixed_v3_experiments':
+                    # Refuse an incompatible immutable policy before recursively
+                    # walking record metadata. The evaluator revalidates on read.
+                    validate_fixed_protocol(assessments.root)
                 def compact():
                     value=fn()
                     if name in ('nba_original','eurocup_original'):value={k:value[k] for k in ('status','league','groups','unique_fixtures','pending') if k in value}
