@@ -148,3 +148,83 @@ class ArchiveAuditTests(TestCase):
         report=audit(root,self,now=13000)
         self.assertFalse(root.exists())
         self.assertEqual(report['protocols'],[])
+
+
+    def test_continuation_matches_across_33_protocols_at_fixed_cutoff(self):
+        from hybrid_engine.paired_archive_audit import MAX_PROTOCOLS, lookup_labels
+        from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation, PAGE_SIZE
+        self.label('1')
+        v2,p2=self.plan('adaptive-v2','protocol-v2')
+        for i in range(MAX_PROTOCOLS-1):
+            self.plan('nba-v3','protocol-'+str(i).zfill(3))
+        v3,p3=self.plan('nba-v3','protocol-v3')
+        self.capture('adaptive-v2',v2,p2,'1',100,104)
+        self.capture('nba-v3',v3,p3,'1',108,108)
+        before={p.relative_to(self.root):p.read_bytes() for p in self.root.rglob('*.json')}
+        with patch('socket.socket',side_effect=AssertionError('NETWORK')), patch(
+            'hybrid_engine.paired_archive_continuation.lookup_labels', wraps=lookup_labels
+        ) as read:
+            scan=PairedArchiveContinuation(self.root,self,13000)
+            result=scan.advance(13000)
+            self.assertEqual(result['coverage']['scanned'],PAGE_SIZE)
+            self.assertEqual(result['coverage']['state'],'PENDING')
+            self.assertEqual(result['protocols'],[])
+            self.assertEqual(result['common_fixtures'],[])
+            # The reader's row can change later; the admitted label cut stays frozen.
+            self.labels[0]['actual']=[1,2]
+            for i in range(1,9):
+                result=scan.advance(13000+900*i)
+                self.assertLessEqual(result['coverage']['page_scanned'],PAGE_SIZE)
+                if i<8:
+                    self.assertEqual(result['coverage']['state'],'PENDING')
+                    self.assertEqual(result['common_fixtures'],[])
+            self.assertEqual(read.call_count,1)
+        self.assertEqual(result['coverage']['state'],'COMPLETE')
+        self.assertEqual(result['coverage']['scanned'],MAX_PROTOCOLS+1)
+        self.assertEqual(result['coverage']['cutoff_utc'],13000)
+        self.assertEqual(len(result['protocols']),MAX_PROTOCOLS+1)
+        shared,=result['common_fixtures']
+        self.assertEqual((shared['n'],shared['original_total_mae'],shared['v2_total_mae'],
+                          shared['candidate_total_mae']),(1,16,4,8))
+        self.assertEqual(before,{p.relative_to(self.root):p.read_bytes() for p in self.root.rglob('*.json')})
+
+    def test_continuation_rejects_changed_membership_and_plan(self):
+        from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
+        root,_=self.plan('nba-v3','protocol-001')
+        scan=PairedArchiveContinuation(self.root,self,13000)
+        self.plan('nba-v3','protocol-002')
+        with self.assertRaisesRegex(ValueError,'PAIRED_CONTINUATION_MEMBERSHIP_CHANGED'):
+            scan.advance(13001)
+        scan=PairedArchiveContinuation(self.root,self,13000)
+        (root/'plan.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError,'PAIRED_CONTINUATION_PLAN_METADATA_CHANGED'):
+            scan.advance(13001)
+
+    def test_continuation_failed_label_never_publishes_global_comparison(self):
+        from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
+        self.label('1')
+        v2,p2=self.plan('adaptive-v2','protocol-v2')
+        v3,p3=self.plan('nba-v3','protocol-v3')
+        self.capture('adaptive-v2',v2,p2,'1',100,104)
+        self.capture('nba-v3',v3,p3,'1',108,108)
+        original=self.read
+        def reader(league,fixture):
+            if league=='EUROLEAGUE':
+                raise ValueError('SYNTHETIC_ARCHIVE_REFUSED')
+            return original(league,fixture)
+        with patch.object(self,'read',side_effect=reader):
+            result=PairedArchiveContinuation(self.root,self,13000).advance(13000)
+        self.assertEqual(result['coverage']['state'],'COMPLETE_WITH_FAILURES')
+        self.assertEqual(result['archives']['EUROLEAGUE']['status'],'FAILED')
+        self.assertEqual(result['common_fixtures'],[])
+        self.assertFalse(result['automatic_promotion'])
+        self.assertTrue(result['read_only'])
+
+    def test_continuation_metadata_budget_refuses_before_labels(self):
+        from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation, MAX_MEMBERS
+        members=[('nba-v3',self.root/('protocol-'+str(i))) for i in range(MAX_MEMBERS+1)]
+        with patch('hybrid_engine.paired_archive_continuation.protocols',return_value=iter(members)), patch(
+            'hybrid_engine.paired_archive_continuation.lookup_labels',
+            side_effect=AssertionError('LABEL_SCAN_NOT_ALLOWED')):
+            with self.assertRaisesRegex(ValueError,'PAIRED_CONTINUATION_INVENTORY_LIMIT'):
+                PairedArchiveContinuation(self.root,self,13000)
