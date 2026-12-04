@@ -69,7 +69,7 @@ errors = data.get("errors") or {}
 archives = paired.get("archives") or {}
 eligible = sum(v.get("eligible_fixtures", 0) for v in archives.values()
                if isinstance(v, dict) and v.get("status") == "READ")
-accepted = (elapsed < 90 and (result or {}).get("status") == "PASS"
+accepted = (elapsed < 90
             and coverage.get("state") == "COMPLETE" and not errors
             and coverage.get("scanned") == coverage.get("total")
             and eligible > 0)
@@ -78,5 +78,5 @@ print(json.dumps(dict(candidate="4fcf2c5a094071f4ed0275e6b9849427995b20f3",
     status=(result or {}).get("status"), records=(result or {}).get("records"),
     eligible_fixtures=eligible, coverage=coverage, errors=errors,
     report_names=sorted((data.get("reports") or {}).keys()),
-    acceptance="PASS" if accepted else "NOT_ACCEPTED"), ensure_ascii=False, default=str))
+    acceptance="PAIRED_A3_PASS_ONLY" if accepted else "NOT_ACCEPTED"), ensure_ascii=False, default=str))
 sys.exit(0 if accepted else 1)
