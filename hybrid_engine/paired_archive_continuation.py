@@ -1,7 +1,7 @@
 """In-memory continuation for over-budget published-candidate audits.
 
 No archive writes, fitting, promotion, source requests or partial comparison
-claims. Each advance reads at most four protocols in parallel, below MAX_PROTOCOLS.
+claims. Each advance schedules at most sixteen protocols with four workers, below MAX_PROTOCOLS.
 The original one-shot audit remains unchanged.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -14,10 +14,10 @@ from core.team_identity import digest
 from hybrid_engine.data import local_path
 from hybrid_engine.paired_archive_audit import (
     MAX_PROTOCOLS, protocols, lookup_labels, report_protocol,
-    common_fixture_comparisons, REPORT_ERRORS, failure,
+    common_fixture_comparisons, REPORT_ERRORS, failure, PairedReadCache, PAIRED_READ_CACHE,
 )
 
-PAGE_SIZE = 4
+PAGE_SIZE = 16
 MAX_PARALLEL_READERS = 4
 MAX_MEMBERS = 4 * MAX_PROTOCOLS  # separate bounded metadata inventory
 MAX_RETAINED_PAIRS = 8192
@@ -76,6 +76,7 @@ class PairedArchiveContinuation:
         self.reviews = []
         self.comparisons = []
         self.retained_pairs = 0
+        self.read_cache = PairedReadCache()
 
     def check(self, now):
         if not 0 <= now - self.cutoff <= MAX_AGE_SECONDS:
@@ -104,13 +105,19 @@ class PairedArchiveContinuation:
         # Independent protocol directories share only the frozen label map.
         # Workers never mutate the cursor; the main thread commits results in
         # the original inventory order, preserving first-publication semantics.
+        if not hasattr(self, 'read_cache'):
+            self.read_cache = PairedReadCache()
+
         def read_one(family, folder):
             if deadline is not None and time.monotonic() >= deadline:
                 return None
+            token = PAIRED_READ_CACHE.set(self.read_cache)
             try:
                 return report_protocol(family, folder, self.labels, self.cutoff)
             except REPORT_ERRORS as exc:
                 return (dict(family=family, status='FAILED', reason=failure(exc)), None)
+            finally:
+                PAIRED_READ_CACHE.reset(token)
 
         if end > start:
             pool = ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_READERS, end-start),
