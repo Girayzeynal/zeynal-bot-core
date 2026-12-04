@@ -22,7 +22,8 @@ def test_atomic_seal_readback_and_immutable_existing(tmp_path,monkeypatch):
     assert calls[0][0].name.startswith('.tmp.')
     assert not list(tmp_path.glob('.tmp.*'))
     try:p.publish_json(path,{'safe':False})
-    except FileExistsError:pass
+    except p.CentralIOError as exc:
+        assert exc.errno==errno.EEXIST
     else:raise AssertionError('immutable overwrite allowed')
     assert json.loads(path.read_text())=={'safe':True}
 
