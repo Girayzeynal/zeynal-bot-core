@@ -191,6 +191,9 @@ class ProviderAccess:
             reuse_market_superset=False, minimum_observed_at=None):
         if provider not in ORIGINS or not path.startswith('/') or '..' in path or '?' in path or '#' in path:
             return dict(status='PROVIDER_PATH_REFUSED')
+        # Explicit acceptance-session hold; no transport, cache, or quota mutation.
+        if provider == 'THE_ODDS_API' and os.getenv('ZEYNAL_STAGING_ACCEPTANCE_NO_ODDS') == '1':
+            return dict(status='STAGING_ACCEPTANCE_ODDS_REQUEST_HELD')
         if not self._keys.get(provider):
             return dict(status='KEY_NOT_AVAILABLE_IN_TEST_PROCESS')
         if params and any(n.lower() in ('apikey','api_key','key','token') for n in params):
