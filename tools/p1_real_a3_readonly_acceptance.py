@@ -113,6 +113,7 @@ try:
         stage_start = started
         while time.monotonic() < soft_deadline and len(stages) < 8:
             before = scan.position
+            before_steps = scan._detail_summary('PENDING')['checkpoints']
             stage_deadline = min(stage_start + 60.0, soft_deadline)
             if before == len(scan.members):
                 # Finalize in a fresh slice; never restart completed protocols.
@@ -125,14 +126,16 @@ try:
                     if scan.position > before and stage_deadline-time.monotonic() < 18.0:
                         break
                     prev = scan.position
+                    prev_steps = scan._detail_summary('PENDING')['checkpoints']
                     attempts += 1
                     paired = scan.advance(int(time.time()), deadline=stage_deadline,
                                           page_size=4, finalize=False)
-                    if scan.position == prev:
+                    if scan.position == prev and scan._detail_summary('PENDING')['checkpoints'] == prev_steps:
                         break
             stage = dict(index=len(stages)+1, scanned_from=before, scanned_to=scan.position,
                          total=len(scan.members), elapsed_seconds=round(time.monotonic()-stage_start, 3),
-                         state=paired['coverage']['state'])
+                         state=paired['coverage']['state'],
+                         detail_checkpoints=scan._detail_summary(paired['coverage']['state'])['checkpoints'])
             stages.append(stage)
             print(json.dumps(dict(checkpoint=stage), ensure_ascii=False), flush=True)
             state = paired['coverage']['state']
@@ -148,7 +151,7 @@ try:
             if stage['elapsed_seconds'] >= 80.0:
                 error = 'RESUME_SLICE_BUDGET_EXCEEDED'
                 break
-            if before == scan.position:
+            if before == scan.position and stage['detail_checkpoints'] == before_steps:
                 error = 'RESUME_NO_PROGRESS'
                 break
             stage_start = time.monotonic()
@@ -166,7 +169,7 @@ try:
                 break
             if not agent.paired_continuation:
                 break
-            if coverage.get("page_scanned", 0) == 0:
+            if coverage.get('page_scanned',0) == 0 and not (paired.get('detail_density') or {}).get('pending_protocols'):
                 break
 except SoftDeadline:
     error = "RESUMABLE_TOTAL_DEADLINE" if resumable else "SOFT_DEADLINE_80S"
@@ -205,6 +208,8 @@ errors = data.get("errors") or {}
 complete = coverage.get('state') == ('WINDOW_COMPLETE' if rolling_only else 'COMPLETE')
 if continuation is not None:
     paired.update(continuation._details(coverage.get('state','PENDING')))
+    if index_dir:
+        protocol_timings = list(continuation.detail_timings)
 nba_eligible = archives.get("NBA", {}).get("eligible_fixtures") or 0
 paired_unique = len({(base["league"], base["season"], base["fixture_id"])
                      for _, groups in (continuation.comparisons if continuation else [])
@@ -224,6 +229,7 @@ accepted = (error is None and budget_ok and complete and not errors
 print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round(elapsed, 3),
     stages=stages, cold_80s_pass=bool(accepted and elapsed < 80.0 and not resumable and not index_dir and not rolling_only),
     incremental_index=paired.get('incremental_index'), rolling_window=paired.get('rolling_window'),
+    detail_density=paired.get('detail_density'),
     limit_reasons=sorted(set(paired.get('limit_reasons',[])) | ({error} if error else set()) | {v for v in errors.values() if any(k in v for k in ('LIMIT','BUDGET','DEADLINE','TIMEOUT','INTERRUPT'))}),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
