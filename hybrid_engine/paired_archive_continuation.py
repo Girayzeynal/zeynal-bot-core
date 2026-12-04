@@ -97,6 +97,7 @@ class PairedArchiveContinuation:
         self.detail_checkpoints = 0
         self.detail_budget_events = set()
         self.detail_timings = []
+        self.detail_hard_blocked = False
 
     def _indexed_detail_step(self, index, deadline):
         """Resume one generator on exactly one worker; never admit a partial pair."""
@@ -164,9 +165,11 @@ class PairedArchiveContinuation:
             limit = 20
         summary = summarize_details(getattr(self,'fixture_details',{}),example_limit=limit,
                                     coverage_state=state,limit_reasons=reasons)
+        tasks = tuple(getattr(self,'detail_tasks',{}).values())
         summary.update(checkpoints=getattr(self,'detail_checkpoints',0) +
-                       sum(v['steps'] for v in getattr(self,'detail_tasks',{}).values()),
-                       pending_protocols=sum(v['result'] is None for v in getattr(self,'detail_tasks',{}).values()),
+                       sum(v['steps'] for v in tasks),
+                       pending_protocols=sum(v['result'] is None for v in tasks),
+                       hard_blocked=getattr(self,'detail_hard_blocked',False),
                        retained_pairs=pairs,retained_pairs_limit=MAX_RETAINED_PAIRS,
                        labels_in_memory=len(getattr(self,'labels',{})))
         return summary
@@ -228,6 +231,8 @@ class PairedArchiveContinuation:
         start = self.position
         balanced = bool(getattr(self,'index_dir',None))
         if balanced:
+            if getattr(self,'detail_hard_blocked',False):
+                return self._pending_coverage()
             # Keep only one bounded four-reader working set across slices.
             # Near the pair limit stop admitting new large pages.
             limit = min(limit, MAX_PARALLEL_READERS)
@@ -313,6 +318,7 @@ class PairedArchiveContinuation:
                                 if balanced:
                                     self.limit_reasons.add('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
                                     self.detail_budget_events.add('A3_DETAIL_PAIR_LIMIT')
+                                    self.detail_hard_blocked = True
                                     break
                                 raise ValueError('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
                             self.retained_pairs += size
@@ -336,6 +342,12 @@ class PairedArchiveContinuation:
                 # Normal pages join all readers; interrupted pages never
                 # admit a late result. The isolated CLI owns process teardown.
                 pool.shutdown(wait=not interrupted, cancel_futures=True)
+            if balanced and self.detail_hard_blocked:
+                # A hard pair limit is not a resumable time pause. Discard only
+                # uncommitted transient results; the validated index is retained.
+                self.detail_checkpoints += sum(v['steps'] for v in self.detail_tasks.values())
+                self.detail_tasks.clear()
+                return self._pending_coverage(self.position-start)
         complete = (finalize and self.position == len(self.members) and
                     (deadline is None or time.monotonic()<deadline))
         if complete:
