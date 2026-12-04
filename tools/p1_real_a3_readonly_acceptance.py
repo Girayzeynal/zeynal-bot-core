@@ -102,17 +102,41 @@ if continuation is not None:
 archives = paired.get("archives") or (continuation.archives if continuation else {})
 eligible = sum(v.get("eligible_fixtures", 0) for v in archives.values()
                if isinstance(v, dict) and v.get("status") == "READ")
+reviews = continuation.reviews if continuation else []
+protocol_failed = [dict(index=i, family=v.get("family"), reason=v.get("reason"))
+                   for i,v in enumerate(reviews) if v.get("status")=="FAILED"]
+protocol_valid = [v for v in reviews if v.get("status")!="FAILED"]
+protocol_status_counts = {}
+for v in reviews:
+    key = v.get("status", "UNKNOWN")
+    protocol_status_counts[key] = protocol_status_counts.get(key, 0) + 1
+protocol_exclusions = {}
+for v in protocol_valid:
+    for key, count in (v.get("exclusions") or {}).items():
+        protocol_exclusions[key] = protocol_exclusions.get(key, 0) + count
+paired_groups = sum(len(v.get("groups") or []) for v in protocol_valid)
+paired_group_fixtures = sum(g.get("n", 0) for v in protocol_valid for g in (v.get("groups") or []))
+archive_failed = {k:v.get("reason") for k,v in archives.items()
+                  if isinstance(v,dict) and v.get("status")=="FAILED"}
 errors = data.get("errors") or {}
 complete = coverage.get("state") == "COMPLETE"
 accepted = (error is None and elapsed < 80.0 and complete and not errors
             and coverage.get("scanned") == coverage.get("total") and eligible > 0)
-print(json.dumps(dict(candidate="P1_A3_DIAGNOSTIC_80S", elapsed_seconds=round(elapsed, 3),
+print(json.dumps(dict(candidate="P1_A3_FAILURE_BREAKDOWN_80S", elapsed_seconds=round(elapsed, 3),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
     report_names=sorted((data.get("reports") or {}).keys()),
     slowest_protocols=sorted(protocol_timings, key=lambda x:x["seconds"], reverse=True)[:5],
     protocol_reads=len(protocol_timings),
+    protocol_success_count=len(protocol_valid),
+    protocol_failed_count=len(protocol_failed),
+    protocol_status_counts=protocol_status_counts,
+    protocol_failures=protocol_failed,
+    protocol_exclusions=protocol_exclusions,
+    paired_groups=paired_groups,
+    paired_group_fixtures=paired_group_fixtures,
+    archive_failures=archive_failed,
     archive_statuses={k:dict(status=v.get("status"), reason=v.get("reason"),
                              eligible_fixtures=v.get("eligible_fixtures"))
                       for k,v in archives.items() if isinstance(v,dict)},
