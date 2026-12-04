@@ -7,6 +7,7 @@ The original one-shot audit remains unchanged.
 from copy import deepcopy
 from itertools import islice
 import json
+import time
 
 from core.team_identity import digest
 from hybrid_engine.data import local_path
@@ -82,11 +83,14 @@ class PairedArchiveContinuation:
         if plan_metadata(self.members) != self.plan_pins:
             raise ValueError('PAIRED_CONTINUATION_PLAN_METADATA_CHANGED')
 
-    def advance(self, now):
+    def advance(self, now, *, deadline=None):
         self.check(now)
         start = self.position
         end = min(start + min(PAGE_SIZE, MAX_PROTOCOLS), len(self.members))
         for family, folder in self.members[start:end]:
+            # Soft admission boundary: never start another protocol once due.
+            # An already running filesystem read cannot be interrupted here.
+            if deadline is not None and time.monotonic()>=deadline:break
             try:
                 result, pairs = report_protocol(family, folder, self.labels, self.cutoff)
             except REPORT_ERRORS as exc:
@@ -100,11 +104,12 @@ class PairedArchiveContinuation:
                 self.comparisons.append((result, pairs))
             self.position += 1
         self.check(now)
-        complete = self.position == len(self.members)
+        complete = (self.position == len(self.members) and
+                    (deadline is None or time.monotonic()<deadline))
         failed = (any(v['status'] == 'FAILED' for v in self.archives.values())
                   or any(v['status'] == 'FAILED' for v in self.reviews))
         coverage = dict(state=('COMPLETE_WITH_FAILURES' if failed else 'COMPLETE') if complete else 'PENDING',
-                        scanned=self.position, total=len(self.members), page_scanned=end-start,
+                        scanned=self.position, total=len(self.members), page_scanned=self.position-start,
                         protocol_limit_per_advance=MAX_PROTOCOLS, cutoff_utc=self.cutoff,
                         inventory_sha256=self.membership_sha256, labels_sha256=self.labels_sha256)
         common = []
