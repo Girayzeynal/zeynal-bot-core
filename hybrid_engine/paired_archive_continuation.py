@@ -86,22 +86,25 @@ class PairedArchiveContinuation:
         if plan_metadata(self.members) != self.plan_pins:
             raise ValueError('PAIRED_CONTINUATION_PLAN_METADATA_CHANGED')
 
-    def _pending_coverage(self):
+    def _pending_coverage(self, page_scanned=0):
         return dict(format='PAIRED_PUBLISHED_CANDIDATE_AUDIT_V1', archives=self.archives,
                     protocols=[], common_fixtures=[],
                     coverage=dict(state='PENDING', scanned=self.position, total=len(self.members),
-                                  page_scanned=0, cutoff_utc=self.cutoff,
+                                  page_scanned=page_scanned, cutoff_utc=self.cutoff,
                                   inventory_sha256=self.membership_sha256,
                                   labels_sha256=self.labels_sha256),
                     read_only=True, automatic_promotion=False, fit_performed=False)
 
-    def advance(self, now, *, deadline=None):
+    def advance(self, now, *, deadline=None, page_size=None, finalize=True):
+        limit = PAGE_SIZE if page_size is None else page_size
+        if type(limit) is not int or not 1 <= limit <= MAX_PROTOCOLS:
+            raise ValueError('PAIRED_CONTINUATION_PAGE_LIMIT')
         # Immutable member snapshot and plan pins are verified at finalization;
         # do not rescan all members before and after every four-item page.
         if deadline is not None and time.monotonic() >= deadline:
             return self._pending_coverage()
         start = self.position
-        end = min(start + min(PAGE_SIZE, MAX_PROTOCOLS), len(self.members))
+        end = min(start + min(limit, MAX_PROTOCOLS), len(self.members))
         # Independent protocol directories share only the frozen label map.
         # Workers never mutate the cursor; the main thread commits results in
         # the original inventory order, preserving first-publication semantics.
@@ -150,7 +153,7 @@ class PairedArchiveContinuation:
                 # Normal pages join all readers; interrupted pages never
                 # admit a late result. The isolated CLI owns process teardown.
                 pool.shutdown(wait=not interrupted, cancel_futures=True)
-        complete = (self.position == len(self.members) and
+        complete = (finalize and self.position == len(self.members) and
                     (deadline is None or time.monotonic()<deadline))
         if complete:
             self.check(now)
@@ -168,7 +171,7 @@ class PairedArchiveContinuation:
                 raise ValueError('PAIRED_CONTINUATION_COMPARISON_BUDGET')
             common = common_fixture_comparisons(self.comparisons)
         if deadline is not None and time.monotonic() >= deadline:
-            return self._pending_coverage()
+            return self._pending_coverage(self.position-start)
         result = dict(format='PAIRED_PUBLISHED_CANDIDATE_AUDIT_V1', archives=self.archives,
                       protocols=list(self.reviews) if complete else [],
                       common_fixtures=common,
