@@ -1157,6 +1157,7 @@ class PipelineOrchestrator:
         self._delivery_ids=deque(maxlen=128);self._delivery_lock=threading.Lock()
         self._roster_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='central-roster-readonly')
         self._roster_future=None
+        self._stop_requested=threading.Event()
         # Do not let an audit-directory access error crash the protected bot.
         try:
             with central_io('ROOT_LOCAL_PATH',self.root):self.root=local_path(self.root)
@@ -1195,6 +1196,7 @@ class PipelineOrchestrator:
             return outcome('FALLBACK','STAGE_DEADLINE_EXCEEDED',{},0)
 
     def tick(self):
+        if self._stop_requested.is_set():return 'STOP_REQUESTED_UNCOMMITTED'
         if not self._lock.acquire(False):return 'WAITING_SINGLE_WRITER'
         fd=None;self.running=True
         self.last_failure=None;self.last_verified_stages=();self.permission_repairs=[];self.blocked_cycles=[]
@@ -1208,12 +1210,16 @@ class PipelineOrchestrator:
             cycles,used,_,_=archive_inventory(self.root,repairs=self.permission_repairs,blocked=self.blocked_cycles)
             if len(cycles)>=MAX_CYCLES:raise ValueError('AGENT_ARCHIVE_LIMIT')
             if used>=MAX_ARCHIVE_BYTES:raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
+            if self._stop_requested.is_set():
+                self.last_status='STOP_REQUESTED_UNCOMMITTED';return self.last_status
             cycle=str(time.time_ns());pending=self.root/('generation-'+cycle)
             # Write in the final directory; no directory rename. Only the last
             # immutable commit marker makes this generation visible to readers.
             ensure_directory(pending,self.permission_repairs,new=True)
             parents=[]
             for idx in range(4):
+                if self._stop_requested.is_set():
+                    self.last_status='STOP_REQUESTED_UNCOMMITTED';return self.last_status
                 self.active_stage=STAGES[idx];started=self.monotonic()
                 try:
                     prior=[read_seal(pending/FILES[j],j,cycle,parents[:j]) for j in range(idx)]
@@ -1230,6 +1236,8 @@ class PipelineOrchestrator:
                     raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
                 w=read_seal(pending/FILES[idx],idx,cycle,parents);parents.append(w['sha256'])
                 self.last_verified_stages=(*self.last_verified_stages,(STAGES[idx],w['payload']['status'],w['sha256'][:12]))
+            if self._stop_requested.is_set():
+                self.last_status='STOP_REQUESTED_UNCOMMITTED';return self.last_status
             # Reopen every file in its final location before committing.
             checked=[]
             for idx in range(4):
@@ -1241,6 +1249,8 @@ class PipelineOrchestrator:
             with central_io('FINAL_BYTE_ACCOUNTING',pending):size=sum((pending/name).stat().st_size for name in FILES)
             if used+size+marker_size>MAX_ARCHIVE_BYTES:
                 raise ValueError('AGENT_ARCHIVE_BYTE_LIMIT')
+            if self._stop_requested.is_set():
+                self.last_status='STOP_REQUESTED_UNCOMMITTED';return self.last_status
             with central_io('COMMIT_PUBLISH',pending/COMMIT_FILE):publish_json(pending/COMMIT_FILE,marker)
             read_generation(pending)
             sync_directory(self.root)
@@ -1258,6 +1268,7 @@ class PipelineOrchestrator:
         # Python threads cannot be killed safely. Observe timeout, discard late
         # stage output, drain before another cycle. No replacement worker.
         pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='central-audit-agents')
+        f=None
         try:
             while True:
                 f=asyncio.get_running_loop().run_in_executor(pool,self.tick)
@@ -1267,7 +1278,15 @@ class PipelineOrchestrator:
                     await asyncio.shield(f)
                 await asyncio.sleep(POLL)
         finally:
+            # Stop admitting new stages, drain the actual writer before its
+            # dependent roster executor closes. Never claim a running thread
+            # has stopped merely because its asyncio waiter was cancelled.
+            self._stop_requested.set()
+            if f is not None and not f.done():
+                await asyncio.gather(asyncio.shield(f),return_exceptions=True)
             pool.shutdown(wait=False,cancel_futures=True)
+            if self._roster_future is not None and not self._roster_future.done():
+                await asyncio.gather(asyncio.shield(asyncio.wrap_future(self._roster_future)),return_exceptions=True)
             self._roster_pool.shutdown(wait=False,cancel_futures=True)
 
     def render(self):
