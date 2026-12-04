@@ -10,6 +10,9 @@ from pathlib import Path
 started = time.monotonic()
 resumable = '--resume-in-memory' in sys.argv[1:]
 rolling_only = '--rolling-100' in sys.argv[1:]
+three_leagues = '--three-leagues' in sys.argv[1:]
+if three_leagues and rolling_only:
+    raise SystemExit('THREE_LEAGUE_FULL_PROBE_REQUIRED')
 index_dir = os.environ.get('ZEYNAL_A3_INDEX_DIR')
 if index_dir:
     # Explicitly authorized derived index; never source archive writes.
@@ -95,7 +98,35 @@ def timed_protocol(family, folder, labels, cutoff):
                                      seconds=round(time.monotonic()-begin, 3)))
 pac.report_protocol = timed_protocol
 
-agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db), "a3_index_dir": index_dir, "a3_rolling_only": rolling_only}, root)
+reader = LedgerReports(db)
+if three_leagues:
+    from hybrid_engine.europe_live import EuropeanRegistry, EuropeanService
+    from hybrid_engine.europe_reports import EuropeanReports, EuropeanReportRouter
+    from hybrid_engine.data import local_path
+
+    class NativeReadOnlyRegistry(EuropeanRegistry):
+        def __init__(self, league, path):
+            self.root = local_path(path)
+            self.league = league
+
+    class NativeReadOnlyService(EuropeanService):
+        def __init__(self, league, path):
+            self.league = league
+            self.registry = NativeReadOnlyRegistry(league, path)
+
+    class RequiredNativeReport:
+        def __init__(self, league):
+            self.league = league
+            self.path = root/'europe'/league.lower()
+
+        def read(self, league, fixture):
+            if league != self.league or not self.path.is_dir():
+                raise ValueError('EUROPE_INDEPENDENT_ARCHIVE_MISSING')
+            return EuropeanReports(NativeReadOnlyService(league,self.path)).read(league,fixture)
+
+    reader = EuropeanReportRouter(reader, {code: RequiredNativeReport(code)
+                                          for code in ('EUROLEAGUE','EUROCUP')})
+agent = QuantCalibrationCriticAgent({"ledger_reports": reader, "a3_index_dir": index_dir, "a3_rolling_only": rolling_only}, root)
 now = int(time.time())
 attempts = 0
 result = None
@@ -107,7 +138,7 @@ try:
     if resumable:
         # Retain authenticated labels, cursor, reviews and pairs in memory.
         # No archive or checkpoint files are written.
-        scan = pac.PairedArchiveContinuation(root, LedgerReports(db), now,index_dir=index_dir,window_only=rolling_only)
+        scan = pac.PairedArchiveContinuation(root, reader, now,index_dir=index_dir,window_only=rolling_only)
         agent.paired_continuation = scan
         agent.paired_continuation_requested = True
         stage_start = started
@@ -218,6 +249,11 @@ if rolling_only:
     paired_unique = (paired.get('rolling_window') or {}).get('matched_unique_fixtures',0)
     if errors == {'paired_archive':'ROLLING_WINDOW_NOT_FULL_ACCEPTANCE'} and complete:
         errors = {}  # only the explicitly separate CLI window result may pass
+league_coverage = {}
+if three_leagues:
+    from tools.p1_integrated_evidence import summarize_leagues
+    league_coverage = summarize_leagues(archives, continuation.comparisons if continuation else [],
+                                       coverage.get('state','UNAVAILABLE'), protocol_failed)
 # This probe is for the observed 72-protocol, 138-NBA-label baseline.
 # A larger valid inventory is fine; a partial or shrunk baseline is not.
 budget_ok = (elapsed < 280.0 and bool(stages) and all(v["elapsed_seconds"] < 80.0 for v in stages)) if resumable else elapsed < 80.0
@@ -225,8 +261,13 @@ accepted = (error is None and budget_ok and complete and not errors
             and not archive_failed and not protocol_failed
             and coverage.get("scanned") == coverage.get("total") == len(reviews)
             and len(reviews) >= 72 and nba_eligible >= 138
-            and paired_groups > 0 and paired_unique > 0)
+            and paired_groups > 0 and paired_unique > 0
+            and (not three_leagues or all(v['coverage_state']=='COMPLETE' for v in league_coverage.values())))
 print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round(elapsed, 3),
+    league_coverage=league_coverage if three_leagues else None,
+    timing_acceptance=('PASS' if accepted and elapsed < 90.0 else 'NEEDS_SLICE' if (elapsed >= 90.0 or coverage.get('state')=='PENDING') else 'PARTIAL'),
+    measurement_scope='ISOLATED_CONTINUATION' if resumable else 'ISOLATED_A3_AGENT_CALLS',
+    staging_acceptance=False,
     stages=stages, cold_80s_pass=bool(accepted and elapsed < 80.0 and not resumable and not index_dir and not rolling_only),
     incremental_index=paired.get('incremental_index'), rolling_window=paired.get('rolling_window'),
     detail_density=paired.get('detail_density'),
@@ -248,7 +289,7 @@ print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARAL
     nba_eligible_fixtures=nba_eligible,
     baseline_protocols=72, baseline_nba_eligible=138,
     paired_status=coverage.get('state', 'UNAVAILABLE'),
-    acceptance_scope='ROLLING_WINDOW_ONLY' if rolling_only else ('INDEXED_PAIRED_ARCHIVE_ONLY' if index_dir else ('RESUMABLE_PAIRED_ARCHIVE_ONLY' if resumable else 'PAIRED_ARCHIVE_ONLY')),
+    acceptance_scope='THREE_LEAGUE_INDEXED_PAIRED_ONLY' if three_leagues else 'ROLLING_WINDOW_ONLY' if rolling_only else ('INDEXED_PAIRED_ARCHIVE_ONLY' if index_dir else ('RESUMABLE_PAIRED_ARCHIVE_ONLY' if resumable else 'PAIRED_ARCHIVE_ONLY')),
     paired_group_fixtures=paired_group_fixtures,
     archive_failures=archive_failed,
     archive_statuses={k:dict(status=v.get("status"), reason=v.get("reason"),
@@ -257,7 +298,7 @@ print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARAL
     incomplete_reasons=[dict(family=v.get("family"),reason=v.get("reason"))
                         for v in (continuation.reviews if continuation else [])
                         if v.get("status")=="FAILED"][:10],
-    acceptance=("ROLLING_WINDOW_PASS_ONLY" if rolling_only else ("PAIRED_INDEXED_PASS_ONLY" if index_dir else ("PAIRED_RESUMABLE_PASS_ONLY" if resumable else "PAIRED_A3_PASS_ONLY"))) if accepted else "NOT_ACCEPTED"),
+    acceptance=("THREE_LEAGUE_INDEXED_PASS_ONLY" if three_leagues else "ROLLING_WINDOW_PASS_ONLY" if rolling_only else ("PAIRED_INDEXED_PASS_ONLY" if index_dir else ("PAIRED_RESUMABLE_PASS_ONLY" if resumable else "PAIRED_A3_PASS_ONLY"))) if accepted else "NOT_ACCEPTED"),
     ensure_ascii=False, default=str), flush=True)
 sys.stdout.flush()
 # The isolated process owns only read-only workers. On SIGALRM do not let
