@@ -19,7 +19,14 @@ _orig_connect = sqlite3.connect
 def sqlite_readonly(database, *args, **kwargs):
     if isinstance(database, (str, bytes, os.PathLike)) and str(database) != ":memory:":
         from urllib.parse import quote
-        database = "file:" + quote(str(Path(database).resolve())) + "?mode=ro"
+        raw = os.fsdecode(database)
+        if raw.startswith("file:"):
+            from urllib.parse import urlsplit, parse_qs
+            if parse_qs(urlsplit(raw).query).get("mode") != ["ro"]:
+                return deny()
+            database = raw
+        else:
+            database = "file:" + quote(str(Path(raw).resolve())) + "?mode=ro"
         kwargs["uri"] = True
     return _orig_connect(database, *args, **kwargs)
 sqlite3.connect = sqlite_readonly
@@ -39,6 +46,19 @@ db = root / "live-nba/nba-hybrid.sqlite"
 if not db.is_file():
     print("ACCEPTANCE=BLOCKED_LEDGER_MISSING")
     sys.exit(2)
+
+sqlite_diagnostic = {"path": str(db), "uri": db.as_uri() + "?mode=ro"}
+try:
+    with sqlite_readonly(sqlite_diagnostic["uri"], timeout=3.0) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+    sqlite_diagnostic["status"] = "READ_OK"
+except sqlite3.Error as exc:
+    sqlite_diagnostic.update(status="FAILED", error_type=type(exc).__name__,
+        message=str(exc), sqlite_errorcode=getattr(exc,"sqlite_errorcode",None),
+        sqlite_errorname=getattr(exc,"sqlite_errorname",None))
+    print(json.dumps(dict(acceptance="NOT_ACCEPTED", sqlite_diagnostic=sqlite_diagnostic), ensure_ascii=False), flush=True)
+    sys.exit(1)
 
 import signal
 
@@ -129,6 +149,7 @@ print(json.dumps(dict(candidate="P1_A3_FAILURE_BREAKDOWN_80S", elapsed_seconds=r
     report_names=sorted((data.get("reports") or {}).keys()),
     slowest_protocols=sorted(protocol_timings, key=lambda x:x["seconds"], reverse=True)[:5],
     protocol_reads=len(protocol_timings),
+    sqlite_diagnostic=sqlite_diagnostic,
     protocol_success_count=len(protocol_valid),
     protocol_failed_count=len(protocol_failed),
     protocol_status_counts=protocol_status_counts,
