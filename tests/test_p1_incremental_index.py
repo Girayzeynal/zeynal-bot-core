@@ -136,3 +136,49 @@ def test_reject_index_inside_archive_and_tampered_shard(tmp_path):
     fresh = ProtocolIndex(derived, root, folder, "v")
     assert fresh.stats["invalidated"] == 1
     assert fresh.read(path,purpose="payload",maximum=4096,expected=None,validate=validate) == {"a":1}
+
+
+def test_rolling_continuation_does_not_retain_full_pairs(monkeypatch):
+    from hybrid_engine import paired_archive_continuation as pac
+    from hybrid_engine.pipeline_orchestrator import QuantCalibrationCriticAgent
+
+    row = dict(league="NBA", season="2026/27", fixture_id="a",
+               fixture_start_utc=1, label_available_utc=2)
+    scan = pac.PairedArchiveContinuation.__new__(pac.PairedArchiveContinuation)
+    scan.members = (("nba-v3", Path("first")), ("nba-v3", Path("second")))
+    scan.cutoff = 100
+    scan.labels = {}
+    scan.archives = {"NBA": {"status": "READ", "eligible_fixtures": 1}}
+    scan.membership_sha256 = "inventory"
+    scan.labels_sha256 = "labels"
+    scan.position = 0
+    scan.reviews = []
+    scan.comparisons = []
+    scan.retained_pairs = 0
+    scan.window_only = True
+    scan.window = {("NBA","2026/27","a")}
+    scan.window_matches = set()
+    scan.window_groups = 0
+    scan.window_occurrences = 0
+    scan.limit_reasons = set()
+
+    monkeypatch.setattr(pac, "MAX_RETAINED_PAIRS", 1)
+    monkeypatch.setattr(pac, "report_protocol",
+                        lambda *args: ({"family":"nba-v3","status":"PAIRED"}, {"group":[(row,row)]}))
+    monkeypatch.setattr(scan, "check", lambda now: None)
+    report = scan.advance(100)
+    assert report["coverage"]["state"] == "WINDOW_COMPLETE"
+    assert report["rolling_window"]["matched_unique_fixtures"] == 1
+    assert report["rolling_window"]["paired_groups"] == 2
+    assert report["rolling_window"]["full_archive_acceptance"] is False
+    assert scan.retained_pairs == 0 and scan.comparisons == []
+    agent = QuantCalibrationCriticAgent({}, Path("."))
+    agent.paired_continuation = scan
+    agent.acknowledge_committed({"data":{"reports":{"paired_archive":report}}})
+    assert agent.paired_continuation is None
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.ENOENT])
+def test_inaccessible_classification(code):
+    from hybrid_engine.paired_archive_audit import archive_failure
+    assert archive_failure(OSError(code, "test")) == "INACCESSIBLE_" + errno.errorcode[code]
