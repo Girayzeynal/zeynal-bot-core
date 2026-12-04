@@ -133,6 +133,12 @@ class PairedArchiveContinuation:
                     self.reviews.append(result)
                     self.position += 1
                 interrupted = False
+            except Exception:
+                # Ordinary validation errors must join the current read-only
+                # workers before the caller can retry. Only process-level
+                # cancellation may bypass the join.
+                interrupted = False
+                raise
             finally:
                 # Normal pages join all readers; interrupted pages never
                 # admit a late result. The isolated CLI owns process teardown.
@@ -154,6 +160,8 @@ class PairedArchiveContinuation:
             if old_groups * new_groups > MAX_COMPARISON_GROUP_PRODUCT:
                 raise ValueError('PAIRED_CONTINUATION_COMPARISON_BUDGET')
             common = common_fixture_comparisons(self.comparisons)
+        if deadline is not None and time.monotonic() >= deadline:
+            return self._pending_coverage()
         result = dict(format='PAIRED_PUBLISHED_CANDIDATE_AUDIT_V1', archives=self.archives,
                       protocols=list(self.reviews) if complete else [],
                       common_fixtures=common,
