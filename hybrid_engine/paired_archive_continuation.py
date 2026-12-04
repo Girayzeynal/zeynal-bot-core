@@ -4,6 +4,7 @@ No archive writes, fitting, promotion, source requests or partial comparison
 claims. Each advance reads at most four protocols, below MAX_PROTOCOLS.
 The original one-shot audit remains unchanged.
 """
+from copy import deepcopy
 from itertools import islice
 import json
 
@@ -18,6 +19,8 @@ PAGE_SIZE = 4
 MAX_MEMBERS = 4 * MAX_PROTOCOLS  # separate bounded metadata inventory
 MAX_RETAINED_PAIRS = 8192
 MAX_LABELS = 32768
+MAX_LABEL_BYTES = 16 * 1024 * 1024
+MAX_COMPARISON_GROUP_PRODUCT = 32768
 MAX_AGE_SECONDS = 7200
 MAX_REPORT_BYTES = 12 * 1024 * 1024
 
@@ -31,6 +34,25 @@ def membership(root):
     return members
 
 
+def plan_metadata(members):
+    """Read plan descriptors only, never more than two plan names per member."""
+    pins = []
+    for family, folder in members:
+        paths = (tuple(sorted(islice(folder.glob('plan-*.json'), 2))) if family == 'adaptive-v2'
+                 else (folder / ('plan.json' if family == 'nba-v3' else 'policy.json'),))
+        descriptors = []
+        for path in paths:
+            try:
+                s = path.lstat()
+            except FileNotFoundError:
+                descriptors.append((path.name, None))
+            else:
+                descriptors.append((path.name, s.st_dev, s.st_ino, s.st_mode,
+                                    s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+        pins.append((family, str(folder), descriptors))
+    return pins
+
+
 class PairedArchiveContinuation:
     def __init__(self, root, reader, now):
         self.root = local_path(root)
@@ -38,10 +60,15 @@ class PairedArchiveContinuation:
         self.members = membership(self.root)
         self.membership_sha256 = digest([(family, str(folder.relative_to(self.root)))
                                         for family, folder in self.members])
-        self.labels, self.archives = lookup_labels(reader)
-        if len(self.labels) > MAX_LABELS:
+        self.plan_pins = plan_metadata(self.members)
+        labels, archives = lookup_labels(reader)
+        if len(labels) > MAX_LABELS:
             raise ValueError('PAIRED_CONTINUATION_LABEL_LIMIT')
-        self.labels_sha256 = digest(sorted((list(key), row) for key, row in self.labels.items()))
+        canonical = sorted((list(key), row) for key, row in labels.items())
+        if len(json.dumps(canonical, allow_nan=False).encode()) > MAX_LABEL_BYTES:
+            raise ValueError('PAIRED_CONTINUATION_LABEL_BYTES_LIMIT')
+        self.labels, self.archives = deepcopy(labels), deepcopy(archives)
+        self.labels_sha256 = digest(canonical)
         self.position = 0
         self.reviews = []
         self.comparisons = []
@@ -52,6 +79,8 @@ class PairedArchiveContinuation:
             raise ValueError('PAIRED_CONTINUATION_EXPIRED')
         if membership(self.root) != self.members:
             raise ValueError('PAIRED_CONTINUATION_MEMBERSHIP_CHANGED')
+        if plan_metadata(self.members) != self.plan_pins:
+            raise ValueError('PAIRED_CONTINUATION_PLAN_METADATA_CHANGED')
 
     def advance(self, now):
         self.check(now)
@@ -78,9 +107,16 @@ class PairedArchiveContinuation:
                         scanned=self.position, total=len(self.members), page_scanned=end-start,
                         protocol_limit_per_advance=MAX_PROTOCOLS, cutoff_utc=self.cutoff,
                         inventory_sha256=self.membership_sha256, labels_sha256=self.labels_sha256)
+        common = []
+        if complete and not failed:
+            old_groups = sum(len(pairs) for meta, pairs in self.comparisons if meta['family'] == 'adaptive-v2')
+            new_groups = sum(len(pairs) for meta, pairs in self.comparisons if meta['family'] != 'adaptive-v2')
+            if old_groups * new_groups > MAX_COMPARISON_GROUP_PRODUCT:
+                raise ValueError('PAIRED_CONTINUATION_COMPARISON_BUDGET')
+            common = common_fixture_comparisons(self.comparisons)
         result = dict(format='PAIRED_PUBLISHED_CANDIDATE_AUDIT_V1', archives=self.archives,
                       protocols=list(self.reviews) if complete else [],
-                      common_fixtures=common_fixture_comparisons(self.comparisons) if complete and not failed else [],
+                      common_fixtures=common,
                       coverage=coverage, scope='REGULATION_ONLY', automatic_promotion=False,
                       fit_performed=False, read_only=True)
         if len(json.dumps(result, allow_nan=False).encode()) > MAX_REPORT_BYTES:
