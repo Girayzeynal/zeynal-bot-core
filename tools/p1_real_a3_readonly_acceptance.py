@@ -9,6 +9,12 @@ from pathlib import Path
 
 started = time.monotonic()
 resumable = '--resume-in-memory' in sys.argv[1:]
+rolling_only = '--rolling-100' in sys.argv[1:]
+index_dir = os.environ.get('ZEYNAL_A3_INDEX_DIR')
+if index_dir:
+    # Explicitly authorized derived index; never source archive writes.
+    from hybrid_engine.paired_incremental_index import private_directory
+    index_dir = str(private_directory(index_dir, Path('/home/userland/zeynal-test-isolated/data')))
 # Separate multi-slice research acceptance; never a cold staging A3 PASS.
 soft_deadline = started + (280.0 if resumable else 80.0)
 
@@ -39,7 +45,11 @@ sqlite3.connect = sqlite_readonly
 _orig_os_open = os.open
 def safe_os_open(path, flags, *args, **kwargs):
     if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
-        return deny()
+        candidate = Path(path).absolute() if isinstance(path,(str,os.PathLike)) else None
+        if not (index_dir and candidate is not None and candidate.parent == Path(index_dir)
+                and candidate.name.startswith('.a3-') and candidate.suffix == '.tmp'
+                and flags & os.O_EXCL and flags & os.O_CREAT):
+            return deny()
     return _orig_os_open(path, flags, *args, **kwargs)
 os.open = safe_os_open
 
@@ -85,7 +95,7 @@ def timed_protocol(family, folder, labels, cutoff):
                                      seconds=round(time.monotonic()-begin, 3)))
 pac.report_protocol = timed_protocol
 
-agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db)}, root)
+agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db), "a3_index_dir": index_dir, "a3_rolling_only": rolling_only}, root)
 now = int(time.time())
 attempts = 0
 result = None
@@ -97,7 +107,7 @@ try:
     if resumable:
         # Retain authenticated labels, cursor, reviews and pairs in memory.
         # No archive or checkpoint files are written.
-        scan = pac.PairedArchiveContinuation(root, LedgerReports(db), now)
+        scan = pac.PairedArchiveContinuation(root, LedgerReports(db), now,index_dir=index_dir,window_only=rolling_only)
         agent.paired_continuation = scan
         agent.paired_continuation_requested = True
         stage_start = started
@@ -129,11 +139,11 @@ try:
             errs = {}
             if state == 'PENDING':
                 errs['paired_archive'] = 'PAIRED_CONTINUATION_PENDING'
-            elif state == 'COMPLETE_WITH_FAILURES':
+            elif state in ('COMPLETE_WITH_FAILURES','WINDOW_COMPLETE_WITH_FAILURES'):
                 errs['paired_archive'] = 'PARTIAL_ARCHIVE_READ'
             result = dict(status='PAIRED_ONLY', records=scan.retained_pairs,
                           data=dict(reports=dict(paired_archive=paired), errors=errs))
-            if state in ('COMPLETE', 'COMPLETE_WITH_FAILURES'):
+            if state in ('COMPLETE', 'COMPLETE_WITH_FAILURES', 'WINDOW_COMPLETE', 'WINDOW_COMPLETE_WITH_FAILURES'):
                 break
             if stage['elapsed_seconds'] >= 80.0:
                 error = 'RESUME_SLICE_BUDGET_EXCEEDED'
@@ -150,7 +160,7 @@ try:
             data = result.get("data") or {}
             paired = (data.get("reports") or {}).get("paired_archive") or {}
             coverage = paired.get("coverage") or {}
-            if coverage.get("state") in ("COMPLETE", "COMPLETE_WITH_FAILURES"):
+            if coverage.get("state") in ("COMPLETE", "COMPLETE_WITH_FAILURES", "WINDOW_COMPLETE", "WINDOW_COMPLETE_WITH_FAILURES"):
                 break
             if not agent.paired_continuation_requested:
                 break
@@ -192,7 +202,7 @@ paired_group_fixtures = sum(g.get("n", 0) for v in protocol_valid for g in (v.ge
 archive_failed = {k:v.get("reason") for k,v in archives.items()
                   if isinstance(v,dict) and v.get("status")=="FAILED"}
 errors = data.get("errors") or {}
-complete = coverage.get("state") == "COMPLETE"
+complete = coverage.get('state') == ('WINDOW_COMPLETE' if rolling_only else 'COMPLETE')
 nba_eligible = archives.get("NBA", {}).get("eligible_fixtures") or 0
 paired_unique = len({(base["league"], base["season"], base["fixture_id"])
                      for _, groups in (continuation.comparisons if continuation else [])
@@ -206,7 +216,9 @@ accepted = (error is None and budget_ok and complete and not errors
             and len(reviews) >= 72 and nba_eligible >= 138
             and paired_groups > 0 and paired_unique > 0)
 print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARALLEL_FULL_80S", elapsed_seconds=round(elapsed, 3),
-    stages=stages, cold_80s_pass=bool(accepted and elapsed < 80.0 and not resumable),
+    stages=stages, cold_80s_pass=bool(accepted and elapsed < 80.0 and not resumable and not index_dir and not rolling_only),
+    incremental_index=paired.get('incremental_index'), rolling_window=paired.get('rolling_window'),
+    limit_reasons=sorted(set(paired.get('limit_reasons',[])) | ({error} if error else set()) | {v for v in errors.values() if any(k in v for k in ('LIMIT','BUDGET','DEADLINE','TIMEOUT','INTERRUPT'))}),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
@@ -223,8 +235,8 @@ print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARAL
     paired_unique_fixtures=paired_unique,
     nba_eligible_fixtures=nba_eligible,
     baseline_protocols=72, baseline_nba_eligible=138,
-    paired_status='COMPLETE' if accepted else coverage.get('state', 'UNAVAILABLE'),
-    acceptance_scope='RESUMABLE_PAIRED_ARCHIVE_ONLY' if resumable else 'PAIRED_ARCHIVE_ONLY',
+    paired_status=coverage.get('state', 'UNAVAILABLE'),
+    acceptance_scope='ROLLING_WINDOW_ONLY' if rolling_only else ('INDEXED_PAIRED_ARCHIVE_ONLY' if index_dir else ('RESUMABLE_PAIRED_ARCHIVE_ONLY' if resumable else 'PAIRED_ARCHIVE_ONLY')),
     paired_group_fixtures=paired_group_fixtures,
     archive_failures=archive_failed,
     archive_statuses={k:dict(status=v.get("status"), reason=v.get("reason"),
@@ -233,7 +245,7 @@ print(json.dumps(dict(candidate="P1_A3_RESUMABLE" if resumable else "P1_A3_PARAL
     incomplete_reasons=[dict(family=v.get("family"),reason=v.get("reason"))
                         for v in (continuation.reviews if continuation else [])
                         if v.get("status")=="FAILED"][:10],
-    acceptance=("PAIRED_RESUMABLE_PASS_ONLY" if resumable else "PAIRED_A3_PASS_ONLY") if accepted else "NOT_ACCEPTED"),
+    acceptance=("ROLLING_WINDOW_PASS_ONLY" if rolling_only else ("PAIRED_INDEXED_PASS_ONLY" if index_dir else ("PAIRED_RESUMABLE_PASS_ONLY" if resumable else "PAIRED_A3_PASS_ONLY"))) if accepted else "NOT_ACCEPTED"),
     ensure_ascii=False, default=str), flush=True)
 sys.stdout.flush()
 # The isolated process owns only read-only workers. On SIGALRM do not let
