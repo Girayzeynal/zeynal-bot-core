@@ -1005,11 +1005,13 @@ def read_generation_relative(folder):
                     raise ValueError('AGENT_DIRFD_COMPLETE_GENERATION_REQUIRED')
                 def load(name,limit):
                     nonlocal size
-                    info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    with central_io('DIRFD_ENTRY_STAT',folder/name):
+                        info=os.stat(name,dir_fd=fd,follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):raise ValueError('AGENT_ARCHIVE_ENTRY_REFUSED')
                     require_owner(folder/name,info,'DIRFD_ENTRY_OWNER')
                     if info.st_size>limit:raise ValueError('AGENT_FILE_OR_SIZE_REFUSED')
-                    child=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                    with central_io('DIRFD_ENTRY_OPEN',folder/name):
+                        child=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
                     try:
                         opened=os.fstat(child)
                         sig=lambda v:(v.st_dev,v.st_ino,v.st_uid,v.st_mode,v.st_size,v.st_mtime_ns,v.st_ctime_ns)
@@ -1080,17 +1082,23 @@ def archive_inventory(root,*,repairs=None,blocked=None,recovered=None):
             # EPERM from pathname metadata is distinct from a genuine owner
             # denial. A complete independently verified dirfd read may recover
             # the generation, but incomplete or corrupt archives stay blocked.
+            recovery=None
             if exc.operation=='ENTRY_LSTAT' and exc.errno==errno.EPERM and (legacy or new):
                 try:
                     _,_,verified_size=read_generation_relative(folder)
-                except ERRORS:pass
+                except ERRORS as secondary:
+                    # Retain only fixed operation/category and errno, never raw
+                    # exception text. No change to admission or quota reserve.
+                    recovery=dict(operation=secondary.operation if isinstance(secondary,CentralIOError)
+                        else 'DIRFD_GENERATION_VALIDATION',error_type=type(secondary).__name__,
+                        errno=getattr(secondary,'errno',None))
                 else:
                     used+=verified_size;ready.append(folder)
                     if recovered is not None:recovered.append(folder)
                     continue
             charge=max(size,BLOCKED_CYCLE_RESERVE)
             used+=charge
-            blocked.append(dict(folder=folder,error=exc,charged_bytes=charge))
+            blocked.append(dict(folder=folder,error=exc,charged_bytes=charge,relative_refusal=recovery))
             continue
         used+=size
         if legacy and set(FILES)<=names or new and COMMIT_FILE in names:
@@ -1107,6 +1115,10 @@ def blocked_report(blocked):
         'Arşiv boyutu tam ölçülemedi; erişilemeyen kayıtlar için kota rezervi uygulanır.']
     for item in blocked[:3]:
         lines.append(item['error'].report())
+        recovery=item.get('relative_refusal')
+        if recovery:
+            lines.append('DIRFD_RECOVERY_REFUSED · '+recovery['operation']+' · '+
+                recovery['error_type']+' · errno='+str(recovery['errno']))
     if len(blocked)>3:lines.append('Diğer erişim engelleri: '+str(len(blocked)-3))
     return '\n'.join(lines)
 
