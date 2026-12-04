@@ -34,7 +34,7 @@ TARGET = ARCHIVE / "cycle-1796294466971926737/verified_input_bundle.json"
 STATE = HOME / ".local/state/zeynal-staging-bridge-v2"
 TASK = re.compile(r"ZEYNAL-STAGING-V2 (status|archive_access|activate|rollback)")
 BASELINE = "d33c091271e690e926743f655e87b1ea2ed63cef"
-CANDIDATE = "5f4f01bcff78a7512525231e6b1252915c5e7db5"
+CANDIDATE = "8693e8d701d34f5b841938edc8c275e9446b5853"
 APPROVED = frozenset((BASELINE,CANDIDATE))
 ORIGINS = frozenset(("https://github.com/Girayzeynal/zeynal-bot-core.git",
     "https://github.com/Girayzeynal/zeynal-bot-core",
