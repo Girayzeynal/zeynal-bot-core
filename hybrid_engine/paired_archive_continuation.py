@@ -8,14 +8,18 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from itertools import islice
 import json
+import os
 import time
 
 from core.team_identity import digest
 from hybrid_engine.data import local_path
 from hybrid_engine.paired_archive_audit import (
     MAX_PROTOCOLS, protocols, lookup_labels, report_protocol,
-    common_fixture_comparisons, REPORT_ERRORS, failure, PairedReadCache, PAIRED_READ_CACHE,
+    common_fixture_comparisons, REPORT_ERRORS, archive_failure, PairedReadCache, PAIRED_READ_CACHE,
+    PERSISTENT_INDEX,
 )
+
+from hybrid_engine.paired_incremental_index import ProtocolIndex, validator_pin, select_window, window_summary
 
 PAGE_SIZE = 16
 MAX_PARALLEL_READERS = 4
@@ -57,7 +61,7 @@ def plan_metadata(members):
 
 
 class PairedArchiveContinuation:
-    def __init__(self, root, reader, now):
+    def __init__(self, root, reader, now, *, index_dir=None, window_only=False):
         self.root = local_path(root)
         self.cutoff = now
         self.members = membership(self.root)
@@ -77,6 +81,34 @@ class PairedArchiveContinuation:
         self.comparisons = []
         self.retained_pairs = 0
         self.read_cache = PairedReadCache()
+        self.index_dir = index_dir or os.environ.get('ZEYNAL_A3_INDEX_DIR')
+        self.index_validator = validator_pin() if self.index_dir else None
+        self.window_only = bool(window_only)
+        self.window = select_window(self.labels, self.cutoff)
+        if self.window_only:
+            self.labels = {key: row for key, row in self.labels.items() if key[:3] in self.window}
+        self.limit_reasons = set()
+
+    def _details(self, state):
+        reasons = set(getattr(self, 'limit_reasons', ()))
+        for record in list(self.archives.values()) + self.reviews:
+            reason = record.get('reason') or ''
+            if 'LIMIT' in reason or 'BUDGET' in reason or 'TIMEOUT' in reason or 'INTERRUPT' in reason:
+                reasons.add(reason)
+        index_stats = [r['incremental_index'] for r in self.reviews if 'incremental_index' in r]
+        for item in index_stats:
+            if item.get('limit'):
+                reasons.add(item['limit'])
+        details = dict(limit_reasons=sorted(reasons),
+                       incremental_index=dict(enabled=bool(getattr(self, 'index_dir', None)),
+                           integrity_mode='METADATA_REUSE_NOT_COLD_AUDIT' if getattr(self, 'index_dir', None) else 'COLD_SOURCE_VALIDATION',
+                           **{key:sum(item.get(key,0) for item in index_stats)
+                              for key in ('hits','verified','new','changed','uncached','inaccessible','invalidated')},
+                           saved_shards=sum(bool(item.get('saved')) for item in index_stats),
+                           warnings=sorted({item['warning'] for item in index_stats if item.get('warning')})),
+                       rolling_window=window_summary(getattr(self,'window',set()), self.comparisons,
+                           scanned=self.position,total=len(self.members),state=state,limit_reasons=reasons))
+        return details
 
     def check(self, now):
         if not 0 <= now - self.cutoff <= MAX_AGE_SECONDS:
@@ -93,7 +125,8 @@ class PairedArchiveContinuation:
                                   page_scanned=page_scanned, cutoff_utc=self.cutoff,
                                   inventory_sha256=self.membership_sha256,
                                   labels_sha256=self.labels_sha256),
-                    read_only=True, automatic_promotion=False, fit_performed=False)
+                    read_only=True, automatic_promotion=False, fit_performed=False,
+                    **self._details('PENDING'))
 
     def advance(self, now, *, deadline=None, page_size=None, finalize=True):
         limit = PAGE_SIZE if page_size is None else page_size
@@ -102,6 +135,7 @@ class PairedArchiveContinuation:
         # Immutable member snapshot and plan pins are verified at finalization;
         # do not rescan all members before and after every four-item page.
         if deadline is not None and time.monotonic() >= deadline:
+            if hasattr(self,'limit_reasons'):self.limit_reasons.add('A3_TIME_BUDGET')
             return self._pending_coverage()
         start = self.position
         end = min(start + min(limit, MAX_PROTOCOLS), len(self.members))
@@ -115,11 +149,35 @@ class PairedArchiveContinuation:
             if deadline is not None and time.monotonic() >= deadline:
                 return None
             token = PAIRED_READ_CACHE.set(self.read_cache)
+            index = None
+            warning = None
+            index_token = None
+            if getattr(self, 'index_dir', None):
+                try:
+                    index = ProtocolIndex(self.index_dir, self.root, folder, self.index_validator)
+                    index_token = PERSISTENT_INDEX.set(index)
+                except REPORT_ERRORS as exc:
+                    warning = archive_failure(exc)
             try:
-                return report_protocol(family, folder, self.labels, self.cutoff)
-            except REPORT_ERRORS as exc:
-                return (dict(family=family, status='FAILED', reason=failure(exc)), None)
+                try:
+                    result, pairs = report_protocol(family, folder, self.labels, self.cutoff)
+                except REPORT_ERRORS as exc:
+                    reason = archive_failure(exc)
+                    result, pairs = dict(family=family, status='FAILED', reason=reason), None
+                    if reason.startswith('INACCESSIBLE_'):
+                        result['access_state'] = 'INACCESSIBLE'
+                if index is not None:
+                    try:
+                        index.save()
+                    except REPORT_ERRORS as exc:
+                        warning = archive_failure(exc)
+                    result['incremental_index'] = dict(index.stats)
+                if warning:
+                    result.setdefault('incremental_index', {})['warning'] = warning
+                return result, pairs
             finally:
+                if index_token is not None:
+                    PERSISTENT_INDEX.reset(index_token)
                 PAIRED_READ_CACHE.reset(token)
 
         if end > start:
@@ -164,19 +222,23 @@ class PairedArchiveContinuation:
                         protocol_limit_per_advance=MAX_PROTOCOLS, cutoff_utc=self.cutoff,
                         inventory_sha256=self.membership_sha256, labels_sha256=self.labels_sha256)
         common = []
-        if complete and not failed:
+        if complete and not failed and not getattr(self,'window_only',False):
             old_groups = sum(len(pairs) for meta, pairs in self.comparisons if meta['family'] == 'adaptive-v2')
             new_groups = sum(len(pairs) for meta, pairs in self.comparisons if meta['family'] != 'adaptive-v2')
             if old_groups * new_groups > MAX_COMPARISON_GROUP_PRODUCT:
                 raise ValueError('PAIRED_CONTINUATION_COMPARISON_BUDGET')
             common = common_fixture_comparisons(self.comparisons)
         if deadline is not None and time.monotonic() >= deadline:
+            if hasattr(self,'limit_reasons'):self.limit_reasons.add('A3_TIME_BUDGET')
             return self._pending_coverage(self.position-start)
+        if getattr(self,'window_only',False) and complete:
+            coverage['state'] = 'WINDOW_COMPLETE_WITH_FAILURES' if failed else 'WINDOW_COMPLETE'
         result = dict(format='PAIRED_PUBLISHED_CANDIDATE_AUDIT_V1', archives=self.archives,
                       protocols=list(self.reviews) if complete else [],
                       common_fixtures=common,
                       coverage=coverage, scope='REGULATION_ONLY', automatic_promotion=False,
-                      fit_performed=False, read_only=True)
+                      fit_performed=False, read_only=True,
+                      **self._details(coverage['state']))
         if len(json.dumps(result, allow_nan=False).encode()) > MAX_REPORT_BYTES:
             raise ValueError('PAIRED_CONTINUATION_REPORT_SIZE')
         return result
