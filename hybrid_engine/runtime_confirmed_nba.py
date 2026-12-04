@@ -24,6 +24,7 @@ def read_confirmed_runtime(path):
                 s.sha256,r.snapshot_sha256,r.completed_utc,length(CAST(s.payload AS BLOB))
                 FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r
                 USING(league,fixture_id,model_digest)
+                WHERE s.league='NBA'
                 ORDER BY s.league,s.fixture_id,s.model_digest LIMIT ?"""
             for row in bounded_rows(db,sql,(MAX_PAYLOAD_BYTES,MAX_ROWS+1)):
                 if len(rows)>=MAX_ROWS:raise ValueError('NBA_FORWARD_SCAN_LIMIT')
