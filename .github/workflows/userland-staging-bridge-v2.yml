@@ -1,0 +1,19 @@
+name: UserLAnd staging bridge V2 - offline authorization check
+on:
+  push:
+    branches: [feat/userland-staging-bridge-v2-20261204]
+    paths: ['.github/workflows/userland-staging-bridge-v2.yml']
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python scripts/userland_staging_bridge_v2.py --self-test
