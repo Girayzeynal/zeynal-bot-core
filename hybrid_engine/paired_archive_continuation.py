@@ -16,10 +16,11 @@ from hybrid_engine.data import local_path
 from hybrid_engine.paired_archive_audit import (
     MAX_PROTOCOLS, protocols, lookup_labels, report_protocol,
     common_fixture_comparisons, REPORT_ERRORS, archive_failure, PairedReadCache, PAIRED_READ_CACHE,
-    PERSISTENT_INDEX,
+    PERSISTENT_INDEX, report_protocol_steps,
 )
 
 from hybrid_engine.paired_incremental_index import ProtocolIndex, validator_pin, select_window, window_summary
+from hybrid_engine.paired_detail_policy import merge_fixture_details, summarize_details
 
 PAGE_SIZE = 16
 MAX_PARALLEL_READERS = 4
@@ -91,6 +92,84 @@ class PairedArchiveContinuation:
         self.window_matches = set()
         self.window_groups = 0
         self.window_occurrences = 0
+        self.detail_tasks = {}
+        self.fixture_details = {}
+        self.detail_checkpoints = 0
+        self.detail_budget_events = set()
+        self.detail_timings = []
+
+    def _indexed_detail_step(self, index, deadline):
+        """Resume one generator on exactly one worker; never admit a partial pair."""
+        family, folder = self.members[index]
+        task = self.detail_tasks.get(index)
+        if task is None:
+            task = dict(index=None, warning=None, steps=0, seconds=0.0, result=None)
+            try:
+                task['index'] = ProtocolIndex(self.index_dir, self.root, folder, self.index_validator)
+            except REPORT_ERRORS as exc:
+                task['warning'] = archive_failure(exc)
+            task['generator'] = report_protocol_steps(family, folder, self.labels, self.cutoff,
+                                                     collect_details=True)
+            self.detail_tasks[index] = task
+        if task['result'] is not None:
+            return task['result']
+        token = PAIRED_READ_CACHE.set(self.read_cache)
+        index_token = PERSISTENT_INDEX.set(task['index'])
+        started = time.monotonic()
+        try:
+            # Reserve a small margin for shard persistence and coordinator work.
+            # One already-started native read/hash cannot be preempted safely.
+            while deadline is None or time.monotonic() < deadline - 1.0:
+                try:
+                    next(task['generator'])
+                    task['steps'] += 1
+                except StopIteration as done:
+                    task['result'] = done.value
+                    break
+                except REPORT_ERRORS as exc:
+                    reason = archive_failure(exc)
+                    row = dict(family=family,status='FAILED',reason=reason)
+                    if reason.startswith('INACCESSIBLE_'):
+                        row['access_state'] = 'INACCESSIBLE'
+                    task['result'] = (row,None)
+                    break
+            if task['index'] is not None:
+                try:
+                    task['index'].save()
+                except REPORT_ERRORS as exc:
+                    task['warning'] = archive_failure(exc)
+            task['seconds'] += time.monotonic() - started
+            if task['result'] is None:
+                return None
+            row,pairs = task['result']
+            if task['index'] is not None:
+                row['incremental_index'] = dict(task['index'].stats)
+            if task['warning']:
+                row.setdefault('incremental_index',{})['warning'] = task['warning']
+            return row,pairs
+        finally:
+            PERSISTENT_INDEX.reset(index_token)
+            PAIRED_READ_CACHE.reset(token)
+
+    def _detail_summary(self, state):
+        reasons = set(getattr(self,'detail_budget_events',()))
+        pairs = getattr(self,'retained_pairs',0)
+        # Only presentation is narrowed. Mandatory evidence and existing
+        # full/window admission rules never use this example limit.
+        limit = 100
+        if pairs >= MAX_RETAINED_PAIRS * .75 or len(getattr(self,'labels',{})) >= 750:
+            limit = 40
+            reasons.add('A3_DETAIL_REPORT_PRESSURE')
+        if pairs >= MAX_RETAINED_PAIRS * .9 or 'A3_DETAIL_TIME_BUDGET' in reasons:
+            limit = 20
+        summary = summarize_details(getattr(self,'fixture_details',{}),example_limit=limit,
+                                    coverage_state=state,limit_reasons=reasons)
+        summary.update(checkpoints=getattr(self,'detail_checkpoints',0) +
+                       sum(v['steps'] for v in getattr(self,'detail_tasks',{}).values()),
+                       pending_protocols=sum(v['result'] is None for v in getattr(self,'detail_tasks',{}).values()),
+                       retained_pairs=pairs,retained_pairs_limit=MAX_RETAINED_PAIRS,
+                       labels_in_memory=len(getattr(self,'labels',{})))
+        return summary
 
     def _details(self, state):
         reasons = set(getattr(self, 'limit_reasons', ()))
@@ -114,6 +193,8 @@ class PairedArchiveContinuation:
         if getattr(self,'window_only',False):
             details['rolling_window'].update(matched_unique_fixtures=len(self.window_matches),
                 paired_groups=self.window_groups,paired_group_fixtures=self.window_occurrences)
+        details['detail_density'] = self._detail_summary(state)
+        details['limit_reasons'] = sorted(set(details['limit_reasons']) | set(details['detail_density']['limit_reasons']))
         details['rolling_window']['archive_failures'] = {k:v.get('reason') for k,v in self.archives.items() if v.get('status')=='FAILED'}
         return details
 
@@ -145,6 +226,17 @@ class PairedArchiveContinuation:
             if hasattr(self,'limit_reasons'):self.limit_reasons.add('A3_TIME_BUDGET')
             return self._pending_coverage()
         start = self.position
+        balanced = bool(getattr(self,'index_dir',None))
+        if balanced:
+            # Keep only one bounded four-reader working set across slices.
+            # Near the pair limit stop admitting new large pages.
+            limit = min(limit, MAX_PARALLEL_READERS)
+            if self.retained_pairs >= MAX_RETAINED_PAIRS * .75:
+                limit = 1
+                self.detail_budget_events.add('A3_DETAIL_PAIR_PRESSURE')
+            if deadline is not None and deadline-time.monotonic() < 5.0:
+                self.detail_budget_events.add('A3_DETAIL_TIME_BUDGET')
+                return self._pending_coverage()
         end = min(start + min(limit, MAX_PROTOCOLS), len(self.members))
         # Independent protocol directories share only the frozen label map.
         # Workers never mutate the cursor; the main thread commits results in
@@ -192,11 +284,14 @@ class PairedArchiveContinuation:
                                       thread_name_prefix='paired-read')
             interrupted = True
             try:
-                futures = [pool.submit(read_one, family, folder)
-                           for family, folder in self.members[start:end]]
-                for future in futures:
+                futures = ([pool.submit(self._indexed_detail_step, i, deadline) for i in range(start,end)]
+                           if balanced else [pool.submit(read_one, family, folder)
+                           for family, folder in self.members[start:end]])
+                for i,future in enumerate(futures,start):
                     item = future.result()
                     if item is None:
+                        if balanced:
+                            self.detail_budget_events.add('A3_DETAIL_TIME_BUDGET')
                         break
                     result, pairs = item
                     if pairs is not None:
@@ -215,9 +310,19 @@ class PairedArchiveContinuation:
                                         for _,base in rows)
                         else:
                             if self.retained_pairs + size > MAX_RETAINED_PAIRS:
+                                if balanced:
+                                    self.limit_reasons.add('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
+                                    self.detail_budget_events.add('A3_DETAIL_PAIR_LIMIT')
+                                    break
                                 raise ValueError('PAIRED_CONTINUATION_PAIR_MEMORY_LIMIT')
                             self.retained_pairs += size
                             self.comparisons.append((result, pairs))
+                    if balanced:
+                        merge_fixture_details(self.fixture_details,result.pop('_fixture_details',{}))
+                        task = self.detail_tasks.pop(i)
+                        self.detail_checkpoints += task['steps']
+                        self.detail_timings.append(dict(family=self.members[i][0],
+                            path=str(self.members[i][1].relative_to(self.root)),seconds=round(task['seconds'],3)))
                     self.reviews.append(result)
                     self.position += 1
                 interrupted = False
