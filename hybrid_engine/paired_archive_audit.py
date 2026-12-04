@@ -1,5 +1,7 @@
 """Read-only paired error audit of original and published candidate forecasts."""
 import argparse
+import errno
+import os
 from contextvars import ContextVar
 import hashlib
 from threading import RLock
@@ -10,9 +12,11 @@ import time
 
 from core.league_identity import resolve_league
 from core.team_identity import digest
-from hybrid_engine.adaptive_research import FORMAT as V2_FORMAT, read_wrapper
-from hybrid_engine.current_assessment import AssessmentRegistry, VERSION as CURRENT_VERSION
-from hybrid_engine.data import local_path
+from hybrid_engine.adaptive_research import FORMAT as V2_FORMAT, read_wrapper as original_read_wrapper
+from hybrid_engine.current_assessment import AssessmentRegistry, VERSION as CURRENT_VERSION, POLICY as CURRENT_POLICY
+from hybrid_engine.data import local_path, Abstain
+from hybrid_engine.assessment_storage import restore_native
+from hybrid_engine.paired_incremental_index import INACCESSIBLE_ERRNOS
 from hybrid_engine.europe_premium_ui import publication as verify_publication
 from hybrid_engine.forward_validation import ForwardRegistry
 from hybrid_engine.live_metrics import metrics
@@ -80,6 +84,43 @@ class PairedReadCache:
 PAIRED_READ_CACHE = ContextVar('paired_read_cache', default=None)
 
 
+PERSISTENT_INDEX = ContextVar('paired_persistent_index', default=None)
+
+
+def archive_failure(exc):
+    if isinstance(exc, OSError) and exc.errno in INACCESSIBLE_ERRNOS:
+        return 'INACCESSIBLE_' + errno.errorcode[exc.errno]
+    return failure(exc)
+
+
+def read_wrapper(path, *, maximum=32*1024*1024):
+    index = PERSISTENT_INDEX.get()
+    if index is None:
+        return original_read_wrapper(path, maximum=maximum)
+
+    def validate(raw):
+        value = json.loads(raw)
+        if digest(value['payload']) != value['sha256']:
+            raise ValueError('ADAPTIVE_ARCHIVE_PIN')
+        return value['sha256'], value
+
+    return index.read(local_path(path), purpose='wrapper', maximum=maximum,
+                      expected=None, validate=validate)
+
+
+def strict_glob(directory, prefix, suffix):
+    # Do not let Path.glob silently suppress a permission failure.
+    try:
+        with os.scandir(directory) as entries:
+            return sorted(Path(entry.path) for entry in entries
+                          if entry.name.startswith(prefix) and entry.name.endswith(suffix))
+    except FileNotFoundError:
+        # Optional legacy registry directories are legitimately absent.
+        if not directory.exists():
+            return []
+        raise
+
+
 class ReadOnlyRegistry(ForwardRegistry):
     def __init__(self, directory):
         self.root = local_path(directory)
@@ -91,6 +132,16 @@ class ReadOnlyRegistry(ForwardRegistry):
         # A publication can be requested twice during the same paired read.
         # Reuse only a verified object under the same resolved path and metadata.
         path = local_path(path)
+        index = PERSISTENT_INDEX.get()
+        if index is not None:
+            def validate(raw):
+                wrapper = json.loads(raw)
+                payload = wrapper['payload']
+                if digest(payload) != wrapper['sha256']:
+                    raise ValueError('FORWARD_PUBLICATION_PIN')
+                return wrapper['sha256'], payload
+            return index.read(path, purpose='publication', maximum=65536,
+                              expected=None, validate=validate)
         info = path.stat()
         key = (path, info.st_dev, info.st_ino, info.st_mode, info.st_size,
                info.st_mtime_ns, info.st_ctime_ns)
@@ -112,6 +163,9 @@ class ReadOnlyRegistry(ForwardRegistry):
         path = local_path(self.root/ref['file'])
         if path.parent != self.root:
             raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
+        index = PERSISTENT_INDEX.get()
+        if index is not None:
+            return self._indexed_asset(path, ref, retain=True)
         info = path.stat()
         if info.st_size > MAX_ASSET_BYTES:
             raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
@@ -147,14 +201,89 @@ class ReadOnlyRegistry(ForwardRegistry):
         return payload
 
 
+    def _indexed_asset(self, path, ref, *, retain, native=False):
+        index = PERSISTENT_INDEX.get()
+        def validate(raw):
+            value = json.loads(raw)
+            if digest(value) != ref['sha256']:
+                raise ValueError('FORWARD_ASSET_PIN')
+            if native:
+                restore_native(value)
+            return ref['sha256'], value
+        return index.read(path, purpose='native-proof' if native else ('asset' if retain else 'asset-proof'),
+                          maximum=16*1024*1024 if native else MAX_ASSET_BYTES,
+                          expected=ref['sha256'], validate=validate, retain=retain)
+
+    def verify_asset(self, ref, *, native=False):
+        if PERSISTENT_INDEX.get() is None:
+            value = self.read_asset(ref)
+            if native:
+                restore_native(value)
+            return
+        if Path(ref['file']).name != ref['file']:
+            raise ValueError('FORWARD_ASSET_PATH')
+        path = local_path(self.root/ref['file'])
+        if path.parent != self.root:
+            raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
+        self._indexed_asset(path, ref, retain=False, native=native)
+
+
 class ReadOnlyAssessments(AssessmentRegistry, ReadOnlyRegistry):
     def __init__(self, directory):
         ReadOnlyRegistry.__init__(self, directory)
 
+    def validate_assets(self, p):
+        if PERSISTENT_INDEX.get() is None:
+            return super().validate_assets(p)
+        for ref in p['assets']:
+            self.verify_asset(ref, native=True)
+
+
+def verify_forward_indexed(registry, ref, p, pub):
+    # Mirrors the existing forward verifier without reloading its two
+    # already authenticated objects. The underlying research code is untouched.
+    if PERSISTENT_INDEX.get() is None:
+        return verify_publication(registry, ref['sha256'])
+    clocks = [p['source_available_max_utc'],p['prediction_generated_at_utc'],
+              p['snapshot_created_at_utc'],pub['first_archived_at_utc'],p['fixture']['start_ts_utc']]
+    if (len(ref['sha256']) != 64 or any(c not in '0123456789abcdef' for c in ref['sha256'])
+            or any(type(v) is not int for v in clocks) or p.get('actual') is not None
+            or not 0<clocks[0]<=clocks[1]<=clocks[2]<=clocks[3]<=int(time.time())
+            or clocks[2]>=clocks[4] or type(pub['eligible_for_prospective_audit']) is not bool
+            or pub['eligible_for_prospective_audit']!=(clocks[3]<clocks[4])
+            or pub['classification']!=('PREMATCH' if clocks[3]<clocks[4] else 'LATE_COMMIT_EXCLUDED')):
+        raise ValueError('EUROPE_UI_PUBLICATION_CLOCK')
+    for asset in p['assets']:
+        registry.verify_asset(asset)
+
+
+def verify_current_indexed(registry, slot, ref, p, pub):
+    if PERSISTENT_INDEX.get() is None:
+        return registry._verified_slot(slot)
+    if (registry.root/ref['file']).stat().st_size > 256*1024:
+        raise ValueError('CURRENT_FORECAST_PATH_OR_SIZE')
+    key = digest(dict(fixture=p['fixture']['canonical_id'],version=p['version']))
+    if slot.stem != 'first-'+key or ref['file'] != 'forecast-'+ref['sha256']+'.json':
+        raise ValueError('CURRENT_PUBLICATION_PIN')
+    clocks = [p['source_available_max_utc'],p['prediction_generated_at_utc'],
+              p['snapshot_created_at_utc'],pub['first_archived_at_utc'],p['fixture']['start_ts_utc']]
+    if (any(type(v) is not int for v in clocks) or p.get('actual') is not None
+            or not 0<clocks[0]<=clocks[1]<=clocks[2]<=clocks[3]<=int(time.time())
+            or clocks[3]>=clocks[4] or pub['classification']!='PREMATCH'
+            or pub['eligible_for_prospective_audit'] is not True):
+        raise ValueError('CURRENT_PUBLICATION_CLOCK')
+    receipt = read_wrapper(registry.root/('assessment-commit-'+key+'.json'),maximum=65536)['payload']
+    if (receipt['forecast_sha256']!=ref['sha256'] or receipt['publication_sha256']!=digest(pub)
+            or type(receipt['completed_at_utc']) is not int
+            or not clocks[3]<=receipt['completed_at_utc']<=int(time.time())
+            or receipt['eligible']!=(receipt['completed_at_utc']<clocks[4]-CURRENT_POLICY['minimum_lead_seconds'])):
+        raise ValueError('CURRENT_ASSESSMENT_COMMIT_BINDING')
+    return dict(payload=p,publication=pub) if receipt['eligible'] else None
+
 
 def protocols(root):
     for family, legacy_dirs in FOLDERS.items():
-        paths = sorted((root/'research-protocols'/family).glob('protocol-*'))
+        paths = strict_glob(root/'research-protocols'/family, 'protocol-', '')
         for folder in [*paths, *(root/name for name in legacy_dirs)]:
             if folder.is_dir():
                 folder = local_path(folder)
@@ -164,7 +293,7 @@ def protocols(root):
 
 def plan_for(family, folder, now):
     if family == 'adaptive-v2':
-        files = sorted(folder.glob('plan-*.json'))
+        files = strict_glob(folder, 'plan-', '.json')
     else:
         files = [folder/('plan.json' if family=='nba-v3' else 'policy.json')]
     if len(files) != 1:
@@ -207,7 +336,7 @@ def lookup_labels(reader):
             labels.update(league_rows)
             archives[league] = dict(status='READ',eligible_fixtures=len({k[2] for k in league_rows}))
         except REPORT_ERRORS as exc:
-            archives[league] = dict(status='FAILED',reason=failure(exc))
+            archives[league] = dict(status='FAILED',reason=archive_failure(exc))
     return labels,archives
 
 
@@ -247,7 +376,7 @@ def report_protocol(family, folder, labels, now):
     first, excluded = {}, Counter()
     scanned = 0
     for registry in registries:
-        for slot in sorted(registry.root.glob('first-*.json')):
+        for slot in strict_glob(registry.root, 'first-', '.json'):
             scanned += 1
             if scanned > MAX_SLOTS or slot.stat().st_size > 65536:
                 raise ValueError('PAIRED_AUDIT_PUBLICATION_BUDGET')
@@ -268,7 +397,7 @@ def report_protocol(family, folder, labels, now):
             if family=='current-assessment':
                 if p.get('record_type')!=CURRENT_VERSION or p['protocol_sha256']!=pin or not p['version'].startswith(pin+':'):
                     raise ValueError('PAIRED_AUDIT_CURRENT_PROTOCOL_CONFLICT')
-                if registry._verified_slot(slot) is None:
+                if verify_current_indexed(registry, slot, ref, p, pub) is None:
                     excluded['LATE_CANDIDATE_COMMIT'] += 1
                     continue
             else:
@@ -276,7 +405,7 @@ def report_protocol(family, folder, labels, now):
                         or (family=='nba-v3' and (p['protocol_sha256']!=pin or p['version']!=plan['payload']['policy']['version']))):
                     raise ValueError('PAIRED_AUDIT_PROTOCOL_CONFLICT')
                 check_admission(family,folder,plan,p)
-                verify_publication(registry,ref['sha256'])
+                verify_forward_indexed(registry,ref,p,pub)
             tip, generated = g['start_ts_utc'], p['prediction_generated_at_utc']
             archived = pub['first_archived_at_utc']
             if (p['actual'] is not None or p.get('production_enabled') is not False or not p['assets'] or
