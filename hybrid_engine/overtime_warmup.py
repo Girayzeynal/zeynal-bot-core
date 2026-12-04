@@ -17,6 +17,8 @@ class NBAOvertimeWarmup:
         self.clock = clock
         self.status = 'WAITING'
         self.scan = None
+        self.last_slice = None
+        self.last_reason = None
 
     @staticmethod
     def _slot(cutoff):
@@ -25,9 +27,22 @@ class NBAOvertimeWarmup:
         return f'{year}/{year+1}', cutoff // FIT_SLOT_SECONDS
 
     def _fit(self, cutoff, year):
+        self.last_slice = None
+        started = time.monotonic()
+        if self.scan is not None and self._slot(self.scan.cutoff)!=self._slot(cutoff):
+            self.last_reason = 'SLOT_CHANGED_BEFORE_SLICE'
         if self.scan is None or self._slot(self.scan.cutoff)!=self._slot(cutoff):
             self.scan=OvertimeArchiveContinuation(self.assessments.worker.store,'NBA',year,cutoff)
-        rows=self.scan.advance()
+        try:
+            rows=self.scan.advance()
+        finally:
+            # In-memory scalar diagnostics only; no new source or archive reads.
+            scan=self.scan
+            position=getattr(scan,'position',None)
+            refs=getattr(scan,'refs',None)
+            if type(position) is int and isinstance(refs,tuple) and 0<=position<=len(refs):
+                self.last_slice=dict(position=position,total=len(refs),cutoff=scan.cutoff,
+                                     seconds=round(time.monotonic()-started,3))
         if rows is None:return None
         # Fit only after the full frozen inventory has passed native validation.
         original_cutoff=self.scan.cutoff
@@ -43,6 +58,7 @@ class NBAOvertimeWarmup:
             self.status = 'READY'
             return
         self.status = 'READING_ARCHIVE'
+        self.last_reason = None
         try:
             model = await optional_source_thread(self._fit, cutoff, int(key[0][:4]))
         except (asyncio.TimeoutError, TimeoutError):
@@ -53,7 +69,13 @@ class NBAOvertimeWarmup:
             self.scan=None
             self.status = 'INSUFFICIENT_NATIVE_HISTORY'
             return
-        except (ValueError, KeyError, TypeError, OSError):
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            # Expose only bounded known diagnostic codes, never arbitrary text.
+            reason=str(exc) if isinstance(exc,ValueError) else None
+            self.last_reason=reason if reason in (
+                'OVERTIME_ARCHIVE_INVENTORY_CHANGED','OVERTIME_NATIVE_CATALOG_PIN',
+                'OVERTIME_ARCHIVE_SCOPE_CONFLICT','OVERTIME_COHORT_BUDGET',
+                'ADAPTIVE_FEED_BUDGET') else type(exc).__name__
             self.scan=None
             self.status = 'ARCHIVE_UNAVAILABLE'
             return
@@ -75,7 +97,7 @@ class NBAOvertimeWarmup:
             await asyncio.sleep(5 if self.status=='ARCHIVE_CONTINUATION_PENDING' else 300)
 
     def render(self):
-        return 'NBA uzatma geçmişi · '+{
+        text='NBA uzatma geçmişi · '+{
             'WAITING':'Hazırlık bekleniyor',
             'READING_ARCHIVE':'Resmî geçmiş okunuyor',
             'ARCHIVE_CONTINUATION_PENDING':'Geçmiş paketler halinde doğrulanıyor; henüz model yok',
@@ -85,3 +107,10 @@ class NBAOvertimeWarmup:
             'ARCHIVE_UNAVAILABLE':'Geçmiş kayıtları doğrulanamadı',
             'SLOT_CHANGED':'Yeni hazırlık dönemi bekleniyor',
         }[self.status]
+        if self.last_slice is not None:
+            from telegram_delivery import tsi
+            p=self.last_slice
+            text+=f" · Son dilim: {p['position']}/{p['total']} referans · {p['seconds']:.3f} sn · kesit {tsi(p['cutoff'])}"
+        if self.last_reason is not None:
+            text+=' · Tanı: '+self.last_reason
+        return text
