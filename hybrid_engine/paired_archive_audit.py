@@ -31,6 +31,25 @@ class ReadOnlyRegistry(ForwardRegistry):
         self.root = local_path(directory)
         self._asset_cache = OrderedDict()
         self._asset_cache_bytes = 0
+        self._publication_cache = OrderedDict()
+
+    def publication(self, path):
+        # A publication can be requested twice during the same paired read.
+        # Reuse only a verified object under the same resolved path and metadata.
+        path = local_path(path)
+        info = path.stat()
+        key = (path, info.st_dev, info.st_ino, info.st_mode, info.st_size,
+               info.st_mtime_ns, info.st_ctime_ns)
+        cache = self._publication_cache
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        payload = super().publication(path)
+        if info.st_size <= 65536:
+            if len(cache) >= 32:
+                cache.popitem(last=False)
+            cache[key] = payload
+        return payload
 
     def read_asset(self, ref):
         # Resolve once rather than resolving the same path again in ForwardRegistry.
@@ -268,6 +287,22 @@ def report_protocol(family, folder, labels, now):
 
 def common_fixture_comparisons(protocols):
     output = []
+    # All rows are retained and immutable for this calculation. Repeated
+    # intersections often contain the identical original or V2 cohort.
+    # Reuse the full validated metrics for exactly the same ordered rows.
+    cohort_cache = OrderedDict()
+
+    def cohort_metrics(rows):
+        key = tuple(id(row) for row in rows)
+        if key in cohort_cache:
+            cohort_cache.move_to_end(key)
+            return cohort_cache[key]
+        result = metrics(rows)
+        if len(cohort_cache) >= 128:
+            cohort_cache.popitem(last=False)
+        cohort_cache[key] = result
+        return result
+
     for meta, v2 in protocols:
         if meta['family']!='adaptive-v2':
             continue
@@ -285,9 +320,9 @@ def common_fixture_comparisons(protocols):
                             for score,base in candidates if (base['fixture_id'],base['snapshot_sha256']) in by_id]
                     if not shared:
                         continue
-                    original=metrics([r[2] for r in shared])
-                    component=metrics([r[1] for r in shared])
-                    updated=metrics([r[0] for r in shared])
+                    original=cohort_metrics([r[2] for r in shared])
+                    component=cohort_metrics([r[1] for r in shared])
+                    updated=cohort_metrics([r[0] for r in shared])
                     league,season,_,model,_=key
                     output.append(dict(league=league,season=season,original_model_digest=model,n=len(shared),
                         v2_protocol_sha256=meta['protocol_sha256'],candidate_protocol_sha256=other['protocol_sha256'],
