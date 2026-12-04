@@ -1,5 +1,8 @@
 """Read-only paired error audit of original and published candidate forecasts."""
 import argparse
+from contextvars import ContextVar
+import hashlib
+from threading import RLock
 from collections import Counter, defaultdict, OrderedDict
 import json
 from pathlib import Path
@@ -24,6 +27,57 @@ FOLDERS = {'adaptive-v2': ('adaptive-v2',), 'nba-v3': ('nba-research-v3-integrit
 MAX_PROTOCOLS = 32
 MAX_SLOTS = 1024
 MAX_ASSET_BYTES = 32 * 1024 * 1024
+
+
+class PairedReadCache:
+    """Bounded scan-local reuse: every distinct file still has its bytes read.
+
+    Cross-directory reuse requires BOTH the hash of the bytes actually read
+    and the expected canonical payload SHA. No trust in a filename or an
+    unverified reference alone. Callers in the paired audit inspect only.
+    """
+    def __init__(self):
+        self.lock = RLock()
+        self.assets = OrderedDict()
+        self.asset_bytes = 0
+        self.original_metrics = OrderedDict()
+
+    def payload(self, raw, pin):
+        key = (hashlib.sha256(raw).digest(), pin)
+        with self.lock:
+            if key in self.assets:
+                self.assets.move_to_end(key)
+                return self.assets[key][1]
+        value = json.loads(raw)
+        if digest(value) != pin:
+            raise ValueError('FORWARD_ASSET_PIN')
+        if len(raw) <= 4 * 1024 * 1024:
+            with self.lock:
+                if key not in self.assets:
+                    while self.assets and (len(self.assets) >= 128 or self.asset_bytes + len(raw) > 16 * 1024 * 1024):
+                        _, (size, _) = self.assets.popitem(last=False)
+                        self.asset_bytes -= size
+                    self.assets[key] = (len(raw), value)
+                    self.asset_bytes += len(raw)
+        return value
+
+    def original(self, rows):
+        # The continuation retains all label objects for its entire lifetime.
+        # Exact ordered identity, not a league/model-only cache key.
+        key = tuple(id(row) for row in rows)
+        with self.lock:
+            if key in self.original_metrics:
+                self.original_metrics.move_to_end(key)
+                return self.original_metrics[key]
+        value = metrics(rows)
+        with self.lock:
+            self.original_metrics[key] = value
+            if len(self.original_metrics) > 64:
+                self.original_metrics.popitem(last=False)
+        return value
+
+
+PAIRED_READ_CACHE = ContextVar('paired_read_cache', default=None)
 
 
 class ReadOnlyRegistry(ForwardRegistry):
@@ -74,9 +128,13 @@ class ReadOnlyRegistry(ForwardRegistry):
             raw = stream.read(MAX_ASSET_BYTES + 1)
         if len(raw) > MAX_ASSET_BYTES:
             raise ValueError('PAIRED_AUDIT_ASSET_PATH_OR_SIZE')
-        payload = json.loads(raw)
-        if digest(payload) != ref['sha256']:
-            raise ValueError('FORWARD_ASSET_PIN')
+        shared = PAIRED_READ_CACHE.get()
+        if shared is not None:
+            payload = shared.payload(raw, ref['sha256'])
+        else:
+            payload = json.loads(raw)
+            if digest(payload) != ref['sha256']:
+                raise ValueError('FORWARD_ASSET_PIN')
         # The paired reader only inspects payloads; nothing is written.
         if len(raw) <= 8 * 1024 * 1024:
             while cache and (len(cache) >= 32 or self._asset_cache_bytes + len(raw) > 8 * 1024 * 1024):
@@ -191,7 +249,7 @@ def report_protocol(family, folder, labels, now):
             scanned += 1
             if scanned > MAX_SLOTS or slot.stat().st_size > 65536:
                 raise ValueError('PAIRED_AUDIT_PUBLICATION_BUDGET')
-            pub = registry.publication(local_path(slot))
+            pub = registry.publication(slot)
             ref = pub['forecast']
             if ref['file']!='forecast-'+ref['sha256']+'.json':
                 raise ValueError('PAIRED_AUDIT_FORECAST_REFERENCE')
@@ -272,7 +330,10 @@ def report_protocol(family, folder, labels, now):
         pairs[key[:-1]].append((candidate,label))
     groups = []
     for (league,season,original,model,name), rows in sorted(pairs.items()):
-        left = metrics([v[1] for v in rows]); right = metrics([v[0] for v in rows])
+        shared = PAIRED_READ_CACHE.get()
+        original_rows = [v[1] for v in rows]
+        left = shared.original(original_rows) if shared is not None else metrics(original_rows)
+        right = metrics([v[0] for v in rows])
         axes = summarize(rows)
         groups.append(dict(league=league,season=season,original=original,original_model_digest=model,
                            candidate=name,n=len(rows),original_total=left['total'],candidate_total=right['total'],
