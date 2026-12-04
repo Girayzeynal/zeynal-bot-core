@@ -30,6 +30,10 @@ PRIVATE_FILE = '.zeynal-test-providers.env'
 
 def credentials(env=None, path=None):
     """Optional private allowlist file; parse literals, never source shell code."""
+    # Explicit process-local staging quota hold. Do not even open the private
+    # credential file; never change its contents or the existing quota limits.
+    if os.environ.get('ZEYNAL_TEST_PROVIDER_QUOTA_HOLD') == '1':
+        return {}
     values = dict(os.environ if env is None else env)
     path = Path.home()/PRIVATE_FILE if path is None else Path(path)
     if path.exists() or path.is_symlink():
