@@ -26,7 +26,12 @@ def test_a1_preserves_nba_s0_when_other_league_rows_exist(tmp_path,monkeypatch,f
     assert row["status"]=="COLLECTING_HISTORY"
     assert row["review"] is None and row["candidate"] is None
     original=review.call_args.args[1]
-    assert row["original_score"]=={k:original["prediction"][k] for k in ("home","away","total")}
+    # This legacy-shaped fixture has home/away but no stored total.
+    # Keep exact original values and never manufacture an archived field.
+    assert "total" not in original["prediction"]
+    assert row["original_score"]=={"home":original["prediction"]["home"],
+                                   "away":original["prediction"]["away"]}
+    assert "total" not in row["original_score"]
     result=pipeline.RosterMinutesAuditorAgent().audit({"leagues":{"NBA":row}},int(worker.clock()))
     nba=result["data"]["leagues"]["NBA"]
     assert nba["S0"]=="ORIGINAL_UNCHANGED"
