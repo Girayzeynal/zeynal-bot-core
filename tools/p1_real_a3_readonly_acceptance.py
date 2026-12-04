@@ -48,6 +48,18 @@ class SoftDeadline(Exception):
 def stop_at_deadline(signum, frame):
     raise SoftDeadline("P1_A3_SOFT_DEADLINE")
 
+import hybrid_engine.paired_archive_continuation as pac
+_original_report_protocol = pac.report_protocol
+protocol_timings = []
+def timed_protocol(family, folder, labels, cutoff):
+    begin = time.monotonic()
+    try:
+        return _original_report_protocol(family, folder, labels, cutoff)
+    finally:
+        protocol_timings.append(dict(family=family, path=str(folder.relative_to(root)),
+                                     seconds=round(time.monotonic()-begin, 3)))
+pac.report_protocol = timed_protocol
+
 agent = QuantCalibrationCriticAgent({"ledger_reports": LedgerReports(db)}, root)
 started = time.monotonic()
 soft_deadline = started + 80.0
@@ -94,11 +106,19 @@ errors = data.get("errors") or {}
 complete = coverage.get("state") == "COMPLETE"
 accepted = (error is None and elapsed < 80.0 and complete and not errors
             and coverage.get("scanned") == coverage.get("total") and eligible > 0)
-print(json.dumps(dict(candidate="P1_A3_BOUNDED_80S", elapsed_seconds=round(elapsed, 3),
+print(json.dumps(dict(candidate="P1_A3_DIAGNOSTIC_80S", elapsed_seconds=round(elapsed, 3),
     attempts=attempts, status=(result or {}).get("status"),
     records=(result or {}).get("records"), eligible_fixtures=eligible,
     coverage=coverage, errors=errors, interruption=error,
     report_names=sorted((data.get("reports") or {}).keys()),
+    slowest_protocols=sorted(protocol_timings, key=lambda x:x["seconds"], reverse=True)[:5],
+    protocol_reads=len(protocol_timings),
+    archive_statuses={k:dict(status=v.get("status"), reason=v.get("reason"),
+                             eligible_fixtures=v.get("eligible_fixtures"))
+                      for k,v in archives.items() if isinstance(v,dict)},
+    incomplete_reasons=[dict(family=v.get("family"),reason=v.get("reason"))
+                        for v in (continuation.reviews if continuation else [])
+                        if v.get("status")=="FAILED"][:10],
     acceptance="PAIRED_A3_PASS_ONLY" if accepted else "NOT_ACCEPTED"),
     ensure_ascii=False, default=str), flush=True)
 sys.exit(0 if accepted else 1)
