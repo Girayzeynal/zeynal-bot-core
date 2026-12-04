@@ -45,7 +45,7 @@ def processes():
             # Match actual argv tokens, not shell text containing a command.
             if b"--staging" not in argv or not any(x.rsplit(b"/",1)[-1]==b"main.py" for x in argv):
                 continue
-            row=dict(pid=int(path.name),release_sha=None,index_configured=None)
+            row=dict(pid=int(path.name),release_sha=None,index_configured=None,quota_hold=None)
             try:
                 cwd=Path(os.readlink(path/"cwd"))
                 row.update(cwd=str(cwd),disk_head=git_head(cwd),disk_implementation_sha256=file_pin(cwd))
@@ -58,6 +58,17 @@ def processes():
                         value=item.split(b"=",1)[1].decode("ascii","replace")
                         if SHA.fullmatch(value):
                             row["release_sha"]=value
+                    if item.startswith(b"ZEYNAL_TEST_PROVIDER_QUOTA_HOLD="):
+                        row["quota_hold"]=item.split(b"=",1)[1]==b"1"
+                    if item.startswith(b"PYTHONPATH="):
+                        raw=item.split(b"=",1)[1]
+                        # main.py changes cwd to the data directory after startup.
+                        # The launcher pins PYTHONPATH to the checkout instead.
+                        if raw and b":" not in raw:
+                            code_root=Path(os.fsdecode(raw))
+                            if code_root.is_absolute() and git_head(code_root):
+                                row.update(code_root=str(code_root),disk_head=git_head(code_root),
+                                           disk_implementation_sha256=file_pin(code_root))
                     if item.startswith(b"ZEYNAL_A3_INDEX_DIR="):
                         row["index_configured"]=bool(item.split(b"=",1)[1])
                 if row["index_configured"] is None:
