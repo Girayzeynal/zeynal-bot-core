@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import stat
 import sys
 import time
 from types import SimpleNamespace
@@ -43,16 +44,54 @@ def guard(scratch):
         if not isinstance(path,(str,bytes,os.PathLike)):return False
         p=Path(os.fsdecode(path)).absolute()
         return p.resolve()==p and (p==scratch or scratch in p.parents)
+    # os.fdopen(fd, 'wb') also emits an 'open' audit event, with an
+    # integer descriptor instead of a pathname. Only descriptors opened
+    # by our guarded os.open for a private scratch file may be wrapped.
+    approved={}
+    original_open=os.open
+    def guarded_open(path,flags,mode=0o777,*,dir_fd=None):
+        writing=bool(flags & WRITE_FLAGS)
+        if writing and (dir_fd is not None or not in_scratch(path)):deny()
+        fd=original_open(path,flags,mode,dir_fd=dir_fd)
+        approved.pop(fd,None)
+        if writing:
+            try:
+                p=Path(os.fsdecode(path)).absolute()
+                a=os.fstat(fd);b=p.lstat()
+                if (not stat.S_ISREG(a.st_mode) or not stat.S_ISREG(b.st_mode)
+                    or (a.st_dev,a.st_ino)!=(b.st_dev,b.st_ino)
+                    or a.st_uid!=os.geteuid() or a.st_mode&0o077
+                    or not in_scratch(p)):
+                    deny()
+                approved[fd]=(p,a.st_dev,a.st_ino)
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+    def approved_descriptor(fd):
+        item=approved.get(fd)
+        if item is None:return False
+        p,dev,ino=item
+        try:
+            a=os.fstat(fd);b=p.lstat()
+            return (in_scratch(p) and stat.S_ISREG(a.st_mode) and stat.S_ISREG(b.st_mode)
+                    and (a.st_dev,a.st_ino)==(b.st_dev,b.st_ino)==(dev,ino)
+                    and a.st_uid==os.geteuid() and not a.st_mode&0o077)
+        except OSError:return False
     def audit(event,args):
         if event=='open':
             path,mode,flags=args
-            if isinstance(flags,int) and flags & WRITE_FLAGS and not in_scratch(path):deny()
+            if isinstance(flags,int) and flags & WRITE_FLAGS:
+                if type(path) is int:
+                    if not approved_descriptor(path):deny()
+                elif not in_scratch(path):deny()
         elif event in ('os.mkdir','os.remove','os.rmdir','os.chmod','os.chown','os.utime','os.truncate'):
             if not in_scratch(args[0]):deny()
         elif event=='os.rename':
             if not all(in_scratch(p) for p in args[:2]):deny()
         elif event in ('os.link','os.symlink','subprocess.Popen','os.system'):
             deny()
+    os.open=guarded_open
     sys.addaudithook(audit)
     sys.dont_write_bytecode=True
 
@@ -95,6 +134,8 @@ def paired(root,scratch,phase,began):
     os.environ['ZEYNAL_A3_DURABLE_CURSOR']='1'
     index=scratch/'index'
     marker=scratch/'reference.json'
+    if phase=='recover' and not marker.is_file():
+        return dict(status='CAPTURE_REFERENCE_MISSING_NOT_ACCEPTED')
     scan=PairedArchiveContinuation(root,reader_for(root),int(time.time()),index_dir=index)
     if scan.checkpoint is None:raise ValueError('DEVICE_CHECKPOINT_UNAVAILABLE')
     previous=None
@@ -124,7 +165,11 @@ def paired(root,scratch,phase,began):
             # Diagnostic authorization only; never calls the live seal hook.
             scan.checkpoint.commit(scan,False)
             saved=scan.checkpoint.read(scan.checkpoint.manifest)
-            if saved and saved.get('position')==scan.position and scan.retained_pairs>0:
+            summary['checkpoint']=scan.checkpoint.status()
+            saved_pages=sum(bool(scan.checkpoint.read(scan.checkpoint.page_path(folder)))
+                            for _,folder in scan.members[:scan.position])
+            summary['checkpoint_pages_readable']=saved_pages
+            if saved and saved.get('position')==scan.position and scan.retained_pairs>0 and saved_pages==scan.position:
                 with marker.open('x',encoding='utf8') as stream:json.dump(summary,stream)
                 return dict(status='SCRATCH_PREFIX_CAPTURE_PASS',**summary)
     elif valid and scan.position==target and scan.checkpoint.restored==target and (
