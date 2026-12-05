@@ -31,7 +31,18 @@ def publish(folder,prefix,payload,tip):
     publish_json(folder/(prefix+pin+'.json'),dict(payload=payload,sha256=pin))
     return pin
 
-def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=None,overtime_cache=None,projection_pin=None):
+def prepared_rotation_overtime(store,target,paths,*,asof_utc,cache):
+    """Consume a complete same-slot fit without a cold archive read or cache write."""
+    from hybrid_engine.overtime_market_input import FIT_SLOT_SECONDS,prepare
+    key=(target['season'],asof_utc//FIT_SLOT_SECONDS)
+    saved=cache.get(target['league'].upper())
+    if saved is None or saved[:2]!=key:
+        raise Abstain('OVERTIME_WARMUP_PENDING')
+    # Local snapshot: prepare cannot overwrite the warmup-owned cache.
+    return prepare(store,target,paths,asof_utc=asof_utc,cache={target['league'].upper():saved})
+
+
+def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=None,overtime_cache=None,projection_pin=None,prepared_overtime_only=False):
     from hybrid_engine import rotation_efficiency as factor
     from hybrid_engine import rotation_periods as period
     from hybrid_engine import rotation_joint as joint
@@ -99,7 +110,8 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=Non
     if overtime_cache is not None:
         from hybrid_engine.overtime_market_input import prepare
         try:
-            overtime=prepare(store,snapshot,paths,asof_utc=int(time.time()),cache=overtime_cache)
+            reader=prepared_rotation_overtime if prepared_overtime_only else prepare
+            overtime=reader(store,snapshot,paths,asof_utc=int(time.time()),cache=overtime_cache)
         except (ValueError,KeyError,TypeError,OSError,TimeoutError) as exc:
             log.info('Rotation overtime input unavailable: %s',error_reason(exc))
     decision=int(time.time())
@@ -121,11 +133,12 @@ def capture_one(root,ledger,row,rows,transport,*,source_cutoff,minute_update=Non
     return publish(folder,'joint-score-',receipt,tip)
 
 class RotationCycle:
-    def __init__(self,root,ledger,transport,*,capture=capture_one,clock=time.time,forward_enabled=False,selective_enabled=False,refresh_enabled=False,half_reference_enabled=False,overtime_research=False):
+    def __init__(self,root,ledger,transport,*,capture=capture_one,clock=time.time,forward_enabled=False,selective_enabled=False,refresh_enabled=False,half_reference_enabled=False,overtime_research=False,prepared_overtime_cache=None):
         self.root=local_path(root);self.ledger=local_path(ledger);self.transport=transport
         self.selective_enabled=False;self.forward_enabled=False;self.capture=capture;self.clock=clock;self.retry={};self.attempted={};self.completed=set()
         self.minute_updates={}
-        self.overtime_cache={} if overtime_research else None
+        self.prepared_overtime_only=overtime_research and prepared_overtime_cache is not None
+        self.overtime_cache=(prepared_overtime_cache if self.prepared_overtime_only else {}) if overtime_research else None
         self.refresh_enabled=False;self.refresh_turn=True;self.refresh_last=None
         # Legacy flags cannot override direction-first policy.
         self.half_reference_enabled=half_reference_enabled;self.half_attempted={};self.half_last='WAITING'
@@ -234,6 +247,7 @@ class RotationCycle:
                 self.attempted[key]=now
                 options={'minute_update':minute_update} if minute_update else ({'projection_pin':minutes[key][0]} if key in minutes else {})
                 if self.overtime_cache is not None:options['overtime_cache']=self.overtime_cache
+                if self.prepared_overtime_only:options['prepared_overtime_only']=True
                 pin=self.capture(self.root,self.ledger,row,report['forecasts'],self.transport,source_cutoff=now,**options)
                 self.completed.add(key)
                 if minute_update:self.minute_updates[key]=minute_update[0]
