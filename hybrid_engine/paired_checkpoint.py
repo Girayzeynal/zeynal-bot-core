@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
+from threading import Lock
 
 from hybrid_engine.paired_incremental_index import (
     ProtocolIndex, canonical, digest, file_stamp, private_directory,
@@ -18,6 +19,7 @@ from hybrid_engine.paired_incremental_index import (
 MAX_FILE = 8 * 1024 * 1024
 MAX_PROOFS = 16384
 MAX_SHARDS = 128
+MAX_DIRECTORY_BYTES = 128 * 1024 * 1024
 SCHEMA = 'A3_DURABLE_PREFIX_V1'
 ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError)
 
@@ -93,6 +95,7 @@ class DurablePrefix:
                            window_only=bool(window_only))
         self.manifest=self.directory/('cursor-'+digest([str(root),bool(window_only)])+'.json')
         self.note='NEW'
+        self.write_lock=Lock()
         self.restored=0
         self.saved_position=0
 
@@ -113,12 +116,30 @@ class DurablePrefix:
         except ERRORS:return None
 
     def write(self,path,payload):
+        # Four A3 readers share one bounded derived directory. Serialize only
+        # cache writes, not native validation or source reads.
+        with self.write_lock:
+            return self._write(path,payload)
+
+    def _write(self,path,payload):
         tmp=None
         try:
             raw=canonical(dict(payload=payload,sha256=digest(payload)))
             if len(raw)>MAX_FILE:return False
-            if not path.exists() and len(list(self.directory.glob('page-*.json')))>=MAX_SHARDS and path!=self.manifest:
-                return False
+            total=0;shards=0;exists=False
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    info=entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+                        return False
+                    total+=info.st_size
+                    if entry.name.startswith('page-') and entry.name.endswith('.json'):shards+=1
+                    if entry.name==path.name:exists=True
+                    if total>MAX_DIRECTORY_BYTES:return False
+            # Include the temporary replacement bytes and any retained
+            # interrupted-write files. Never delete a source or old cache.
+            if total+len(raw)>MAX_DIRECTORY_BYTES:return False
+            if not exists and shards>=MAX_SHARDS and path!=self.manifest:return False
             tmp=self.directory/('.cursor-'+secrets.token_hex(16)+'.tmp')
             with os.fdopen(os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:
                 stream.write(raw);stream.flush();os.fsync(stream.fileno())
