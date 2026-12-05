@@ -140,3 +140,16 @@ def test_checkpoint_write_failure_is_not_archive_failure(setup_scan,monkeypatch)
     assert first.position==1
     assert first.checkpoint.note=='CHECKPOINT_WRITE_UNAVAILABLE'
     assert not first.checkpoint.manifest.exists()
+
+
+def test_private_checkpoint_disk_budget_preserves_existing_bytes(setup_scan,monkeypatch):
+    from hybrid_engine import paired_checkpoint as pc
+    fresh,seal,folders,calls,labels,archives=setup_scan
+    first=fresh()
+    seal(first,first.advance(100,page_size=1))
+    cp=first.checkpoint
+    before={p.name:p.read_bytes() for p in cp.directory.iterdir()}
+    monkeypatch.setattr(pc,'MAX_DIRECTORY_BYTES',sum(map(len,before.values())))
+    assert not cp.write(cp.manifest,dict(identity=cp.identity,retired=True))
+    assert {p.name:p.read_bytes() for p in cp.directory.iterdir()}==before
+    assert fresh(101).checkpoint.saved_position==1
