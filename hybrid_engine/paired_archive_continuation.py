@@ -70,6 +70,20 @@ class PairedArchiveContinuation:
                                         for family, folder in self.members])
         self.plan_pins = plan_metadata(self.members)
         labels, archives = lookup_labels(reader)
+        self.index_dir = index_dir or os.environ.get('ZEYNAL_A3_INDEX_DIR')
+        self.index_validator = validator_pin() if self.index_dir else None
+        self.window_only = bool(window_only)
+        self.checkpoint = None
+        self.checkpoint_warning = None
+        if self.index_dir and os.environ.get('ZEYNAL_A3_DURABLE_CURSOR')=='1':
+            from hybrid_engine.paired_checkpoint import DurablePrefix, ERRORS
+            try:
+                self.checkpoint=DurablePrefix(self.index_dir,self.root,self.index_validator,self.window_only)
+                labels,archives=self.checkpoint.restore_context(self,labels,archives,now,MAX_AGE_SECONDS)
+            except ERRORS:
+                self.checkpoint=None
+                self.checkpoint_warning='CHECKPOINT_UNAVAILABLE'
+        self.checkpoint_label_keys=sorted(labels)
         if len(labels) > MAX_LABELS:
             raise ValueError('PAIRED_CONTINUATION_LABEL_LIMIT')
         canonical = sorted((list(key), row) for key, row in labels.items())
@@ -82,9 +96,6 @@ class PairedArchiveContinuation:
         self.comparisons = []
         self.retained_pairs = 0
         self.read_cache = PairedReadCache()
-        self.index_dir = index_dir or os.environ.get('ZEYNAL_A3_INDEX_DIR')
-        self.index_validator = validator_pin() if self.index_dir else None
-        self.window_only = bool(window_only)
         self.window = select_window(self.labels, self.cutoff)
         if self.window_only:
             self.labels = {key: row for key, row in self.labels.items() if key[:3] in self.window}
@@ -105,13 +116,23 @@ class PairedArchiveContinuation:
         task = self.detail_tasks.get(index)
         if task is None:
             task = dict(index=None, warning=None, steps=0, seconds=0.0, result=None)
+            checkpoint=getattr(self,'checkpoint',None)
             try:
-                task['index'] = ProtocolIndex(self.index_dir, self.root, folder, self.index_validator)
+                if checkpoint is not None:
+                    from hybrid_engine.paired_checkpoint import WitnessIndex
+                    task['index']=WitnessIndex(self.index_dir,self.root,folder,self.index_validator)
+                else:
+                    task['index']=ProtocolIndex(self.index_dir,self.root,folder,self.index_validator)
             except REPORT_ERRORS as exc:
-                task['warning'] = archive_failure(exc)
-            task['generator'] = report_protocol_steps(family, folder, self.labels, self.cutoff,
-                                                     collect_details=True)
-            self.detail_tasks[index] = task
+                task['warning']=archive_failure(exc)
+            def generator():
+                if checkpoint is not None:
+                    cached=yield from checkpoint.restore_steps(self,index,family,folder)
+                    if cached is not None:return cached
+                return (yield from report_protocol_steps(family,folder,self.labels,self.cutoff,
+                                                         collect_details=True))
+            task['generator']=generator()
+            self.detail_tasks[index]=task
         if task['result'] is not None:
             return task['result']
         token = PAIRED_READ_CACHE.set(self.read_cache)
@@ -143,8 +164,11 @@ class PairedArchiveContinuation:
             if task['result'] is None:
                 return None
             row,pairs = task['result']
-            if task['index'] is not None:
+            if task['index'] is not None and not row.get('restart_checkpoint_revalidated'):
                 row['incremental_index'] = dict(task['index'].stats)
+                checkpoint=getattr(self,'checkpoint',None)
+                if checkpoint is not None:
+                    checkpoint.save_page(self,folder,row,pairs,task['index'])
             if task['warning']:
                 row.setdefault('incremental_index',{})['warning'] = task['warning']
             return row,pairs
@@ -196,6 +220,9 @@ class PairedArchiveContinuation:
         if getattr(self,'window_only',False):
             details['rolling_window'].update(matched_unique_fixtures=len(self.window_matches),
                 paired_groups=self.window_groups,paired_group_fixtures=self.window_occurrences)
+        checkpoint=getattr(self,'checkpoint',None)
+        if checkpoint is not None:details['restart_checkpoint']=checkpoint.status()
+        elif getattr(self,'checkpoint_warning',None):details['restart_checkpoint']=dict(state=self.checkpoint_warning,cold_content_audit=False)
         details['detail_density'] = self._detail_summary(state)
         details['limit_reasons'] = sorted(set(details['limit_reasons']) | set(details['detail_density']['limit_reasons']))
         details['rolling_window']['archive_failures'] = {k:v.get('reason') for k,v in self.archives.items() if v.get('status')=='FAILED'}
@@ -330,6 +357,8 @@ class PairedArchiveContinuation:
                         self.detail_timings.append(dict(family=self.members[i][0],
                             path=str(self.members[i][1].relative_to(self.root)),seconds=round(task['seconds'],3)))
                     self.reviews.append(result)
+                    if result.get('restart_checkpoint_revalidated') and getattr(self,'checkpoint',None) is not None:
+                        self.checkpoint.restored+=1
                     self.position += 1
                 interrupted = False
             except Exception:
