@@ -775,12 +775,18 @@ class QuantCalibrationCriticAgent:
         scan=self.paired_continuation
         coverage=((result or {}).get('data',{}).get('reports',{}).get('paired_archive') or {}).get('coverage',{})
         terminal_states = ('WINDOW_COMPLETE','WINDOW_COMPLETE_WITH_FAILURES') if getattr(scan,'window_only',False) else ('COMPLETE','COMPLETE_WITH_FAILURES')
-        if (scan is not None and coverage.get('state') in terminal_states
-                and coverage.get('scanned')==coverage.get('total')==len(scan.members)
+        bound=(scan is not None and coverage.get('total')==len(scan.members)
                 and coverage.get('cutoff_utc')==scan.cutoff
                 and coverage.get('inventory_sha256')==scan.membership_sha256
-                and coverage.get('labels_sha256')==scan.labels_sha256):
-            self.paired_continuation=None
+                and coverage.get('labels_sha256')==scan.labels_sha256)
+        terminal=bound and coverage.get('state') in terminal_states and coverage.get('scanned')==len(scan.members)
+        checkpoint=getattr(scan,'checkpoint',None)
+        if checkpoint is not None and bound and coverage.get('scanned')==scan.position and (
+                terminal or coverage.get('state')=='PENDING'):
+            # Only an already reopened central commit marker authorizes a
+            # restart prefix. Unaccepted worker results remain derived hints.
+            checkpoint.commit(scan,terminal)
+        if terminal:self.paired_continuation=None
 
     def audit(self,now):
         # Never extend a caller's earlier deadline; cap each A3 invocation.
@@ -995,6 +1001,12 @@ class TelegramPresenterAgent:
             lines.append('Eşleştirilmiş arşiv · '+str(coverage['scanned'])+'/'+str(coverage['total'])+
                 ' protokol · '+coverage['state']+' · kesit '+stamp(coverage['cutoff_utc']))
             lines.append('  Kalan protokol: '+str(coverage['total']-coverage['scanned']))
+        restart=paired.get('restart_checkpoint') or {}
+        if restart:
+            lines.append('A3 kalıcı devam · '+str(restart.get('state','UNKNOWN'))+
+                ' · önceki mühürlü hedef '+str(restart.get('saved_position',0))+
+                ' · yeniden doğrulanan '+str(restart.get('revalidated_protocols',0))+
+                ' · metadata doğrulaması; soğuk içerik denetimi değil.')
         for code in ('NBA','EUROLEAGUE','EUROCUP'):
             archive=paired.get('archives',{}).get(code)
             if archive is not None:
