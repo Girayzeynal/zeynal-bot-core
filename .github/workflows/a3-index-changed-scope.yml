@@ -7,6 +7,7 @@ on:
       - hybrid_engine/paired_incremental_index.py
       - hybrid_engine/paired_checkpoint.py
       - tests/test_p1_durable_cursor.py
+      - tools/p1_device_restart_overtime.py
       - hybrid_engine/paired_detail_policy.py
       - tests/test_p1_detail_density.py
       - hybrid_engine/nba_overnight.py
@@ -43,7 +44,7 @@ jobs:
           python-version: '3.10'
       - run: python -m pip install -r requirements.txt -r requirements-test.txt
       - name: Compile changed Python files
-        run: python -m py_compile hybrid_engine/paired_checkpoint.py tests/test_p1_durable_cursor.py hybrid_engine/overtime_warmup.py hybrid_engine/rotation_cycle.py tests/test_overtime_archive_audit.py hybrid_engine/nba_overnight.py hybrid_engine/test_bot.py tests/test_challenger_protocol_transition.py tests/test_p1_quant_quarantine.py hybrid_engine/provider_access.py tools/p1_staging_sync_review.py tests/test_p1_provider_quota_hold.py tools/p1_integrated_evidence.py tools/p1_europe_central_readonly_acceptance.py tests/test_p1_integrated_evidence.py hybrid_engine/paired_detail_policy.py tests/test_p1_detail_density.py hybrid_engine/paired_incremental_index.py hybrid_engine/paired_archive_audit.py hybrid_engine/paired_archive_continuation.py hybrid_engine/pipeline_orchestrator.py tools/p1_real_a3_readonly_acceptance.py tests/test_p1_incremental_index.py
+        run: python -m py_compile tools/p1_device_restart_overtime.py hybrid_engine/paired_checkpoint.py tests/test_p1_durable_cursor.py hybrid_engine/overtime_warmup.py hybrid_engine/rotation_cycle.py tests/test_overtime_archive_audit.py hybrid_engine/nba_overnight.py hybrid_engine/test_bot.py tests/test_challenger_protocol_transition.py tests/test_p1_quant_quarantine.py hybrid_engine/provider_access.py tools/p1_staging_sync_review.py tests/test_p1_provider_quota_hold.py tools/p1_integrated_evidence.py tools/p1_europe_central_readonly_acceptance.py tests/test_p1_integrated_evidence.py hybrid_engine/paired_detail_policy.py tests/test_p1_detail_density.py hybrid_engine/paired_incremental_index.py hybrid_engine/paired_archive_audit.py hybrid_engine/paired_archive_continuation.py hybrid_engine/pipeline_orchestrator.py tools/p1_real_a3_readonly_acceptance.py tests/test_p1_incremental_index.py
       - name: Changed-scope regression
         run: python -m pytest -q tests/test_p1_quant_quarantine.py tests/test_p1_provider_quota_hold.py tests/test_p1_integrated_evidence.py tests/test_p1_detail_density.py tests/test_p1_incremental_index.py tests/test_p1_parallel_paired_page.py tests/test_p1_paired_asset_reuse.py
       - name: Central quarantine and integrity regression
@@ -54,3 +55,31 @@ jobs:
         run: python -m pytest -q tests/test_overtime_archive_audit.py tests/test_overtime_research.py tests/test_rotation_cycle.py
       - name: A3 sealed restart prefix regression
         run: python -m pytest -q tests/test_p1_durable_cursor.py
+      - name: Device probe safety smoke
+        run: |
+          python -m tools.p1_device_restart_overtime --help
+          python - <<'PY'
+          import tempfile, pathlib, socket, sqlite3
+          from tools.p1_device_restart_overtime import guard
+          base=pathlib.Path(tempfile.mkdtemp()).resolve()
+          scratch=base/'private';scratch.mkdir(mode=0o700)
+          outside=base/'protected';outside.write_text('unchanged')
+          db=base/'native.sqlite'
+          with sqlite3.connect(db) as c:
+              c.execute('create table proof (n int)')
+          guard(scratch)
+          (scratch/'allowed').write_text('ok')
+          for fn in (lambda: outside.write_text('changed'),lambda: outside.unlink(),
+                     lambda: (scratch/'allowed').rename(outside),
+                     lambda: socket.create_connection(('127.0.0.1',9))):
+              try:fn()
+              except PermissionError:pass
+              else:raise AssertionError('guard bypass')
+          with sqlite3.connect(db) as c:
+              assert c.execute('select count(*) from proof').fetchone()==(0,)
+              try:c.execute('insert into proof values (1)')
+              except sqlite3.OperationalError:pass
+              else:raise AssertionError('SQL write allowed')
+          assert outside.read_text()=='unchanged'
+          print('DEVICE_PROBE_GUARD_PASS')
+          PY
