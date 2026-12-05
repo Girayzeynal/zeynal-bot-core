@@ -1874,9 +1874,18 @@ def build_candidate_application(args, build_app, *, staging=False):
             if cycle:tasks.append(background_task(cycle.run(app)))
             else:tasks.append(background_task(adaptive.run(app)))
         assessments=app.bot_data.get('current_assessments')
+        prepared_rotation_cache=None
         if staging and nba_service is not None and assessments and assessments.overtime_research:
             from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
-            warmup=NBAOvertimeWarmup(assessments)
+            options={}
+            if not args.replay_only and os.getenv('ZEYNAL_TEST_ROTATION_AUTO_ENABLED','0')=='1':
+                from hybrid_engine.adaptive_data import FeatureStore
+                # Exactly the existing rotation reader's native source scope.
+                store=FeatureStore(root/'adaptive-v2/inputs',[root/'live-nba/assets'],
+                    lambda *a,**k: (_ for _ in ()).throw(RuntimeError('NETWORK_FORBIDDEN')))
+                prepared_rotation_cache={}
+                options=dict(rotation_store=store,rotation_cache=prepared_rotation_cache)
+            warmup=NBAOvertimeWarmup(assessments,**options)
             app.bot_data['nba_overtime_warmup']=warmup
             tasks.append(asyncio.create_task(warmup.run()))
         if staging and not args.replay_only and nba_service is not None and os.getenv('ZEYNAL_TEST_ROTATION_AUTO_ENABLED','0')=='1':
@@ -1886,7 +1895,8 @@ def build_candidate_application(args, build_app, *, staging=False):
                 selective_enabled=os.getenv('ZEYNAL_TEST_ROTATION_SELECTIVE','0')=='1',
                 refresh_enabled=os.getenv('ZEYNAL_TEST_ROTATION_REFRESH','0')=='1',
                 half_reference_enabled=True,
-                overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1')
+                overtime_research=os.getenv('ZEYNAL_TEST_OVERTIME_MARKET_RESEARCH','0')=='1',
+                prepared_overtime_cache=prepared_rotation_cache)
             app.bot_data['rotation_cycle']=rotation_cycle
             if adaptive is not None:
                 adaptive.rotation_wakeup=lambda snapshot:rotation_cycle.request_fixture(snapshot,source_changed=True)
