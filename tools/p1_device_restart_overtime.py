@@ -92,7 +92,6 @@ def scientific_pin(scan):
 
 def paired(root,scratch,phase,began):
     from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
-    from hybrid_engine.paired_incremental_index import digest
     os.environ['ZEYNAL_A3_DURABLE_CURSOR']='1'
     index=scratch/'index'
     marker=scratch/'reference.json'
@@ -142,7 +141,20 @@ async def overtime(root,began):
     from hybrid_engine.overtime_market_input import replay
     import numpy as np
     def forbidden(*a,**k):raise PermissionError('NETWORK_FORBIDDEN')
-    store=FeatureStore(root/'adaptive-v2/inputs',[root/'live-nba/assets'],forbidden)
+    from hybrid_engine.data import local_path
+    class NativeReadOnlyStore(FeatureStore):
+        def __init__(self):
+            # The normal constructor calls mkdir even for existing directories.
+            # Reproduce its exact read scope without any archive mutation.
+            self.root=local_path(root/'adaptive-v2/inputs')
+            self.native=self.root/'native'
+            self.roots=(local_path(root/'live-nba/assets'),self.native)
+            self.boxes=self.root/'boxes'
+            self.fetcher=forbidden
+            self.retry={}
+            if not all(p.is_dir() for p in (self.root,self.native,self.roots[0])):
+                raise ValueError('NATIVE_ARCHIVE_MISSING')
+    store=NativeReadOnlyStore()
     assessment=SimpleNamespace(worker=SimpleNamespace(store=store),overtime_fits={})
     cache={}
     worker=NBAOvertimeWarmup(assessment,rotation_store=store,rotation_cache=cache)
