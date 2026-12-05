@@ -76,3 +76,54 @@ def test_matching_legacy_reused_without_new_cohort(tmp_path):
         target,meta=resolve_protocol(legacy,tmp_path)
     assert target==legacy and meta['protocol_sha256']==w['sha256']
     assert not (tmp_path/'research-protocols').exists()
+
+
+def test_reader_only_scheduler_opt_in_uses_same_successor_for_capture_and_progress(tmp_path):
+    from unittest.mock import Mock
+    from hybrid_engine.nba_overnight import NBAOvernightScheduler
+    from hybrid_engine.live_nba import LiveNBAHybridService
+    legacy,path,old=legacy_plan(tmp_path,('../ledger_reports.py','forward_nba_results.py'))
+    before=path.read_bytes()
+    service=Mock(spec=LiveNBAHybridService)
+    service.ledger=Mock(path=tmp_path/'native.sqlite')
+    service.assets=tmp_path/'assets'
+    with patch('time.time',return_value=NOW), patch('socket.socket',side_effect=AssertionError('NETWORK')):
+        default=NBAOvernightScheduler(service,None,tmp_path/'overnight',legacy)
+        assert default.active_protocol()==legacy
+        assert not (tmp_path/'research-protocols').exists()
+        scheduler=NBAOvernightScheduler(service,None,tmp_path/'overnight',legacy,
+                                        reader_rollover_root=tmp_path)
+        assert scheduler.protocol_rollover_root is None
+        target=scheduler.active_protocol()
+        plan=load_plan(target)
+        assert plan['sha256']!=old['sha256']
+        assert scheduler.protocol_transition['changed_sources']==['../ledger_reports.py','forward_nba_results.py']
+        with patch('hybrid_engine.challenger_forward.capture',return_value={
+            'inference_location':'OFFLINE','protocol_sha256':plan['sha256']}) as capture, \
+             patch('hybrid_engine.challenger_forward.performance',return_value={
+            'protocol_sha256':plan['sha256'],'settled':0,'pending':0,'groups':[]}) as progress:
+            assert scheduler.capture()['protocol_sha256']==plan['sha256']
+            assert scheduler.progress()['protocol_sha256']==plan['sha256']
+            assert capture.call_args.args[2]==target
+            assert progress.call_args.args[1]==target
+        assert not (target/'forecasts').exists()
+        assert admission(dict(feature_cutoff_utc=NOW-1,prediction_generated_at_utc=NOW-1,
+                              fixture_start_utc=NOW+3600),plan,NOW)=='ORIGINAL_CAPTURE_PRECEDES_PROTOCOL'
+    assert path.read_bytes()==before
+    assert (legacy/'forecasts'/'old-sentinel').read_bytes()==b'OLD_RESEARCH_NOT_RECLASSIFIED'
+
+
+def test_reader_only_scheduler_opt_in_still_refuses_unapproved_changes(tmp_path):
+    from unittest.mock import Mock
+    from hybrid_engine.nba_overnight import NBAOvernightScheduler
+    from hybrid_engine.live_nba import LiveNBAHybridService
+    legacy,path,_=legacy_plan(tmp_path,('models.py','../ledger_reports.py'))
+    before=path.read_bytes()
+    service=Mock(spec=LiveNBAHybridService)
+    service.ledger=Mock()
+    with patch('time.time',return_value=NOW):
+        scheduler=NBAOvernightScheduler(service,None,tmp_path/'overnight',legacy,reader_rollover_root=tmp_path)
+        with pytest.raises(ProtocolTransitionError,match='UNAPPROVED'):
+            scheduler.active_protocol()
+    assert path.read_bytes()==before
+    assert not (tmp_path/'research-protocols').exists()
