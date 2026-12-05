@@ -108,7 +108,7 @@ async def upcoming(loader,now):
 
 
 class NBAOvernightScheduler:
-    def __init__(self,service,loader,directory,protocol_directory,*,clock=time.time,maximum=2,protocol_rollover_root=None):
+    def __init__(self,service,loader,directory,protocol_directory,*,clock=time.time,maximum=2,protocol_rollover_root=None,reader_rollover_root=None):
         if not isinstance(service,LiveNBAHybridService) or type(maximum) is not int or not 1<=maximum<=4:
             raise ValueError('NBA_AUTO_VERIFIED_SERVICE_AND_BOUNDED_MAXIMUM_REQUIRED')
         self.service=service;self.loader=loader;self.root=local_path(directory);self.protocol=local_path(protocol_directory)
@@ -116,14 +116,17 @@ class NBAOvernightScheduler:
         self.clock=clock;self.maximum=maximum;self.running=False;self.last_report=None;self.next_scan=0;self.retry={}
         self.capture_retry_at=0;self.progress_retry_at=0
         self.protocol_rollover_root=protocol_rollover_root
+        # Reader-only successor registration can be enabled independently of
+        # shared P0 and its separate SQLite progress fallback.
+        self.reader_rollover_root=protocol_rollover_root if protocol_rollover_root is not None else reader_rollover_root
         self.protocol_transition=None
         # Reuse bounded append-only journal storage, not European scheduling.
         self.journal=EuropeanPrematchScheduler({},self.root,clock=clock)
 
     def active_protocol(self):
-        if self.protocol_rollover_root is None:return self.protocol
+        if self.reader_rollover_root is None:return self.protocol
         from hybrid_engine.challenger_protocol_transition import resolve_protocol
-        path,meta=resolve_protocol(self.protocol,self.protocol_rollover_root)
+        path,meta=resolve_protocol(self.protocol,self.reader_rollover_root)
         self.protocol_transition=meta
         if meta.get('created'):
             LOG.info('NBA challenger successor registered: old=%s new=%s; separate prospective cohort',
