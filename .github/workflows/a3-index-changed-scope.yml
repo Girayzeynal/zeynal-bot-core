@@ -59,16 +59,41 @@ jobs:
         run: |
           python -m tools.p1_device_restart_overtime --help
           python - <<'PY'
-          import tempfile, pathlib, socket, sqlite3
+          import tempfile, pathlib, socket, sqlite3, os, json
           from tools.p1_device_restart_overtime import guard
+          from hybrid_engine.paired_checkpoint import DurablePrefix
+          from hybrid_engine.paired_incremental_index import ProtocolIndex, digest
           base=pathlib.Path(tempfile.mkdtemp()).resolve()
           scratch=base/'private';scratch.mkdir(mode=0o700)
           outside=base/'protected';outside.write_text('unchanged')
           db=base/'native.sqlite'
           with sqlite3.connect(db) as c:
               c.execute('create table proof (n int)')
+          archive=base/'archive';archive.mkdir()
+          folder=archive/'protocol';folder.mkdir()
+          source=folder/'asset.json';source.write_text('{"n":1}')
+          outside_fd=os.open(outside,os.O_WRONLY)
           guard(scratch)
+          try:
+              try:os.fdopen(outside_fd,'wb')
+              except PermissionError:pass
+              else:raise AssertionError('outside fd accepted')
+          finally:os.close(outside_fd)
           (scratch/'allowed').write_text('ok')
+          fd=os.open(scratch/'atomic',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+          with os.fdopen(fd,'wb') as stream:stream.write(b'allowed fd')
+          assert (scratch/'atomic').read_bytes()==b'allowed fd'
+          index=ProtocolIndex(scratch/'index',archive,folder,'test-validator')
+          def validate(raw):
+              value=json.loads(raw);return digest(value),value
+          index.read(source,purpose='payload',maximum=4096,expected=None,validate=validate)
+          index.save()
+          assert index.path.is_file()
+          cp=DurablePrefix(scratch/'index',archive,'test-validator',False)
+          payload=dict(identity=cp.identity,position=1,retired=False)
+          assert cp.write(cp.manifest,payload)
+          assert cp.read(cp.manifest)==payload
+          assert source.read_text()=='{"n":1}'
           for fn in (lambda: outside.write_text('changed'),lambda: outside.unlink(),
                      lambda: (scratch/'allowed').rename(outside),
                      lambda: socket.create_connection(('127.0.0.1',9))):
