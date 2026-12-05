@@ -126,3 +126,66 @@ class OvertimeContinuationWarmupTests(IsolatedAsyncioTestCase):
             self.assertEqual(warmup.status,'READY')
             fit.assert_called_once()
             load.assert_called_once()
+
+
+class RotationWarmupBridgeTests(IsolatedAsyncioTestCase):
+    async def test_rotation_only_reads_complete_fit_from_strict_native_scope(self):
+        from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
+        from hybrid_engine.rotation_cycle import prepared_rotation_overtime
+        from hybrid_engine.overtime_market_input import FIT_SLOT_SECONDS,replay
+        from hybrid_engine.overtime_research import fit
+        from hybrid_engine.data import Abstain
+        now=int(datetime(2026,11,30,12,tzinfo=timezone.utc).timestamp())
+        strict_store=object()
+        assessment=SimpleNamespace(worker=SimpleNamespace(store=object()),overtime_fits={})
+        cache={}
+        warmup=NBAOvertimeWarmup(assessment,clock=lambda:now,rotation_store=strict_store,rotation_cache=cache)
+        target=dict(league='NBA',season='2026/2027',fixture_id='next',fixture_start_utc=now+3600)
+        paths=np.full((64,4,2),25,dtype=np.int32)
+        with patch('time.time',return_value=now),patch(
+                'hybrid_engine.overtime_warmup.OvertimeArchiveContinuation') as scan,patch(
+                'hybrid_engine.overtime_market_input.earliest_rows',side_effect=AssertionError('DUPLICATE_COLD_READ')):
+            # An independent assessment fit is NOT trusted as a rotation fit.
+            independent=('2026/2027',now//FIT_SLOT_SECONDS,fit(cohort(now),cutoff_utc=now))
+            assessment.overtime_fits['NBA']=independent
+            scan.return_value.cutoff=now
+            scan.return_value.advance.side_effect=[None,cohort(now)]
+            await warmup.tick()
+            self.assertEqual(warmup.status,'ARCHIVE_CONTINUATION_PENDING')
+            self.assertEqual(cache,{})
+            with self.assertRaisesRegex(Abstain,'OVERTIME_WARMUP_PENDING'):
+                prepared_rotation_overtime(strict_store,target,paths,asof_utc=now,cache=cache)
+            await warmup.tick()
+            self.assertEqual(warmup.status,'READY')
+            scan.assert_called_once_with(strict_store,'NBA',2026,now)
+            self.assertIs(assessment.overtime_fits['NBA'],independent)
+            saved=cache['NBA']
+            original=paths.copy()
+            evidence=prepared_rotation_overtime(strict_store,target,paths,asof_utc=now,cache=cache)
+            self.assertEqual(evidence['model']['sha256'],saved[2]['sha256'])
+            self.assertFalse(evidence['calibrated'])
+            self.assertFalse(evidence['recommendation_enabled'])
+            ot=replay(evidence,target,paths,regulation_issued_utc=now)
+            self.assertTrue(np.array_equal(paths,original))
+            self.assertTrue(np.all((paths.sum(axis=1)+ot)[:,0]!=(paths.sum(axis=1)+ot)[:,1]))
+            self.assertIs(cache['NBA'],saved)
+            with self.assertRaisesRegex(Abstain,'OVERTIME_WARMUP_PENDING'):
+                prepared_rotation_overtime(strict_store,target,paths,asof_utc=now+FIT_SLOT_SECONDS,cache=cache)
+
+    async def test_incomplete_or_failed_warmup_does_not_publish_rotation_fit(self):
+        from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
+        now=1796039900
+        assessment=SimpleNamespace(worker=SimpleNamespace(store=object()),overtime_fits={})
+        rotation_cache={}
+        warmup=NBAOvertimeWarmup(assessment,clock=lambda:now,
+                                 rotation_store=object(),rotation_cache=rotation_cache)
+        with patch('hybrid_engine.overtime_warmup.OvertimeArchiveContinuation') as scan,patch(
+                'hybrid_engine.overtime_warmup.fit') as fit:
+            scan.return_value.cutoff=now
+            scan.return_value.advance.side_effect=[None,ValueError('OVERTIME_ARCHIVE_INVENTORY_CHANGED')]
+            await warmup.tick()
+            await warmup.tick()
+            self.assertEqual(warmup.status,'ARCHIVE_UNAVAILABLE')
+            self.assertEqual(rotation_cache,{})
+            self.assertEqual(assessment.overtime_fits,{})
+            fit.assert_not_called()
