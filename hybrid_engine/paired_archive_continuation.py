@@ -70,6 +70,12 @@ class PairedArchiveContinuation:
                                         for family, folder in self.members])
         self.plan_pins = plan_metadata(self.members)
         labels, archives = lookup_labels(reader)
+        # Keep original admission limits on the complete current label read,
+        # not just the smaller recovered frozen cohort.
+        if len(labels)>MAX_LABELS:
+            raise ValueError('PAIRED_CONTINUATION_LABEL_LIMIT')
+        if len(json.dumps(sorted((list(k),r) for k,r in labels.items()),allow_nan=False).encode())>MAX_LABEL_BYTES:
+            raise ValueError('PAIRED_CONTINUATION_LABEL_BYTES_LIMIT')
         self.index_dir = index_dir or os.environ.get('ZEYNAL_A3_INDEX_DIR')
         self.index_validator = validator_pin() if self.index_dir else None
         self.window_only = bool(window_only)
