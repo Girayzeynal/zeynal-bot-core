@@ -12,8 +12,14 @@ from hybrid_engine.overtime_research import fit
 
 
 class NBAOvertimeWarmup:
-    def __init__(self, assessments, *, clock=time.time):
+    def __init__(self, assessments, *, clock=time.time, rotation_store=None, rotation_cache=None):
         self.assessments = assessments
+        if (rotation_store is None)!=(rotation_cache is None):
+            raise ValueError('OVERTIME_ROTATION_STORE_AND_CACHE_REQUIRED')
+        # Rotation has a narrower native source allowlist. Its published fit
+        # must come from that exact store, never from an assessment cache miss.
+        self.store = assessments.worker.store if rotation_store is None else rotation_store
+        self.rotation_cache = rotation_cache
         self.clock = clock
         self.status = 'WAITING'
         self.scan = None
@@ -32,7 +38,7 @@ class NBAOvertimeWarmup:
         if self.scan is not None and self._slot(self.scan.cutoff)!=self._slot(cutoff):
             self.last_reason = 'SLOT_CHANGED_BEFORE_SLICE'
         if self.scan is None or self._slot(self.scan.cutoff)!=self._slot(cutoff):
-            self.scan=OvertimeArchiveContinuation(self.assessments.worker.store,'NBA',year,cutoff)
+            self.scan=OvertimeArchiveContinuation(self.store,'NBA',year,cutoff)
         try:
             rows=self.scan.advance()
         finally:
@@ -52,7 +58,7 @@ class NBAOvertimeWarmup:
     async def tick(self):
         cutoff = int(self.clock())
         key = self._slot(cutoff)
-        cache = self.assessments.overtime_fits
+        cache = self.assessments.overtime_fits if self.rotation_cache is None else self.rotation_cache
         if cache.get('NBA', ())[:2] == key:
             self.scan=None
             self.status = 'READY'
@@ -88,6 +94,10 @@ class NBAOvertimeWarmup:
             return
         if cache.get('NBA', ())[:2] != key:
             cache['NBA'] = (*key,model)
+        # Only the full verified scan can publish to the dedicated rotation
+        # cache. An assessment's independent cold read cannot populate it.
+        if self.rotation_cache is not None and self.assessments.overtime_fits.get('NBA', ())[:2] != key:
+            self.assessments.overtime_fits['NBA'] = cache['NBA']
         self.status = 'READY'
 
     async def run(self):
