@@ -172,7 +172,7 @@ class DurablePrefix:
             if not scan.position or any(v.get('status')!='READ' for v in scan.archives.values()):
                 return
             saved=self.write(self.manifest,dict(identity=self.identity,retired=False,
-                context=self.context(scan),position=scan.position,
+                context=self.context(scan),position=max(scan.position,self.saved_position),
                 label_keys=scan.checkpoint_label_keys,archives=scan.archives))
         if not saved:self.note='CHECKPOINT_WRITE_UNAVAILABLE'
 
@@ -229,7 +229,6 @@ class DurablePrefix:
             # Old counters are not fresh content validations.
             row.pop('incremental_index',None)
             row['restart_checkpoint_revalidated']=True
-            self.restored+=1
             return row,pairs
         except ERRORS:return None
 
