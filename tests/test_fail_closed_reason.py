@@ -101,3 +101,26 @@ def test_calibration_never_promoted(status):
 
 def test_review_only_not_promotion():
     assert calibration_notice(dict(status="CANDIDATE_FOR_MANUAL_REVIEW"))["status"]=="REVIEW_ONLY"
+
+
+def test_archived_background_carries_exact_gate_reason_without_new_calculation():
+    p=original("near",3000);review="c"*64
+    source=Mock(return_value=dict(status="P0_AUTO_REVIEW_READY",actual_cycle_requests=5,review_sha256=review))
+    body=dict(source_review_sha256=review,fixture_id="near",original_snapshot_sha256=digest(p),
+        status="ISOLATED_CURRENT_ASSESSMENT_NOT_ORIGINAL_FORECAST",release_sha="a"*40,forecast_created=False,
+        production_changed=False,computed_at_utc=NOW,
+        paired=dict(scenarios={"S0":{},"S1":{},"S2":{}},primary="S1",s2_conditional=True,
+                    gate=dict(reasons=["UNRESOLVED_OR_SINGLE_SOURCE_PARTICIPATION"])),
+        gate_evidence=dict(full_minute_packet_present=False,minute_packet_blocker="INCOMPLETE_AVAILABILITY_PLAYER_IDENTITY"))
+    calc=Mock(return_value=wrap(body));before=deepcopy(body)
+    w,_,_=setup([p],prepare=source,calc=calc)
+    r=w.tick()
+    assert r["status"]=="CANDIDATE_ARCHIVED"
+    assert "P0 | ARCHIVED_S2_HELD | INCOMPLETE_AVAILABILITY_PLAYER_IDENTITY" in "\n".join(w.render())
+    assert "DETAIL=UNRESOLVED_OR_SINGLE_SOURCE_PARTICIPATION" in "\n".join(w.render())
+    assert calc.call_count==1 and body==before
+
+
+def test_market_no_receipts_cause_visible_in_single_line():
+    n=candidate_notices(wrap(payload()),asof_utc=NOW+1)[1]
+    assert "DETAIL=NO_NATIVE_PRICE_RECEIPTS" in line(n)
