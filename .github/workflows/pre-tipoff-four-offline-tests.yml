@@ -1,0 +1,54 @@
+name: Pre-tipoff exact SHA four offline tests
+on:
+  push:
+    branches: [audit/pre-tipoff-four-offline-tests-20261206]
+    paths: ['.github/workflows/pre-tipoff-four-offline-tests.yml']
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '85f4eecd3f2428f816bf8dd0280e36069f30e79f'
+          persist-credentials: false
+      - name: Build isolated test image from exact immutable revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "85f4eecd3f2428f816bf8dd0280e36069f30e79f"
+          echo "TESTED_SOURCE_SHA=$(git rev-parse HEAD)"
+          context="$(mktemp -d)"
+          git archive HEAD | tar -x -C "$context"
+          cat > "$context/Dockerfile.offline-tests" <<'EOF'
+          FROM python:3.10-slim
+          WORKDIR /app
+          COPY requirements.txt requirements-test.txt ./
+          RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
+          COPY --chown=1000:1000 . /app/
+          ENV PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
+          USER 1000:1000
+          EOF
+          docker build -f "$context/Dockerfile.offline-tests" -t zeynal-pretipoff-offline "$context"
+      - name: Four independent pytest files, no network or live mounts
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -e ZEYNAL_TEST_PROVIDER_QUOTA_HOLD=1 \
+            -e ZEYNAL_STAGING_ACCEPTANCE_NO_ODDS=1 \
+            -e ZEYNAL_TEST_MARKET_AUTO_ENABLED=0 \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            zeynal-pretipoff-offline sh -c '
+              rc=0
+              for f in test_rotation_premium test_current_assessment_ui test_player_minutes test_overtime_research; do
+                echo "BEGIN_FILE=$f"
+                python -B -m pytest -q -ra -p no:cacheprovider "tests/$f.py"
+                code=$?
+                echo "END_FILE=$f EXIT=$code"
+                if [ "$code" -ne 0 ]; then rc=1; fi
+              done
+              exit "$rc"
+            '
