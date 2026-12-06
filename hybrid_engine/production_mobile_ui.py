@@ -862,7 +862,10 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                         if bound:
                             entry['decision_roster_partial_at_utc']=v['observed_at_utc']
                             entry.pop('decision_roster_fallback_missing',None)
-        note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:240])
+        from hybrid_engine.fail_closed_reason import background_notice, line
+        diagnostic=dict(auto,status='ABSTAIN',diagnostic_exception_codes=response.get('p0_diagnostic_exception_codes') or [])
+        if not diagnostic.get('reason'):diagnostic['reason']=blocked
+        note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:240])+'\n'+html.escape(line(background_notice(diagnostic)))
         summary=old_summary+'\n\n'+note+'\n'+clock
         if len(summary.encode('utf-16-le'))//2>3500:
             summary=('🏀 <b>'+html.escape(original['home']['official_name'])+' – '+
@@ -903,7 +906,9 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                 lines.append('📊 <b>Ayrı önceki model / periyot baremleri</b>'+snippet)
         lines.append('Aday SHA: '+candidate['sha256'])
         summary='\n'.join(lines)
-        pages('audit',[canonical])
+        from hybrid_engine.fail_closed_reason import candidate_notices, line
+        notices=candidate_notices(candidate,asof_utc=int(time.time()))
+        pages('audit',[canonical]+extra('\n'.join(html.escape(line(v)) for v in notices)))
         pages('period',extra(nba_p0_scenario_text(paired))+['<b>AYRI ÖNCEKİ MODEL — P0 DEĞİL</b>']+existing('period'))
         distribution=p.get('primary_distribution') or {}
         if distribution and distribution.get('scenario')==primary:
