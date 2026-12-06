@@ -1,4 +1,4 @@
-name: Fail-closed reason presentation regression
+name: Fail-closed reason presentation regression final gate witness
 on:
   push:
     branches: [audit/fail-closed-reason-codes-20261206]
