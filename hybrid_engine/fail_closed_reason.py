@@ -162,7 +162,7 @@ def background_notice(report):
                     ["S2_CONDITIONAL_CAUSE_NOT_RECORDED"],primary+"_AT_CAPTURE")
             return _notice("P0","ARCHIVED",["ARCHIVED_CANDIDATE_OBSERVED"],primary+"_AT_CAPTURE")
         return _notice("P0","ARCHIVE_REUSED",["ARCHIVED_CANDIDATE_OBSERVED"],"NOT_REPORTED")
-    if status in WAIT:
+    if isinstance(status,str) and status in WAIT:
         return _notice("P0","WAIT",list(codes(status))+reasons,"NO_NEW_P0")
     source=report.get("source_failure")
     if isinstance(source,dict):
@@ -178,7 +178,7 @@ def background_notice(report):
         c for v in (report.get("diagnostic_exception_codes") or ()) for c in codes(v))
         if c not in GENERIC]
     return _notice("P0","ABSTAIN" if status=="ABSTAIN" else "NO_NEW_CANDIDATE",
-        list(codes(status))+reasons,"NO_NEW_P0",primary=explicit[-1] if explicit else None)
+        list(codes(status))+reasons,"NO_NEW_P0",primary=explicit[-1] if explicit else (("P0_AUTO_SOURCE_HTTP_"+str(source["http_status"])) if isinstance(source,dict) and type(source.get("http_status")) is int and source["http_status"] in (401,403,429) else None))
 
 
 def candidate_notices(wrapper,*,asof_utc):
