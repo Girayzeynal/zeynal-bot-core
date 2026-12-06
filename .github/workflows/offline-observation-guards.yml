@@ -1,0 +1,46 @@
+name: Offline observation and admission guards
+on:
+  push:
+    branches: [audit/offline-market-admission-guards-20261206]
+    paths: ['.github/workflows/offline-observation-guards.yml']
+permissions:
+  contents: read
+jobs:
+  offline-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify protected source unchanged
+        run: |
+          set -euo pipefail
+          echo "TESTED_SHA=$(git rev-parse HEAD)"
+          git merge-base --is-ancestor 85f4eecd3f2428f816bf8dd0280e36069f30e79f HEAD
+          git diff --name-only 85f4eecd3f2428f816bf8dd0280e36069f30e79f HEAD | tee /tmp/changed
+          test "$(sort /tmp/changed)" = "$(printf '%s\n' '.github/workflows/offline-observation-guards.yml' 'hybrid_engine/offline_observation_guards.py' 'tests/test_offline_observation_guards.py' | sort)"
+          context="$(mktemp -d)"
+          git archive HEAD | tar -x -C "$context"
+          cat > "$context/Dockerfile.offline-tests" <<'EOF'
+          FROM python:3.10-slim
+          WORKDIR /app
+          COPY requirements.txt requirements-test.txt ./
+          RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
+          COPY --chown=1000:1000 . /app/
+          ENV PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
+          USER 1000:1000
+          EOF
+          docker build -f "$context/Dockerfile.offline-tests" -t zeynal-offline-guards "$context"
+      - name: Compile and run isolated regression with no network or mounts
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            zeynal-offline-guards sh -c '
+              set -eu
+              PYTHONPYCACHEPREFIX=/tmp/compile python -m py_compile hybrid_engine/offline_observation_guards.py tests/test_offline_observation_guards.py
+              echo PY_COMPILE_PASS
+              python -B -m pytest -q -ra -p no:cacheprovider tests/test_offline_observation_guards.py
+              python -B -m pytest -q -ra -p no:cacheprovider tests/test_iddaa_bulletin.py tests/test_current_market_review.py tests/test_adaptive_research.py tests/test_first_forecast_walkforward.py tests/test_player_shadow.py tests/test_overtime_research.py
+            '
