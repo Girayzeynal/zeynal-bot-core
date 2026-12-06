@@ -115,6 +115,8 @@ class P0Background:
         except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
             from hybrid_engine.runtime_reports import failure
             report.update(status='ABSTAIN',reason=failure(exc))
+            from hybrid_engine.fail_closed_reason import exception_codes
+            report['diagnostic_exception_codes']=list(exception_codes(exc))
             if fid is not None and 'phase' in report:
                 self.attempted[(fid,report['phase'])]=now
             return report
@@ -152,4 +154,6 @@ class P0Background:
         if r.get('candidate_sha256'):
             lines.append('Ayrı P0 SHA: '+r['candidate_sha256']+' · seçili '+str(r['primary'])+
                          ' · S2 koşullu '+str(r['s2_conditional'])+' · dakika paketi '+str(r['minute_packet_present']))
+        from hybrid_engine.fail_closed_reason import background_notice, line
+        lines.append(line(background_notice(r)))
         return lines
