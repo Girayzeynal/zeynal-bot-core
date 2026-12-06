@@ -111,6 +111,12 @@ class P0Background:
             report.update(status='CANDIDATE_ARCHIVED',candidate_sha256=result['sha256'],
                 primary=p['paired']['primary'],s2_conditional=p['paired']['s2_conditional'],
                 minute_packet_present=p['gate_evidence']['full_minute_packet_present'])
+            # Preserve existing gate explanations only; never infer a decision.
+            from hybrid_engine.fail_closed_reason import codes
+            gate=p['paired'].get('gate') or {}
+            report['diagnostic_gate_codes']=list(dict.fromkeys(
+                c for v in [*(gate.get('reasons') or []),p['gate_evidence'].get('minute_packet_blocker')]
+                for c in codes(v)))
             return report
         except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
             from hybrid_engine.runtime_reports import failure
