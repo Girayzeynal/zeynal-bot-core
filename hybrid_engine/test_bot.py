@@ -771,6 +771,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                     candidate=await asyncio.to_thread(assess)
                     return response,candidate,None
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError,sqlite3.Error) as exc:
+                    from hybrid_engine.fail_closed_reason import exception_codes
+                    response['p0_diagnostic_exception_codes']=list(exception_codes(exc))
                     return response,None,str(exc)
         app.bot_data['verified_analysis_service']=P0CurrentDisplay()
         app.bot_data['nba_p0_archive_root']=str(p0_root)
