@@ -143,9 +143,12 @@ def _notice(layer,status,reasons,model,*,primary=None):
 
 
 def line(n):
-    return " | ".join((n["layer"],n["status"],n["reason_code"],
+    fields=[n["layer"],n["status"],n["reason_code"],
         "EVIDENCE="+(n["evidence"] or "UNKNOWN_OR_NOT_APPLICABLE"),
-        "MODEL="+n["selected_model"]))
+        "MODEL="+n["selected_model"]]
+    other=[v for v in n["reason_chain"] if v!=n["reason_code"]]
+    if other:fields.append("DETAIL="+",".join(other[:6]))
+    return " | ".join(fields)
 
 
 def background_notice(report):
@@ -159,6 +162,7 @@ def background_notice(report):
         if status=="CANDIDATE_ARCHIVED" and primary in ("S0","S1","S2"):
             if report.get("s2_conditional") is True:
                 return _notice("P0","ARCHIVED_S2_HELD",
+                    [c for v in (report.get("diagnostic_gate_codes") or ()) for c in codes(v)] or
                     ["S2_CONDITIONAL_CAUSE_NOT_RECORDED"],primary+"_AT_CAPTURE")
             return _notice("P0","ARCHIVED",["ARCHIVED_CANDIDATE_OBSERVED"],primary+"_AT_CAPTURE")
         return _notice("P0","ARCHIVE_REUSED",["ARCHIVED_CANDIDATE_OBSERVED"],"NOT_REPORTED")
