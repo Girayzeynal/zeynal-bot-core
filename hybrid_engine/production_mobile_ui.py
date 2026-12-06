@@ -863,7 +863,7 @@ def nba_p0_mobile_report(response,state,chat_id,*,candidate=None,blocked=None):
                             entry['decision_roster_partial_at_utc']=v['observed_at_utc']
                             entry.pop('decision_roster_fallback_missing',None)
         from hybrid_engine.fail_closed_reason import background_notice, line
-        diagnostic=dict(auto,status='ABSTAIN',diagnostic_exception_codes=response.get('p0_diagnostic_exception_codes') or [])
+        diagnostic=dict(auto,status='ABSTAIN',diagnostic_source_status=auto.get('status'),diagnostic_exception_codes=response.get('p0_diagnostic_exception_codes') or [])
         if not diagnostic.get('reason'):diagnostic['reason']=blocked
         note='P0 güncel aday: yayımlanmadı — '+html.escape(str(blocked or 'VERİ BEKLENİYOR')[:240])+'\n'+html.escape(line(background_notice(diagnostic)))
         summary=old_summary+'\n\n'+note+'\n'+clock
