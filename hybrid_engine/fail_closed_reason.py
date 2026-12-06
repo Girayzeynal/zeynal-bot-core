@@ -151,7 +151,7 @@ def line(n):
 def background_notice(report):
     """Read the worker's actual status; no claim of fresh delivery or fallback."""
     status=report.get("status")
-    reasons=list(codes(report.get("reason")))
+    reasons=list(codes(report.get("diagnostic_source_status")))+list(codes(report.get("reason")))
     for v in report.get("diagnostic_exception_codes") or ():
         reasons.extend(codes(v))
     if status in ("CANDIDATE_ARCHIVED","SAME_REVIEW_ALREADY_COMPUTED"):
