@@ -33,7 +33,7 @@ SHA="34cc2606034576925703ed2370a512c4235092fa"
 PIN="c00070458f1893d6050db944266d9b6a53c933027d79227944580ce46679fcc0"
 SEMANTIC="332f018e5e7191984f68ea1acc8d58b8f49d4e3c72d5fec947de19e86a790124"
 HOME=Path.home()
-CHECKOUT=HOME/"zeynal-runtime-final.1vGmBa"
+CHECKOUT=HOME/".local/share/zeynal-audit-bridge-v3/checkout"
 ROOT=HOME/"zeynal-first-turn-v3.PDom8x"
 SNAP=ROOT/"snapshot"
 OUT=ROOT/"audit-bridge-v3-34cc260"
@@ -157,7 +157,8 @@ def child(profile=False):
     # Logs remain local; bounded output monitored by a file size limit.
     # Process group belongs only to this worker; never signal the bot.
     def limit():
-        os.nice(10)
+        try:os.nice(10)
+        except OSError:pass  # PRoot may not implement nice; do not claim priority.
     fd,name=tempfile.mkstemp(prefix="bridge-worker-",suffix=".log",dir=OUT)
     with os.fdopen(fd,"wb") as log:
         p=subprocess.Popen(cmd,cwd=CHECKOUT,env=env(),stdin=subprocess.DEVNULL,
@@ -200,7 +201,11 @@ def acceptance(progress,notify):
     if not progress.get("warm"):
         if not history or history[-1]["status"]!="INCREMENTAL_AUDIT_COMPLETE":
             for _ in range(MAX_ROUNDS):
-                result=child();history.append(result);notify(progress)
+                result=child()
+                previous=history[-1]["committed_rows"] if history else 0
+                if result["committed_before"]!=previous:
+                    progress["cold_measurement_incomplete"]=True
+                history.append(result);notify(progress)
                 if result["status"]=="INCREMENTAL_AUDIT_COMPLETE":break
                 if result["committed_rows"] is None or result["committed_rows"]<=result["committed_before"]:
                     raise ValueError("NO_CURSOR_PROGRESS")
@@ -212,6 +217,7 @@ def acceptance(progress,notify):
     if not progress.get("profile"):
         progress["profile"]=child(True);notify(progress)
     return dict(status="ACCEPTANCE_OBSERVED",release_sha=SHA,snapshot_sha256=PIN,semantic_sha256=SEMANTIC,
+        cold_measurement_complete=not progress.get("cold_measurement_incomplete",False),
         cold_seconds=round(sum(x["seconds"] for x in history),3),cold_slices=len(history),
         cold_physical_reads=sum(x["asset_stats"]["physical_reads"] for x in history),
         warm_seconds=w["seconds"],warm_physical_reads=w["asset_stats"]["physical_reads"],
@@ -234,6 +240,9 @@ def post(token,body):
 
 def poll(token,state,path,progress_path):
     verify_private(token,ISSUE)
+    pending=STATE/"pending-receipt.json"
+    if pending.exists():
+        post(token,read_state(pending,{}));pending.unlink()
     rows=[]
     for page in range(1,11):
         query=urllib.parse.urlencode(dict(since=state["since"],per_page=100,page=page))
@@ -260,13 +269,24 @@ def poll(token,state,path,progress_path):
                     save(progress_path,p)
                     last=p.get("cold",[])[-1]
                     print("AUDIT_CURSOR",last["committed_rows"],last["status"],flush=True)
-                result=acceptance(progress,notify)
+                    phase="PROFILE" if p.get("profile") else "WARM" if p.get("warm") else "COLD"
+                    try:
+                        post(token,dict(task_id=cid,task=name,at_utc=utc(),result=dict(status="TASK_PROGRESS",
+                            phase=phase,committed_rows=last["committed_rows"],total_rows=last["total_rows"],
+                            release_sha=SHA,snapshot_sha256=PIN)))
+                    except (OSError,ValueError,KeyError,TypeError):
+                        print("PROGRESS_DELIVERY_DEFERRED",flush=True)
+                if progress.get("profile") and progress.get("warm"):
+                    result=acceptance(progress,notify)
+                    result["receipt_scope"]="PREVIOUS_COMPLETED_ACCEPTANCE"
+                else:result=acceptance(progress,notify)
         except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError) as exc:
             label=str(exc)
             result=dict(status="REFUSED",reason=label if re.fullmatch(r"[A-Z][A-Z0-9_]{1,80}",label) else type(exc).__name__)
         receipt=dict(task_id=cid,task=name,at_utc=utc(),result=result)
         save(STATE/"last-receipt.json",receipt)
-        post(token,receipt)
+        save(pending,receipt)
+        post(token,receipt);pending.unlink()
 
 def main():
     p=argparse.ArgumentParser()
@@ -287,6 +307,7 @@ def main():
         state=read_state(path,dict(since=utc(),last_id=0))
         save(path,state)
         print("BRIDGE_READY_AUDIT_V3",flush=True)
+        post(token,dict(task="startup",at_utc=utc(),result=dict(status="READY_PINNED_OFFLINE_ONLY",release_sha=SHA,snapshot_sha256=PIN)))
         while True:
             try:poll(token,state,path,STATE/"progress.json")
             except (OSError,ValueError,KeyError,TypeError,urllib.error.HTTPError) as exc:

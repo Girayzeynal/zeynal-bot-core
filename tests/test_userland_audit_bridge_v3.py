@@ -37,6 +37,12 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(r["cold_slices"],2);self.assertTrue(r["warm_target_pass"])
         with patch.object(b,"child",side_effect=AssertionError("replay")):
             self.assertEqual(b.acceptance(p,lambda _:None),r)
+    def test_unreported_committed_prefix_marks_cold_measurement_incomplete(self):
+        final=b.summary(sample("INCREMENTAL_AUDIT_COMPLETE",155,80))
+        warm=b.summary(sample());profile=dict(audit=warm,phases={"archive_audit_ledger":2})
+        with patch.object(b,"child",side_effect=[final,warm,profile]):
+            result=b.acceptance({},lambda _:None)
+        self.assertFalse(result["cold_measurement_complete"])
     def test_no_progress_refused(self):
         p={}
         with patch.object(b,"child",return_value=b.summary(sample("INCREMENTAL_AUDIT_DEFERRED",1,1))):
