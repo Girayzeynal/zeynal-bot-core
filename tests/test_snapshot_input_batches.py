@@ -63,6 +63,33 @@ class BatchTests(unittest.TestCase):
             target.write_bytes(b"z"*10)
             with self.assertRaisesRegex(ValueError,"COMMITTED_FILE_PIN"):
                 copy_inputs(self.source,self.data,self.ev)
+    def test_window_budget_defers_deterministic_suffix(self):
+        with self.policy(),patch.multiple(b,WINDOW_BYTES=35,WINDOW_FILES=3):
+            events=[]
+            for cursor in (3,6,9):
+                with self.assertRaises(b.SnapshotDeferred) as caught:
+                    copy_inputs(self.source,self.data,self.ev,progress=events.append)
+                r=caught.exception.report
+                self.assertEqual(r["reason"],"WINDOW_COPY_BUDGET")
+                self.assertEqual(r["cursor"],cursor)
+                self.assertEqual(r["window_copied_bytes"],30)
+                self.assertEqual(r["deferred_files"],10-cursor)
+                self.assertEqual(r["deferred_bytes"],100-10*cursor)
+            final=copy_inputs(self.source,self.data,self.ev,progress=events.append)
+            self.assertEqual(final["copied_bytes"],100)
+            self.assertEqual(final["first_window_bytes"],30)
+            self.assertTrue(all(x["window_copied_bytes"]<=35 for x in events if x["status"]=="SNAPSHOT_COPY_PROGRESS"))
+    def test_diagnose_names_oversize_and_bad_json_without_aborting(self):
+        with self.policy():
+            (self.source/b.ROOTS[0]/"large.json").write_bytes(b"x"*21)
+            r=b.diagnose(self.source,check_content=True)
+            self.assertEqual(r["oversized_files_count"],1)
+            self.assertEqual(r["largest_files"][0]["file"],"live-nba/assets/large.json")
+            self.assertEqual(r["invalid_json_count"],10)
+            self.assertEqual(r["content_checked_files"],10)
+            self.assertEqual(r["content_check"],"JSON_SYNTAX_ONLY")
+            with self.assertRaisesRegex(ValueError,"large.json"):
+                copy_inputs(self.source,self.data,self.ev)
     def test_source_mutation_refused(self):
         with self.policy():
             with self.assertRaises(b.SnapshotDeferred):copy_inputs(self.source,self.data,self.ev,max_batches=1)

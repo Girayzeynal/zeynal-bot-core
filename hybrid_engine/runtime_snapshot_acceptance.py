@@ -7,7 +7,7 @@ NOT a global atomic snapshot of all leagues or an authenticated Telegram E2E.
 """
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -51,7 +51,35 @@ def copy_pinned(source,target,expected=None):
     return row
 
 
-def clone_segment(source,target,pin):
+@contextmanager
+def capture_lock(path,*,wait_seconds=120,progress=None):
+    """Only retry contention on the real existing source lock, never replace it."""
+    if type(wait_seconds) is not int or not 0<=wait_seconds<=120:
+        raise ValueError("SNAPSHOT_LOCK_WAIT_RANGE")
+    started=time.monotonic();attempts=0;last_report=-15.0
+    while True:
+        attempts+=1
+        with ExitStack() as stack:
+            try:stack.enter_context(held_existing_lock(path))
+            except StorageRefused as exc:
+                if str(exc)!="P0_CUTOVER_WRITER_ACTIVE":raise
+                elapsed=time.monotonic()-started
+                if elapsed>=wait_seconds:
+                    raise SnapshotDeferred(dict(status="SNAPSHOT_SOURCE_LOCK_DEFERRED",
+                        reason="LIVE_SEGMENT_LOCK_BUSY",lock_name=path.name,attempts=attempts,
+                        waited_seconds=round(elapsed,3),retry_at_utc=int(time.time())+15,
+                        resume_required=True,components_captured=False)) from None
+                if progress and elapsed-last_report>=15:
+                    progress(dict(status="SNAPSHOT_WAITING_SOURCE_LOCK",lock_name=path.name,
+                                  attempts=attempts,waited_seconds=round(elapsed,3),wait_limit_seconds=wait_seconds))
+                    last_report=elapsed
+            else:
+                yield dict(lock_attempts=attempts,lock_wait_seconds=round(time.monotonic()-started,3))
+                return
+        time.sleep(min(2.,max(0.,wait_seconds-(time.monotonic()-started))))
+
+
+def clone_segment(source,target,pin,*,lock_wait_seconds=120,progress=None):
     source=local_path(source);target=fresh_path(target)
     if source==target or source in target.parents or target in source.parents:
         raise ValueError("SNAPSHOT_ROOT_OVERLAP")
@@ -59,7 +87,7 @@ def clone_segment(source,target,pin):
     started=int(time.time())
     # Capture membership under the existing lock only. Source files are
     # append-only once sealed; verify their bytes during the unlocked copy.
-    with held_existing_lock(source/".storage-cycle.lock"):
+    with capture_lock(source/".storage-cycle.lock",wait_seconds=lock_wait_seconds,progress=progress) as lock_report:
         rows,head,generation=view._load_sealed()
         sizes=_native_inventory(view.root)
         if set(sizes)!=set(rows) or any(sizes[k]!=v["size"] for k,v in rows.items()):
@@ -88,7 +116,7 @@ def clone_segment(source,target,pin):
     with copied.cycle():
         used,files,active,_,segments=copied.usage()
         if active or segments!=generation:raise ValueError("SNAPSHOT_SEGMENT_REOPEN")
-    return dict(baseline_sha256=pin,sealed_head_sha256=head,generation=generation,
+    return dict(**lock_report,baseline_sha256=pin,sealed_head_sha256=head,generation=generation,
                 native_files=files,incremental_bytes=used,capacity_bytes=copied.history_cap,
                 captured_at_utc=captured,started_at_utc=started,
                 copied_at_utc=int(time.time()),control_preserved=True)
@@ -176,22 +204,30 @@ def active_settings():
     return matches[0]
 
 
-def prepare(source_data,source_workspace,pin,dest,*,resume=False,max_batches=None,progress=None):
+def prepare(source_data,source_workspace,pin,dest,*,resume=False,max_batches=None,progress=None,lock_wait_seconds=120):
     source_data=local_path(source_data);source_workspace=local_path(source_workspace);dest=local_path(dest)
     for p in (source_data,source_workspace):
         if p==dest or p in dest.parents or dest in p.parents:raise ValueError("SNAPSHOT_ROOT_OVERLAP")
     if not re.fullmatch("[0-9a-f]{64}",pin):raise ValueError("SNAPSHOT_EXPLICIT_BASELINE_PIN")
     if not resume:
         fresh_path(dest);dest.mkdir(mode=0o700)
-    elif not dest.is_dir() or not (dest/"components.json").is_file():
-        raise ValueError("SNAPSHOT_RESUME_COMPONENTS_REQUIRED")
+    elif not dest.is_dir() or not (dest/"intent.json").is_file():
+        raise ValueError("SNAPSHOT_RESUME_INTENT_REQUIRED")
     with exclusive(dest/"prepare.lock"):
         if (dest/"snapshot.json").exists() or (dest/"first-turn.started").exists():
             raise ValueError("SNAPSHOT_ALREADY_FINALIZED")
         data=dest/"data";evidence=dest/"evidence"
         component=dest/"components.json"
         scope=dict(source_data=str(source_data),source_workspace=str(source_workspace),baseline_sha256=pin)
+        intent=dest/"intent.json"
+        intent_body=json.dumps(scope,sort_keys=True,separators=(",",":")).encode()
         if resume:
+            if intent.is_symlink() or intent.read_bytes()!=intent_body or (dest/"intent.sha256").read_text().strip()!=hashlib.sha256(intent_body).hexdigest():
+                raise ValueError("SNAPSHOT_RESUME_SCOPE_MISMATCH")
+        else:
+            write_new(intent,intent_body)
+            write_new(dest/"intent.sha256",(hashlib.sha256(intent_body).hexdigest()+"\n").encode())
+        if resume and component.is_file():
             raw=component.read_bytes()
             if hashlib.sha256(raw).hexdigest()!=(dest/"components.sha256").read_text().strip():
                 raise ValueError("SNAPSHOT_COMPONENT_PIN")
@@ -206,8 +242,13 @@ def prepare(source_data,source_workspace,pin,dest,*,resume=False,max_batches=Non
                 if head!=p0["sealed_head_sha256"] or generation!=p0["generation"]:
                     raise ValueError("SNAPSHOT_SEGMENT_HEAD_CHANGED")
         else:
+            # A busy source lock leaves only intent metadata; no partial
+            # component can be mistaken for an admitted snapshot.
+            if any(p.exists() or p.is_symlink() for p in (data,evidence,dest/"segment",component,dest/"components.sha256")):
+                raise ValueError("SNAPSHOT_PARTIAL_COMPONENTS_NEW_DESTINATION_REQUIRED")
+            p0=clone_segment(source_workspace,dest/"segment",pin,
+                             lock_wait_seconds=lock_wait_seconds,progress=progress)
             data.mkdir(mode=0o700);evidence.mkdir(mode=0o700)
-            p0=clone_segment(source_workspace,dest/"segment",pin)
             (data/"live-nba").mkdir(mode=0o700)
             db=online_backup(source_data/"live-nba/nba-hybrid.sqlite",data/"live-nba/nba-hybrid.sqlite")
             raw=json.dumps(dict(scope=scope,p0=p0,sqlite=db),sort_keys=True,separators=(",",":")).encode()
@@ -365,6 +406,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination")
     parser.add_argument("--diagnose-only",action="store_true")
+    parser.add_argument("--diagnose-content",action="store_true")
+    parser.add_argument("--lock-wait-seconds",type=int,default=120)
     parser.add_argument("--resume",action="store_true")
     parser.add_argument("--max-copy-batches",type=int)
     parser.add_argument("--source-data");parser.add_argument("--source-workspace");parser.add_argument("--baseline-sha")
@@ -375,18 +418,19 @@ def main():
         if any(explicit) and not all(explicit):raise ValueError("SNAPSHOT_ALL_EXPLICIT_PATHS_REQUIRED")
         settings=dict(source_data=args.source_data,workspace=args.source_workspace,pin=args.baseline_sha) if all(explicit) else active_settings()
         if args.diagnose_only:
-            print(json.dumps(dict(status="SNAPSHOT_INPUT_DIAGNOSIS",**diagnose(settings["source_data"])),sort_keys=True),flush=True)
+            print(json.dumps(dict(status="SNAPSHOT_INPUT_DIAGNOSIS",**diagnose(settings["source_data"],check_content=args.diagnose_content)),sort_keys=True),flush=True)
             return
         if not args.destination:raise ValueError("SNAPSHOT_DESTINATION_REQUIRED")
         def emit(report):print(json.dumps(report,ensure_ascii=False,sort_keys=True),flush=True)
         emit(prepare(settings["source_data"],settings["workspace"],settings["pin"],args.destination,
-                     resume=args.resume,max_batches=args.max_copy_batches,progress=emit))
+                     resume=args.resume,max_batches=args.max_copy_batches,progress=emit,lock_wait_seconds=args.lock_wait_seconds))
         if args.run_first_turn:emit(asyncio.run(first_turn(args.destination)))
     except SnapshotDeferred as exc:
         print(json.dumps(dict(exc.report,destination=args.destination,first_turn_started=False,
                               provider_queries=0,production_changed=False),sort_keys=True),flush=True)
+        return 75
     except (ValueError,OSError,KeyError,TypeError,sqlite3.Error,RuntimeError) as exc:
         parser.exit(2,"SNAPSHOT_OR_FIRST_TURN_REFUSED: "+type(exc).__name__+" "+str(exc)[:400]+"\n")
 
 
-if __name__=="__main__":main()
+if __name__=="__main__":raise SystemExit(main())

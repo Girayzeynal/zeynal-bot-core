@@ -7,7 +7,8 @@ import sqlite3
 import unittest
 from p0_test_cleanup import SyntheticDirectory
 from hybrid_engine.p0_segment_storage import NativeP0Archive
-from hybrid_engine.runtime_snapshot_acceptance import clone_segment,online_backup,copy_inputs
+from hybrid_engine.runtime_snapshot_acceptance import clone_segment,online_backup,copy_inputs,prepare
+from hybrid_engine.snapshot_input_batches import SnapshotDeferred
 from core.team_identity import digest
 
 class SnapshotTests(unittest.TestCase):
@@ -22,8 +23,9 @@ class SnapshotTests(unittest.TestCase):
         lock=v.workspace/".storage-cycle.lock"
         with lock.open("rb") as f:
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            with self.assertRaisesRegex(ValueError,"WRITER_ACTIVE"):
-                clone_segment(v.workspace,self.root/"blocked",v.baseline_sha256)
+            with self.assertRaises(SnapshotDeferred) as caught:
+                clone_segment(v.workspace,self.root/"blocked",v.baseline_sha256,lock_wait_seconds=0)
+            self.assertEqual(caught.exception.report["reason"],"LIVE_SEGMENT_LOCK_BUSY")
         self.assertFalse((self.root/"blocked").exists())
         report=clone_segment(v.workspace,self.root/"clone",v.baseline_sha256)
         self.assertEqual(report["generation"],1)
@@ -31,6 +33,42 @@ class SnapshotTests(unittest.TestCase):
         clone=NativeP0Archive(self.root/"clone",v.baseline_sha256)
         with clone.cycle():self.assertEqual((clone.root/"more.json").read_bytes(),b"new")
         self.assertEqual((legacy/"proof.json").read_bytes(),b"original")
+    def test_prepare_busy_then_resume_same_destination(self):
+        import fcntl
+        from live_analysis_ledger import LiveAnalysisLedger
+        legacy=self.root/"legacy";legacy.mkdir();(legacy/"proof.json").write_bytes(b"original")
+        v=NativeP0Archive.create(legacy,self.root/"active",physical_floor=0)
+        with v.cycle():pass
+        source=self.root/"source";(source/"live-nba/assets").mkdir(parents=True)
+        (source/"adaptive-v2/inputs").mkdir(parents=True)
+        LiveAnalysisLedger(source/"live-nba/nba-hybrid.sqlite")
+        dest=self.root/"result"
+        lock=v.workspace/".storage-cycle.lock"
+        with lock.open("rb") as f:
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaises(SnapshotDeferred) as caught:
+                prepare(source,v.workspace,v.baseline_sha256,dest,lock_wait_seconds=0)
+            self.assertEqual(caught.exception.report["status"],"SNAPSHOT_SOURCE_LOCK_DEFERRED")
+            self.assertFalse((dest/"segment").exists())
+            self.assertFalse((dest/"snapshot.json").exists())
+            self.assertTrue((dest/"intent.json").is_file())
+        r=prepare(source,v.workspace,v.baseline_sha256,dest,resume=True,lock_wait_seconds=0)
+        self.assertEqual(r["status"],"CONSISTENT_COMPONENT_SNAPSHOT_PASS")
+        self.assertNotEqual((dest/"segment/.storage-cycle.lock").stat().st_ino,lock.stat().st_ino)
+        self.assertEqual((legacy/"proof.json").read_bytes(),b"original")
+    def test_lock_wait_retries_only_contention(self):
+        import fcntl
+        from unittest.mock import patch
+        legacy=self.root/"legacy";legacy.mkdir();(legacy/"proof.json").write_bytes(b"original")
+        v=NativeP0Archive.create(legacy,self.root/"active",physical_floor=0)
+        with v.cycle():pass
+        with (v.workspace/".storage-cycle.lock").open("rb") as f:
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            events=[]
+            with patch("hybrid_engine.runtime_snapshot_acceptance.time.sleep",side_effect=lambda _:fcntl.flock(f,fcntl.LOCK_UN)):
+                r=clone_segment(v.workspace,self.root/"clone",v.baseline_sha256,lock_wait_seconds=120,progress=events.append)
+            self.assertEqual(r["lock_attempts"],2)
+            self.assertEqual(events[0]["status"],"SNAPSHOT_WAITING_SOURCE_LOCK")
     def test_online_backup_reads_committed_wal_not_uncommitted(self):
         source=self.root/"source.sqlite";target=self.root/"copy.sqlite"
         with closing(sqlite3.connect(source)) as db:
