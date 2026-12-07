@@ -37,6 +37,30 @@ class GuardedWriterTests(unittest.TestCase):
         self.assertEqual(list(v.active.iterdir()),[])
         with v.cycle():pass
         self.assertEqual(self.old.read_bytes(),b'old')
+    def test_readonly_legacy_roster_lock_and_real_failure_writer(self):
+        (self.legacy/'roster').mkdir()
+        lock=self.legacy/'roster'/'.nba-source-access.lock'
+        lock.write_bytes(b'')
+        lock.chmod(0o400)
+        view=NativeP0Archive.create(self.legacy,self.root/'with-lock',physical_floor=0)
+        copy=view.root/'roster'/lock.name
+        now=int(time.time());cache=SharedRosterCache(view.root/'roster',clock=lambda:now)
+        P0AutomaticSources(view.root,cache,archive_view=view)
+        calls=[]
+        def fail(url,*,deadline,**kw):
+            calls.append(url)
+            return dict(status='SOURCE_HTTP_ERROR',http_status=429,actual_http_attempted=True)
+        reviewer=SharedRosterReview(cache,getter=fail,clock=lambda:now,abort_cycle=True)
+        url=PREFIX+'summary?event=123'
+        with view.cycle():
+            with self.assertRaises(ValueError):reviewer._get(url,time.monotonic()+10)
+            self.assertEqual(len(list((view.root/'roster').glob('nba-source-failure-*.json'))),1)
+        self.assertEqual(calls,[url])
+        self.assertEqual(copy.read_bytes(),b'')
+        self.assertEqual(copy.stat().st_mode & 0o777,0o400)
+        self.assertEqual(lock.stat().st_mode & 0o777,0o400)
+        with view.cycle():pass
+
     def test_untracked_write_is_not_sealed(self):
         v=self.view
         with self.assertRaisesRegex(StorageRefused,'UNTRACKED_NATIVE_WRITE'):

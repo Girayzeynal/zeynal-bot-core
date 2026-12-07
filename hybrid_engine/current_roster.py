@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import threading
 import time
@@ -180,13 +181,18 @@ def roster_source_backoff(directory,now):
     return active
 
 
-def persistent_roster_request(directory,getter,url,*,deadline,clock=time.time,publisher=publish_json):
+def persistent_roster_request(directory,getter,url,*,deadline,clock=time.time,publisher=publish_json,sealed_lock=False):
     """One request under an archive-local lock. No reset, no URL probing."""
     import fcntl
     if not allowed_url(url):raise ValueError('ROSTER_SOURCE_URL_REFUSED')
     root=local_path(directory);root.mkdir(parents=True,exist_ok=True)
-    fd=os.open(root/'.nba-source-access.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,'r+') as lock:
+    flags=(os.O_RDONLY if sealed_lock else os.O_CREAT|os.O_RDWR)|os.O_NOFOLLOW
+    fd=os.open(root/'.nba-source-access.lock',flags,0o600)
+    with os.fdopen(fd,'r' if sealed_lock else 'r+') as lock:
+        if sealed_lock:
+            st=os.fstat(lock.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size!=0:
+                raise ValueError('P0_STORAGE_ROSTER_LOCK_INVALID')
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return dict(status='ROSTER_SOURCE_BUSY_NO_REQUEST')
         now=int(clock());active=roster_source_backoff(root,now)
@@ -542,7 +548,7 @@ class CurrentRosterReview:
             raise ValueError('ROSTER_SOURCE_COOLDOWN')
         if self.guarded_publication:
             self.byte_publisher(self.backoff_directory/'.nba-source-access.lock',b'')
-            r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock,publisher=self.publisher)
+            r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock,publisher=self.publisher,sealed_lock=True)
         else:
             r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock)
         if not isinstance(r,dict):r=dict(status='SOURCE_UNAVAILABLE')
