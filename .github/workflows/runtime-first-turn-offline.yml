@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           git rev-parse HEAD
-          for test in test_runtime_v3_profile.py test_snapshot_input_batches.py test_runtime_snapshot_acceptance.py test_runtime_stage_state.py test_runtime_identity.py test_research_diagnostics.py test_overtime_archive_audit.py; do
+          for test in test_runtime_incremental_audit.py test_runtime_v3_profile.py test_snapshot_input_batches.py test_runtime_snapshot_acceptance.py test_runtime_stage_state.py test_runtime_identity.py test_research_diagnostics.py test_overtime_archive_audit.py; do
             sudo unshare --net -- bash -c 'set -e; ip link set lo up; exec setpriv --reuid "$1" --regid "$2" --clear-groups "$3" -B -m unittest discover -s tests -p "$4" -v' -- "$(id -u)" "$(id -g)" "$(command -v python)" "$test"
           done
           python -B -m py_compile hybrid_engine/runtime_snapshot_acceptance.py
