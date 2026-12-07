@@ -43,6 +43,37 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(copy.execute("SELECT x FROM rows").fetchall(),[(1,)])
             self.assertEqual(db.execute("SELECT x FROM rows").fetchall(),[(1,),(2,)])
             db.rollback()
+    def test_actual_empty_first_turn_runs_without_polling_or_sources(self):
+        import os
+        import subprocess
+        import sys
+        from live_analysis_ledger import LiveAnalysisLedger
+        from hybrid_engine.runtime_snapshot_acceptance import prepare
+        legacy=self.root/"legacy";legacy.mkdir();(legacy/"proof.json").write_bytes(b"original")
+        v=NativeP0Archive.create(legacy,self.root/"active",physical_floor=0)
+        with v.cycle():pass
+        source=self.root/"source";(source/"live-nba/assets").mkdir(parents=True)
+        (source/"adaptive-v2/inputs").mkdir(parents=True)
+        ledger=LiveAnalysisLedger(source/"live-nba/nba-hybrid.sqlite")
+        dest=self.root/"result"
+        prepared=prepare(source,v.workspace,v.baseline_sha256,dest)
+        self.assertEqual(prepared["confirmed_originals"],0)
+        checkout=Path(__file__).resolve().parents[1]
+        sha=subprocess.check_output(["git","rev-parse","HEAD"],cwd=checkout,text=True).strip()
+        env=dict(os.environ,PYTHONPATH=str(checkout),ZEYNAL_RELEASE_SHA=sha,PYTHONDONTWRITEBYTECODE="1")
+        cmd=[sys.executable,"-B","-c","import asyncio,sys; from hybrid_engine.runtime_snapshot_acceptance import first_turn; asyncio.run(first_turn(sys.argv[1]))",str(dest)]
+        subprocess.run(cmd,env=env,cwd=checkout,timeout=60,check=True,capture_output=True,text=True)
+        result=json.loads((dest/"first-turn.json").read_text())
+        self.assertEqual(result["status"],"OFFLINE_FIRST_TURN_OBSERVED")
+        self.assertFalse(result["actual_telegram_delivery_verified"])
+        self.assertEqual(result["provider_queries"],0)
+        self.assertEqual(result["blocked_source_attempts"],0)
+        self.assertEqual(result["runtime"]["identity"]["p0_segment_mode"],"P0_SEGMENT_OPT_IN_ACTIVE")
+        self.assertTrue(result["runtime"]["identity"]["workspace_verified"])
+        for name in ("current_assessment","overtime_history_verifier","p0_prepare","adaptive_v2","issue90"):
+            self.assertIn(result["runtime"]["stages"][name]["state"],("COMMITTED","DEFERRED_BACKOFF"))
+        self.assertEqual((legacy/"proof.json").read_bytes(),b"original")
+
     def test_feed_path_remap_preserves_original_wrapper(self):
         source=self.root/"source";data=self.root/"copy";ev=self.root/"evidence"
         assets=source/"live-nba/assets";assets.mkdir(parents=True)

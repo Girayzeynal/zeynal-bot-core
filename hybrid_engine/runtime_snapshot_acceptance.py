@@ -129,7 +129,8 @@ def inventory(root):
     root=local_path(root)
     if not root.is_dir():raise ValueError("SNAPSHOT_INPUT_ROOT_MISSING")
     result={}
-    for folder,dirs,files in os.walk(root,followlinks=False):
+    def fail(exc):raise exc
+    for folder,dirs,files in os.walk(root,followlinks=False,onerror=fail):
         for name in dirs:
             if not stat.S_ISDIR((Path(folder)/name).lstat().st_mode):
                 raise ValueError("SNAPSHOT_INPUT_SYMLINK")
@@ -261,6 +262,20 @@ async def first_turn(dest):
         raise ValueError("SNAPSHOT_REPORT_PIN")
     snap=json.loads(raw);pin=snap["p0"]["baseline_sha256"]
     if snap["status"]!="CONSISTENT_COMPONENT_SNAPSHOT_PASS":raise ValueError("SNAPSHOT_REQUIRED")
+    if _stream_pin(data/"live-nba/nba-hybrid.sqlite")!={k:snap["sqlite"][k] for k in ("size","sha256")}:
+        raise ValueError("SNAPSHOT_LEDGER_PIN")
+    for key,expected in snap["inputs"]["original_file_pins"].items():
+        relative=Path(key)
+        if relative.is_absolute() or ".." in relative.parts:raise ValueError("SNAPSHOT_INPUT_PATH")
+        is_feed=relative.parent==Path("adaptive-v2/inputs") and relative.name.startswith("feed-")
+        target=root/"evidence/feeds"/relative.name if is_feed else data/relative
+        if _stream_pin(target)!=expected:raise ValueError("SNAPSHOT_INPUT_PIN")
+    # Recheck the captured segment chain; its baseline pin alone is not a head pin.
+    sealed=NativeP0Archive(root/"segment",pin)
+    with sealed.cycle():
+        _,head,generation=sealed._load_sealed()
+        if head!=snap["p0"]["sealed_head_sha256"] or generation!=snap["p0"]["generation"]:
+            raise ValueError("SNAPSHOT_SEGMENT_HEAD_CHANGED")
     # Single-use execution root. Never run against a live tree or overwrite
     # a previously captured acceptance result.
     write_new(root/"first-turn.started",str(int(time.time())).encode())
@@ -306,6 +321,9 @@ async def first_turn(dest):
                adaptive_v2_worker=worker,current_assessments=assess,nba_p0_background=p0,
                nba_p0_archive_root=str(view.root),p0_segment_startup=dict(baseline_sha256=pin))
     install_runtime(state,data);journal=state["operational_journal"];warmup.operational_journal=journal
+    ident=state["operational_identity"]
+    if not ident["release_verified"] or not ident["workspace_verified"]:
+        raise ValueError("OFFLINE_FIRST_TURN_IDENTITY_UNVERIFIED")
     # Defense in depth for direct Python network/subprocess routes not using
     # injected fetchers. This is a process-local guard, not an OS sandbox.
     def audit(event,args):
@@ -325,9 +343,11 @@ async def first_turn(dest):
         app=SimpleNamespace(bot_data=state)
         await background_task(cycle._stage("current_assessment",assess.tick,app))
         # Frozen membership, actual slice algorithm; no fixed 349 assumption.
-        for _ in range(260):
-            await journal.periodic("overtime_history_verifier",warmup.tick,asynchronous=True,reporter=warmup.operational_report)
+        for index in range(260):
+            result=await journal.periodic("overtime_history_verifier",warmup.tick,asynchronous=True,reporter=warmup.operational_report)
+            if isinstance(result,dict) and result.get("status") in ("OPERATIONAL_STAGE_ERROR","DEFERRED_BACKOFF"):break
             if warmup.status!="ARCHIVE_CONTINUATION_PENDING":break
+            if index%16==15:print("OFFLINE_OVERTIME_PROGRESS "+json.dumps(warmup.operational_report(),sort_keys=True),flush=True)
             await asyncio.sleep(.01)
         await journal.periodic("p0_prepare",p0.tick)
         await background_task(cycle._stage("adaptive_v2",worker.tick,app,asynchronous=True))
@@ -338,6 +358,8 @@ async def first_turn(dest):
     timing=dict(samples=len(ordered),interval_ms=100,max_lag_ms=round(1000*max(ordered),2) if ordered else None,
         p95_lag_ms=round(1000*ordered[int(.95*(len(ordered)-1))],2) if ordered else None,
         above_250ms=sum(x>.25 for x in ordered),scope="OFFLINE_WORKER_LOOP_NOT_TELEGRAM_LATENCY")
+    timing["proposed_gate"]="INSUFFICIENT_SAMPLES" if len(ordered)<20 else (
+        "PASS" if timing["p95_lag_ms"]<=100 and timing["max_lag_ms"]<=250 else "LATENCY_BUDGET_EXCEEDED")
     result=dict(status="OFFLINE_FIRST_TURN_OBSERVED",runtime=describe(state,private=True),
         research=research_lines(state),overtime=warmup.operational_report(),loop_lag=timing,
         blocked_source_attempts=len(denied),actual_telegram_delivery_verified=False,production_changed=False,
