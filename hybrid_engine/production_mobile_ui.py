@@ -737,6 +737,27 @@ def decision_compact_summary(summary,entry,original,candidate,blocked):
     return '\n'.join(lines)
 
 
+def _compact_quantile_display(groups):
+    """Round only the V3 mobile presentation; never mutate numeric receipts."""
+    import re
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    num=r'[+-]?\d{1,9}(?:[,.]\d{1,12})?'
+    def integer(value):
+        if re.fullmatch(num,value.strip()) is None:
+            raise ValueError('V3_DISPLAY_QUANTILE_INVALID')
+        return str(int(Decimal(value.strip().replace(',','.')).to_integral_value(
+            rounding=ROUND_HALF_UP)))
+    try:
+        result=[integer(groups[0])]
+        for interval in groups[1:]:
+            match=re.fullmatch(r'\s*('+num+r')\s*[–-]\s*('+num+r')\s*',interval)
+            if match is None:return None
+            result.append(integer(match[1])+'–'+integer(match[2]))
+        return ' · '.join(result)
+    except (ValueError,InvalidOperation,IndexError,TypeError):
+        return None
+
+
 def decision_compact_v3_panels(entry,now):
     """Only condense complete existing same-clock V3 panels, never fill gaps."""
     import re
@@ -763,7 +784,9 @@ def decision_compact_v3_panels(entry,now):
     for label in ('Maç toplamı','Ev sahibi','Deplasman','Ev farkı',*labels):
         row=re.search(r'(?m)^'+re.escape(label)+r' · Medyan ([^\n]+)\nOrta %50\s+([^\n]+)\n%80\s+(.+?)\s+·\s+%90\s+([^\n]+)$',ranges)
         if not row:return {}
-        rl.append('• <b>'+label+'</b> '+html.escape(' · '.join(row.groups())))
+        displayed=_compact_quantile_display(row.groups())
+        if displayed is None:return {}
+        rl.append('• <b>'+label+'</b> '+html.escape(displayed))
     warning='Kayıtlı V3 · '+html.escape(clock[0])+'\nHam simülasyon · Kalibrasyon yok.'
     if 'Model eğitim kesiti 6 saatten eski' in period+ranges:warning+='\n⚠️ Model eğitim kesiti 6 saatten eski.'
     return {'period':'\n'.join(pl+['',warning]),'ranges':'\n'.join(rl+['',warning])}
