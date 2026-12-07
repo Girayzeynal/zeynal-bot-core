@@ -17,6 +17,7 @@ from hybrid_engine.data import local_path
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.p0_source_guard import COOLDOWN, SourceDeferred, SingleFlight, is_failure
 from hybrid_engine.data_agent_live import LiveDataAgent, INTERVAL, PER_CYCLE, HISTORY_REFRESH, MAX_FILES
+from hybrid_engine.p0_segment_storage import NativeP0Archive, StorageRefused
 
 IST = ZoneInfo('Europe/Istanbul')
 ERRORS = (ValueError, KeyError, TypeError, OSError, RuntimeError, AttributeError, OverflowError)
@@ -418,8 +419,13 @@ def history_due(root, original, now):
 
 
 class P0AutomaticSources:
-    def __init__(self, root, shared, *, clock=time.time, agent_factory=LiveDataAgent):
+    def __init__(self, root, shared, *, clock=time.time, agent_factory=LiveDataAgent, archive_view=None):
         self.root = local_path(root)
+        self.archive_view=archive_view
+        if archive_view is not None and (not isinstance(archive_view,NativeP0Archive) or self.root!=archive_view.root or shared.directory!=self.root/'roster'):
+            raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
+        if archive_view is None and self.root.name=='native' and (self.root.parent/'baseline.json').exists():
+            raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
         self.shared = shared
         self.clock = clock
         self.agent_factory = agent_factory
@@ -427,7 +433,19 @@ class P0AutomaticSources:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def prepare(self, original, *, force=False):
-        return self.flight.run(digest(original),lambda:self._guarded_prepare(original,force=force))
+        def run():
+            if self.archive_view is None:return self._guarded_prepare(original,force=force)
+            result=None
+            try:
+                with self.archive_view.cycle():
+                    result=self._guarded_prepare(original,force=force)
+                return result
+            except ERRORS as exc:
+                # Never return a usable pin before its new native files are sealed.
+                return dict(status='P0_AUTO_SOURCE_OR_ARCHIVE_BLOCKED',reason=str(exc)[:100],
+                    review_sha256=None,actual_cycle_requests=(result or {}).get('actual_cycle_requests'),
+                    request_limit=PER_CYCLE,forecast_created=False,production_changed=False)
+        return self.flight.run(digest(original),run)
 
     def _guarded_prepare(self,original,*,force=False):
         now=int(self.clock())
@@ -482,11 +500,11 @@ class P0AutomaticSources:
                 if last and now-int(last) < INTERVAL:
                     return dict(result,status='P0_AUTO_CYCLE_COOLDOWN',review_sha256=cached,
                                 next_attempt_utc=int(last)+INTERVAL)
-                agent = self.agent_factory(self.root, clock=self.clock)
+                agent = self.agent_factory(self.root, clock=self.clock, **({'archive_view':self.archive_view} if self.archive_view is not None else {}))
                 agent.nba_p0_strict = True
                 agent.p0_auto_guard=self.shared
                 agent._disk(); agent._index_archive()
-                if agent.storage_limited:
+                if agent.storage_limited and self.archive_view is None:
                     raise ValueError('NBA_P0_STORAGE_LIMIT')
                 lock.seek(0);lock.truncate();lock.write(str(now));lock.flush();os.fsync(lock.fileno())
                 result['next_attempt_utc'] = now+INTERVAL

@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json,normalize_box
 from hybrid_engine.source_policy import ControlledTransport
+from hybrid_engine.p0_segment_storage import NativeP0Archive, StorageRefused, NATIVE_REQUEST_RESERVE, ROSTER_REQUEST_RESERVE
 from historical_research import historical_rows
 from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
@@ -49,8 +50,13 @@ def allowed(provider,url):
 
 
 class LiveDataAgent:
-    def __init__(self,root,*,fetcher=fetch_document,clock=time.time):
+    def __init__(self,root,*,fetcher=fetch_document,clock=time.time,archive_view=None):
         self.root=Path(root).absolute()
+        self.archive_view=archive_view
+        if archive_view is not None and (not isinstance(archive_view,NativeP0Archive) or self.root!=archive_view.root):
+            raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
+        if archive_view is None and (self.root.parent/'baseline.json').exists() and self.root.name=='native':
+            raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
         if self.root.resolve()!=self.root or Path('/data') in self.root.parents or self.root==Path('/data'):
             raise ValueError('AGENT_SHADOW_PATH_REQUIRED')
         self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -106,6 +112,9 @@ class LiveDataAgent:
             return dict(status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=self._nba_p0_native_block())
         if self.calls>=PER_CYCLE:
             return dict(status='AGENT_CYCLE_BUDGET')
+        if self.archive_view is not None:
+            try:self.archive_view.check_room(ROSTER_REQUEST_RESERVE,files=32)
+            except StorageRefused as exc:return dict(status=str(exc),actual_http_attempted=False)
         self.calls+=1
         self._progress('NBA_ROSTER','REQUEST_IN_PROGRESS')
         result=native_get(url,deadline=deadline,**({'headers':headers} if headers else {}))
@@ -127,7 +136,10 @@ class LiveDataAgent:
             if int(self.clock())<until:
                 if auto_guard is not None:self.p0_last_failure=dict(url=url,scope='HOST',status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until,actual_http_attempted=False)
                 return dict(provider=provider,source_url=url,status='NBA_P0_ESPN_HOST_COOLDOWN_NO_REQUEST',next_attempt_utc=until)
-            if self.storage_limited or self.bytes+8192>DISK_CAP or self.files>=MAX_FILES:
+            if self.archive_view is not None:
+                try:self.archive_view.check_room(NATIVE_REQUEST_RESERVE,files=8)
+                except StorageRefused as exc:return dict(provider=provider,source_url=url,status=str(exc),actual_http_attempted=False)
+            elif self.storage_limited or self.bytes+8192>DISK_CAP or self.files>=MAX_FILES:
                 return dict(provider=provider,source_url=url,status='NBA_P0_STORAGE_RESERVE_NO_REQUEST')
         self.calls+=1
         self._progress(provider,'REQUEST_IN_PROGRESS')
@@ -152,6 +164,10 @@ class LiveDataAgent:
         return result
 
     def _disk(self):
+        if self.archive_view is not None:
+            self.bytes,self.files,active,_,_=self.archive_view.usage()
+            self.storage_limited=(self.bytes>=self.archive_view.history_cap or self.files>=MAX_FILES-1 or active>=self.archive_view.active_cap)
+            return
         size=0;count=0
         for p in self.root.rglob('*'):
             if p.is_symlink():raise ValueError('AGENT_STORAGE_SYMLINK')
@@ -182,14 +198,55 @@ class LiveDataAgent:
         if path.exists():
             if path.is_symlink() or path.read_bytes()!=body:raise ValueError('BOX_ARCHIVE_CONTENT_CONFLICT')
             return path
+        if self.archive_view is not None:
+            try:self.archive_view.publish_native(path,body)
+            except StorageRefused:
+                self.storage_limited=True;self.unstored+=1
+                return None
+            self._disk()
+            return path
         if self.bytes+size>DISK_CAP or self.files>=MAX_FILES:
             self.storage_limited=True;self.unstored+=1
             return None
         publish_json(path,value);self.bytes+=size;self.files+=1
         return path
 
+    def _fresh_archived_native(self,provider,url):
+        # Existing transport freshness, content and clock gates remain exact.
+        # The historical-summary path retains its separate final-box TTL.
+        now=int(self.clock()); candidates=[]
+        for i,path in enumerate(self.raw.glob('source-*.json')):
+            if i>=MAX_FILES:raise ValueError('P0_STORAGE_NATIVE_SCAN_LIMIT')
+            try:
+                if path.is_symlink() or path.stat().st_size>32768:continue
+                envelope=json.loads(path.read_text()); meta=envelope['receipt']
+                if (envelope['format']!='AGENT_SOURCE_ENVELOPE_V1' or path.name!='source-'+digest(envelope)+'.json'
+                    or meta.get('provider')!=provider or meta.get('source_url')!=url):continue
+                pin=envelope['document_sha256']
+                if not isinstance(pin,str) or not re.fullmatch(r'[0-9a-f]{64}',pin):continue
+                doc=self.raw/('document-'+pin+'.json')
+                if doc.is_symlink() or doc.stat().st_size>8*1024*1024:continue
+                body=json.loads(doc.read_text()); r=dict(meta,document=body)
+                if (digest(body)==pin==meta.get('document_sha256') and digest(r)==envelope['original_sha256']
+                    and not r.get('transport_fallback') and self.transport._valid(r,provider,url,now)
+                    and now-r['observed_at_utc']<=self.transport.reuse_seconds):
+                    candidates.append(r)
+            except ERRORS:continue
+        if not candidates:return None
+        latest=max((r['observed_at_utc'],r['ingested_at_utc']) for r in candidates)
+        winners=[r for r in candidates if (r['observed_at_utc'],r['ingested_at_utc'])==latest]
+        if len({digest(r) for r in winners})!=1:raise ValueError('P0_STORAGE_NATIVE_CACHE_CONFLICT')
+        return winners[0]
+
     def fetch(self,provider,url):
         if not allowed(provider,url):raise ValueError('AGENT_SOURCE_NOT_ALLOWLISTED')
+        if self.archive_view is not None:
+            self.archive_view._assert_owner()
+            if not self.nba_p0_strict or provider!='ESPN':raise ValueError('P0_STORAGE_NBA_ONLY')
+            cached=self._fresh_archived_native(provider,url)
+            if cached is not None:
+                self.counts['P0_NATIVE_ARCHIVE_CACHE_HIT']+=1
+                return cached
         r=self.transport(provider,url)
         code=r.get('status','UNKNOWN')
         self.counts[code]+=1
@@ -744,7 +801,13 @@ class LiveDataAgent:
             if not (5400<lead<=36*3600 if preview else 900<lead<=5400):
                 reports.append(dict(fixture_id=g['canonical_id'],status='OUTSIDE_NBA_ROSTER_PREVIEW_WINDOW' if preview else 'OUTSIDE_NBA_ROSTER_90_TO_15_MINUTE_WINDOW'))
                 continue
-            if self.calls+2>PER_CYCLE or self.storage_limited or self.bytes>=DISK_CAP-100*1024*1024 or self.files>=MAX_FILES-32:
+            if self.archive_view is not None:
+                self._disk()
+                try:self.archive_view.check_room(ROSTER_REQUEST_RESERVE,files=32)
+                except StorageRefused:
+                    reports.append(dict(fixture_id=g['canonical_id'],status='BUDGET_OR_STORAGE_DEFERRED'))
+                    continue
+            if self.calls+2>PER_CYCLE or self.storage_limited or (self.archive_view is None and self.bytes>=DISK_CAP-100*1024*1024) or self.files>=MAX_FILES-32:
                 reports.append(dict(fixture_id=g['canonical_id'],status='BUDGET_OR_STORAGE_DEFERRED'))
                 continue
             ctx=dict(league='NBA',season=f'{year}/{year+1}',fixture_id=g['canonical_id'],

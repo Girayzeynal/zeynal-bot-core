@@ -22,3 +22,4 @@ jobs:
           git rev-parse HEAD
           python -B -m unittest discover -s tests -p test_p0_segment_storage.py -v
           python -B -m unittest discover -s tests -p test_p0_display_quantiles.py -v
+          python -B -m unittest discover -s tests -p test_p0_native_storage_integration.py -v

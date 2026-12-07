@@ -219,3 +219,271 @@ class _Reservation:
         tmp.unlink()
         _sync_dir(self.store.active)
         return pin
+
+
+# Native compatibility generation for existing P0 readers. The original
+# SegmentStore is retained for envelope-only clients. Native readers require
+# byte-identical JSON/PDF names; this adapter uses the same atomic-link and
+# digest contract without re-encoding those files.
+import threading
+
+NATIVE_CAP = 256*1024*1024
+NATIVE_FILE_CAP = 4096
+NATIVE_REQUEST_RESERVE = 32*1024*1024
+ROSTER_REQUEST_RESERVE = 100*1024*1024
+_CONTROL = ".nba-p0-cycle.lock"
+
+
+def _native_inventory(root):
+    rows = {}
+    def fail(error):
+        raise error
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=fail):
+        for name in dirs:
+            if not stat.S_ISDIR((Path(folder)/name).lstat().st_mode):
+                raise StorageRefused("P0_STORAGE_NON_DIRECTORY")
+        for name in files:
+            path = Path(folder)/name
+            s = path.lstat()
+            if not stat.S_ISREG(s.st_mode):
+                raise StorageRefused("P0_STORAGE_NON_REGULAR")
+            key = _key(path.relative_to(root).as_posix())
+            if key == _CONTROL:
+                if s.st_size > 32:
+                    raise StorageRefused("P0_STORAGE_CONTROL_INVALID")
+                continue
+            rows[key] = s.st_size
+            if len(rows) > NATIVE_FILE_CAP:
+                raise StorageRefused("P0_STORAGE_NATIVE_SCAN_LIMIT")
+    return rows
+
+
+def _stream_pin(path, output=None):
+    if path.resolve() != path:
+        raise StorageRefused("P0_STORAGE_SYMLINK")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    h = hashlib.sha256()
+    with os.fdopen(fd, "rb") as f:
+        before = os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise StorageRefused("P0_STORAGE_NON_REGULAR")
+        size = 0
+        while True:
+            chunk = f.read(1024*1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > before.st_size:
+                raise StorageRefused("P0_STORAGE_SNAPSHOT_CHANGED")
+            h.update(chunk)
+            if output is not None:
+                output.write(chunk)
+        after = os.fstat(f.fileno())
+        if (size != before.st_size or
+                (before.st_size,before.st_mtime_ns,before.st_ino) !=
+                (after.st_size,after.st_mtime_ns,after.st_ino)):
+            raise StorageRefused("P0_STORAGE_SNAPSHOT_CHANGED")
+    return dict(size=size, sha256=h.hexdigest())
+
+
+def _insert_bytes(path, body, staging):
+    """No overwrite; only remove our newly created staging alias on success."""
+    tmp = staging/(".pending-"+uuid.uuid4().hex)
+    fd = os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as f:
+        f.write(body); f.flush(); os.fsync(f.fileno())
+    try:
+        os.link(tmp,path,follow_symlinks=False)
+    except FileExistsError as exc:
+        raise StorageRefused("P0_STORAGE_CONCURRENT_PUBLISH") from exc
+    _sync_dir(path.parent)
+    tmp.unlink()
+    _sync_dir(staging)
+
+
+def _json_bytes(value):
+    return (json.dumps(value,sort_keys=True,allow_nan=False,separators=(",",":"))+"\n").encode()
+
+
+class NativeP0Archive:
+    """Explicit isolated research workspace, NOT an in-place migration.
+
+    Provision only from a quiescent snapshot, never a concurrent staging writer.
+    A sealed native copy preserves the old readers' layout. The baseline is
+    outside the incremental 256 MiB allowance. All native writers must use
+    cycle(); other runtime writers are not admitted to this research workspace.
+    A crash with an unsealed file fails closed on reopen; bytes remain intact.
+    """
+    @classmethod
+    def create(cls, legacy, workspace, *, active_cap=NATIVE_CAP,
+               history_cap=NATIVE_CAP, physical_floor=64*1024*1024):
+        legacy=_root(legacy)
+        workspace=Path(workspace).absolute()
+        if (workspace.resolve()!=workspace or workspace==legacy or
+                workspace in legacy.parents or legacy in workspace.parents or
+                workspace==Path("/data") or Path("/data") in workspace.parents):
+            raise StorageRefused("P0_STORAGE_ROOT_OVERLAP")
+        if any(type(v) is not int or not 0<v<=NATIVE_CAP for v in (active_cap,history_cap)):
+            raise StorageRefused("P0_STORAGE_POLICY_INVALID")
+        if type(physical_floor) is not int or physical_floor<0:
+            raise StorageRefused("P0_STORAGE_POLICY_INVALID")
+        sizes=_native_inventory(legacy)
+        if sum(sizes.values())>1024*1024*1024:
+            raise StorageRefused("P0_STORAGE_LEGACY_COPY_LIMIT")
+        if not workspace.parent.is_dir():
+            raise StorageRefused("P0_STORAGE_WORKSPACE_PARENT")
+        fs=os.statvfs(workspace.parent)
+        if fs.f_bavail*fs.f_frsize < sum(sizes.values())+physical_floor+1024*1024 or fs.f_favail < len(sizes)+12:
+            raise StorageRefused("P0_STORAGE_SNAPSHOT_PHYSICAL_RESERVE")
+        # Existing directories are never repurposed or cleaned.
+        workspace.mkdir(mode=0o700,exist_ok=False)
+        native=workspace/"native"; native.mkdir(mode=0o700)
+        active=workspace/"active"; active.mkdir(mode=0o700)
+        segments=workspace/"segments"; segments.mkdir(mode=0o700)
+        (native/"receipts").mkdir(mode=0o700)
+        (native/"roster").mkdir(mode=0o700)
+        rows={}
+        for key,size in sorted(sizes.items()):
+            dst=native/key
+            dst.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            with dst.open("xb") as f:
+                row=_stream_pin(legacy/key,f)
+                f.flush(); os.fsync(f.fileno())
+            if row["size"]!=size or _stream_pin(dst)!=row:
+                raise StorageRefused("P0_STORAGE_COPY_PIN")
+            dst.chmod(0o400)
+            rows[key]=row
+        if _native_inventory(legacy)!=sizes or any(_stream_pin(legacy/k)!=v for k,v in rows.items()):
+            raise StorageRefused("P0_STORAGE_SNAPSHOT_CHANGED")
+        control=legacy/_CONTROL
+        if control.exists():
+            value=_read(control,32)
+            if value.strip() and not value.strip().isdigit():
+                raise StorageRefused("P0_STORAGE_CONTROL_INVALID")
+            _insert_bytes(native/_CONTROL,value,active)
+        # The legacy cooldown is copied unchanged, not reset or extended.
+        manifest=dict(format="P0_NATIVE_BASELINE_V1",files=rows,active_cap=active_cap,
+                      history_cap=history_cap,physical_floor=physical_floor)
+        body=_json_bytes(manifest)
+        _insert_bytes(workspace/"baseline.json",body,active)
+        return cls(workspace,sha256(body))
+
+    def __init__(self, workspace, baseline_sha256):
+        self.workspace=_root(workspace)
+        self.root=_root(self.workspace/"native")
+        self.active=_root(self.workspace/"active")
+        self.segments=_root(self.workspace/"segments")
+        if len({p.stat().st_dev for p in (self.root,self.active,self.segments)})!=1:
+            raise StorageRefused("P0_STORAGE_ATOMIC_LINK_DEVICE")
+        body=_read(self.workspace/"baseline.json",2*1024*1024)
+        if sha256(body)!=baseline_sha256:
+            raise StorageRefused("P0_STORAGE_BASELINE_PIN")
+        row=json.loads(body)
+        if row["format"]!="P0_NATIVE_BASELINE_V1":
+            raise StorageRefused("P0_STORAGE_BASELINE_FORMAT")
+        self.baseline_sha256=baseline_sha256
+        self.baseline=row["files"]
+        self.active_cap=row["active_cap"]; self.history_cap=row["history_cap"]
+        self.physical_floor=row["physical_floor"]
+        self._owner=None
+        self._sealed=None
+
+    def _assert_owner(self):
+        if self._owner!=(os.getpid(),threading.get_ident()):
+            raise StorageRefused("P0_STORAGE_CYCLE_RESERVATION_REQUIRED")
+
+    def _load_sealed(self):
+        rows=dict(self.baseline); by_generation={}
+        for path in self.segments.iterdir():
+            body=_read(path,2*1024*1024)
+            pin=sha256(body); r=json.loads(body)
+            if (path.name!="segment-"+pin+".json" or r["format"]!="P0_NATIVE_SEGMENT_V1"
+                    or r["baseline"]!=self.baseline_sha256 or type(r["generation"]) is not int
+                    or r["generation"] in by_generation):
+                raise StorageRefused("P0_STORAGE_SEGMENT_PIN")
+            by_generation[r["generation"]]=(pin,r)
+        previous=self.baseline_sha256
+        for generation in range(1,len(by_generation)+1):
+            if generation not in by_generation:
+                raise StorageRefused("P0_STORAGE_SEGMENT_CHAIN")
+            pin,r=by_generation[generation]
+            if r["previous"]!=previous or set(rows)&set(r["files"]):
+                raise StorageRefused("P0_STORAGE_SEGMENT_CHAIN")
+            rows.update(r["files"]);previous=pin
+        return rows,previous,len(by_generation)
+
+    def _verify(self, rows, *, exact):
+        sizes=_native_inventory(self.root)
+        if not set(rows)<=set(sizes) or (exact and set(rows)!=set(sizes)):
+            raise StorageRefused("P0_STORAGE_UNSEALED_OR_MISSING_NATIVE")
+        for key,row in rows.items():
+            if _key(key)!=key or sizes[key]!=row["size"] or _stream_pin(self.root/key)!=row:
+                raise StorageRefused("P0_STORAGE_NATIVE_PIN")
+        return sizes
+
+    @contextmanager
+    def cycle(self):
+        fd=os.open(self.workspace/".storage-cycle.lock",os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+        with os.fdopen(fd,"r+b") as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise StorageRefused("P0_STORAGE_LOCK_INVALID")
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise StorageRefused("P0_STORAGE_RESERVATION_BUSY") from exc
+            rows,previous,generation=self._load_sealed()
+            self._verify(rows,exact=True)
+            self._owner=(os.getpid(),threading.get_ident());self._sealed=rows
+            try:
+                yield self
+                sizes=self._verify(rows,exact=False)
+                additions={k:_stream_pin(self.root/k) for k in sorted(set(sizes)-set(rows))}
+                if additions:
+                    segment=dict(format="P0_NATIVE_SEGMENT_V1",baseline=self.baseline_sha256,
+                                 previous=previous,generation=generation+1,files=additions)
+                    body=_json_bytes(segment)
+                    self.check_room(len(body),files=0,metadata=True)
+                    _insert_bytes(self.segments/("segment-"+sha256(body)+".json"),body,self.active)
+            finally:
+                self._owner=None;self._sealed=None
+
+    def usage(self):
+        self._assert_owner()
+        sizes=_native_inventory(self.root)
+        if not set(self._sealed)<=set(sizes) or any(sizes[k]!=v["size"] for k,v in self._sealed.items()):
+            raise StorageRefused("P0_STORAGE_NATIVE_SIZE")
+        # Only the verified legacy baseline is exempt from incremental quota.
+        new=sum(v for k,v in sizes.items() if k not in self.baseline)
+        metadata,segments=_usage(self.segments,self.history_cap,NATIVE_FILE_CAP)
+        active,af=_usage(self.active,self.active_cap,NATIVE_FILE_CAP)
+        return new+metadata,len(sizes),active,af,segments
+
+    def check_room(self, incoming, *, files=1, metadata=False):
+        self._assert_owner()
+        if type(incoming) is not int or incoming<0 or type(files) is not int or files<0:
+            raise StorageRefused("P0_STORAGE_RESERVATION_INVALID")
+        new,n,active,af,segments=self.usage()
+        # Reserve manifest space for at most a bounded native scan.
+        overhead=0 if metadata else 1024*1024
+        fs=os.statvfs(self.active)
+        if (new+incoming+overhead>self.history_cap or active+incoming+overhead>self.active_cap
+                or n+files>NATIVE_FILE_CAP-1 or af+1>NATIVE_FILE_CAP
+                or segments+1>NATIVE_FILE_CAP
+                or fs.f_bavail*fs.f_frsize<self.physical_floor+incoming+overhead
+                or fs.f_favail<files+3):
+            raise StorageRefused("NBA_P0_STORAGE_RESERVE_NO_REQUEST")
+
+    def publish_native(self,path,body):
+        self._assert_owner()
+        path=Path(path).absolute()
+        if self.root not in path.parents or path.resolve()!=path or path==self.root/_CONTROL:
+            raise StorageRefused("P0_STORAGE_NATIVE_PATH")
+        try:
+            old=_read(path,max(len(body),1))
+        except FileNotFoundError:
+            old=None
+        if old is not None:
+            if old!=body:raise StorageRefused("P0_STORAGE_CONTENT_CONFLICT")
+            return
+        self.check_room(len(body))
+        _insert_bytes(path,body,self.active)
