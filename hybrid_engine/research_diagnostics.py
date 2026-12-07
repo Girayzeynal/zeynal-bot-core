@@ -138,14 +138,18 @@ class ResearchCycle:
         try:
             if self.operational_journal is not None:
                 if asynchronous:
+                    actual_result=None
                     async def async_call():
-                        nonlocal running
+                        nonlocal running,actual_result
                         running=start()
-                        return await call()
+                        actual_result=await call()
+                        return actual_result
                     def observed():
-                        result=getattr(self.worker,'last_report',None)
                         progress=getattr(self.worker,'progress',{}) or {}
-                        return dict(result or {},eligible_future_fixtures=progress.get('eligible_future_fixtures'))
+                        result=dict(actual_result) if isinstance(actual_result,dict) else {}
+                        if result.get('reason')!='ADAPTIVE_ALREADY_RUNNING':
+                            result['eligible_future_fixtures']=progress.get('eligible_future_fixtures')
+                        return result
                     value=await self.operational_journal.run(name,async_call,asynchronous=True,reporter=observed if name=='adaptive_v2' else None)
                 else:value=await self.operational_journal.run(name,sync)
             elif asynchronous:

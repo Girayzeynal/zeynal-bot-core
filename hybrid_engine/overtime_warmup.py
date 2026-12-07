@@ -117,7 +117,7 @@ class NBAOvertimeWarmup:
         await asyncio.sleep(10)
         while True:
             if self.operational_journal is None:await self.tick()
-            else:await self.operational_journal.run('overtime_history_verifier',self.tick,asynchronous=True,
+            else:await self.operational_journal.periodic('overtime_history_verifier',self.tick,asynchronous=True,
                 reporter=self.operational_report)
             await asyncio.sleep(5 if self.status=='ARCHIVE_CONTINUATION_PENDING' else 300)
 

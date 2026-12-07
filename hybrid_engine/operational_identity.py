@@ -56,12 +56,12 @@ def status(state):
     journal=state.get("operational_journal")
     if not ident or journal is None:return {}
     try:
-        stages=journal.snapshot()
-        analysis=journal.observation("last_analysis")
-        research=journal.observation("last_research")
+        stages,observations=journal.status_snapshot()
+        analysis=observations.get("last_analysis")
+        research=observations.get("last_research")
     except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
         return dict(identity=ident,operational_status="OBSERVATION_READ_FAILED",error_type=type(exc).__name__)
-    return dict(identity=ident,stages=stages,
+    return dict(identity=ident,stages=stages,scheduler_errors=dict(journal.scheduler_errors),
         last_research=research or dict(status="WAITING_UPSTREAM",observed_at_utc=None),
         last_analysis=analysis or dict(status="NO_ANALYSIS_OBSERVED",observed_at_utc=None),
         lease_ttl_seconds=120,soft_watchdog_seconds=120,heartbeat_seconds=15,provider_queries=0,production_changed=False)
@@ -77,6 +77,8 @@ def research_lines(state):
         "Workspace: "+i["workspace"]+" · "+("VERIFIED_AT_STARTUP" if i["workspace_verified"] else "UNVERIFIED"),
         "Last research UTC: "+str((r.get("last_research") or {}).get("observed_at_utc") or "NOT_OBSERVED"),
         "Last analysis UTC: "+str((r.get("last_analysis") or {}).get("observed_at_utc") or "NOT_OBSERVED")]
+    for name,event in r.get("scheduler_errors",{}).items():
+        lines.append(name+" · "+event["status"]+" · "+event["error_type"])
     for name,s in r.get("stages",{}).items():
         def count(key):
             v=s.get(key)

@@ -143,6 +143,35 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
             refs.append(dict(refs[0],index=2))
             self.assertFalse(restore(restarted,OvertimeArchiveContinuation(store,'NBA',2026,now)))
 
+    async def test_periodic_metadata_failure_never_bypasses_lease(self):
+        calls=[]
+        def work():
+            calls.append(1);return dict(status='CHECKED',captures=[])
+        import sqlite3
+        with patch.object(self.j,'claim',side_effect=sqlite3.OperationalError('synthetic')):
+            failed=await self.j.periodic('p0_prepare',work)
+        self.assertEqual(failed['status'],'OPERATIONAL_STAGE_ERROR')
+        self.assertEqual(calls,[])
+        self.assertEqual(self.j.scheduler_errors['p0_prepare']['error_type'],'OperationalError')
+        await self.j.periodic('p0_prepare',work)
+        self.assertEqual(calls,[1])
+        self.assertNotIn('p0_prepare',self.j.scheduler_errors)
+
+    async def test_upstream_wait_and_longer_429_deadline(self):
+        self.assertEqual(metrics(dict(status='NO_DUE_FIXTURE',eligible=3))['reason'],'WAITING_RETRY_WINDOW')
+        self.assertEqual(metrics(dict(status='NO_DUE_FIXTURE',eligible=0))['reason'],'NO_ELIGIBLE_DATA')
+        await self.j.run('p0_prepare',lambda:dict(status='P0_AUTO_SOURCE_FALLBACK',
+                        source_failure=dict(http_status=429,next_attempt_utc=self.now+900)))
+        stages,observations=self.j.status_snapshot()
+        row=stages['p0_prepare']
+        self.assertEqual(row['state'],'DEFERRED_BACKOFF')
+        self.assertEqual(row['retry_at_utc'],self.now+900)
+        self.assertEqual(observations['last_research']['retry_at_utc'],row['retry_at_utc'])
+        self.now+=301
+        self.assertIsNone(self.j.claim('p0_prepare'))
+        await self.j.run('overtime_history_verifier',lambda:dict(status='ARCHIVE_UNAVAILABLE'))
+        self.assertEqual(self.j.snapshot()['overtime_history_verifier']['state'],'DEFERRED_BACKOFF')
+
     def test_unknown_is_not_zero(self):
         m=metrics(dict(status='CHECKED'))
         self.assertIsNone(m['eligible_count']);self.assertIsNone(m['published_count'])

@@ -73,7 +73,7 @@ class P0Background:
             observed=self.sources.prepare(stored)
             report.update(status=observed['status'],actual_cycle_requests=observed['actual_cycle_requests'],
                 reason=observed.get('reason'),source_failure=observed.get('source_failure'),
-                review_sha256=observed.get('review_sha256'))
+                review_sha256=observed.get('review_sha256'),next_attempt_utc=observed.get('next_attempt_utc'))
             if type(report['actual_cycle_requests']) is not int or not 0<=report['actual_cycle_requests']<=16:
                 raise ValueError('P0_BACKGROUND_REQUEST_BUDGET')
             roster=(observed.get('roster') or [{}])[0]
@@ -135,7 +135,7 @@ class P0Background:
         # owns every actual request. This serial task cannot queue itself.
         while True:
             if self.operational_journal is None:await optional_source_thread(self.tick)
-            else:await self.operational_journal.run('p0_prepare',self.tick,offload=optional_source_thread)
+            else:await self.operational_journal.periodic('p0_prepare',self.tick,offload=optional_source_thread)
             await asyncio.sleep(60)
 
     def render(self):

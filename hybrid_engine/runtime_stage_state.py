@@ -5,6 +5,7 @@ from contextlib import closing
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -48,11 +49,21 @@ def metrics(report):
     if evaluated is None and r.get("status")=="NO_DUE_FIXTURE":evaluated=0;published=0
     reasons=Counter(code(x.get("reason")) for x in (rows or []) if isinstance(x,dict) and x.get("status")=="ABSTAIN")
     if r.get("reason"):reasons[code(r["reason"])]+=1
-    failure=r.get("source_failure") or {}
     status=code(r.get("status"))
-    if isinstance(failure,dict) and failure.get("http_status")==429 or status=="P0_AUTO_SOURCE_HTTP_429":
+    failures=[r.get(k) for k in ("source_failure","index_failure","alternate_index_failure")]
+    if any(isinstance(f,dict) and f.get("http_status")==429 for f in failures) or status=="P0_AUTO_SOURCE_HTTP_429":
         reason="RATE_LIMITED_429"
-    elif status in ("NO_DUE_FIXTURE","P0_AUTO_WINDOW_CLOSED_OR_TOO_EARLY") or eligible==0:
+    elif status in ("P0_AUTO_CYCLE_BUSY","P0_AUTO_SHARED_CACHE_BUSY"):
+        reason="WAITING_UPSTREAM"
+    elif status=="P0_AUTO_CYCLE_COOLDOWN" or (status=="NO_DUE_FIXTURE" and eligible is not None and eligible>0):
+        reason="WAITING_RETRY_WINDOW"
+    elif status=="P0_AUTO_HISTORY_READY_WAITING_WINDOW":
+        reason="WAITING_PREMATCH_WINDOW"
+    elif status in ("P0_AUTO_SOURCE_OR_ARCHIVE_BLOCKED","P0_AUTO_SOURCE_FALLBACK","P0_AUTO_ROSTER_EVIDENCE_INCOMPLETE","P0_AUTO_HISTORY_INCOMPLETE","P0_AUTO_SOURCE_HTTP_401","P0_AUTO_SOURCE_HTTP_403","ARCHIVE_TIMEOUT","ARCHIVE_UNAVAILABLE","INSUFFICIENT_NATIVE_HISTORY","SLOT_CHANGED"):
+        reason=status
+    elif status=="P0_AUTO_WINDOW_CLOSED_OR_TOO_EARLY":
+        reason="WAITING_PREMATCH_WINDOW"
+    elif eligible==0:
         reason="NO_ELIGIBLE_DATA"
     elif status in ("ARCHIVE_CONTINUATION_PENDING","READING_ARCHIVE"):
         reason="CHECKPOINT_CONTINUATION"
@@ -78,6 +89,7 @@ class StageJournal:
         self.db=self.root/"state.sqlite"
         if self.db.is_symlink():raise ValueError("RUNTIME_STATE_PATH_REFUSED")
         self.clock=clock;self.boot=uuid.uuid4().hex
+        self.scheduler_errors={}
         with closing(self.connect()) as db,db:
             db.execute("CREATE TABLE IF NOT EXISTS stages(name TEXT PRIMARY KEY,body TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS observations(kind TEXT PRIMARY KEY,body TEXT NOT NULL)")
@@ -139,9 +151,7 @@ class StageJournal:
     def heartbeat(self,name,owner):
         now=int(self.clock())
         self._update(name,owner,heartbeat_at_utc=now,lease_until_utc=now+LEASE_TTL)
-    def snapshot(self):
-        with closing(self.connect()) as db:
-            rows=db.execute("SELECT name,body FROM stages ORDER BY name").fetchall()
+    def _render_stages(self,rows):
         now=int(self.clock());out={}
         for name,raw in rows:
             r=json.loads(raw);r.pop("owner",None)
@@ -154,6 +164,20 @@ class StageJournal:
             if live and started is None:r["queue_seconds"]=max(0,now-r.get("queued_at_utc",now))
             out[name]=r
         return out
+
+    def snapshot(self):
+        with closing(self.connect()) as db:
+            rows=db.execute("SELECT name,body FROM stages ORDER BY name").fetchall()
+        return self._render_stages(rows)
+
+    def status_snapshot(self):
+        # All stage rows and their terminal witnesses share one read snapshot.
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN")
+            stages=db.execute("SELECT name,body FROM stages ORDER BY name").fetchall()
+            observations=db.execute("SELECT kind,body FROM observations").fetchall()
+        return self._render_stages(stages),{k:json.loads(v) for k,v in observations}
+
     def observe(self,kind,value):
         if kind not in ("last_analysis","last_research"):raise ValueError("RUNTIME_OBSERVATION_KIND")
         body=encoded(value)
@@ -206,8 +230,20 @@ class StageJournal:
                 actual=reporter() if reporter else result
                 m=metrics(actual)
                 now=int(self.clock())
-                deferred=m["reason"] in ("RATE_LIMITED_429","CHECKPOINT_CONTINUATION") or m["report_status"] in ("ABSTAIN","DEFERRED_BACKOFF")
-                retry=now+(300 if m["reason"]=="RATE_LIMITED_429" else 0 if m["reason"]=="CHECKPOINT_CONTINUATION" else 120)
+                deferred=m["reason"] in (
+                    "RATE_LIMITED_429","CHECKPOINT_CONTINUATION","WAITING_UPSTREAM","WAITING_RETRY_WINDOW",
+                    "WAITING_PREMATCH_WINDOW","P0_AUTO_SOURCE_OR_ARCHIVE_BLOCKED","P0_AUTO_SOURCE_FALLBACK",
+                    "P0_AUTO_ROSTER_EVIDENCE_INCOMPLETE","P0_AUTO_HISTORY_INCOMPLETE","P0_AUTO_SOURCE_HTTP_401",
+                    "P0_AUTO_SOURCE_HTTP_403","ARCHIVE_TIMEOUT","ARCHIVE_UNAVAILABLE","INSUFFICIENT_NATIVE_HISTORY",
+                    "SLOT_CHANGED") or m["report_status"] in ("ABSTAIN","DEFERRED_BACKOFF")
+                delay=300 if m["reason"]=="RATE_LIMITED_429" else 0 if m["reason"]=="CHECKPOINT_CONTINUATION" else 120
+                retry=now+delay
+                if isinstance(actual,dict):
+                    upstream=[actual.get("next_attempt_utc")]
+                    upstream.extend(f.get("next_attempt_utc") for f in
+                        (actual.get(k) for k in ("source_failure","index_failure","alternate_index_failure"))
+                        if isinstance(f,dict))
+                    retry=max([retry]+[v for v in upstream if type(v) is int and v>=now])
                 state="DEFERRED_BACKOFF" if deferred else "COMMITTED"
                 record=dict(state=state,completed_at_utc=now,work_seconds=round(time.monotonic()-started,3) if started is not None else None,**m)
                 if deferred:record["retry_at_utc"]=retry
@@ -228,3 +264,25 @@ class StageJournal:
             # Drain the owned job before freeing its lease, rather than retry it.
             await asyncio.shield(task)
             raise
+
+
+    async def periodic(self,name,call,**kwargs):
+        """Keep periodic scheduler alive on metadata errors without bypassing its lease.
+
+        No emergency work dispatch, no synthetic success, no shortened source
+        cooldown. The existing outer poll interval remains in effect.
+        """
+        try:
+            value=await self.run(name,call,**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            event=dict(status="OPERATIONAL_STAGE_ERROR",error_type=type(exc).__name__,
+                       observed_at_utc=int(self.clock()))
+            self.scheduler_errors[name]=event
+            logging.getLogger(__name__).warning("Runtime periodic stage %s: %s",name,type(exc).__name__)
+            return event
+        if not (isinstance(value,dict) and value.get("status")=="DEFERRED_BACKOFF"
+                and value.get("reason")=="LEASE_HELD_OR_BACKOFF"):
+            self.scheduler_errors.pop(name,None)
+        return value
