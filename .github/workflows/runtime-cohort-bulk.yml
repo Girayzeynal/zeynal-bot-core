@@ -1,0 +1,25 @@
+name: Cohort bulk metadata and phase acceptance
+on:
+  push:
+    branches: [research/runtime-cohort-bulk-20261208]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Changed scope regression
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          for test in test_runtime_cohort_cache.py test_runtime_cohort_index.py test_runtime_stage_state.py; do
+            sudo unshare --net -- bash -c 'set -e; ip link set lo up; exec setpriv --reuid "$1" --regid "$2" --clear-groups "$3" -B -m unittest discover -s tests -p "$4" -v' -- "$(id -u)" "$(id -g)" "$(command -v python)" "$test"
+          done

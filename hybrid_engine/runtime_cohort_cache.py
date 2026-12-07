@@ -5,7 +5,8 @@ producer. A fresh reference and cold/warm reproduction are compared in the
 acceptance CLI. No use on live paths, no model/plan changes, no network.
 """
 import argparse
-from contextlib import ExitStack
+from collections import defaultdict
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -36,7 +37,21 @@ def stamp(path):
     if path.resolve()!=path:raise ValueError("COHORT_SYMLINK")
     s=path.lstat()
     if not stat.S_ISREG(s.st_mode):raise ValueError("COHORT_FILE_TYPE")
+    return fingerprint(s)
+
+def fingerprint(s):
     return [s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_ino,s.st_dev]
+
+def phase_budget(start,*,budget=120):
+    elapsed=time.perf_counter()-start
+    return dict(work_seconds=round(elapsed,3),budget_seconds=budget,work_over_budget=elapsed>=budget)
+
+def directory_stamp(path):
+    if path.resolve()!=path:raise ValueError("COHORT_DIRECTORY_SYMLINK")
+    try:s=path.lstat()
+    except FileNotFoundError:return None
+    if not stat.S_ISDIR(s.st_mode):raise ValueError("COHORT_DIRECTORY_TYPE")
+    return fingerprint(s)
 
 def bounded_read(path,limit):
     before=stamp(path)
@@ -60,7 +75,7 @@ class FrozenInputs:
         self.snapshot=snapshot;self.data=data;self.store=roots(data)
         self.pins=manifest["inputs"]["original_file_pins"]
         self.reads={};self.missing=set();self.expected_feed={};self.physical_reads=0;self.physical_bytes=0
-        self.metadata_checks=0
+        self.metadata_checks=0;self.metadata_scans=0;self.metadata_stat_calls=0;self.metadata_seconds=0.0
         self.feed_order=self.members()
         # The remapped wrapper isn't itself pinned by the original manifest.
         # Bind it to the original evidence wrapper and exact source path.
@@ -126,26 +141,69 @@ class FrozenInputs:
         return rows
     def dependencies(self):
         return dict(files=self.reads,missing=sorted(self.missing),feed_order=self.feed_order)
+    def path_for(self,name):
+        # Lexical containment here; resolve each distinct parent once in
+        # validate(), not every file (very expensive in PRoot).
+        if not isinstance(name,str):raise ValueError("COHORT_CACHE_PATH")
+        path=Path(name)
+        if not path.is_absolute() or str(path)!=name or ".." in path.parts:
+            raise ValueError("COHORT_CACHE_PATH")
+        if not (path.is_relative_to(self.data) or path.parent==self.snapshot/"evidence/feeds"):
+            raise ValueError("COHORT_CACHE_PATH")
+        return path
+
     def validate(self,deps,strict=False):
-        if deps["feed_order"]!=self.members():raise ValueError("COHORT_FEED_MEMBERSHIP_CHANGED")
+        started=time.perf_counter()
         if len(deps["files"])>MAX_DEPS or len(deps["missing"])>5000:raise ValueError("COHORT_DEPENDENCY_LIMIT")
+        if len(deps["missing"])!=len(set(deps["missing"])):raise ValueError("COHORT_DUPLICATE_MISSING")
+        expected=defaultdict(dict);absent=defaultdict(set)
         for name,record in deps["files"].items():
-            path=local_path(name)
-            if not (path.is_relative_to(self.data) or path.parent==self.snapshot/"evidence/feeds"):
-                raise ValueError("COHORT_CACHE_PATH")
-            self.metadata_checks+=1
-            if stamp(path)!=record["stamp"]:raise ValueError("COHORT_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
-            if strict:
-                raw,_=bounded_read(path,MAX_FILE)
-                self.physical_reads+=1;self.physical_bytes+=len(raw)
-                if raw_pin(raw)!=record["pin"]:raise ValueError("COHORT_STRICT_RAW_PIN")
+            path=self.path_for(name)
+            expected[path.parent][path.name]=record
         for name in deps["missing"]:
-            path=local_path(name)
+            path=self.path_for(name)
             if path.parent!=self.store.boxes/"box-receipts":raise ValueError("COHORT_MISSING_PATH")
-            self.metadata_checks+=1
-            if path.exists() or path.is_symlink():raise ValueError("COHORT_MISSING_INPUT_APPEARED")
+            if path.name in expected[path.parent]:raise ValueError("COHORT_DEPENDENCY_CONFLICT")
+            absent[path.parent].add(path.name)
+        # Include the feed registry even when the cohort is empty; preserve
+        # original scandir/Path.glob iteration order, not alphabetical order.
+        parents=set(expected)|set(absent)|{self.store.root}
+        for parent in sorted(parents):
+            before=directory_stamp(parent)
+            wanted=expected[parent];missing=absent[parent]
+            self.metadata_checks+=len(wanted)+len(missing)
+            found={};feed_order=[]
+            if before is not None:
+                self.metadata_scans+=1
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        name=entry.name
+                        if parent==self.store.root and fnmatchcase(name,"feed-*.json"):
+                            feed_order.append(name)
+                        if name in missing:raise ValueError("COHORT_MISSING_INPUT_APPEARED")
+                        if name not in wanted:continue
+                        info=entry.stat(follow_symlinks=False);self.metadata_stat_calls+=1
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError("COHORT_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
+                        found[name]=fingerprint(info)
+                if directory_stamp(parent)!=before:raise ValueError("COHORT_DIRECTORY_CHANGED")
+            elif directory_stamp(parent) is not None:raise ValueError("COHORT_DIRECTORY_CHANGED")
+            if parent==self.store.root and (before is None or feed_order!=deps["feed_order"]):
+                raise ValueError("COHORT_FEED_MEMBERSHIP_CHANGED")
+            if len(found)!=len(wanted):raise ValueError("COHORT_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
+            for name,record in wanted.items():
+                if found[name]!=record["stamp"]:raise ValueError("COHORT_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
+                if strict:
+                    raw,_=bounded_read(parent/name,MAX_FILE)
+                    self.physical_reads+=1;self.physical_bytes+=len(raw)
+                    if raw_pin(raw)!=record["pin"]:raise ValueError("COHORT_STRICT_RAW_PIN")
+        self.metadata_seconds+=time.perf_counter()-started
+
     def stats(self):
-        return dict(physical_reads=self.physical_reads,physical_bytes=self.physical_bytes,metadata_checks=self.metadata_checks)
+        return dict(physical_reads=self.physical_reads,physical_bytes=self.physical_bytes,
+                    metadata_checks=self.metadata_checks,metadata_scans=self.metadata_scans,
+                    metadata_stat_calls=self.metadata_stat_calls,metadata_seconds=round(self.metadata_seconds,3))
+
 
 def identity(snapshot_sha,cutoff,year,env):
     return dict(format="FROZEN_EXACT_COHORT_CACHE_V1",snapshot_sha256=snapshot_sha,
@@ -196,24 +254,29 @@ def run(root,pin,out,env,year,emit,strict=False):
     if before!=snap["sqlite"]["sha256"]:raise ValueError("COHORT_LEDGER_PIN")
     out.mkdir(mode=0o700,exist_ok=True)
     scope=identity(pin,cutoff,year,env)
+    suite_start=time.perf_counter()
     with exclusive(out/"cohort.lock"):
         start=time.perf_counter()
         original=roots(data).cohort("NBA",year,cutoff)
         baseline=dict(seconds=round(time.perf_counter()-start,3),rows=len(original),cohort_sha256=digest(original))
         baseline["model"]=model_semantic(original,cutoff);del original
-        emit(dict(phase="original",**baseline))
+        baseline.update(phase_budget(start));emit(dict(phase="original",**baseline))
+        start=time.perf_counter()
         a=FrozenInputs(root,data,snap);cold_rows,cold=cached_cohort(a,out,scope,strict=strict,expected_sha=baseline["cohort_sha256"])
         cold["model"]=model_semantic(cold_rows,cutoff);del cold_rows
-        emit(dict(phase="cold",**cold))
+        cold.update(phase_budget(start));emit(dict(phase="cold",**cold))
+        start=time.perf_counter()
         b=FrozenInputs(root,data,snap);warm_rows,warm=cached_cohort(b,out,scope,strict=strict,expected_sha=baseline["cohort_sha256"])
         warm["model"]=model_semantic(warm_rows,cutoff);del warm_rows
-        emit(dict(phase="warm",**warm))
+        warm.update(phase_budget(start));emit(dict(phase="warm",**warm))
         parity=baseline["cohort_sha256"]==cold["cohort_sha256"]==warm["cohort_sha256"] and baseline["model"]["sha256"]==cold["model"]["sha256"]==warm["model"]["sha256"]
         if not parity:raise ValueError("COHORT_SEMANTIC_PARITY_FAILED")
         if ledger_pin(db)!=before:raise ValueError("COHORT_LEDGER_CHANGED")
         return dict(status="COHORT_CACHE_ACCEPTANCE_OBSERVED",snapshot_sha256=pin,cutoff_utc=cutoff,
             release_sha=env["release_sha"],baseline=baseline,cold=cold,warm=warm,
             exact_cutoff_only=True,cohort_parity=True,model_parity=True,
+            phase_budget_pass=not any(r["work_over_budget"] for r in (baseline,cold,warm)),
+            suite_seconds=round(time.perf_counter()-suite_start,3),budget_scope="INDEPENDENT_ACCEPTANCE_PHASES_NOT_LIVE_TICK",
             warm_target_pass=warm["seconds"]<3,warm_zero_source_reads=warm["physical_reads"]==0,
             integrity_mode="STRICT_RAW_REHASH" if strict else "PREVIOUS_RAW_SHA_AND_UNCHANGED_FILE_METADATA",
             ledger_bytes_unchanged=True,ledger_matches_original_snapshot=True,provider_queries=0,production_changed=False)

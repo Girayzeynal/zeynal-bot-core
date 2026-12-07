@@ -114,6 +114,50 @@ class CohortCacheTests(unittest.TestCase):
         self.assertEqual(a["sha256"],b["sha256"])
         self.assertGreaterEqual(a["training_games"],30)
 
+    def test_bulk_scans_grouped_by_parent_and_no_per_file_stamp(self):
+        with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):
+            c.cached_cohort(self.reader(),self.out,self.scope)
+        # Warm validation must not invoke the old per-file stamp, except
+        # for bounded reading of the cache artifact itself.
+        original=c.stamp
+        def only_cache(path):
+            self.assertEqual(path.parent,self.out)
+            return original(path)
+        with patch.object(c,"stamp",side_effect=only_cache):
+            _,warm=c.cached_cohort(self.reader(),self.out,self.scope)
+        self.assertEqual(warm["metadata_scans"],3)
+        self.assertEqual(warm["metadata_stat_calls"],3)
+        self.assertEqual(warm["metadata_checks"],3)
+        self.assertEqual(warm["physical_reads"],0)
+
+    def test_same_size_mtime_inode_replacement_refused(self):
+        import os
+        with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):
+            c.cached_cohort(self.reader(),self.out,self.scope)
+        old=self.source.stat();tmp=self.source.with_suffix(".replacement")
+        tmp.write_bytes(self.source.read_bytes());os.utime(tmp,ns=(old.st_atime_ns,old.st_mtime_ns))
+        os.replace(tmp,self.source)
+        with self.assertRaisesRegex(ValueError,"COHORT_METADATA_CHANGED"):
+            c.cached_cohort(self.reader(),self.out,self.scope)
+
+    def test_symlink_dependency_and_parent_refused(self):
+        with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):
+            c.cached_cohort(self.reader(),self.out,self.scope)
+        old=self.source.with_suffix(".old");self.source.rename(old);self.source.symlink_to(old)
+        with self.assertRaisesRegex(ValueError,"COHORT_METADATA_CHANGED"):
+            c.cached_cohort(self.reader(),self.out,self.scope)
+        self.source.unlink();old.rename(self.source)
+        parent=self.source.parent;renamed=parent.with_name("renamed")
+        parent.rename(renamed);parent.symlink_to(renamed,target_is_directory=True)
+        with self.assertRaisesRegex(ValueError,"COHORT_DIRECTORY_SYMLINK"):
+            c.cached_cohort(self.reader(),self.out,self.scope)
+
+    def test_phase_budget_does_not_confuse_sum_with_phase(self):
+        with patch.object(c.time,"perf_counter",return_value=210):
+            self.assertFalse(c.phase_budget(110)["work_over_budget"])
+            self.assertFalse(c.phase_budget(120)["work_over_budget"])
+            self.assertTrue(c.phase_budget(90)["work_over_budget"])
+
     def test_strict_reads_actual_bytes(self):
         with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):c.cached_cohort(self.reader(),self.out,self.scope)
         _,warm=c.cached_cohort(self.reader(),self.out,self.scope,strict=True)

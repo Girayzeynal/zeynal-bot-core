@@ -118,3 +118,29 @@ class IndexTests(TestCase):
         w["payload"]["feeds"][0]["ingested"]=1;path.write_text(json.dumps(w))
         with self.assertRaisesRegex(ValueError,"INDEX_CHECKPOINT_PIN"):
             i.cached(self.reader(),self.out,self.scope,NOW,expected_sha=digest(rows))
+
+
+class PhasedAcceptanceTests(TestCase):
+    def test_independent_journal_leases_and_real_total(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        tmp=SyntheticDirectory();self.addCleanup(tmp.cleanup)
+        out=Path(tmp.name)
+        phases=(("EARLIER",100),("LATEST",200),("BACKWARD",100))
+        def phase(name,at):
+            return dict(status="COHORT_INDEX_PHASE_OBSERVED",phase=name,cutoff_utc=at,work_over_budget=False)
+        def finish(records,start):
+            return dict(phases=records,phase_budget_pass=not any(x["work_over_budget"] for x in records))
+        instance=SimpleNamespace(out=out,phases=phases,phase=phase,finish=finish)
+        seen=[]
+        with patch.object(i,"Acceptance",return_value=instance):
+            result=asyncio.run(i.run_phased(None,None,None,None,2026,seen.append))
+        self.assertEqual([r["phase"] for r in result["phases"]],["EARLIER","LATEST","BACKWARD"])
+        self.assertTrue(result["phase_budget_pass"])
+        self.assertEqual(len(seen),3)
+        for r in seen:
+            self.assertEqual(r["stage"]["state"],"COMMITTED")
+            self.assertFalse(r["stage"]["work_over_budget"])
+        self.assertIsNone(seen[0]["stage"]["previous_completed_at_utc"])
+        self.assertEqual(seen[1]["stage"]["previous_completed_at_utc"],seen[0]["stage"]["completed_at_utc"])
