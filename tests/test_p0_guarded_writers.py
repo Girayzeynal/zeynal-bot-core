@@ -7,6 +7,7 @@ from p0_test_cleanup import SyntheticDirectory
 from hybrid_engine.p0_segment_storage import NativeP0Archive, StorageRefused
 from hybrid_engine.p0_automatic_sources import SharedRosterCache, SharedRosterReview, P0AutomaticSources
 from hybrid_engine.current_roster import PREFIX
+from hybrid_engine.p0_source_guard import SourceDeferred
 
 class GuardedWriterTests(unittest.TestCase):
     def setUp(self):
@@ -53,8 +54,12 @@ class GuardedWriterTests(unittest.TestCase):
         reviewer=SharedRosterReview(cache,getter=fail,clock=lambda:now,abort_cycle=True)
         url=PREFIX+'summary?event=123'
         with view.cycle():
-            with self.assertRaises(ValueError):reviewer._get(url,time.monotonic()+10)
+            with self.assertRaisesRegex(SourceDeferred,'P0_AUTO_SOURCE_FALLBACK'):
+                reviewer._get(url,time.monotonic()+10)
             self.assertEqual(len(list((view.root/'roster').glob('nba-source-failure-*.json'))),1)
+            self.assertEqual(cache.blocked(url)['http_status'],429)
+            with self.assertRaisesRegex(SourceDeferred,'P0_AUTO_SOURCE_COOLDOWN'):
+                reviewer._get(url,time.monotonic()+10)
         self.assertEqual(calls,[url])
         self.assertEqual(copy.read_bytes(),b'')
         self.assertEqual(copy.stat().st_mode & 0o777,0o400)
