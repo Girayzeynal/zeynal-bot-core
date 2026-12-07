@@ -1,0 +1,23 @@
+name: P0 segment storage isolated unit tests
+on:
+  push:
+    branches: [research/p0-segment-storage-20261207]
+permissions:
+  contents: read
+jobs:
+  storage-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Verify changed scope and offline tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          python -B -m unittest discover -s tests -p test_p0_segment_storage.py -v
