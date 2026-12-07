@@ -2,6 +2,8 @@
 import asyncio
 from collections import Counter
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import fcntl
 import hashlib
 import json
@@ -15,6 +17,13 @@ import uuid
 
 LEASE_TTL=120
 HEARTBEAT_SECONDS=15
+# A single lazy metadata executor, separate from scientific/IO worker slots.
+# Journal transactions are short and serialized; no source or model work here.
+_METADATA_EXECUTOR=ThreadPoolExecutor(max_workers=1,thread_name_prefix="zeynal-runtime-metadata")
+
+async def metadata_call(fn,*args,**kwargs):
+    return await asyncio.get_running_loop().run_in_executor(_METADATA_EXECUTOR,partial(fn,*args,**kwargs))
+
 STAGES=("current_assessment","player_shadow","adaptive_v2","issue90","player_history","p0_prepare","overtime_history_verifier")
 
 
@@ -211,29 +220,41 @@ class StageJournal:
             raise ValueError("RUNTIME_CHECKPOINT_PIN")
         return json.loads(row[0])
     async def run(self,name,call,*,asynchronous=False,offload=asyncio.to_thread,reporter=None):
-        lease=self.claim(name)
-        if lease is None:return dict(status="DEFERRED_BACKOFF",reason="LEASE_HELD_OR_BACKOFF")
-        fd,owner=lease
-        async def beats():
-            while True:
-                await asyncio.sleep(HEARTBEAT_SECONDS)
-                self.heartbeat(name,owner)
-        queued=time.monotonic()
-        started=None
-        def start():
-            nonlocal started
-            started=time.monotonic()
-            now=int(self.clock())
-            self._update(name,owner,state="RUNNING",started_at_utc=now,reason="EXECUTING",
-                         queue_seconds=round(started-queued,3))
-        def sync():
-            start()
-            return call()
         async def execute():
+            # Claim belongs to the shielded task too. A cancelled waiter must
+            # not strand an asynchronously acquired OS lock.
+            lease=await metadata_call(self.claim,name)
+            if lease is None:return dict(status="DEFERRED_BACKOFF",reason="LEASE_HELD_OR_BACKOFF")
+            fd,owner=lease
+            queued=time.monotonic();started=None
+            stop=asyncio.Event()
+            heartbeat_errors=[]
+            async def beats():
+                while not stop.is_set():
+                    try:await asyncio.wait_for(stop.wait(),timeout=HEARTBEAT_SECONDS)
+                    except asyncio.TimeoutError:
+                        try:await metadata_call(self.heartbeat,name,owner)
+                        except Exception as exc:
+                            # Ownership remains with the running job. A heartbeat
+                            # error is observable, never a license to start again.
+                            heartbeat_errors.append(type(exc).__name__)
+                            if len(heartbeat_errors)>1:del heartbeat_errors[:-1]
+            def start():
+                nonlocal started
+                started=time.monotonic()
+                now=int(self.clock())
+                self._update(name,owner,state="RUNNING",started_at_utc=now,reason="EXECUTING",
+                             queue_seconds=round(started-queued,3))
+            def sync():
+                start()
+                return call()
+            async def drain_heartbeat():
+                stop.set()
+                await beat
             beat=asyncio.create_task(beats())
             try:
                 if asynchronous:
-                    start();result=await call()
+                    await metadata_call(start);result=await call()
                 else:result=await offload(sync)
                 actual=reporter() if reporter else result
                 m=metrics(actual)
@@ -255,17 +276,23 @@ class StageJournal:
                 state="DEFERRED_BACKOFF" if deferred else "COMMITTED"
                 record=dict(state=state,completed_at_utc=now,work_seconds=round(time.monotonic()-started,3) if started is not None else None,**m)
                 if deferred:record["retry_at_utc"]=retry
-                self.finish(name,owner,record)
+                await drain_heartbeat()
+                if heartbeat_errors:record["heartbeat_error_type"]=heartbeat_errors[-1]
+                await metadata_call(self.finish,name,owner,record)
                 return result
             except Exception as exc:
-                self.finish(name,owner,dict(state="DEFERRED_BACKOFF",reason="STAGE_EXECUTION_FAILED",
-                             error_type=type(exc).__name__,completed_at_utc=int(self.clock()),retry_at_utc=int(self.clock())+120,
-                             work_seconds=round(time.monotonic()-started,3) if started is not None else None))
+                await drain_heartbeat()
+                record=dict(state="DEFERRED_BACKOFF",reason="STAGE_EXECUTION_FAILED",
+                            error_type=type(exc).__name__,completed_at_utc=int(self.clock()),retry_at_utc=int(self.clock())+120,
+                            work_seconds=round(time.monotonic()-started,3) if started is not None else None)
+                if heartbeat_errors:record["heartbeat_error_type"]=heartbeat_errors[-1]
+                await metadata_call(self.finish,name,owner,record)
                 raise
             finally:
-                beat.cancel()
-                await asyncio.gather(beat,return_exceptions=True)
-                os.close(fd)
+                # Never cancel a heartbeat whose executor write may still be
+                # running. Drain it before the lock is released, even on failure.
+                try:await drain_heartbeat()
+                finally:os.close(fd)
         task=asyncio.create_task(execute())
         try:return await asyncio.shield(task)
         except asyncio.CancelledError:

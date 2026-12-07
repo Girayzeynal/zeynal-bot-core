@@ -56,6 +56,89 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
         finally:end.set()
         with self.assertRaises(asyncio.CancelledError):await task
         self.assertEqual(self.j.snapshot()['issue90']['state'],'COMMITTED')
+    async def test_metadata_claim_and_finish_do_not_block_event_loop(self):
+        import threading,time
+        caller=threading.get_ident()
+        seen=[]
+        real_claim=self.j.claim;real_finish=self.j.finish
+        def slow_claim(*a):
+            seen.append(threading.get_ident());time.sleep(.08);return real_claim(*a)
+        def slow_finish(*a):
+            seen.append(threading.get_ident());time.sleep(.08);return real_finish(*a)
+        async def work():return dict(status='CHECKED')
+        ticks=0
+        with patch.object(self.j,'claim',side_effect=slow_claim),patch.object(self.j,'finish',side_effect=slow_finish):
+            job=asyncio.create_task(self.j.run('issue90',work,asynchronous=True))
+            while not job.done():
+                ticks+=1;await asyncio.sleep(.01)
+            await job
+        self.assertGreaterEqual(ticks,5)
+        self.assertEqual(len(seen),2);self.assertNotIn(caller,seen)
+        self.assertEqual(self.j.snapshot()['issue90']['state'],'COMMITTED')
+
+    async def test_cancel_during_offloaded_claim_drains_owned_lease(self):
+        import threading
+        started=threading.Event();release=threading.Event()
+        real_claim=self.j.claim;calls=[]
+        def slow_claim(*a):
+            started.set()
+            if not release.wait(3):raise RuntimeError('synthetic timeout')
+            return real_claim(*a)
+        def work():
+            calls.append(1);return dict(status='CHECKED')
+        with patch.object(self.j,'claim',side_effect=slow_claim):
+            job=asyncio.create_task(self.j.run('issue90',work))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait,2))
+                job.cancel();await asyncio.sleep(.02)
+                self.assertFalse(job.done())
+            finally:release.set()
+            with self.assertRaises(asyncio.CancelledError):await job
+        self.assertEqual(calls,[1])
+        self.assertEqual(self.j.snapshot()['issue90']['state'],'COMMITTED')
+        fd,_=self.j.claim('issue90')
+        import os
+        os.close(fd)
+
+    async def test_inflight_heartbeat_drained_before_terminal_commit(self):
+        import threading
+        entered=threading.Event();release=threading.Event();work_done=asyncio.Event()
+        original=self.j.heartbeat;seen=[]
+        def slow_heartbeat(*a):
+            entered.set()
+            if not release.wait(3):raise RuntimeError('synthetic timeout')
+            seen.append('heartbeat');return original(*a)
+        original_finish=self.j.finish
+        def finish(*a):
+            seen.append('finish');return original_finish(*a)
+        async def work():
+            await work_done.wait();return dict(status='CHECKED')
+        with patch('hybrid_engine.runtime_stage_state.HEARTBEAT_SECONDS',.01),patch.object(self.j,'heartbeat',side_effect=slow_heartbeat),patch.object(self.j,'finish',side_effect=finish):
+            job=asyncio.create_task(self.j.run('issue90',work,asynchronous=True))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                work_done.set();await asyncio.sleep(.02)
+                self.assertFalse(job.done())
+                self.assertIsNone(self.j.claim('issue90'))
+            finally:release.set();work_done.set()
+            await job
+        self.assertEqual(seen,['heartbeat','finish'])
+        self.assertEqual(self.j.snapshot()['issue90']['state'],'COMMITTED')
+
+    async def test_failed_heartbeat_is_visible_not_duplicate_dispatch(self):
+        import threading,sqlite3
+        started=threading.Event()
+        def fail(*a):
+            started.set();raise sqlite3.OperationalError('synthetic')
+        async def work():
+            self.assertTrue(await asyncio.to_thread(started.wait,2))
+            return dict(status='CHECKED')
+        with patch('hybrid_engine.runtime_stage_state.HEARTBEAT_SECONDS',.01),patch.object(self.j,'heartbeat',side_effect=fail):
+            await self.j.run('issue90',work,asynchronous=True)
+        row=self.j.snapshot()['issue90']
+        self.assertEqual(row['heartbeat_error_type'],'OperationalError')
+        self.assertEqual(row['state'],'COMMITTED')
+
     async def test_persistent_recovery(self):
         import os
         fd,owner=self.j.claim('adaptive_v2')
