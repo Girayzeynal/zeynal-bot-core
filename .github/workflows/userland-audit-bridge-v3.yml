@@ -1,0 +1,16 @@
+name: UserLAnd audit bridge V3 offline
+on:
+  push:
+    branches: [research/userland-audit-bridge-v3-20261207]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -B -m unittest discover -s tests -p test_userland_audit_bridge_v3.py -v
