@@ -2,10 +2,13 @@
 import json
 import multiprocessing as mp
 from pathlib import Path
-import tempfile
+import errno
+import os
+from unittest.mock import patch
+from p0_test_cleanup import SyntheticDirectory
 import unittest
 
-from hybrid_engine.p0_segment_storage import SegmentStore, StorageRefused, sha256
+from hybrid_engine.p0_segment_storage import SegmentStore, StorageRefused, sha256, _insert_bytes, _rename_noreplace
 
 
 def competing_writer(legacy, active, history, q):
@@ -20,7 +23,7 @@ def competing_writer(legacy, active, history, q):
 
 class SegmentStorageTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = SyntheticDirectory()
         self.root = Path(self.tmp.name)
         self.legacy = self.root/"legacy"
         self.legacy.mkdir()
@@ -72,6 +75,20 @@ class SegmentStorageTests(unittest.TestCase):
                 r.publish("receipts/x.json",b"conflict")
         self.assertEqual(path.read_bytes(),before)
         self.assertEqual(list(self.active.iterdir()),[])
+        self.assertEqual(path.stat().st_nlink,1)
+        # Kernel no-replace collision, independent of preflight checks.
+        source=self.active/'collision';source.write_bytes(b'new')
+        with self.assertRaisesRegex(StorageRefused,'CONCURRENT_PUBLISH'):
+            _rename_noreplace(source,path)
+        self.assertEqual(source.read_bytes(),b'new')
+        self.assertEqual(path.read_bytes(),before)
+        # Unsupported atomic publication retains pending evidence, no fallback.
+        target=self.history/'never-published'
+        with patch('hybrid_engine.p0_segment_storage._rename_noreplace',side_effect=StorageRefused('P0_STORAGE_NOREPLACE_UNSUPPORTED')):
+            with self.assertRaisesRegex(StorageRefused,'NOREPLACE_UNSUPPORTED'):
+                _insert_bytes(target,b'pending',self.active)
+        self.assertFalse(target.exists())
+        self.assertEqual([p.read_bytes() for p in self.active.glob('.pending-*')],[b'pending'])
         row=json.loads(before); row["size"]+=1
         path.write_text(json.dumps(row))
         with self.assertRaises(StorageRefused):

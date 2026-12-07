@@ -5,6 +5,8 @@ envelope is committed per logical key. All cooperating writers share the
 history-root lock. No network, model, or provider-budget dependencies.
 """
 import base64
+import ctypes
+import errno
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -201,30 +203,14 @@ class _Reservation:
         encoded = (json.dumps(row, sort_keys=True, separators=(",", ":"))+"\n").encode()
         if len(encoded) > self.reserved:
             raise StorageRefused("P0_STORAGE_RESERVATION_EXCEEDED")
-        tmp = self.store.active / (".pending-" + uuid.uuid4().hex)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        # On any failure leave the new temporary file in place, counted on
-        # the next scan. Never delete existing or uncommitted evidence.
-        with os.fdopen(fd, "wb") as f:
-            f.write(encoded)
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.link(tmp, self.store._path(key), follow_symlinks=False)
-        except FileExistsError as exc:
-            raise StorageRefused("P0_STORAGE_CONCURRENT_PUBLISH") from exc
-        _sync_dir(self.store.history)
-        # Only the private temporary alias created by this operation is
-        # removed; the exact inode remains in the immutable segment.
-        tmp.unlink()
-        _sync_dir(self.store.active)
+        _insert_bytes(self.store._path(key), encoded, self.store.active)
         return pin
 
 
 # Native compatibility generation for existing P0 readers. The original
 # SegmentStore is retained for envelope-only clients. Native readers require
-# byte-identical JSON/PDF names; this adapter uses the same atomic-link and
-# digest contract without re-encoding those files.
+# byte-identical JSON/PDF names; this adapter uses the same atomic no-replace
+# publication and digest contract without re-encoding those files.
 import threading
 
 NATIVE_CAP = 256*1024*1024
@@ -286,19 +272,53 @@ def _stream_pin(path, output=None):
     return dict(size=size, sha256=h.hexdigest())
 
 
+def _rename_noreplace(source, target):
+    """Atomic Linux rename with destination exclusion enforced by the kernel.
+
+    Absolute paths avoid dirfd-relative path traversal in PRoot. Never fall
+    back to os.replace, a check-then-rename race, hard-link emulation, or a
+    copy that exposes a partially written target. Unsupported platforms,
+    including a PRoot runtime that cannot relay renameat2, fail closed.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise StorageRefused("P0_STORAGE_NOREPLACE_UNSUPPORTED")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise StorageRefused("P0_STORAGE_CONCURRENT_PUBLISH")
+        if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EXDEV):
+            raise StorageRefused("P0_STORAGE_NOREPLACE_UNSUPPORTED") from OSError(code, os.strerror(code))
+        raise OSError(code, os.strerror(code), str(target))
+
+
 def _insert_bytes(path, body, staging):
-    """No overwrite; only remove our newly created staging alias on success."""
+    """Publish new bytes atomically without creating hard-link aliases.
+
+    Failure preserves the staging evidence; no unlink, chmod or cleanup of
+    existing archives is ever performed by the runtime publisher.
+    """
     tmp = staging/(".pending-"+uuid.uuid4().hex)
     fd = os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,"wb") as f:
         f.write(body); f.flush(); os.fsync(f.fileno())
-    try:
-        os.link(tmp,path,follow_symlinks=False)
-    except FileExistsError as exc:
-        raise StorageRefused("P0_STORAGE_CONCURRENT_PUBLISH") from exc
+    _rename_noreplace(tmp,path)
     _sync_dir(path.parent)
-    tmp.unlink()
     _sync_dir(staging)
+    # A virtual filesystem must actually consume the source directory entry
+    # and publish the exact bytes. Refuse questionable emulation results.
+    try:
+        tmp.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise StorageRefused("P0_STORAGE_RENAME_SOURCE_REMAINS")
+    if _read(path,max(len(body),1)) != body:
+        raise StorageRefused("P0_STORAGE_PUBLICATION_PIN")
 
 
 def _json_bytes(value):

@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 import os
-import tempfile
+from p0_test_cleanup import SyntheticDirectory
 import time
 import unittest
 from unittest.mock import patch
@@ -37,7 +37,7 @@ def seed(root,r):
 
 class NativeP0Tests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
+        self.tmp=SyntheticDirectory();self.root=Path(self.tmp.name)
         self.legacy=self.root/"legacy";self.legacy.mkdir()
         (self.legacy/"receipts").mkdir();(self.legacy/"roster").mkdir()
         self.now=int(time.time());seed(self.legacy,receipt(URL,self.now))
@@ -74,6 +74,9 @@ class NativeP0Tests(unittest.TestCase):
             self.assertEqual(a.calls,0)
         self.assertEqual(before,{p.relative_to(self.legacy).as_posix():p.stat().st_size for p in self.legacy.rglob("*") if p.is_file()})
         self.assertEqual(len(list(view.segments.glob("segment-*.json"))),1)
+        self.assertEqual(list(view.active.iterdir()),[])
+        self.assertEqual((view.workspace/'baseline.json').stat().st_nlink,1)
+        self.assertTrue(all(p.stat().st_nlink==1 for p in view.segments.glob('segment-*.json')))
 
     def test_full_active_cache_first_and_fail_before_native(self):
         view=self.create(active_cap=2*1024*1024)
