@@ -260,6 +260,7 @@ class LiveDataAgent:
             path=self._save(self.raw,'source',r)
             if path is None:
                 self.counts['RECEIPT_NOT_PERSISTED_STORAGE_LIMIT']+=1
+                if self.archive_view is not None:return dict(provider=provider,source_url=url,status='NBA_P0_STORAGE_RECEIPT_NOT_PERSISTED')
             else:
                 if (provider=='EUROLEAGUE_LIVE' and url.endswith(('/stats','/people'))) or (provider=='ESPN' and '/summary?event=' in url):
                     self._remember_euro(url,r['ingested_at_utc'],path)
@@ -797,6 +798,10 @@ class LiveDataAgent:
 
     def nba_p0_rosters(self,targets,year,*,preview=False):
         from hybrid_engine.current_roster import CurrentRosterReview,PREFIX,roster_ids,player_key,NBA_COM_INJURY_INDEX
+        if self.archive_view is not None:
+            from hybrid_engine.p0_automatic_sources import SharedRosterReview
+            if (not isinstance(self.roster_reviewer,SharedRosterReview) or self.roster_reviewer.shared.archive_view is not self.archive_view):
+                raise ValueError('P0_SEGMENT_ROSTER_REQUIRES_BUDGETED_CYCLE')
         if self.roster_reviewer is None:
             self.roster_reviewer=CurrentRosterReview(self.root/'roster',getter=self._roster_get,
                 report_archive=self.root/'roster',bounded_public_pdf_fallback=False)

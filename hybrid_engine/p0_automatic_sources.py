@@ -46,6 +46,11 @@ class SharedRosterCache:
         self.lock = threading.RLock()
         self.receipts = {}
         self.extractions = {}
+        self.archive_view=None
+
+    def publish(self,path,value):
+        if self.archive_view is not None:return self.archive_view.publish_json(path,value)
+        return publish_json(path,value)
 
     def _legacy_scope(self,row):
         # Recover only an unambiguous hash-verified native failure with
@@ -114,7 +119,7 @@ class SharedRosterCache:
         until=max(now+floor,prior if type(prior) is int else 0)
         row=dict(url=url,scope='HOST' if http in (401,403,429) else 'URL',
             observed_at_utc=now,next_attempt_utc=until,http_status=http,status=receipt.get('status'))
-        publish_json(self.directory/('p0-auto-failure-'+digest(row)+'.json'),row)
+        self.publish(self.directory/('p0-auto-failure-'+digest(row)+'.json'),row)
         return True
 
     def last_validation(self,url,prior):
@@ -241,10 +246,14 @@ class SharedRosterReview(CurrentRosterReview):
     def __init__(self, shared, *, abort_cycle=False, **kwargs):
         self.shared = shared
         self.abort_cycle=abort_cycle
+        if shared.archive_view is not None:
+            if not abort_cycle or 'getter' not in kwargs:raise ValueError('P0_SEGMENT_ROSTER_REQUIRES_BUDGETED_CYCLE')
+            kwargs=dict(kwargs,publisher=shared.publish,byte_publisher=shared.archive_view.publish_native)
         super().__init__(shared.directory, report_archive=shared.directory,
                          extractor=shared.extract, bounded_public_pdf_fallback=True, **kwargs)
 
     def _get(self, url, deadline):
+        if self.shared.archive_view is not None:self.shared.archive_view._assert_owner()
         if not self.shared.lock.acquire(timeout=max(0., deadline-time.monotonic())):
             raise TimeoutError('P0_AUTO_SHARED_CACHE_BUSY')
         try:
@@ -282,7 +291,7 @@ class SharedRosterReview(CurrentRosterReview):
                 failure=self.last_source_failure or dict(status='SOURCE_TIMEOUT' if isinstance(exc,TimeoutError) else '')
                 if failure.get('http_status')==304 and prior:
                     row=dict(url=url,pdf_sha256=prior['body_sha256'],original_observed_at_utc=prior['observed_at_utc'],checked_at_utc=int(self.clock()),http_status=304)
-                    publish_json(self.shared.directory/('p0-pdf-validation-'+digest(row)+'.json'),row)
+                    self.shared.publish(self.shared.directory/('p0-pdf-validation-'+digest(row)+'.json'),row)
                     # Original 200 and 5-minute acceptance clock are unchanged.
                     self.last_source_failure=dict(url=url,status='SOURCE_NOT_MODIFIED',http_status=304,actual_http_attempted=True,next_attempt_utc=row['checked_at_utc']+TTL)
                     raise SourceDeferred('P0_PDF_NOT_MODIFIED_STALE_RECEIPT',self.last_source_failure) if self.abort_cycle else ValueError('P0_PDF_NOT_MODIFIED_STALE_RECEIPT')
@@ -434,6 +443,10 @@ class P0AutomaticSources:
         if archive_view is None and self.root.name=='native' and (self.root.parent/'baseline.json').exists():
             raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
         self.shared = shared
+        if archive_view is not None:
+            if shared.archive_view is not None and shared.archive_view is not archive_view:raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
+            shared.archive_view=archive_view
+        elif shared.archive_view is not None:raise ValueError('P0_STORAGE_NATIVE_VIEW_REQUIRED')
         self.clock = clock
         self.agent_factory = agent_factory
         self.flight=SingleFlight()

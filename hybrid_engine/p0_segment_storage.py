@@ -415,6 +415,7 @@ class NativeP0Archive:
             raise StorageRefused('P0_STORAGE_POLICY_INVALID')
         self._owner=None
         self._sealed=None
+        self._published=None
 
     def _assert_owner(self):
         if self._owner!=(os.getpid(),threading.get_ident()):
@@ -462,11 +463,13 @@ class NativeP0Archive:
                 raise StorageRefused("P0_STORAGE_RESERVATION_BUSY") from exc
             rows,previous,generation=self._load_sealed()
             self._verify(rows,exact=True)
-            self._owner=(os.getpid(),threading.get_ident());self._sealed=rows
+            self._owner=(os.getpid(),threading.get_ident());self._sealed=rows;self._published={}
             try:
                 yield self
                 sizes=self._verify(rows,exact=False)
                 additions={k:_stream_pin(self.root/k) for k in sorted(set(sizes)-set(rows))}
+                if additions!=self._published:
+                    raise StorageRefused('P0_STORAGE_UNTRACKED_NATIVE_WRITE')
                 if additions:
                     segment=dict(format="P0_NATIVE_SEGMENT_V1",baseline=self.baseline_sha256,
                                  previous=previous,generation=generation+1,files=additions)
@@ -474,7 +477,7 @@ class NativeP0Archive:
                     self.check_room(len(body),files=0,metadata=True)
                     _insert_bytes(self.segments/("segment-"+sha256(body)+".json"),body,self.active)
             finally:
-                self._owner=None;self._sealed=None
+                self._owner=None;self._sealed=None;self._published=None
 
     def usage(self):
         self._assert_owner()
@@ -516,3 +519,7 @@ class NativeP0Archive:
             return
         self.check_room(len(body))
         _insert_bytes(path,body,self.active)
+        self._published[path.relative_to(self.root).as_posix()]=dict(size=len(body),sha256=sha256(body))
+
+    def publish_json(self,path,value):
+        self.publish_native(path,(json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode())
