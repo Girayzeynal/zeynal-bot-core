@@ -1,0 +1,27 @@
+name: Runtime observability offline acceptance
+on:
+  push:
+    branches: [research/runtime-observability-20261207]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Offline runtime and storage regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          for test in test_runtime_stage_state.py test_p0_segment_storage.py test_p0_native_storage_integration.py test_p0_guarded_writers.py test_p0_segment_startup.py test_p0_segment_provision.py test_p0_display_quantiles.py test_iddaa_v3_references.py; do
+            sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- "$(command -v python)" -B -m unittest discover -s tests -p "$test" -v
+          done
+          python -B -m py_compile hybrid_engine/test_bot.py hybrid_engine/runtime_identity.py hybrid_engine/research_diagnostics.py hybrid_engine/overtime_warmup.py hybrid_engine/p0_background.py

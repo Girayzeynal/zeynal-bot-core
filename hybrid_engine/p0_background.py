@@ -26,6 +26,7 @@ class P0Background:
         self.attempted={}
         self.published={}
         self.last=None
+        self.operational_journal=None
 
     def tick(self):
         now=int(self.clock())
@@ -133,15 +134,16 @@ class P0Background:
         # No Telegram command is required. The same native cycle guard still
         # owns every actual request. This serial task cannot queue itself.
         while True:
-            await optional_source_thread(self.tick)
+            if self.operational_journal is None:await optional_source_thread(self.tick)
+            else:await self.operational_journal.run('p0_prepare',self.tick,offload=optional_source_thread)
             await asyncio.sleep(60)
 
     def render(self):
         from hybrid_engine.current_roster import tsi
         r=self.last or {}
-        lines=['NBA P0 otomatik hazırlık: '+r.get('status','İLK TUR BEKLENİYOR')]
+        lines=['NBA P0 otomatik hazırlık: '+r.get('status','WAITING_UPSTREAM')]
         if not r:return lines
-        lines.append('P0 kontrol: '+tsi(r['evaluated_at_utc'])+' · Uygun '+str(r.get('eligible','?'))+
+        lines.append('P0 kontrol: '+tsi(r['evaluated_at_utc'])+' · Uygun '+str(r.get('eligible','NOT_REPORTED_BY_STAGE'))+
             ' · İstek '+str(r['actual_cycle_requests'])+'/16')
         if r.get('fixture_id'):lines.append('P0 maç: '+r['fixture_id']+' · '+r['phase'])
         for field,label in (('index_failure','İlk NBA adresi'),('alternate_index_failure','İkinci NBA adresi'),('source_failure','Kaynak engeli')):

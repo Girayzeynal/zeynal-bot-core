@@ -2,6 +2,7 @@
 import os
 import re
 import time
+import sqlite3
 from pathlib import Path
 
 from core.team_identity import digest
@@ -77,6 +78,10 @@ class ObservedAnalysis:
                 score_inputs={k:value for k in SCORE_INPUTS if isinstance(inputs,dict)
                               and (value:=_label(inputs.get(k))) is not None})
         self.state.setdefault('last_research_identity' if self.research else 'last_analysis_identity',{})[code]=identity
+        journal=self.state.get('operational_journal')
+        if journal is not None and not self.research:
+            try:journal.observe('last_analysis',dict(league=code,**identity))
+            except (ValueError,OSError,sqlite3.Error):self.state['runtime_identity_capture_status']='OBSERVATION_WRITE_FAILED'
 
 
 def observed_scores(state, now):
@@ -113,7 +118,7 @@ def describe(state):
     analyses={league:dict(entry,presented_model=scores[league])
               if league in scores and 'presented_model' in entry else entry
               for league,entry in state.get('last_analysis_identity',{}).items()}
-    return dict(format='READ_ONLY_ANALYSIS_RUNTIME_IDENTITY_V1',reported_release_sha=_pin(os.getenv('ZEYNAL_RELEASE_SHA'),40),
+    result=dict(format='READ_ONLY_ANALYSIS_RUNTIME_IDENTITY_V1',reported_release_sha=_pin(os.getenv('ZEYNAL_RELEASE_SHA'),40),
         entry_profile=state.get('entry_profile'),
         research_service_class=_class(state.get('hybrid_nba_service')),
         last_research=state.get('last_research_identity',{}),last_shadow_status=state.get('last_shadow_status'),
@@ -125,6 +130,15 @@ def describe(state):
         provider_queries_scope='THIS_DIAGNOSTIC_ONLY',
         data_mount_scope='CHECKS_LITERAL_/data_NOT_USERLAND_ARCHIVE',
         ledger_path_exposed=False,provider_queries=0,forecasts_recomputed=False,production_changed=False)
+    if state.get('operational_identity'):
+        from hybrid_engine.operational_identity import status
+        extra=status(state);result.update(extra)
+        i=state['operational_identity']
+        result.update(reported_release_sha=i['release_sha'],research_service_class=i['research_service_class'],
+                      p0_segment_mode=i['p0_segment_mode'],baseline_sha=i['baseline_sha'],
+                      data_mount_present=None,data_mount_scope='NOT_APPLICABLE_USE_WORKSPACE',
+                      workspace_verified=i['workspace_verified'])
+    return result
 
 
 def install(state):

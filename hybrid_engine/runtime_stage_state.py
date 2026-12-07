@@ -1,0 +1,201 @@
+"""Staging-only operational state. Never opens a forecast or source ledger for writing."""
+import asyncio
+from collections import Counter
+from contextlib import closing
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+import uuid
+
+LEASE_TTL=120
+HEARTBEAT_SECONDS=15
+STAGES=("current_assessment","player_shadow","adaptive_v2","issue90","player_history","p0_prepare","overtime_history_verifier")
+
+
+def encoded(value):
+    return json.dumps(value,sort_keys=True,allow_nan=False,separators=(",",":"))
+
+
+def pin(value):
+    return hashlib.sha256(encoded(value).encode()).hexdigest()
+
+
+def code(value):
+    return value if isinstance(value,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,127}",value) else "UNCLASSIFIED"
+
+
+def metrics(report):
+    r=report if isinstance(report,dict) else {}
+    rows=r.get("captures")
+    rows=rows if isinstance(rows,list) else None
+    def integer(key):
+        x=r.get(key)
+        return x if type(x) is int and x>=0 else None
+    evaluated=integer("capture_attempt_count")
+    if evaluated is None and rows is not None:evaluated=len(rows)
+    eligible=integer("eligible_not_yet_saved_count")
+    if eligible is None:eligible=integer("eligible")
+    published=integer("candidate_published_count")
+    if published is None and rows is not None:published=sum(x.get("status")=="ARCHIVED" for x in rows if isinstance(x,dict))
+    if published is None and "candidate_sha256" in r:published=int(bool(r["candidate_sha256"]))
+    reasons=Counter(code(x.get("reason")) for x in (rows or []) if isinstance(x,dict) and x.get("status")=="ABSTAIN")
+    if r.get("reason"):reasons[code(r["reason"])]+=1
+    failure=r.get("source_failure") or {}
+    status=code(r.get("status"))
+    if isinstance(failure,dict) and failure.get("http_status")==429 or status=="P0_AUTO_SOURCE_HTTP_429":
+        reason="RATE_LIMITED_429"
+    elif status in ("NO_DUE_FIXTURE","P0_AUTO_WINDOW_CLOSED_OR_TOO_EARLY") or eligible==0:
+        reason="NO_ELIGIBLE_DATA"
+    elif status in ("ARCHIVE_CONTINUATION_PENDING","READING_ARCHIVE"):
+        reason="CHECKPOINT_CONTINUATION"
+    elif published==0 and status in ("CHECKED","CHECKED_NO_NEW_CANDIDATE","PARTIAL_ABSTAIN"):
+        reason="COMPLETED_NO_CANDIDATE"
+    else:reason=status
+    return dict(report_status=status,reason=reason,evaluated_count=evaluated,
+        eligible_count=eligible,published_count=published,skip_reasons=dict(reasons),
+        counts_scope="REPORTED_BY_STAGE_NOT_INFERRED",actual_cycle_requests=integer("actual_cycle_requests"))
+
+
+class StageJournal:
+    def __init__(self,root,*,clock=time.time):
+        self.root=Path(root).absolute()
+        if self.root.resolve()!=self.root or self.root==Path("/data") or Path("/data") in self.root.parents:
+            raise ValueError("RUNTIME_STATE_PATH_REFUSED")
+        self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.db=self.root/"state.sqlite"
+        if self.db.is_symlink():raise ValueError("RUNTIME_STATE_PATH_REFUSED")
+        self.clock=clock;self.boot=uuid.uuid4().hex
+        with closing(self.connect()) as db,db:
+            db.execute("CREATE TABLE IF NOT EXISTS stages(name TEXT PRIMARY KEY,body TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS observations(kind TEXT PRIMARY KEY,body TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS checkpoints(name TEXT PRIMARY KEY,body TEXT NOT NULL,sha TEXT NOT NULL)")
+            for name in STAGES:
+                db.execute("INSERT OR IGNORE INTO stages VALUES(?,?)",(name,encoded(dict(state="PENDING",reason="WAITING_UPSTREAM",boot_id=self.boot))))
+    def connect(self):
+        db=sqlite3.connect(self.db,timeout=3)
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+    def _update(self,name,owner,**values):
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT body FROM stages WHERE name=?",(name,)).fetchone()
+            body=json.loads(row[0])
+            if body.get("owner")!=owner:raise ValueError("RUNTIME_LEASE_OWNER_MISMATCH")
+            body.update(values)
+            db.execute("UPDATE stages SET body=? WHERE name=?",(encoded(body),name))
+    def claim(self,name):
+        if name not in STAGES:raise ValueError("RUNTIME_STAGE_UNKNOWN")
+        fd=os.open(self.root/(name+".lock"),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        try:
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:os.close(fd);return None
+            owner=uuid.uuid4().hex;now=int(self.clock())
+            with closing(self.connect()) as db,db:
+                db.execute("BEGIN IMMEDIATE")
+                previous=json.loads(db.execute("SELECT body FROM stages WHERE name=?",(name,)).fetchone()[0])
+                if previous.get("state")=="DEFERRED_BACKOFF" and now<previous.get("retry_at_utc",0):
+                    os.close(fd);return None
+                if previous.get("state") in ("LEASED","RUNNING"):
+                    # OS lock is free: previous process no longer owns it.
+                    previous.update(state="DEFERRED_BACKOFF",reason="INTERRUPTED_LEASE_RECOVERY",
+                                    retry_at_utc=now+120,completed_at_utc=now)
+                    db.execute("UPDATE stages SET body=? WHERE name=?",(encoded(previous),name))
+                    os.close(fd);return None
+                row=dict(state="LEASED",owner=owner,boot_id=self.boot,queued_at_utc=now,
+                         heartbeat_at_utc=now,lease_until_utc=now+LEASE_TTL,reason="WAITING_EXECUTOR",
+                         previous_completed_at_utc=previous.get("completed_at_utc"))
+                db.execute("UPDATE stages SET body=? WHERE name=?",(encoded(row),name))
+            return fd,owner
+        except BaseException:
+            try:os.close(fd)
+            except OSError:pass
+            raise
+    def heartbeat(self,name,owner):
+        now=int(self.clock())
+        self._update(name,owner,heartbeat_at_utc=now,lease_until_utc=now+LEASE_TTL)
+    def snapshot(self):
+        with closing(self.connect()) as db:
+            rows=db.execute("SELECT name,body FROM stages ORDER BY name").fetchall()
+        now=int(self.clock());out={}
+        for name,raw in rows:
+            r=json.loads(raw);r.pop("owner",None)
+            r["current_boot"]=r.get("boot_id")==self.boot
+            r["lease_overdue"]=r.get("state") in ("LEASED","RUNNING") and now>r.get("lease_until_utc",0)
+            out[name]=r
+        return out
+    def observe(self,kind,value):
+        if kind not in ("last_analysis","last_research"):raise ValueError("RUNTIME_OBSERVATION_KIND")
+        body=encoded(value)
+        if len(body)>128*1024:raise ValueError("RUNTIME_OBSERVATION_LIMIT")
+        with closing(self.connect()) as db,db:
+            db.execute("INSERT OR REPLACE INTO observations VALUES(?,?)",(kind,body))
+    def observation(self,kind):
+        with closing(self.connect()) as db:
+            row=db.execute("SELECT body FROM observations WHERE kind=?",(kind,)).fetchone()
+        return json.loads(row[0]) if row else None
+    def checkpoint(self,name,value):
+        body=encoded(value)
+        if len(body)>32*1024*1024:raise ValueError("RUNTIME_CHECKPOINT_LIMIT")
+        checksum=hashlib.sha256(body.encode()).hexdigest()
+        with closing(self.connect()) as db,db:
+            db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)",(name,body,checksum))
+        return checksum
+    def load_checkpoint(self,name):
+        with closing(self.connect()) as db:
+            row=db.execute("SELECT body,sha FROM checkpoints WHERE name=?",(name,)).fetchone()
+        if not row:return None
+        if len(row[0])>32*1024*1024 or hashlib.sha256(row[0].encode()).hexdigest()!=row[1]:
+            raise ValueError("RUNTIME_CHECKPOINT_PIN")
+        return json.loads(row[0])
+    async def run(self,name,call,*,asynchronous=False,offload=asyncio.to_thread,reporter=None):
+        lease=self.claim(name)
+        if lease is None:return dict(status="DEFERRED_BACKOFF",reason="LEASE_HELD_OR_BACKOFF")
+        fd,owner=lease
+        async def beats():
+            while True:
+                await asyncio.sleep(HEARTBEAT_SECONDS)
+                self.heartbeat(name,owner)
+        def start():
+            now=int(self.clock())
+            self._update(name,owner,state="RUNNING",started_at_utc=now,reason="EXECUTING")
+        def sync():
+            start()
+            return call()
+        async def execute():
+            beat=asyncio.create_task(beats())
+            begun=time.monotonic()
+            try:
+                if asynchronous:
+                    start();result=await call()
+                else:result=await offload(sync)
+                actual=reporter() if reporter else result
+                m=metrics(actual)
+                now=int(self.clock())
+                deferred=m["reason"] in ("RATE_LIMITED_429","CHECKPOINT_CONTINUATION") or m["report_status"] in ("ABSTAIN","DEFERRED_BACKOFF")
+                retry=now+(300 if m["reason"]=="RATE_LIMITED_429" else 0 if m["reason"]=="CHECKPOINT_CONTINUATION" else 120)
+                state="DEFERRED_BACKOFF" if deferred else "COMMITTED"
+                record=dict(state=state,completed_at_utc=now,work_seconds=round(time.monotonic()-begun,3),**m)
+                if deferred:record["retry_at_utc"]=retry
+                self._update(name,owner,**record)
+                self.observe("last_research",dict(stage=name,observed_at_utc=now,**record))
+                return result
+            except Exception as exc:
+                self._update(name,owner,state="DEFERRED_BACKOFF",reason="STAGE_EXECUTION_FAILED",
+                             error_type=type(exc).__name__,completed_at_utc=int(self.clock()),retry_at_utc=int(self.clock())+120)
+                raise
+            finally:
+                beat.cancel()
+                await asyncio.gather(beat,return_exceptions=True)
+                os.close(fd)
+        task=asyncio.create_task(execute())
+        try:return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A cancelled await is not proof that a worker thread stopped.
+            # Drain the owned job before freeing its lease, rather than retry it.
+            await asyncio.shield(task)
+            raise

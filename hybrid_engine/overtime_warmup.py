@@ -25,6 +25,7 @@ class NBAOvertimeWarmup:
         self.scan = None
         self.last_slice = None
         self.last_reason = None
+        self.operational_journal=None
 
     @staticmethod
     def _slot(cutoff):
@@ -39,6 +40,15 @@ class NBAOvertimeWarmup:
             self.last_reason = 'SLOT_CHANGED_BEFORE_SLICE'
         if self.scan is None or self._slot(self.scan.cutoff)!=self._slot(cutoff):
             self.scan=OvertimeArchiveContinuation(self.store,'NBA',year,cutoff)
+            if self.operational_journal is not None:
+                from hybrid_engine.overtime_runtime_checkpoint import restore, NAME
+                saved=self.operational_journal.load_checkpoint(NAME)
+                if saved is not None:
+                    previous=saved.get('scope') or {}
+                    old=previous.get('cutoff')
+                    if type(old) is int and old<=cutoff and self._slot(old)==self._slot(cutoff):
+                        candidate=OvertimeArchiveContinuation(self.store,'NBA',year,old)
+                        if restore(self.operational_journal,candidate):self.scan=candidate
         try:
             rows=self.scan.advance()
         finally:
@@ -49,6 +59,9 @@ class NBAOvertimeWarmup:
             if type(position) is int and isinstance(refs,tuple) and 0<=position<=len(refs):
                 self.last_slice=dict(position=position,total=len(refs),cutoff=scan.cutoff,
                                      seconds=round(time.monotonic()-started,3))
+        if self.operational_journal is not None:
+            from hybrid_engine.overtime_runtime_checkpoint import save
+            self.last_checkpoint_sha256=save(self.operational_journal,self.scan)
         if rows is None:return None
         # Fit only after the full frozen inventory has passed native validation.
         original_cutoff=self.scan.cutoff
@@ -103,7 +116,9 @@ class NBAOvertimeWarmup:
     async def run(self):
         await asyncio.sleep(10)
         while True:
-            await self.tick()
+            if self.operational_journal is None:await self.tick()
+            else:await self.operational_journal.run('overtime_history_verifier',self.tick,asynchronous=True,
+                reporter=lambda:dict(status=self.status,reason=self.last_reason))
             await asyncio.sleep(5 if self.status=='ARCHIVE_CONTINUATION_PENDING' else 300)
 
     def render(self):
@@ -121,6 +136,7 @@ class NBAOvertimeWarmup:
             from telegram_delivery import tsi
             p=self.last_slice
             text+=f" · Son dilim: {p['position']}/{p['total']} referans · {p['seconds']:.3f} sn · kesit {tsi(p['cutoff'])}"
+        if getattr(self,'last_checkpoint_sha256',None):text+=' · Checkpoint SHA '+self.last_checkpoint_sha256[:16]
         if self.last_reason is not None:
             text+=' · Tanı: '+self.last_reason
         return text

@@ -74,7 +74,7 @@ class ObservedResearch:
         ready=all(type(measured.get(k)) is int for k in ('admitted','published','matched'))
         lines=([self.base.render()] if ready else [
             '🧪 NBA V3 | ARAŞTIRMA KONTROLÜ BEKLENİYOR',
-            'Son kontrol: '+current.get('status','HENÜZ_ÇALIŞMADI'),
+            'Son kontrol: '+current.get('status','WAITING_UPSTREAM'),
             'Bu süreçte doğrulanmış sayaç raporu henüz hazırlanmadı.',
             'Kayıtlı maç/yayın sayıları henüz okunmadı; sıfır olarak yorumlanmaz.',
             'Mevcut arşiv ve deney planı korunuyor.'])
@@ -92,6 +92,7 @@ class ResearchCycle:
         self.player_history=player_history
         self.requested_fixtures=[];self.requested_deadlines={}
         self.publication_requested=asyncio.Event()
+        self.operational_journal=None
 
     def request_fixture(self,context):
         """Prioritize a user's prospective fixture in the next serial research cycle.
@@ -135,11 +136,19 @@ class ResearchCycle:
             running = start()
             return call()
         try:
-            if asynchronous:
+            if self.operational_journal is not None:
+                if asynchronous:
+                    async def async_call():
+                        nonlocal running
+                        running=start()
+                        return await call()
+                    value=await self.operational_journal.run(name,async_call,asynchronous=True)
+                else:value=await self.operational_journal.run(name,sync)
+            elif asynchronous:
                 running = start()
                 value = await call()
             else:value=await asyncio.to_thread(sync)
-            state.update(status='COMPLETED',completed_at_utc=int(time.time()))
+            state.update(status='DEFERRED_BACKOFF' if isinstance(value,dict) and value.get('status')=='DEFERRED_BACKOFF' else 'COMPLETED',completed_at_utc=int(time.time()))
             app.bot_data['last_'+name+'_poll']=value
         except asyncio.CancelledError:
             state['status']='CANCELLED';raise
@@ -215,7 +224,7 @@ class ResearchCycle:
         lines=['Araştırma işçisi: güncel skor → oyuncu hazırlığı → V2 → oyuncu denetimi → V3 deneyi']
         for name in ('adaptive_v2','player_shadow','issue90','current_assessment','player_history'):
             s=self.stages.get(name)
-            if not s:lines.append(name+': İLK TUR BEKLENİYOR');continue
+            if not s:lines.append(name+': WAITING_UPSTREAM');continue
             elapsed=s.get('work_seconds',max(0,int(time.time())-s.get('started_at_utc',s['queued_at_utc'])))
             lines.append(f"{name} · {s['status']} · kuyruk {s.get('queued_seconds',0):.1f} sn · işlem {elapsed:.1f} sn")
             if s.get('reason'):lines.append('Aşama engeli: '+s['reason'])

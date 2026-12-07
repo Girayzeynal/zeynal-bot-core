@@ -1085,6 +1085,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 'V2/V3 adayları ayrı araştırmadır; otomatik model terfisi yok.',
                 'Piyasa ve Kadro düğmeleri mevcut skor hesabını güncellemez.',
                 'Avrupa kadro kaynağı: resmî haber metni; doğrulanmış oyuncu durum akışı değil.'])
+        if mode in ('all','research') and app.bot_data.get('operational_identity'):
+            from hybrid_engine.operational_identity import research_lines
+            lines.extend(research_lines(app.bot_data))
         worker=app.bot_data.get('adaptive_v2_worker')
         if worker and mode in ('all','research'):
             lines.extend(worker.render().splitlines())
@@ -1107,10 +1110,10 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             assessments=app.bot_data.get('current_assessments')
             if assessments:
                 last=assessments.last_report or {}
-                lines.append('Güncel analiz zinciri: '+last.get('status','İLK TUR BEKLENİYOR'))
-                lines.append('Son turda yeni aday yayınlama: '+str(last.get('candidate_published_count','BİLİNMİYOR'))+
-                    ' · Denenen '+str(last.get('capture_attempt_count','?'))+
-                    ' · Uygun sırada '+str(last.get('eligible_not_yet_saved_count','?')))
+                lines.append('Güncel analiz zinciri: '+last.get('status','WAITING_UPSTREAM'))
+                lines.append('Son turda yeni aday yayınlama: '+str(last.get('candidate_published_count','NOT_REPORTED_BY_STAGE'))+
+                    ' · Denenen '+str(last.get('capture_attempt_count','NOT_REPORTED_BY_STAGE'))+
+                    ' · Uygun sırada '+str(last.get('eligible_not_yet_saved_count','NOT_REPORTED_BY_STAGE')))
                 if last.get('requested_fixture_id'):
                     lines.append('Talep edilen maç kimliği: '+str(last['requested_fixture_id'])[:100])
                     lines.append('Talep edilen maçın üretim sonucu: '+
@@ -1966,6 +1969,7 @@ def build_candidate_application(args, build_app, *, staging=False):
                 prepared_rotation_cache={}
                 options=dict(rotation_store=store,rotation_cache=prepared_rotation_cache)
             warmup=NBAOvertimeWarmup(assessments,**options)
+            warmup.operational_journal=app.bot_data.get('operational_journal')
             app.bot_data['nba_overtime_warmup']=warmup
             tasks.append(asyncio.create_task(warmup.run()))
         if staging and not args.replay_only and nba_service is not None and os.getenv('ZEYNAL_TEST_ROTATION_AUTO_ENABLED','0')=='1':
@@ -2047,6 +2051,9 @@ def build_candidate_application(args, build_app, *, staging=False):
         europe_directory=None if args.replay_only else local_path(args.europe_directory) if args.europe_directory else root/'europe')
     app.bot_data['test_results']=results
     app.bot_data['entry_profile']='MAIN_STAGING' if staging else 'ISOLATED_TEST_BOT'
+    if staging:
+        from hybrid_engine.operational_identity import install_runtime
+        install_runtime(app.bot_data,root)
     return app
 
 
