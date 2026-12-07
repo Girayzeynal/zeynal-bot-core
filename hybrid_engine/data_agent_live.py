@@ -123,6 +123,9 @@ class LiveDataAgent:
         return result
 
     def _native(self,provider,url):
+        if self.archive_view is not None:
+            self.archive_view._assert_owner()
+            if not self.nba_p0_strict or provider!='ESPN':raise ValueError('P0_STORAGE_NBA_ONLY')
         if self.calls>=PER_CYCLE:return dict(provider=provider,source_url=url,status='AGENT_CYCLE_BUDGET')
         guarded=self.nba_p0_strict and provider=='ESPN'
         auto_guard=getattr(self,'p0_auto_guard',None) if guarded else None
@@ -178,6 +181,7 @@ class LiveDataAgent:
         self.storage_limited=size>=DISK_CAP or count>=MAX_FILES
 
     def _save(self,folder,kind,value):
+        if self.archive_view is not None:self.archive_view._assert_owner()
         import json
         # Deduplicate large native documents while retaining each receipt's
         # original clocks and envelope hash. Reconstruction requires the body pin.
@@ -270,6 +274,7 @@ class LiveDataAgent:
         cache substitution, new analysis, paid calls or timestamp rewriting.
         Normal transport is the fallback when the agent has no eligible data.
         """
+        if self.archive_view is not None:raise ValueError('P0_STORAGE_RESEARCH_COLLECTOR_ONLY')
         if provider=='ESPN' and allowed(provider,url) and ('/summary?event=' in url or '/schedule?' in url):
             key=(provider,url);now=int(time.time())
             with self.transport.lock:
@@ -284,6 +289,7 @@ class LiveDataAgent:
         return self.fetcher(provider,url)
 
     def result_transport(self,provider,url):
+        if self.archive_view is not None:raise ValueError('P0_STORAGE_RESEARCH_COLLECTOR_ONLY')
         now=int(time.time())
         if allowed(provider,url):
             with self.transport.lock:cached=self.transport._cached((provider,url),now)

@@ -123,6 +123,25 @@ class NativeP0Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"NATIVE_VIEW_REQUIRED"):
             LiveDataAgent(view.root)
 
+    def test_budget_and_owner_guard(self):
+        view=self.create()
+        called=[]
+        with view.cycle():
+            a=LiveDataAgent(view.root,archive_view=view,fetcher=lambda *x:called.append(x))
+            with self.assertRaisesRegex(ValueError,"NBA_ONLY"):
+                a._native("ESPN",MISS)
+            a.nba_p0_strict=True;a.calls=PER_CYCLE
+            self.assertEqual(a._native("ESPN",MISS)["status"],"AGENT_CYCLE_BUDGET")
+            self.assertEqual(a._roster_get("https://official.nba.com/",deadline=0)["status"],"AGENT_CYCLE_BUDGET")
+            self.assertEqual(a.fetch("ESPN",URL)["status"],"DOCUMENT_RECEIVED")
+            self.assertEqual(a.calls,PER_CYCLE)
+            self.assertEqual(called,[])
+        with self.assertRaisesRegex(StorageRefused,"CYCLE_RESERVATION_REQUIRED"):
+            a.fetch("ESPN",URL)
+        with self.assertRaisesRegex(ValueError,"RESEARCH_COLLECTOR_ONLY"):
+            a.result_transport("ESPN",URL)
+        self.assertEqual(called,[])
+
     def test_legacy_pin_and_original_bytes(self):
         view=self.create()
         old=next((self.legacy/"receipts").glob("document-*.json"))
