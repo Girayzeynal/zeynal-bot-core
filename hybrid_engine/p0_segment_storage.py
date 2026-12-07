@@ -328,6 +328,9 @@ class NativeP0Archive:
         if type(physical_floor) is not int or physical_floor<0:
             raise StorageRefused("P0_STORAGE_POLICY_INVALID")
         sizes=_native_inventory(legacy)
+        control=legacy/_CONTROL
+        try:control_before=_read(control,32)
+        except FileNotFoundError:control_before=None
         if sum(sizes.values())>1024*1024*1024:
             raise StorageRefused("P0_STORAGE_LEGACY_COPY_LIMIT")
         if not workspace.parent.is_dir():
@@ -355,9 +358,10 @@ class NativeP0Archive:
             rows[key]=row
         if _native_inventory(legacy)!=sizes or any(_stream_pin(legacy/k)!=v for k,v in rows.items()):
             raise StorageRefused("P0_STORAGE_SNAPSHOT_CHANGED")
-        control=legacy/_CONTROL
-        if control.exists():
-            value=_read(control,32)
+        try:value=_read(control,32)
+        except FileNotFoundError:value=None
+        if value!=control_before:raise StorageRefused('P0_STORAGE_SNAPSHOT_CHANGED')
+        if value is not None:
             if value.strip() and not value.strip().isdigit():
                 raise StorageRefused("P0_STORAGE_CONTROL_INVALID")
             _insert_bytes(native/_CONTROL,value,active)
@@ -385,6 +389,10 @@ class NativeP0Archive:
         self.baseline=row["files"]
         self.active_cap=row["active_cap"]; self.history_cap=row["history_cap"]
         self.physical_floor=row["physical_floor"]
+        if (any(type(v) is not int or not 0<v<=NATIVE_CAP for v in (self.active_cap,self.history_cap))
+                or type(self.physical_floor) is not int or self.physical_floor<0
+                or not isinstance(self.baseline,dict) or len(self.baseline)>NATIVE_FILE_CAP):
+            raise StorageRefused('P0_STORAGE_POLICY_INVALID')
         self._owner=None
         self._sealed=None
 
@@ -394,7 +402,8 @@ class NativeP0Archive:
 
     def _load_sealed(self):
         rows=dict(self.baseline); by_generation={}
-        for path in self.segments.iterdir():
+        for index,path in enumerate(self.segments.iterdir()):
+            if index>=NATIVE_FILE_CAP:raise StorageRefused('P0_STORAGE_SEGMENT_SCAN_LIMIT')
             body=_read(path,2*1024*1024)
             pin=sha256(body); r=json.loads(body)
             if (path.name!="segment-"+pin+".json" or r["format"]!="P0_NATIVE_SEGMENT_V1"

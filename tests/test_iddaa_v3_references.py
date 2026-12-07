@@ -2,6 +2,9 @@
 from copy import deepcopy
 from datetime import datetime
 import json
+import ast
+import asyncio
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -101,5 +104,35 @@ class IddaaV3ReferencesTests(unittest.TestCase):
         result=period_view(e,body,NOW)
         self.assertTrue(result.startswith(body))
         self.assertIn("P0 hesabına uygulanmadı",result)
+
+class CachedCallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_actual_registered_callback_renders_cached_market(self):
+        # Execute the exact handler function from the checked-out source with
+        # a synthetic Telegram query, not the live application or transport.
+        tree=ast.parse((Path(__file__).resolve().parents[1]/"hybrid_engine"/"test_bot.py").read_text())
+        install=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="install_isolated_services")
+        handler=next(n for n in install.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="decision_cached_callback")
+        registrations=[n for n in install.body if isinstance(n,ast.Expr) and isinstance(n.value,ast.Call)
+                       and any(isinstance(a,ast.Call) and any(isinstance(x,ast.Name) and x.id==handler.name for x in a.args) for a in n.value.args)]
+        self.assertEqual(len(registrations),1)
+        e=entry();e.update(chat_id=77,decision_card=True)
+        before=deepcopy(e);calls=[]
+        class Query:
+            data="zdec:abcdef123456:market"
+            async def answer(self,*args,**kw):calls.append(("answer",args))
+            async def edit_message_text(self,body,**kw):calls.append(("edit",body,kw));return None
+        with tempfile.TemporaryDirectory() as d:
+            globals_={"asyncio":asyncio,"time":SimpleNamespace(time=lambda:NOW),"chat_id":77,
+                      "app":SimpleNamespace(bot_data={"premium_reports":{"abcdef123456":e}}),
+                      "bulletin":SimpleNamespace(root=Path(d))}
+            exec(compile(ast.Module(body=[handler],type_ignores=[]),"<actual-cache-handler>","exec"),globals_)
+            update=SimpleNamespace(callback_query=Query(),effective_chat=SimpleNamespace(id=77))
+            await globals_[handler.name](update,None)
+        edits=[c for c in calls if c[0]=="edit"]
+        self.assertEqual(len(edits),1)
+        self.assertIn("Toplam [UZ] 221,5",edits[0][1])
+        self.assertIn("CLV=None",edits[0][1])
+        self.assertEqual(e,before)
+        self.assertTrue(any(b.callback_data.startswith("zdec:abcdef123456:") for r in edits[0][2]["reply_markup"].inline_keyboard for b in r))
 
 if __name__=="__main__":unittest.main()

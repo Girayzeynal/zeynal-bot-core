@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from core.team_identity import digest
 from hybrid_engine.data_agent_live import LiveDataAgent, DISK_CAP, PER_CYCLE
-from hybrid_engine.p0_automatic_sources import P0AutomaticSources, SharedRosterCache
+from hybrid_engine.p0_automatic_sources import P0AutomaticSources, SharedRosterCache, fresh_review, history_due
 from hybrid_engine.p0_segment_storage import NativeP0Archive, StorageRefused, sha256
 
 
@@ -141,6 +141,41 @@ class NativeP0Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"RESEARCH_COLLECTOR_ONLY"):
             a.result_transport("ESPN",URL)
         self.assertEqual(called,[])
+
+    def test_real_legacy_readers_and_fully_cached_automatic_path(self):
+        original=dict(league="NBA",fixture_id="test-game",season="2026/2027",
+            fixture_start_utc=self.now+3600,provider_fixture_ids=["123"],
+            home=dict(provider_id="1",official_name="Home"),away=dict(provider_id="2",official_name="Away"))
+        # Synthetic pinned boxes; this tests existing collection hints only.
+        for i in range(6):
+            b=dict(league="NBA",season="2026/2027",fixture_id="old"+str(i),
+                regulation_eligible=True,scope="FINAL_WITH_OT",fixture_start_utc=self.now-(i+1)*86400,
+                home_team_id="1",away_team_id="2")
+            dump(self.legacy/"receipts"/("box-"+digest(b)+".json"),b)
+        for tid in ("1","2"):
+            url="https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/"+tid+"/schedule?season=2027&seasontype=2"
+            seed(self.legacy,receipt(url,self.now))
+        review=dict({k:original[k] for k in ("fixture_id","season","fixture_start_utc","provider_fixture_ids")},
+            observed_at_utc=self.now-1,valid_until_utc=self.now+100,
+            record_class="SOURCE_ACCESS_PROBE_NOT_FORECAST_LINKED",status="CURRENT_SOURCE_OBSERVATIONS",
+            official_report=dict(report_timestamp_utc=self.now-60),official_pdf_clock_verified=True,
+            official_pdf_http_status=200,official_code="SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED",
+            directory_witnesses={"1":{"complete":True},"2":{"complete":True}},
+            official_target_team_rows={"1":1,"2":1},official_target_identity_unmatched=0,
+            official_fixture_rejected_rows=0,espn_directory_unmatched=0)
+        pin=digest(review);dump(self.legacy/"roster"/("review-"+pin+".json"),dict(payload=review,sha256=pin))
+        view=self.create()
+        with view.cycle():
+            self.assertEqual(fresh_review(view.root,original,self.now),pin)
+            self.assertEqual(history_due(view.root,original,self.now,verify_documents=True),[])
+        shared=SharedRosterCache(view.root/"roster",clock=lambda:self.now)
+        src=P0AutomaticSources(view.root,shared,clock=lambda:self.now,
+            archive_view=view,agent_factory=lambda *a,**kw:self.fail("no native cycle needed"))
+        result=src.prepare(original)
+        self.assertEqual(result["status"],"P0_AUTO_FRESH_REVIEW_REUSED")
+        self.assertEqual(result["review_sha256"],pin)
+        self.assertEqual(result["actual_cycle_requests"],0)
+        self.assertEqual(list(view.segments.iterdir()),[])
 
     def test_legacy_pin_and_original_bytes(self):
         view=self.create()

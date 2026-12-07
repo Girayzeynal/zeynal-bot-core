@@ -374,7 +374,7 @@ def fallback_review(root,original,now):
     return best[1]
 
 
-def history_due(root, original, now):
+def history_due(root, original, now, *, verify_documents=False):
     """Collection hint only; final assessment replays every native box receipt."""
     raw = root/'receipts'
     ids = {original[s]['provider_id'] for s in ('home','away')}
@@ -414,6 +414,13 @@ def history_due(root, original, now):
                 and receipt.get('status') == 'DOCUMENT_RECEIVED' and receipt.get('http_status') == 200
                 and not receipt.get('transport_fallback') and type(o) is int and type(i) is int
                 and 0 < o <= i <= now and now-o < HISTORY_REFRESH):
+            if verify_documents:
+                try:
+                    pin=envelope['document_sha256']
+                    if not isinstance(pin,str) or len(pin)!=64 or any(c not in '0123456789abcdef' for c in pin):continue
+                    document=read_pinned(raw/('document-'+pin+'.json'),'document-',8*1024*1024)
+                    if digest(document)!=pin or receipt.get('document_sha256')!=pin or digest(dict(receipt,document=document))!=envelope['original_sha256']:continue
+                except ERRORS:continue
             fresh.add(tid)
     return sorted(due | (ids-fresh))
 
@@ -478,7 +485,7 @@ class P0AutomaticSources:
         near = lead <= 5400
         try:
             cached = fresh_review(self.root, original, now) if near else None
-            due = history_due(self.root, original, now)
+            due = history_due(self.root, original, now, **({'verify_documents':True} if self.archive_view is not None else {}))
             if cached and not force and not due:
                 return dict(result, status='P0_AUTO_FRESH_REVIEW_REUSED', review_sha256=cached)
             if not near and not due:

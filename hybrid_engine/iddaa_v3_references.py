@@ -21,7 +21,7 @@ LABELS={"TOTAL":"Toplam","HOME":"Ev TT","AWAY":"Dep TT","HANDICAP":"Handikap","W
 PERIOD={"FULL":"MS","1H":"İY","2H":"2Y","1Q":"1Ç","2Q":"2Ç","3Q":"3Ç","4Q":"4Ç"}
 NUM=r"[+-]?\d{1,4}(?:[.,]\d{1,8})?"
 PIN=re.compile(r"[0-9a-f]{64}")
-TITLE=re.compile(r"^(.+?) · (.+?) · (Uzatma dahil|Normal süre bölümü)(?: · [^#]+)? · #(\d+)$")
+TITLE=re.compile(r"^(.+?) · (.+?) · (Uzatma dahil|Normal süre bölümü)(?: · [^#]+)? · #(\d{1,20})$")
 READING=re.compile(r"^Son okuma (.+?) · Fiyat yayın saati bilinmiyor\.$")
 
 
@@ -176,6 +176,7 @@ def period_view(entry,body,now):
         labels={"1Q":"1. çeyrek","2Q":"2. çeyrek","3Q":"3. çeyrek","4Q":"4. çeyrek",
                 "1H":"İlk yarı","2H":"İkinci yarı"}
         totals={}
+        present={r['period'] for r in rows}
         for r in rows:
             if r["kind"]=="TOTAL" and r["scope"]=="NS":
                 totals.setdefault(r["period"],[]).append(r)
@@ -187,6 +188,9 @@ def period_view(entry,body,now):
                     suffix=" | İddaa NS "+totals[period][0]["line"].replace(".",",")+" · kaynak referansı"
                     if len(totals[period])>1:suffix+=" · +"+str(len(totals[period])-1)+" alternatif"
                     line=line[:-len(" | geçerli bağlı barem yok")]+html.escape(suffix)
+                    break
+                if line.startswith("• <b>"+label+"</b> ") and line.endswith(" | geçerli bağlı barem yok") and period in present:
+                    line=line[:-len(" | geçerli bağlı barem yok")]+" | toplam baremi yok; diğer İddaa gözlemleri aşağıda"
                     break
             lines.append(line)
         body="\n".join(lines)

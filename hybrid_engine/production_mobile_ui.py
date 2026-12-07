@@ -471,7 +471,6 @@ def decision_three_market_pages(entry,now):
     c=['📊 <b>Periyot Piyasa (3/3)</b>','V3 · '+status]
     for period in ('1. çeyrek','2. çeyrek','3. çeyrek','4. çeyrek','İlk yarı','İkinci yarı'):
         group=[r for r in chosen if r['period']==period]
-        from hybrid_engine.iddaa_v3_references import PERIOD, reference_text
         period_key={v:k for k,v in PARTS.items()}.get(period)
         period_refs=[r for r in refs if r['period']==period_key]
         if not group and not period_refs:c.append('• '+period+': bağlı barem yok.');continue
