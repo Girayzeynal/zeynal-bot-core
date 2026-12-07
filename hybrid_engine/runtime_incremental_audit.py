@@ -7,7 +7,7 @@ source audit + input profile pairs are memoized under exact snapshot,
 cutoff, ledger and implementation identities. No partial report is usable.
 """
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, Counter
 from contextlib import closing, ExitStack
 from copy import deepcopy
 import hashlib
@@ -66,8 +66,8 @@ def ledger_pin(path):
 
 class PinnedAssets:
     """Manifest raw SHA + original canonical SHA, bounded invocation-local LRU."""
-    def __init__(self,root,pins):
-        self.root=local_path(root);self.pins=pins
+    def __init__(self,root,pins,*,repeated=None):
+        self.root=local_path(root);self.pins=pins;self.repeated=repeated
         self.verified={};self.cache=OrderedDict();self.bytes=0
         self.stats=dict(logical_reads=0,physical_reads=0,physical_bytes=0,
                         parsed_cache_hits=0,canonical_decodes=0,raw_pin_reuses=0,
@@ -109,7 +109,7 @@ class PinnedAssets:
         self.stats["canonical_decodes"]+=1
         if digest(value)!=key[1]:raise ValueError("AUDIT_ASSET_PIN")
         size=len(body)
-        if size<=CACHE_BYTES:
+        if size<=CACHE_BYTES and (self.repeated is None or key in self.repeated):
             while self.cache and (self.bytes+size>CACHE_BYTES or len(self.cache)>=CACHE_ITEMS):
                 _,(_,old)=self.cache.popitem(last=False);self.bytes-=old;self.stats["evictions"]+=1
             self.cache[key]=(deepcopy(value),size);self.bytes+=size
@@ -123,6 +123,26 @@ class PinnedAssets:
 def dependencies(snapshot):
     refs=[snapshot["input_asset"],snapshot["prepared_asset"],*snapshot["source_assets"]]
     return sorted({(r["file"],r["sha256"]) for r in refs})
+
+
+def repeated_references(dbpath):
+    """Bounded read-only cache admission hint; never used as audit evidence."""
+    counts=Counter();size=0
+    with closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
+        for index,(raw,) in enumerate(db.execute("SELECT payload FROM live_analysis_snapshots WHERE league='NBA' ORDER BY fixture_id,model_digest LIMIT ?",(MAX_ROWS+1,))):
+            size+=len(raw.encode())
+            if index>=MAX_ROWS or size>16*1024**2:raise IntegrityRefused("AUDIT_CACHE_HINT_BUDGET")
+            try:
+                p=json.loads(raw)
+                # Same input read twice, prepared read three times by the
+                # unmodified source/profile/calibration trace functions.
+                refs=[p["input_asset"]]*2+[p["prepared_asset"]]*3+p["source_assets"]
+                for r in refs:
+                    name,pin=r["file"],r["sha256"]
+                    if isinstance(name,str) and isinstance(pin,str):counts[(name,pin)]+=1
+            except (ValueError,KeyError,TypeError):continue
+    return {key for key,count in counts.items() if count>1}
 
 
 class RowCache:
@@ -198,7 +218,9 @@ class Session:
     def audit(self,snapshot,directory,*,replay=False):
         if replay:raise IntegrityRefused("AUDIT_REPLAY_NOT_IN_ACCELERATOR")
         self.reader(directory);self.pending=None;self.seen+=1
-        cached=self.cache.get(snapshot)
+        try:cached=self.cache.get(snapshot)
+        except (sqlite3.Error,OSError,ValueError,KeyError,TypeError) as exc:
+            raise IntegrityRefused("AUDIT_CHECKPOINT_READ_FAILED") from exc
         if cached is not None:
             # Rehash raw bytes once per invocation, including warm checkpoints.
             for name,pin in cached["dependencies"]:self.assets.verify(dict(file=name,sha256=pin))
@@ -275,7 +297,7 @@ def run(root,expected,out,environment,*,emit,slice_seconds=SLICE_SECONDS,max_new
                assets_root=str(data/"live-nba/assets"),semantics="FULL_FROZEN_LEDGER_NOT_LIVE_ASOF_FILTER")
     start=time.monotonic()
     with exclusive(out/"audit.lock"):
-        assets=PinnedAssets(data/"live-nba/assets",snap["inputs"]["original_file_pins"])
+        assets=PinnedAssets(data/"live-nba/assets",snap["inputs"]["original_file_pins"],repeated=repeated_references(db))
         cache=RowCache(out/"audit-cache.sqlite",scope)
         initial=cache.count()
         session=Session(assets,cache,emit=emit,slice_seconds=slice_seconds,max_new_rows=max_new_rows)
