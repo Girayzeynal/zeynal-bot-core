@@ -92,6 +92,7 @@ def research_lines(state):
         if s.get("queue_seconds") is not None or s.get("work_seconds") is not None:
             lines.append("  queue "+str(s.get("queue_seconds","NOT_STARTED"))+" s · work "+str(s.get("work_seconds","NOT_STARTED"))+" s")
         if s.get("lease_overdue"):lines.append("  LEASE_OVERDUE_NO_DUPLICATE_DISPATCH")
-        if s.get("work_over_budget"):lines.append("  SOFT_WATCHDOG_120S_NO_DUPLICATE_DISPATCH")
+        if s.get("work_over_budget"):
+            lines.append("  SOFT_WATCHDOG_120S_NO_DUPLICATE_DISPATCH" if s["state"] in ("LEASED","RUNNING") else "  COMPLETED_OVER_120S_BUDGET")
         if "cursor" in s:lines.append("  Cursor "+str(s["cursor"])+"/"+str(s.get("total_references"))+" · checkpoint "+str(s.get("checkpoint_sha256")))
     return lines

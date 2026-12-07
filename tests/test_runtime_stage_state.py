@@ -172,6 +172,18 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
         await self.j.run('overtime_history_verifier',lambda:dict(status='ARCHIVE_UNAVAILABLE'))
         self.assertEqual(self.j.snapshot()['overtime_history_verifier']['state'],'DEFERRED_BACKOFF')
 
+    def test_terminal_watchdog_retains_measured_duration_and_witness(self):
+        import os
+        for name,duration,expected in (("issue90",230.124,True),("current_assessment",42.783,False),("player_shadow",None,None)):
+            fd,owner=self.j.claim(name)
+            try:self.j.finish(name,owner,dict(state="COMMITTED",completed_at_utc=self.now,work_seconds=duration))
+            finally:os.close(fd)
+            rows,observations=self.j.status_snapshot()
+            self.assertEqual(rows[name]["work_over_budget"],expected)
+            self.assertEqual(rows[name]["last_completed"]["work_over_budget"],expected)
+            self.assertEqual(observations["last_research"]["work_over_budget"],expected)
+        self.now+=600
+        self.assertTrue(self.j.snapshot()["issue90"]["work_over_budget"])
     def test_unknown_is_not_zero(self):
         m=metrics(dict(status='CHECKED'))
         self.assertIsNone(m['eligible_count']);self.assertIsNone(m['published_count'])

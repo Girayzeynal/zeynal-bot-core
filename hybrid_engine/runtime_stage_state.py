@@ -109,6 +109,10 @@ class StageJournal:
             body.update(values)
             db.execute("UPDATE stages SET body=? WHERE name=?",(encoded(body),name))
     def finish(self,name,owner,record):
+        # Preserve the measured terminal duration, not the current lease state.
+        record=dict(record)
+        duration=record.get("work_seconds")
+        record["work_over_budget"]=duration>=LEASE_TTL if type(duration) in (int,float) else None
         # A terminal state and its last-research witness commit together.
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -159,7 +163,11 @@ class StageJournal:
             live=r.get("state") in ("LEASED","RUNNING")
             r["lease_overdue"]=live and now>r.get("lease_until_utc",0)
             started=r.get("started_at_utc")
-            r["work_over_budget"]=bool(live and started is not None and now-started>=LEASE_TTL)
+            if live:
+                r["work_over_budget"]=bool(started is not None and now-started>=LEASE_TTL)
+            else:
+                duration=r.get("work_seconds")
+                r["work_over_budget"]=duration>=LEASE_TTL if type(duration) in (int,float) else None
             if live and started is not None:r["work_seconds"]=max(0,now-started)
             if live and started is None:r["queue_seconds"]=max(0,now-r.get("queued_at_utc",now))
             out[name]=r
@@ -251,7 +259,8 @@ class StageJournal:
                 return result
             except Exception as exc:
                 self.finish(name,owner,dict(state="DEFERRED_BACKOFF",reason="STAGE_EXECUTION_FAILED",
-                             error_type=type(exc).__name__,completed_at_utc=int(self.clock()),retry_at_utc=int(self.clock())+120))
+                             error_type=type(exc).__name__,completed_at_utc=int(self.clock()),retry_at_utc=int(self.clock())+120,
+                             work_seconds=round(time.monotonic()-started,3) if started is not None else None))
                 raise
             finally:
                 beat.cancel()
