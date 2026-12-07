@@ -147,10 +147,15 @@ class CohortCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"COHORT_METADATA_CHANGED"):
             c.cached_cohort(self.reader(),self.out,self.scope)
         self.source.unlink();old.rename(self.source)
+        # Check both the existing admission's bulk guard and a new reader's
+        # earlier local_path guard. Neither may follow the replacement parent.
+        reader=self.reader()
         parent=self.source.parent;renamed=parent.with_name("renamed")
         parent.rename(renamed);parent.symlink_to(renamed,target_is_directory=True)
         with self.assertRaisesRegex(ValueError,"COHORT_DIRECTORY_SYMLINK"):
-            c.cached_cohort(self.reader(),self.out,self.scope)
+            c.cached_cohort(reader,self.out,self.scope)
+        with self.assertRaisesRegex(ValueError,"ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED"):
+            self.reader()
 
     def test_phase_budget_does_not_confuse_sum_with_phase(self):
         with patch.object(c.time,"perf_counter",return_value=210):

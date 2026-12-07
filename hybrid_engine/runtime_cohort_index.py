@@ -59,14 +59,16 @@ class Index:
         self.i=inputs;self.scope=scope;self.year=scope["season_start_year"];self.strict=strict
         self.path=out/("index-"+digest(scope)+".json")
         self.hit=self.path.exists()
-        self.changed=False
+        self.changed=False;self.index_read_seconds=0.0;self.index_pin_seconds=0.0
         self.counts=dict(normalized_feeds=0,reused_feeds=0,deferred_feeds=0,
                          normalized_boxes=0,reused_boxes=0,deferred_boxes=0)
         if self.hit:
-            raw,_=c.bounded_read(self.path,MAX_INDEX)
+            begin=time.perf_counter();raw,_=c.bounded_read(self.path,MAX_INDEX)
             w=json.loads(raw);self.body=w["payload"]
+            self.index_read_seconds=time.perf_counter()-begin;begin=time.perf_counter()
             if digest(self.body)!=w["sha256"] or self.body["scope"]!=scope:
                 raise ValueError("INDEX_CHECKPOINT_PIN")
+            self.index_pin_seconds=time.perf_counter()-begin
             deps=self.body["dependencies"];self.i.validate(deps,strict=strict)
             self.i.reads=deepcopy(deps["files"]);self.i.missing=set(deps["missing"])
             self.check_bindings()
@@ -203,7 +205,8 @@ def cached(inputs,out,scope,cutoff,*,expected_sha,strict=False):
     idx.complete(rows,expected_sha)
     return rows,dict(seconds=round(time.perf_counter()-start,3),rows=len(rows),
         cohort_sha256=digest(rows),index_hit=idx.hit,index_updated=idx.changed,
-        dependency_count=len(inputs.reads),**idx.counts,**inputs.stats())
+        dependency_count=len(inputs.reads),index_read_seconds=round(idx.index_read_seconds,3),
+        index_pin_seconds=round(idx.index_pin_seconds,3),**idx.counts,**inputs.stats())
 
 def fit_result(rows,cutoff):
     try:return dict(status="FIT_RETURNED",**c.model_semantic(rows,cutoff))

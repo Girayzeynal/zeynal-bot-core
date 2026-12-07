@@ -213,13 +213,15 @@ def cached_cohort(inputs,out,scope,*,strict=False,expected_sha=None):
     start=time.perf_counter()
     key=digest(scope)
     path=out/("cohort-"+key+".json")
-    hit=path.exists()
+    hit=path.exists();cache_read_seconds=0.0;cache_pin_seconds=0.0
     if hit:
-        raw,_=bounded_read(path,MAX_RESULT)
+        begin=time.perf_counter();raw,_=bounded_read(path,MAX_RESULT)
         wrapper=json.loads(raw);body=wrapper["payload"]
+        cache_read_seconds=time.perf_counter()-begin;begin=time.perf_counter()
         if digest(body)!=wrapper["sha256"] or body["scope"]!=scope or digest(body["rows"])!=body["cohort_sha256"]:
             raise ValueError("COHORT_CACHE_PIN")
         if expected_sha is not None and body["cohort_sha256"]!=expected_sha:raise ValueError("COHORT_SEMANTIC_PARITY_FAILED")
+        cache_pin_seconds=time.perf_counter()-begin
         inputs.validate(body["dependencies"],strict=strict)
         rows=body["rows"]
     else:
@@ -233,7 +235,8 @@ def cached_cohort(inputs,out,scope,*,strict=False,expected_sha=None):
         if fs.f_bavail*fs.f_frsize<RESERVE+len(raw):raise ValueError("COHORT_CACHE_RESERVE")
         _insert_bytes(path,raw,out)
     return rows,dict(cache_hit=hit,seconds=round(time.perf_counter()-start,3),cohort_sha256=body["cohort_sha256"],rows=len(rows),
-                     dependency_count=len(body["dependencies"]["files"]),**inputs.stats())
+                     dependency_count=len(body["dependencies"]["files"]),cache_read_seconds=round(cache_read_seconds,3),
+                     cache_pin_seconds=round(cache_pin_seconds,3),**inputs.stats())
 
 def model_semantic(rows,cutoff):
     start=time.perf_counter()
