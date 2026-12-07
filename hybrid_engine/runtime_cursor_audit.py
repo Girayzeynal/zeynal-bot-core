@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import time
 import zlib
@@ -72,7 +73,8 @@ class Journal:
                     if total>MAX_PLAN or len(items)>4096:raise IntegrityRefused("CURSOR_PLAN_BUDGET")
                     check_room(path,total)
                     self.state=dict(scope=self.scope,header=p,count=len(items),cursor=0,chain=digest([]),
-                                    plan_chain=digest([digest(x) for x in items]),ema_row_sec=None,shared_bytes=0)
+                                    plan_chain=digest([digest(x) for x in items]),ema_row_sec=None,shared_bytes=0,
+                                    asset_count=0,asset_chain=digest([]))
                     self.db.executemany("INSERT INTO plan VALUES(?,?,?)",[(i,encoded(x),digest(x)) for i,x in enumerate(items)])
                     self.save()
                 else:
@@ -99,6 +101,12 @@ class Journal:
         for seq,pin in self.db.execute("SELECT seq,sha FROM result ORDER BY seq"):
             chain=digest([chain,seq,pin])
         if chain!=s["chain"]:raise IntegrityRefused("CURSOR_PREFIX_PIN")
+        chain=digest([]);count=0
+        for name,pin in self.db.execute("SELECT name,sha FROM assets ORDER BY rowid"):
+            chain=digest([chain,name,pin]);count+=1
+        if chain!=s["asset_chain"] or count!=s["asset_count"]:raise IntegrityRefused("CURSOR_ASSET_CHAIN_PIN")
+        if self.db.execute("SELECT coalesce(sum(length(raw)),0) FROM shared").fetchone()[0]!=s["shared_bytes"]:
+            raise IntegrityRefused("CURSOR_SHARED_SIZE_PIN")
     def item(self,seq):
         body,pin=self.db.execute("SELECT body,sha FROM plan WHERE seq=?",(seq,)).fetchone()
         v=json.loads(body)
@@ -121,8 +129,11 @@ class Journal:
         if len(body.encode())>MAX_RESULT:raise IntegrityRefused("CURSOR_ROW_BUDGET")
         check_room(self.path,len(body.encode())+sum(len(encoded(v)) for v in new_assets.values())+sum(map(len,shared.values())))
         with self.db:
-            for name,v in new_assets.items():
-                self.db.execute("INSERT INTO assets VALUES(?,?,?)",(name,encoded(v),digest(v)))
+            for name,v in sorted(new_assets.items()):
+                asset_pin=digest(v)
+                self.db.execute("INSERT INTO assets VALUES(?,?,?)",(name,encoded(v),asset_pin))
+                self.state["asset_count"]+=1
+                self.state["asset_chain"]=digest([self.state["asset_chain"],name,asset_pin])
             for name,blob in shared.items():
                 self.db.execute("INSERT INTO shared VALUES(?,?)",(name,blob))
                 self.state["shared_bytes"]+=len(blob)
@@ -148,16 +159,18 @@ class DurableAssets(PinnedAssets):
         self.journal=journal;self.records=journal.fingerprints();self.pending={};self.pending_shared={}
         self.stats.update(metadata_checks=0,persistent_digest_hits=0,persistent_blob_hits=0,shared_bytes=journal.state["shared_bytes"])
         self.strict=strict
-        # Only a metadata pass over previously verified *distinct* assets,
-        # never the committed rows. Refuse a changed immutable copy rather
-        # than silently accept a different dataset.
+        st=self.root.lstat()
+        if not stat.S_ISDIR(st.st_mode):raise IntegrityRefused("CURSOR_ASSET_ROOT")
+        self.root_identity=(st.st_dev,st.st_ino)
+        # Seed verified fingerprints from the sealed journal. Check metadata
+        # for every distinct dependency before report publication; newly
+        # consumed old assets are also checked at point of use.
         for name,v in self.records.items():
             expected=self.pins.get("live-nba/assets/"+name)
             if Path(name).name!=name or expected!=v["raw_pin"]:raise IntegrityRefused("CURSOR_ASSET_MANIFEST_PIN")
             path=self.root/name
-            self.stats["metadata_checks"]+=1
-            if tuple(v["stamp"])!=file_stamp(path):raise IntegrityRefused("CURSOR_ASSET_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
             if strict:
+                if tuple(v["stamp"])!=file_stamp(path):raise IntegrityRefused("CURSOR_ASSET_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
                 super().raw(path,expected)
             else:self.verified[name]=tuple(v["stamp"])
     def raw(self,path,expected):
@@ -183,7 +196,7 @@ class DurableAssets(PinnedAssets):
         if name not in self.records:
             self.pending[name]=dict(name=name,raw_pin=expected,stamp=list(self.verified[name]),canonical_sha256=key[1])
         else:
-            if self.records[name]["canonical_sha256"]!=key[1]:raise ValueError("AUDIT_ASSET_PIN")
+            if self.records[name]["canonical_sha256"] not in (None,key[1]):raise ValueError("AUDIT_ASSET_PIN")
         return value
     def verify(self,ref):
         path,expected,key=self.binding(ref)
@@ -202,7 +215,23 @@ class DurableAssets(PinnedAssets):
     def assert_stable(self):
         # Check once per invocation, not once per row. This covers files
         # used by the cursor prefix even if they were never opened.
-        super().assert_stable()
+        st=self.root.lstat()
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev,st.st_ino)!=self.root_identity:
+            raise IntegrityRefused("CURSOR_ASSET_ROOT_CHANGED")
+        checked=set()
+        with os.scandir(self.root) as entries:
+            for e in entries:
+                expected=self.verified.get(e.name)
+                if expected is None:continue
+                s=e.stat(follow_symlinks=False)
+                self.stats["metadata_checks"]+=1
+                if (not stat.S_ISREG(s.st_mode) or
+                    (s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_ino,s.st_dev)!=expected):
+                    raise IntegrityRefused("CURSOR_ASSET_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
+                checked.add(e.name)
+        st=self.root.lstat()
+        if len(checked)!=len(self.verified) or not stat.S_ISDIR(st.st_mode) or (st.st_dev,st.st_ino)!=self.root_identity:
+            raise IntegrityRefused("CURSOR_ASSET_METADATA_CHANGED_NEW_SNAPSHOT_REQUIRED")
 
 # Cache raw bytes at the moment they have passed the original raw SHA.
 # Keep the additional storage bounded, never force caching unique assets.
@@ -291,6 +320,8 @@ def run(root,expected,out,environment,*,emit,slice_seconds=100,strict=False,max_
                 current_asset_bytes_rehashed=strict,ledger_bytes_unchanged=True,ledger_matches_original_snapshot=True,
                 provider_queries=0,production_changed=False,actual_telegram_delivery_verified=False)
             if report is None and not new:result["reason"]="NO_NEW_CHECKPOINT_PROGRESS"
+            result["dependency_count"]=journal.state["asset_count"]
+            result["dependency_checkpoint_sha256"]=journal.state["asset_chain"]
             if report is not None:
                 if not report["database_bytes_unchanged"] or report["database_sha256_after"]!=before:raise IntegrityRefused("CURSOR_REPORT_LEDGER_PIN")
                 result.update(semantic_sha256=semantic(report),snapshots_examined=report["snapshots_examined"],

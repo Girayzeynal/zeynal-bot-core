@@ -52,6 +52,8 @@ class CursorTests(unittest.TestCase):
             a=self.reader(j)
             self.assertEqual(j.state["cursor"],1)
             self.assertEqual(a.stats["physical_reads"],0)
+            a.assert_stable()
+            self.assertEqual(a.stats["metadata_checks"],j.state["asset_count"])
             self.assertEqual(c.semantic(runtime_audit_plan.finish(self.db,j.state["header"],j.rows(),assets_directory=self.assets)),c.semantic(expected))
             a.read(self.p["prepared_asset"])
             self.assertEqual(a.stats["physical_reads"],0)
@@ -63,12 +65,39 @@ class CursorTests(unittest.TestCase):
             self.assertGreater(self.reader(j,True).stats["physical_reads"],0)
             path=self.assets/self.p["prepared_asset"]["file"]
             path.write_bytes(path.read_bytes()+b" ")
-            with self.assertRaisesRegex(IntegrityRefused,"METADATA_CHANGED"):self.reader(j)
+            with self.assertRaisesRegex(IntegrityRefused,"METADATA_CHANGED"):self.reader(j).assert_stable()
         finally:j.close()
     def test_cursor_prefix_tamper_refused(self):
         self.cold()
         with closing(sqlite3.connect(self.root/"cursor.sqlite")) as db,db:db.execute("UPDATE result SET sha=?",("0"*64,))
         with self.assertRaisesRegex(IntegrityRefused,"PREFIX_PIN"):self.journal()
+    def test_missing_dependency_checkpoint_refuses(self):
+        self.cold()
+        with closing(sqlite3.connect(self.root/"cursor.sqlite")) as db,db:
+            db.execute("DELETE FROM assets WHERE name=?",(self.p["prepared_asset"]["file"],))
+        with self.assertRaisesRegex(IntegrityRefused,"ASSET_CHAIN_PIN"):self.journal()
+
+    def test_two_rows_resume_without_source_prefix_reads(self):
+        def plan():
+            p=runtime_audit_plan.prepare(self.db,assets_directory=self.assets)
+            p["rows"].append(deepcopy(p["rows"][0]))
+            p["jobs"].append((1,deepcopy(p["jobs"][0][1])))
+            return p
+        path=self.root/"two.sqlite"
+        with closing(c.Journal(path,{"test":2},plan)) as j:
+            a=self.reader(j);item=j.item(0)
+            with patch.object(c.prediction_audit,"Assets",lambda _:a),patch.object(c.forecast_error_review,"Assets",lambda _:a):
+                r,refs=c.audit_row(item["row"],item["snapshot"],a)
+            j.commit(0,r,refs,a.pending,a.pending_shared,1);a.committed()
+        with closing(c.Journal(path,{"test":2},lambda:(_ for _ in ()).throw(AssertionError("replan")))) as j:
+            self.assertEqual(j.state["cursor"],1)
+            a=self.reader(j)
+            self.assertEqual(a.stats["physical_reads"],0)
+            a.assert_stable()
+            self.assertEqual(a.stats["physical_reads"],0)
+            self.assertEqual(a.stats["metadata_checks"],j.state["asset_count"])
+            self.assertEqual(j.item(1)["snapshot"],self.p)
+
     def test_guard_reserves_ema_and_finalization(self):
         self.assertTrue(c.guard_allows(80,2,100))
         self.assertFalse(c.guard_allows(90,2,100))
