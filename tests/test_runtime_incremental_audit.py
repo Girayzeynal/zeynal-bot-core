@@ -65,7 +65,31 @@ class CacheTests(unittest.TestCase):
         with patch.object(prediction_audit,"Assets",s.reader):
             with self.assertRaises(ValueError) as optimized:s.audit(self.original,self.assets)
         self.assertEqual(str(reference.exception),str(optimized.exception))
-        self.assertEqual(s.cache.count(),0)
+        self.assertEqual(s.cache.count(),1);self.assertEqual(s.cache.failure_count(),1)
+        warm=self.session()
+        with self.assertRaisesRegex(ValueError,str(reference.exception)):warm.audit(self.original,self.assets)
+        self.assertEqual(warm.new_attempts,0);self.assertEqual(warm.reused_refusals,1)
+
+    def test_profile_refusal_retains_source_audit_but_never_verified_pair(self):
+        from unittest.mock import patch
+        s=self.session()
+        with patch.object(prediction_audit,"Assets",s.reader):
+            audit=s.audit(self.p,self.assets)
+        s.original_profile=lambda *args,**kw:(_ for _ in ()).throw(ValueError("ERROR_REVIEW_FROZEN_SCORE_RECONSTRUCTION"))
+        with self.assertRaisesRegex(ValueError,"ERROR_REVIEW_FROZEN_SCORE_RECONSTRUCTION"):
+            s.profile(self.p,self.assets,source_audit=audit)
+        self.assertEqual(s.cache.failure_count(),1)
+        warm=self.session();same=warm.audit(self.p,self.assets)
+        self.assertEqual(same,audit)
+        with self.assertRaisesRegex(ValueError,"ERROR_REVIEW_FROZEN_SCORE_RECONSTRUCTION"):
+            warm.profile(self.p,self.assets,source_audit=same)
+        self.assertEqual(warm.reused_refusals,1)
+
+    def test_nondeterministic_failure_not_cached(self):
+        s=self.session()
+        s.original_audit=lambda *args,**kwargs:(_ for _ in ()).throw(OSError("temporary"))
+        with self.assertRaises(OSError):s.audit(self.p,self.assets)
+        self.assertEqual(s.cache.count(),0);self.assertEqual(s.noncacheable_failures,1)
 
     def test_full_ledger_semantics_and_restart(self):
         from live_analysis_ledger import LiveAnalysisLedger
