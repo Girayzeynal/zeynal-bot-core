@@ -34,6 +34,7 @@ from hybrid_engine.p0_segment_storage import _insert_bytes
 MAX_DB=128*1024**2
 MAX_PLAN=32*1024**2
 MAX_RESULT=4*1024**2
+MAX_REPORT=32*1024**2
 MAX_SHARED=32*1024**2
 RESERVE=128*1024**2
 MAX_ASSET=4*1024**2
@@ -151,6 +152,40 @@ class Journal:
             rows.append(v["row"]);chain=digest([chain,seq,pin])
         if len(rows)!=self.state["count"] or chain!=self.state["chain"]:raise IntegrityRefused("CURSOR_INCOMPLETE")
         return rows
+    def final_report(self):
+        info=self.state.get("final_report")
+        if info is None:return None
+        if self.state["cursor"]!=self.state["count"]:
+            raise IntegrityRefused("CURSOR_FINAL_BEFORE_COMPLETE")
+        name=info["file"]
+        if name!="cursor-report-"+info["report_digest"]+".json":
+            raise IntegrityRefused("CURSOR_FINAL_PATH")
+        path=self.path.parent/name
+        if path.is_symlink() or path.stat().st_size>MAX_REPORT:raise IntegrityRefused("CURSOR_FINAL_SIZE")
+        raw=path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=info["raw_sha256"]:
+            raise IntegrityRefused("CURSOR_FINAL_REPORT_PIN")
+        report=json.loads(raw)
+        if report["snapshots_examined"]!=self.state["count"] or report["database_sha256_after"]!=self.state["header"]["before"]:
+            raise IntegrityRefused("CURSOR_FINAL_REPORT_BINDING")
+        return report,info
+    def publish_report(self,report):
+        if self.state["cursor"]!=self.state["count"] or self.state.get("final_report") is not None:
+            raise IntegrityRefused("CURSOR_FINAL_STATE")
+        body=encoded(report).encode()
+        if len(body)>MAX_REPORT:raise IntegrityRefused("CURSOR_FINAL_SIZE")
+        fs=os.statvfs(self.path.parent)
+        if fs.f_bavail*fs.f_frsize<RESERVE+len(body):raise IntegrityRefused("CURSOR_REPORT_DISK_RESERVE")
+        report_digest=digest(report)
+        name="cursor-report-"+report_digest+".json"
+        path=self.path.parent/name
+        if not path.exists():_insert_bytes(path,body,self.path.parent)
+        elif path.is_symlink() or path.read_bytes()!=body:raise IntegrityRefused("CURSOR_REPORT_PIN")
+        info=dict(file=name,report_digest=report_digest,raw_sha256=hashlib.sha256(body).hexdigest(),
+                  semantic_sha256=semantic(report))
+        with self.db:
+            self.state["final_report"]=info;self.save()
+        return info
     def close(self):self.db.close()
 
 class DurableAssets(PinnedAssets):
@@ -305,9 +340,12 @@ def run(root,expected,out,environment,*,emit,slice_seconds=100,strict=False,max_
                     journal.commit(seq,row,refs,assets.pending,assets.pending_shared,time.monotonic()-t)
                     assets.committed();new+=1
                     if new%16==0:emit(dict(status="CURSOR_AUDIT_PROGRESS",cursor=journal.state["cursor"],total=journal.state["count"],new_attempts=new,elapsed_seconds=round(time.monotonic()-started,3)))
-            report=None
+            report=None;final_info=None;final_reused=False
             if journal.state["cursor"]==journal.state["count"]:
-                report=plan_module.finish(db,journal.state["header"],journal.rows(),assets_directory=assets.root)
+                cached=journal.final_report()
+                if cached is not None:
+                    report,final_info=cached;final_reused=True
+                else:report=plan_module.finish(db,journal.state["header"],journal.rows(),assets_directory=assets.root)
             assets.assert_stable()
             if ledger_pin(db)!=before or file_stamp(db)!=stamp:raise IntegrityRefused("CURSOR_LEDGER_CHANGED")
             result=dict(status="INCREMENTAL_AUDIT_COMPLETE" if report is not None else "INCREMENTAL_AUDIT_DEFERRED",
@@ -324,14 +362,12 @@ def run(root,expected,out,environment,*,emit,slice_seconds=100,strict=False,max_
             result["dependency_checkpoint_sha256"]=journal.state["asset_chain"]
             if report is not None:
                 if not report["database_bytes_unchanged"] or report["database_sha256_after"]!=before:raise IntegrityRefused("CURSOR_REPORT_LEDGER_PIN")
-                result.update(semantic_sha256=semantic(report),snapshots_examined=report["snapshots_examined"],
+                if final_info is None:final_info=journal.publish_report(report)
+                result.update(semantic_sha256=final_info["semantic_sha256"],snapshots_examined=report["snapshots_examined"],
                               rows_with_findings=sum(bool(r["findings"]) for r in report["rows"]),
-                              verified_native_rows=sum((r.get("source_audit") or {}).get("status")=="VERIFIED_WITH_LIMITATIONS" and not r["findings"] for r in report["rows"]))
-                target=out/("cursor-report-"+digest(report)+".json")
-                body=encoded(report).encode()
-                if not target.exists():_insert_bytes(target,body,out)
-                elif target.read_bytes()!=body:raise IntegrityRefused("CURSOR_REPORT_PIN")
-                result["report_file"]=target.name
+                              verified_native_rows=sum((r.get("source_audit") or {}).get("status")=="VERIFIED_WITH_LIMITATIONS" and not r["findings"] for r in report["rows"]),
+                              report_file=final_info["file"],final_report_reused=final_reused,
+                              report_observed_at_utc=report["observed_at_utc"])
             result["seconds"]=round(time.monotonic()-started,3)
             result["slice_over_budget"]=result["seconds"]>slice_seconds
             return result,report
@@ -362,7 +398,10 @@ def main():
             with patch.object(profile,"audit_ledger",audit):
                 r=profile.probe(a.snapshot,a.snapshot_sha,a.profile_season,emit)
             r["cursor_audit"]=observed[-1] if observed else None
-            r["status"]="V3_CURSOR_COMPONENT_PROFILE_OBSERVED" if observed and observed[-1]["status"]=="INCREMENTAL_AUDIT_COMPLETE" else "V3_CURSOR_COMPONENT_PROFILE_INCOMPLETE"
+            complete=(observed and observed[-1]["status"]=="INCREMENTAL_AUDIT_COMPLETE"
+                      and all(phase["status"]=="RETURNED" for phase in r["phases"])
+                      and r["ledger_bytes_unchanged"] and r["ledger_matches_original_snapshot"])
+            r["status"]="V3_CURSOR_COMPONENT_PROFILE_OBSERVED" if complete else "V3_CURSOR_COMPONENT_PROFILE_INCOMPLETE"
             emit(r);return 0 if r["status"]=="V3_CURSOR_COMPONENT_PROFILE_OBSERVED" else 75
         r,_=execute();emit(r);return 0 if r["status"]=="INCREMENTAL_AUDIT_COMPLETE" else 75
     except (IntegrityRefused,ValueError,OSError,KeyError,TypeError,sqlite3.Error) as exc:

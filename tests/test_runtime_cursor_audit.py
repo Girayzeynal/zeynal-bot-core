@@ -71,6 +71,48 @@ class CursorTests(unittest.TestCase):
         self.cold()
         with closing(sqlite3.connect(self.root/"cursor.sqlite")) as db,db:db.execute("UPDATE result SET sha=?",("0"*64,))
         with self.assertRaisesRegex(IntegrityRefused,"PREFIX_PIN"):self.journal()
+    def test_complete_report_cache_pin_and_no_reaggregation(self):
+        report,_=self.cold()
+        with closing(self.journal()) as j:
+            saved=j.publish_report(report)
+            self.assertEqual(j.final_report()[0],report)
+            self.assertEqual(saved["semantic_sha256"],c.semantic(report))
+        with closing(self.journal()) as j:
+            cached,info=j.final_report()
+            self.assertEqual(cached,report)
+            self.assertEqual(info,saved)
+            (j.path.parent/info["file"]).write_text("{}")
+            with self.assertRaisesRegex(IntegrityRefused,"FINAL_REPORT_PIN"):j.final_report()
+
+    def test_end_to_end_admitted_copy_cold_then_warm(self):
+        import shutil
+        data=self.root/"snapshot/data"
+        assets=data/"live-nba/assets";assets.mkdir(parents=True)
+        for path in self.assets.glob("*.json"):shutil.copyfile(path,assets/path.name)
+        db=data/"live-nba/nba-hybrid.sqlite";shutil.copyfile(self.db,db)
+        root=data.parent
+        snap=dict(status="CONSISTENT_COMPONENT_SNAPSHOT_PASS",p0=dict(baseline_sha256="b"*64),
+                  sqlite=dict(sha256=archive_audit.file_sha(db),backup_completed_at_utc=900),
+                  inputs=dict(original_file_pins=self.f.pins))
+        raw=json.dumps(snap).encode();pin=hashlib.sha256(raw).hexdigest()
+        (root/"snapshot.json").write_bytes(raw);(root/"snapshot.sha256").write_text(pin)
+        (root/"first-turn.json").write_text(json.dumps(dict(status="OFFLINE_FIRST_TURN_OBSERVED",runtime=dict(
+            identity=dict(application_data_root=str(data),workspace=str(root/"segment"),entry_profile="OFFLINE_FIRST_TURN_NO_POLLING",baseline_sha="b"*64),
+            stages=dict(issue90=dict(started_at_utc=1000,work_seconds=230.124))))))
+        out=self.root/"audit-test";env=dict(release_sha="c"*40)
+        original=archive_audit.audit_ledger(db,assets_directory=assets)
+        cold,_=c.run(root,pin,out,env,emit=lambda _:None)
+        self.assertEqual(cold["status"],"INCREMENTAL_AUDIT_COMPLETE")
+        self.assertEqual(cold["semantic_sha256"],c.semantic(original))
+        with patch.object(runtime_audit_plan,"finish",side_effect=AssertionError("warm reaggregation")),patch.object(c.prediction_audit,"audit_snapshot",side_effect=AssertionError("warm audit")):
+            warm,_=c.run(root,pin,out,env,emit=lambda _:None)
+        self.assertEqual(warm["semantic_sha256"],cold["semantic_sha256"])
+        self.assertEqual(warm["asset_stats"]["physical_reads"],0)
+        self.assertEqual(warm["new_attempts"],0)
+        self.assertTrue(warm["final_report_reused"])
+        self.assertTrue(warm["ledger_bytes_unchanged"])
+        self.assertTrue(warm["ledger_matches_original_snapshot"])
+
     def test_missing_dependency_checkpoint_refuses(self):
         self.cold()
         with closing(sqlite3.connect(self.root/"cursor.sqlite")) as db,db:
