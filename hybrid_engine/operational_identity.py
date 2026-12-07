@@ -80,10 +80,15 @@ def research_lines(state):
     for name,s in r.get("stages",{}).items():
         def count(key):
             v=s.get(key)
-            return str(v) if type(v) is int else "NOT_REPORTED_BY_STAGE"
+            if type(v) is int:return str(v)
+            old=(s.get("last_completed") or {}).get(key)
+            return str(old)+" (LAST_COMPLETED)" if type(old) is int else "NOT_REPORTED_BY_STAGE"
         lines.append(name+" · "+s["state"]+" · "+s.get("reason","WAITING_UPSTREAM")+
             " · evaluated "+count("evaluated_count")+" · eligible "+count("eligible_count")+" · published "+count("published_count"))
-        if s.get("skip_reasons"):lines.append("  skip: "+str(s["skip_reasons"]))
+        skips=s.get("skip_reasons") or (s.get("last_completed") or {}).get("skip_reasons")
+        if skips:lines.append("  skip: "+str(skips))
+        if s.get("queue_seconds") is not None or s.get("work_seconds") is not None:
+            lines.append("  queue "+str(s.get("queue_seconds","NOT_STARTED"))+" s · work "+str(s.get("work_seconds","NOT_STARTED"))+" s")
         if s.get("lease_overdue"):lines.append("  LEASE_OVERDUE_NO_DUPLICATE_DISPATCH")
         if s.get("work_over_budget"):lines.append("  SOFT_WATCHDOG_120S_NO_DUPLICATE_DISPATCH")
         if "cursor" in s:lines.append("  Cursor "+str(s["cursor"])+"/"+str(s.get("total_references"))+" · checkpoint "+str(s.get("checkpoint_sha256")))

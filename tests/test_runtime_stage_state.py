@@ -75,6 +75,74 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.j.snapshot()['current_assessment']['state'],'DEFERRED_BACKOFF')
         await self.j.run('adaptive_v2',lambda:dict(status='CHECKED',captures=[]))
         self.assertEqual(self.j.snapshot()['adaptive_v2']['state'],'COMMITTED')
+    async def test_real_research_cycle_advances_after_failure(self):
+        from types import SimpleNamespace
+        from hybrid_engine.research_diagnostics import ResearchCycle
+        order=[]
+        class Worker:
+            research=None
+            progress={'eligible_future_fixtures':4}
+            last_report=None
+            async def tick(self):
+                order.append('v2');self.last_report=dict(status='CHECKED',captures=[])
+                return self.last_report
+        class Assessment:
+            last_report=None
+            def tick(self):
+                order.append('current');raise ValueError('synthetic')
+        class Study:
+            last_report=None
+            def tick(self):
+                order.append('v3');self.last_report=dict(status='CHECKED',captures=[])
+                return self.last_report
+        cycle=ResearchCycle(Worker(),Study(),Assessment())
+        cycle.operational_journal=self.j
+        await cycle.once(SimpleNamespace(bot_data={}))
+        self.assertEqual(order,['current','v2','v3'])
+        rows=self.j.snapshot()
+        self.assertEqual(rows['current_assessment']['state'],'DEFERRED_BACKOFF')
+        self.assertEqual(rows['adaptive_v2']['eligible_count'],4)
+        self.assertEqual(rows['issue90']['state'],'COMMITTED')
+        fd,owner=self.j.claim('issue90')
+        import os
+        try:self.assertEqual(self.j.snapshot()['issue90']['last_completed']['published_count'],0)
+        finally:os.close(fd)
+
+    def test_resume_real_scan_matches_uninterrupted(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+        import time
+        from tests.test_overtime_research import cohort
+        from core.team_identity import digest
+        from hybrid_engine.overtime_archive_continuation import OvertimeArchiveContinuation
+        now=int(time.time());rows=cohort(now);later=deepcopy(rows)
+        for batch in later:
+            batch[0]['observed_at_utc']=now-1;batch[0]['ingested_at_utc']=now
+        later[0][0]['periods']['home'][-1]+=1;later[0][0]['final_scores'][0]+=1
+        docs=[dict(ingested_at_utc=now,catalog=dict(payload=dict(fixtures=['later']),sha256='b'*64)),
+              dict(ingested_at_utc=now,catalog=dict(payload=dict(fixtures=['early']),sha256='a'*64))]
+        refs=[dict(index=k,fixtures_sha256=digest(doc['catalog']['payload']['fixtures'])) for k,doc in enumerate(docs)]
+        calls=[]
+        def read(ref):
+            calls.append(ref['index']);return docs[ref['index']]
+        store=SimpleNamespace(references=lambda *args:refs,read_source=read)
+        native=lambda doc,*args:doc['catalog']
+        history=lambda c:later if c[0][0]['sha256']=='b'*64 else rows
+        with patch('hybrid_engine.overtime_archive_continuation.native_catalog',side_effect=native),patch(
+                'hybrid_engine.overtime_archive_continuation.historical_rows',side_effect=history):
+            expected=OvertimeArchiveContinuation(store,'NBA',2026,now).advance()
+            first=OvertimeArchiveContinuation(store,'NBA',2026,now)
+            self.assertIsNone(first.advance(maximum=1));save(self.j,first)
+            restarted=StageJournal(self.root/'state')
+            second=OvertimeArchiveContinuation(store,'NBA',2026,now)
+            self.assertTrue(restore(restarted,second))
+            self.assertEqual(second.position,1)
+            calls.clear()
+            self.assertEqual(second.advance(maximum=1),expected)
+            self.assertEqual(len(calls),1)
+            refs.append(dict(refs[0],index=2))
+            self.assertFalse(restore(restarted,OvertimeArchiveContinuation(store,'NBA',2026,now)))
+
     def test_unknown_is_not_zero(self):
         m=metrics(dict(status='CHECKED'))
         self.assertIsNone(m['eligible_count']);self.assertIsNone(m['published_count'])
@@ -111,5 +179,7 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
         await ObservedAnalysis(Service(),state).analyze('NBA')
         self.assertEqual(describe(state)['last_analysis']['league'],'NBA')
         self.assertEqual(describe(state)['provider_queries'],0)
+        print('SYNTHETIC_RUNTIME_REPORT '+json.dumps({k:r[k] for k in ('reported_release_sha','baseline_sha','research_service_class','data_mount_scope','lease_ttl_seconds','last_analysis','provider_queries','production_changed')},sort_keys=True))
+        print('SYNTHETIC_RESEARCH_REPORT '+research_lines(state)[0])
 
 if __name__=='__main__':unittest.main()

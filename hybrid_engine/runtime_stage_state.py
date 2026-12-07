@@ -44,6 +44,7 @@ def metrics(report):
     if published is None and rows is not None:published=sum(x.get("status")=="ARCHIVED" for x in rows if isinstance(x,dict))
     if published is None and "candidate_sha256" in r:published=int(r.get("status")=="CANDIDATE_ARCHIVED")
     if evaluated is None and r.get("fixture_id"):evaluated=1
+    if eligible is None:eligible=integer("eligible_future_fixtures")
     if evaluated is None and r.get("status")=="NO_DUE_FIXTURE":evaluated=0;published=0
     reasons=Counter(code(x.get("reason")) for x in (rows or []) if isinstance(x,dict) and x.get("status")=="ABSTAIN")
     if r.get("reason"):reasons[code(r["reason"])]+=1
@@ -102,6 +103,7 @@ class StageJournal:
             body=json.loads(db.execute("SELECT body FROM stages WHERE name=?",(name,)).fetchone()[0])
             if body.get("owner")!=owner:raise ValueError("RUNTIME_LEASE_OWNER_MISMATCH")
             body.update(record)
+            body["last_completed"]=dict(record)
             db.execute("UPDATE stages SET body=? WHERE name=?",(encoded(body),name))
             witness=dict(stage=name,observed_at_utc=record["completed_at_utc"],**record)
             db.execute("INSERT OR REPLACE INTO observations VALUES(?,?)",("last_research",encoded(witness)))
@@ -126,7 +128,8 @@ class StageJournal:
                     db.commit();os.close(fd);return None
                 row=dict(state="LEASED",owner=owner,boot_id=self.boot,queued_at_utc=now,
                          heartbeat_at_utc=now,lease_until_utc=now+LEASE_TTL,reason="WAITING_EXECUTOR",
-                         previous_completed_at_utc=previous.get("completed_at_utc"))
+                         previous_completed_at_utc=previous.get("completed_at_utc"),
+                         last_completed=previous.get("last_completed"))
                 db.execute("UPDATE stages SET body=? WHERE name=?",(encoded(row),name))
             return fd,owner
         except BaseException:

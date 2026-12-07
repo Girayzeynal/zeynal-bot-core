@@ -142,7 +142,11 @@ class ResearchCycle:
                         nonlocal running
                         running=start()
                         return await call()
-                    value=await self.operational_journal.run(name,async_call,asynchronous=True)
+                    def observed():
+                        result=getattr(self.worker,'last_report',None)
+                        progress=getattr(self.worker,'progress',{}) or {}
+                        return dict(result or {},eligible_future_fixtures=progress.get('eligible_future_fixtures'))
+                    value=await self.operational_journal.run(name,async_call,asynchronous=True,reporter=observed if name=='adaptive_v2' else None)
                 else:value=await self.operational_journal.run(name,sync)
             elif asynchronous:
                 running = start()

@@ -28,7 +28,13 @@ class ObservedAnalysis:
     def __getattr__(self,name):return getattr(self.base,name)
 
     async def analyze(self,league,*args,**kwargs):
-        report=await self.base.analyze(league,*args,**kwargs)
+        try:report=await self.base.analyze(league,*args,**kwargs)
+        except Exception as exc:
+            journal=self.state.get('operational_journal')
+            if journal is not None and not self.research:
+                try:journal.observe('last_analysis',dict(league=league.upper(),status='ANALYSIS_FAILED',error_type=type(exc).__name__,observed_at_utc=int(time.time()),actual_telegram_delivery_verified=False))
+                except (ValueError,OSError,sqlite3.Error):self.state['runtime_identity_capture_status']='OBSERVATION_WRITE_FAILED'
+            raise
         # Diagnostics must never turn an otherwise valid response into a failed
         # analysis, or affect the ledger / fallback / publication decisions.
         try:self._observe(league,report)

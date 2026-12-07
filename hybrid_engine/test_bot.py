@@ -1090,7 +1090,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             lines.extend(research_lines(app.bot_data))
         worker=app.bot_data.get('adaptive_v2_worker')
         if worker and mode in ('all','research'):
-            lines.extend(worker.render().splitlines())
+            operational=bool(app.bot_data.get('operational_identity'))
+            if not operational or worker.last_report is not None:lines.extend(worker.render().splitlines())
             recheck=app.bot_data.get('native_fixture_recheck')
             if recheck:
                 info=recheck.identity()
@@ -1104,9 +1105,9 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             segment=app.bot_data.get('p0_segment_startup')
             if segment:lines.append('P0 depolama: '+segment['status']+' · Baseline SHA '+segment['baseline_sha256'][:16]+' · canlı kabul ayrı')
             cycle=app.bot_data.get('research_cycle')
-            if cycle:lines.extend(cycle.render().splitlines())
+            if cycle and not operational:lines.extend(cycle.render().splitlines())
             history=app.bot_data.get('historical_player_review')
-            if history:lines.extend(history.render().splitlines())
+            if history and (not operational or history.last_report is not None):lines.extend(history.render().splitlines())
             assessments=app.bot_data.get('current_assessments')
             if assessments:
                 last=assessments.last_report or {}
@@ -1126,7 +1127,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 if cycle:
                     lines.append('Gelecek tur öncelikli maç: '+
                         (', '.join(cycle.requested_fixtures[:3]) if cycle.requested_fixtures else 'YOK'))
-                lines.extend(assessments.render_performance().splitlines())
+                if not operational or last:lines.extend(assessments.render_performance().splitlines())
                 from hybrid_engine.research_progress_view import paired_details
                 lines.extend(paired_details(last))
             bridge=provider_bridge or getattr(app.bot_data.get('europe_data_review'),'bridge',None)
