@@ -24,6 +24,7 @@ from hybrid_engine.p0_segment_storage import (
     NativeP0Archive, StorageRefused, _stream_pin, _read, _native_inventory, _CONTROL)
 from hybrid_engine.p0_segment_provision import held_existing_lock
 from hybrid_engine.data import local_path
+from hybrid_engine.snapshot_input_batches import copy_batches, diagnose, exclusive, SnapshotDeferred
 
 MAX_FILES=16000
 MAX_BYTES=2*1024**3
@@ -125,44 +126,9 @@ def online_backup(source,target):
                 integrity="QUICK_CHECK_OK")
 
 
-def inventory(root):
-    root=local_path(root)
-    if not root.is_dir():raise ValueError("SNAPSHOT_INPUT_ROOT_MISSING")
-    result={}
-    def fail(exc):raise exc
-    for folder,dirs,files in os.walk(root,followlinks=False,onerror=fail):
-        for name in dirs:
-            if not stat.S_ISDIR((Path(folder)/name).lstat().st_mode):
-                raise ValueError("SNAPSHOT_INPUT_SYMLINK")
-        for name in files:
-            p=Path(folder)/name
-            if not name.endswith(".json"):continue
-            s=p.lstat()
-            if not stat.S_ISREG(s.st_mode) or s.st_size>32*1024**2:
-                raise ValueError("SNAPSHOT_INPUT_FILE")
-            result[p.relative_to(root).as_posix()]=(s.st_size,s.st_mtime_ns,s.st_ino)
-            if len(result)>MAX_FILES:raise ValueError("SNAPSHOT_FILE_BUDGET")
-    return result
-
-
-def copy_inputs(source,data,evidence):
-    roots=("live-nba/assets","adaptive-v2/inputs")
-    before={name:inventory(source/name) for name in roots}
-    n=sum(len(v) for v in before.values())
-    size=sum(r[0] for v in before.values() for r in v.values())
-    if n>MAX_FILES or size>MAX_BYTES:raise ValueError("SNAPSHOT_INPUT_BUDGET")
-    fs=os.statvfs(data)
-    if fs.f_bavail*fs.f_frsize<size+128*1024**2:raise ValueError("SNAPSHOT_PHYSICAL_RESERVE")
-    pins={};feed_count=0;excluded=0
-    for name,items in before.items():
-        (data/name).mkdir(mode=0o700,parents=True,exist_ok=True)
-        for key in sorted(items):
-            origin=source/name/key
-            if name=="adaptive-v2/inputs" and "/" not in key and key.startswith("feed-"):
-                target=evidence/"feeds"/key
-                pins[name+"/"+key]=copy_pinned(origin,target)
-                continue
-            pins[name+"/"+key]=copy_pinned(origin,data/name/key)
+def copy_inputs(source,data,evidence,*,max_batches=None,progress=None):
+    result=copy_batches(source,data,evidence,max_batches=max_batches,progress=progress)
+    pins=result["original_file_pins"];feed_count=0;excluded=0
     # Preserve the original pinned feed wrappers. Remap paths only in the
     # independent working registry; never rewrite source feed files.
     feed_dir=evidence/"feeds"
@@ -183,13 +149,15 @@ def copy_inputs(source,data,evidence):
         if digest(json.loads(copied.read_text()))!=ref["sha256"]:
             raise ValueError("SNAPSHOT_FEED_SOURCE_PIN")
         new=dict(ref,path=str(copied))
-        write_new(data/"adaptive-v2/inputs"/f.name,
-                  json.dumps(dict(payload=new,sha256=digest(new)),sort_keys=True).encode())
+        target=data/"adaptive-v2/inputs"/f.name
+        body=json.dumps(dict(payload=new,sha256=digest(new)),sort_keys=True).encode()
+        if target.exists():
+            if target.is_symlink() or target.read_bytes()!=body:raise ValueError("SNAPSHOT_REMAP_PIN")
+        else:
+            from hybrid_engine.p0_segment_storage import _insert_bytes
+            _insert_bytes(target,body,evidence)
         feed_count+=1
-    if any(inventory(source/k)!=v for k,v in before.items()):
-        raise ValueError("SNAPSHOT_INPUT_INVENTORY_CHANGED")
-    return dict(files=n,bytes=size,nba_feed_count=feed_count,non_nba_feeds_excluded=excluded,
-                original_file_pins=pins)
+    return dict(result,nba_feed_count=feed_count,non_nba_feeds_excluded=excluded)
 
 
 def active_settings():
@@ -210,36 +178,63 @@ def active_settings():
     return matches[0]
 
 
-def prepare(source_data,source_workspace,pin,dest):
-    source_data=local_path(source_data);source_workspace=local_path(source_workspace);dest=fresh_path(dest)
+def prepare(source_data,source_workspace,pin,dest,*,resume=False,max_batches=None,progress=None):
+    source_data=local_path(source_data);source_workspace=local_path(source_workspace);dest=local_path(dest)
     for p in (source_data,source_workspace):
-        if p in dest.parents or dest in p.parents:raise ValueError("SNAPSHOT_ROOT_OVERLAP")
+        if p==dest or p in dest.parents or dest in p.parents:raise ValueError("SNAPSHOT_ROOT_OVERLAP")
     if not re.fullmatch("[0-9a-f]{64}",pin):raise ValueError("SNAPSHOT_EXPLICIT_BASELINE_PIN")
-    dest.mkdir(mode=0o700);data=dest/"data";data.mkdir(mode=0o700)
-    evidence=dest/"evidence";evidence.mkdir(mode=0o700)
-    p0=clone_segment(source_workspace,dest/"segment",pin)
-    (data/"live-nba").mkdir(mode=0o700)
-    db=online_backup(source_data/"live-nba/nba-hybrid.sqlite",data/"live-nba/nba-hybrid.sqlite")
-    inputs=copy_inputs(source_data,data,evidence)
-    from hybrid_engine.runtime_confirmed_nba import read_confirmed_runtime
-    from hybrid_engine.prediction_audit import Assets
-    rows=read_confirmed_runtime(data/"live-nba/nba-hybrid.sqlite")
-    assets=Assets(data/"live-nba/assets")
-    seen=set()
-    for entry in rows:
-        s=entry["snapshot"]
-        for ref in (s["input_asset"],s["prepared_asset"],*s["source_assets"]):
-            if (ref["file"],ref["sha256"]) not in seen:
-                assets.read(ref);seen.add((ref["file"],ref["sha256"]))
-    report=dict(status="CONSISTENT_COMPONENT_SNAPSHOT_PASS",scope="NBA_ONLY_COMPONENT_SNAPSHOTS_NOT_GLOBAL_TRANSACTION",
-                p0=p0,sqlite=db,inputs=inputs,confirmed_originals=len(rows),verified_asset_refs=len(seen),
-                provider_queries=0,source_archives_modified=False,production_changed=False,polling_started=False)
-    payload=json.dumps(report,sort_keys=True,separators=(",",":")).encode()
-    write_new(dest/"snapshot.json",payload)
-    write_new(dest/"snapshot.sha256",(hashlib.sha256(payload).hexdigest()+"\n").encode())
-    return {**{k:v for k,v in report.items() if k!="inputs"},
-            "inputs":{k:v for k,v in inputs.items() if k!="original_file_pins"},
-            "snapshot_sha256":hashlib.sha256(payload).hexdigest()}
+    if not resume:
+        fresh_path(dest);dest.mkdir(mode=0o700)
+    elif not dest.is_dir() or not (dest/"components.json").is_file():
+        raise ValueError("SNAPSHOT_RESUME_COMPONENTS_REQUIRED")
+    with exclusive(dest/"prepare.lock"):
+        if (dest/"snapshot.json").exists() or (dest/"first-turn.started").exists():
+            raise ValueError("SNAPSHOT_ALREADY_FINALIZED")
+        data=dest/"data";evidence=dest/"evidence"
+        component=dest/"components.json"
+        scope=dict(source_data=str(source_data),source_workspace=str(source_workspace),baseline_sha256=pin)
+        if resume:
+            raw=component.read_bytes()
+            if hashlib.sha256(raw).hexdigest()!=(dest/"components.sha256").read_text().strip():
+                raise ValueError("SNAPSHOT_COMPONENT_PIN")
+            c=json.loads(raw)
+            if c["scope"]!=scope:raise ValueError("SNAPSHOT_RESUME_SCOPE_MISMATCH")
+            p0=c["p0"];db=c["sqlite"]
+            if _stream_pin(data/"live-nba/nba-hybrid.sqlite")!={k:db[k] for k in ("size","sha256")}:
+                raise ValueError("SNAPSHOT_LEDGER_PIN")
+            copied=NativeP0Archive(dest/"segment",pin)
+            with copied.cycle():
+                _,head,generation=copied._load_sealed()
+                if head!=p0["sealed_head_sha256"] or generation!=p0["generation"]:
+                    raise ValueError("SNAPSHOT_SEGMENT_HEAD_CHANGED")
+        else:
+            data.mkdir(mode=0o700);evidence.mkdir(mode=0o700)
+            p0=clone_segment(source_workspace,dest/"segment",pin)
+            (data/"live-nba").mkdir(mode=0o700)
+            db=online_backup(source_data/"live-nba/nba-hybrid.sqlite",data/"live-nba/nba-hybrid.sqlite")
+            raw=json.dumps(dict(scope=scope,p0=p0,sqlite=db),sort_keys=True,separators=(",",":")).encode()
+            write_new(component,raw)
+            write_new(dest/"components.sha256",(hashlib.sha256(raw).hexdigest()+"\n").encode())
+        inputs=copy_inputs(source_data,data,evidence,max_batches=max_batches,progress=progress)
+        from hybrid_engine.runtime_confirmed_nba import read_confirmed_runtime
+        from hybrid_engine.prediction_audit import Assets
+        rows=read_confirmed_runtime(data/"live-nba/nba-hybrid.sqlite")
+        assets=Assets(data/"live-nba/assets")
+        seen=set()
+        for entry in rows:
+            s=entry["snapshot"]
+            for ref in (s["input_asset"],s["prepared_asset"],*s["source_assets"]):
+                if (ref["file"],ref["sha256"]) not in seen:
+                    assets.read(ref);seen.add((ref["file"],ref["sha256"]))
+        report=dict(status="CONSISTENT_COMPONENT_SNAPSHOT_PASS",scope="NBA_ONLY_COMPONENT_SNAPSHOTS_NOT_GLOBAL_TRANSACTION",
+                    p0=p0,sqlite=db,inputs=inputs,confirmed_originals=len(rows),verified_asset_refs=len(seen),
+                    provider_queries=0,source_archives_modified=False,production_changed=False,polling_started=False)
+        payload=json.dumps(report,sort_keys=True,separators=(",",":")).encode()
+        write_new(dest/"snapshot.json",payload)
+        write_new(dest/"snapshot.sha256",(hashlib.sha256(payload).hexdigest()+"\n").encode())
+        return {**{k:v for k,v in report.items() if k!="inputs"},
+                "inputs":{k:v for k,v in inputs.items() if k!="original_file_pins"},
+                "snapshot_sha256":hashlib.sha256(payload).hexdigest()}
 
 
 async def first_turn(dest):
@@ -370,7 +365,10 @@ async def first_turn(dest):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--destination",required=True)
+    parser.add_argument("--destination")
+    parser.add_argument("--diagnose-only",action="store_true")
+    parser.add_argument("--resume",action="store_true")
+    parser.add_argument("--max-copy-batches",type=int)
     parser.add_argument("--source-data");parser.add_argument("--source-workspace");parser.add_argument("--baseline-sha")
     parser.add_argument("--run-first-turn",action="store_true")
     args=parser.parse_args()
@@ -378,10 +376,19 @@ def main():
     try:
         if any(explicit) and not all(explicit):raise ValueError("SNAPSHOT_ALL_EXPLICIT_PATHS_REQUIRED")
         settings=dict(source_data=args.source_data,workspace=args.source_workspace,pin=args.baseline_sha) if all(explicit) else active_settings()
-        print(json.dumps(prepare(settings["source_data"],settings["workspace"],settings["pin"],args.destination),ensure_ascii=False,sort_keys=True),flush=True)
-        if args.run_first_turn:print(json.dumps(asyncio.run(first_turn(args.destination)),ensure_ascii=False,sort_keys=True),flush=True)
+        if args.diagnose_only:
+            print(json.dumps(dict(status="SNAPSHOT_INPUT_DIAGNOSIS",**diagnose(settings["source_data"])),sort_keys=True),flush=True)
+            return
+        if not args.destination:raise ValueError("SNAPSHOT_DESTINATION_REQUIRED")
+        def emit(report):print(json.dumps(report,ensure_ascii=False,sort_keys=True),flush=True)
+        emit(prepare(settings["source_data"],settings["workspace"],settings["pin"],args.destination,
+                     resume=args.resume,max_batches=args.max_copy_batches,progress=emit))
+        if args.run_first_turn:emit(asyncio.run(first_turn(args.destination)))
+    except SnapshotDeferred as exc:
+        print(json.dumps(dict(exc.report,destination=args.destination,first_turn_started=False,
+                              provider_queries=0,production_changed=False),sort_keys=True),flush=True)
     except (ValueError,OSError,KeyError,TypeError,sqlite3.Error,RuntimeError) as exc:
-        parser.exit(2,"SNAPSHOT_OR_FIRST_TURN_REFUSED: "+type(exc).__name__+" "+str(exc)[:200]+"\n")
+        parser.exit(2,"SNAPSHOT_OR_FIRST_TURN_REFUSED: "+type(exc).__name__+" "+str(exc)[:400]+"\n")
 
 
 if __name__=="__main__":main()
