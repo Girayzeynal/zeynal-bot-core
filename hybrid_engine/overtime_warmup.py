@@ -118,8 +118,15 @@ class NBAOvertimeWarmup:
         while True:
             if self.operational_journal is None:await self.tick()
             else:await self.operational_journal.run('overtime_history_verifier',self.tick,asynchronous=True,
-                reporter=lambda:dict(status=self.status,reason=self.last_reason))
+                reporter=self.operational_report)
             await asyncio.sleep(5 if self.status=='ARCHIVE_CONTINUATION_PENDING' else 300)
+
+    def operational_report(self):
+        r=dict(status=self.status,reason=self.last_reason)
+        if self.last_slice is not None:
+            p=self.last_slice;r.update(cursor=p['position'],total_references=p['total'],cutoff_utc=p['cutoff'])
+            if getattr(self,'last_checkpoint_sha256',None):r['checkpoint_sha256']=self.last_checkpoint_sha256
+        return r
 
     def render(self):
         text='NBA uzatma geçmişi · '+{

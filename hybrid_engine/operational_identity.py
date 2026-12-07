@@ -1,5 +1,7 @@
 """Shared identity captured once by the isolated application bootstrap."""
 import os
+import sqlite3
+import hashlib
 import re
 import subprocess
 import time
@@ -23,8 +25,15 @@ def install_runtime(state,root):
     native=state.get("nba_p0_archive_root")
     workspace=str(Path(native).parent) if segment and native else str(root)
     path=Path(workspace)
-    workspace_ok=path.is_dir() and path.resolve()==path
     baseline=segment.get("baseline_sha256")
+    workspace_ok=path.is_dir() and path.resolve()==path and root.is_dir() and root.resolve()==root
+    if segment:
+        try:
+            manifest=path/"baseline.json"
+            workspace_ok=bool(workspace_ok and Path(native).is_dir() and not manifest.is_symlink()
+                and manifest.stat().st_size<=2*1024*1024
+                and hashlib.sha256(manifest.read_bytes()).hexdigest()==baseline)
+        except (OSError,TypeError):workspace_ok=False
     research=state.get("research_cycle") or state.get("issue90_research") or state.get("adaptive_v2_worker")
     ident=dict(release_sha=release,checkout_sha=actual,release_verified=verified,
         p0_segment_mode="P0_SEGMENT_OPT_IN_ACTIVE" if segment else "LEGACY_OR_NOT_CONFIGURED",
@@ -50,12 +59,12 @@ def status(state):
         stages=journal.snapshot()
         analysis=journal.observation("last_analysis")
         research=journal.observation("last_research")
-    except (ValueError,OSError,RuntimeError) as exc:
+    except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
         return dict(identity=ident,operational_status="OBSERVATION_READ_FAILED",error_type=type(exc).__name__)
     return dict(identity=ident,stages=stages,
         last_research=research or dict(status="WAITING_UPSTREAM",observed_at_utc=None),
         last_analysis=analysis or dict(status="NO_ANALYSIS_OBSERVED",observed_at_utc=None),
-        lease_ttl_seconds=120,heartbeat_seconds=15,provider_queries=0,production_changed=False)
+        lease_ttl_seconds=120,soft_watchdog_seconds=120,heartbeat_seconds=15,provider_queries=0,production_changed=False)
 
 
 def research_lines(state):
@@ -65,7 +74,9 @@ def research_lines(state):
     lines=["RUNTIME IDENTITY · "+i["identity_sha256"],
         "Release SHA: "+str(i["release_sha"])+" · "+("VERIFIED" if i["release_verified"] else "UNVERIFIED"),
         "Baseline SHA: "+str(i["baseline_sha"] or "NOT_CONFIGURED"),
-        "Workspace: "+i["workspace"]+" · "+("VERIFIED_AT_STARTUP" if i["workspace_verified"] else "UNVERIFIED")]
+        "Workspace: "+i["workspace"]+" · "+("VERIFIED_AT_STARTUP" if i["workspace_verified"] else "UNVERIFIED"),
+        "Last research UTC: "+str((r.get("last_research") or {}).get("observed_at_utc") or "NOT_OBSERVED"),
+        "Last analysis UTC: "+str((r.get("last_analysis") or {}).get("observed_at_utc") or "NOT_OBSERVED")]
     for name,s in r.get("stages",{}).items():
         def count(key):
             v=s.get(key)
@@ -74,4 +85,6 @@ def research_lines(state):
             " · evaluated "+count("evaluated_count")+" · eligible "+count("eligible_count")+" · published "+count("published_count"))
         if s.get("skip_reasons"):lines.append("  skip: "+str(s["skip_reasons"]))
         if s.get("lease_overdue"):lines.append("  LEASE_OVERDUE_NO_DUPLICATE_DISPATCH")
+        if s.get("work_over_budget"):lines.append("  SOFT_WATCHDOG_120S_NO_DUPLICATE_DISPATCH")
+        if "cursor" in s:lines.append("  Cursor "+str(s["cursor"])+"/"+str(s.get("total_references"))+" · checkpoint "+str(s.get("checkpoint_sha256")))
     return lines

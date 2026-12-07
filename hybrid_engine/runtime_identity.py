@@ -103,7 +103,7 @@ def observed_scores(state, now):
     return result
 
 
-def describe(state):
+def describe(state,*,private=False):
     service=state.get('verified_analysis_service')
     chain=[];current=service
     for _ in range(16):
@@ -125,14 +125,17 @@ def describe(state):
         service_chain=chain,last_analysis=analyses,
         last_analysis_failure=state.get('last_analysis_failure',{}),
         identity_status='REPORT_OBSERVED' if state.get('last_analysis_identity') else 'SERVICE_LOADED_ANALYSIS_NOT_OBSERVED',
-        legacy_baseline_location=location,data_mount_present=os.path.ismount('/data'),
+        legacy_baseline_location=location,data_mount_present=None if state.get('operational_identity') else os.path.ismount('/data'),
         europe_auto_scheduler_enabled=state.get('europe_auto_scheduler_enabled'),
         provider_queries_scope='THIS_DIAGNOSTIC_ONLY',
         data_mount_scope='CHECKS_LITERAL_/data_NOT_USERLAND_ARCHIVE',
         ledger_path_exposed=False,provider_queries=0,forecasts_recomputed=False,production_changed=False)
     if state.get('operational_identity'):
         from hybrid_engine.operational_identity import status
-        extra=status(state);result.update(extra)
+        extra=status(state)
+        if not private and 'identity' in extra:
+            extra['identity']={k:v for k,v in extra['identity'].items() if k not in ('workspace','application_data_root')}
+        result.update(extra)
         i=state['operational_identity']
         result.update(reported_release_sha=i['release_sha'],research_service_class=i['research_service_class'],
                       p0_segment_mode=i['p0_segment_mode'],baseline_sha=i['baseline_sha'],

@@ -67,6 +67,14 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
         self.now+=121
         await new.run('adaptive_v2',lambda:dict(status='CHECKED'))
         self.assertEqual(new.snapshot()['adaptive_v2']['state'],'COMMITTED')
+    async def test_failure_commits_last_research_and_preserves_next_stage(self):
+        def bad():raise ValueError('synthetic')
+        with self.assertRaises(ValueError):await self.j.run('current_assessment',bad)
+        record=self.j.observation('last_research')
+        self.assertEqual(record['reason'],'STAGE_EXECUTION_FAILED')
+        self.assertEqual(self.j.snapshot()['current_assessment']['state'],'DEFERRED_BACKOFF')
+        await self.j.run('adaptive_v2',lambda:dict(status='CHECKED',captures=[]))
+        self.assertEqual(self.j.snapshot()['adaptive_v2']['state'],'COMMITTED')
     def test_unknown_is_not_zero(self):
         m=metrics(dict(status='CHECKED'))
         self.assertIsNone(m['eligible_count']);self.assertIsNone(m['published_count'])
@@ -92,7 +100,8 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
                    p0_segment_startup=dict(baseline_sha256='b'*64))
         with patch.dict('os.environ',{'ZEYNAL_RELEASE_SHA':'a'*40}),patch('hybrid_engine.operational_identity.subprocess.check_output',return_value='a'*40):
             i=install_runtime(state,self.root)
-        r=describe(state)
+        r=describe(state,private=True)
+        self.assertNotIn('workspace',describe(state)['identity'])
         self.assertEqual(r['reported_release_sha'],'a'*40);self.assertEqual(r['baseline_sha'],'b'*64)
         self.assertEqual(r['identity']['identity_sha256'],i['identity_sha256'])
         self.assertIn(i['identity_sha256'],research_lines(state)[0])

@@ -1064,7 +1064,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         if mode=='runtime':
             from hybrid_engine.runtime_identity import describe
             from hybrid_engine.elite_render import split_blocks
-            value=json.dumps(describe(app.bot_data),ensure_ascii=False,indent=2)
+            value=json.dumps(describe(app.bot_data,private=True),ensure_ascii=False,indent=2)
             for part in split_blocks(value.splitlines(),limit=3200):await message.reply_text(part,parse_mode=None)
             raise ApplicationHandlerStop
         if mode=='providers' and (len(args)>3 or len(args)==3 and args[2].lower()!='check'):
