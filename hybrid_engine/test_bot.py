@@ -208,7 +208,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     if nba_replay is None and nba_service is None:
         from hybrid_engine.nba_replay import NBAReplayArchive
         nba_replay=NBAReplayArchive()
-    root=local_path(data_directory);root.mkdir(parents=True,exist_ok=True)
+    root=local_path(data_directory)
+    from hybrid_engine.p0_segment_startup import open_startup_view, BudgetedRosterOnly
+    p0_view=open_startup_view(os.environ,root,nba_enabled=nba_service is not None,replay_only=replay_only)
+    if p0_view is not None and roster_review is not None:raise ValueError('P0_SEGMENT_EXTERNAL_ROSTER_REVIEW_REFUSED')
+    root.mkdir(parents=True,exist_ok=True)
     # An isolated, render-only cache survives process restarts. Restored pages
     # are marked archival; no model, quote, or roster fetch is replayed.
     if 'premium_reports' not in app.bot_data:
@@ -223,13 +227,13 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.current_roster import CurrentRosterReview
         # Share only the explicit, validated official link archive. Each review
         # retains its own native source receipt, original binding and clocks.
-        shared_p0_root=os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT') if not replay_only else None
+        shared_p0_root=str(p0_view.root) if p0_view is not None else (os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT') if not replay_only else None)
         shared_reports=local_path(shared_p0_root)/'roster' if shared_p0_root else root/'official-reports'
         p0_shared_cache=None
         if shared_p0_root:
             from hybrid_engine.p0_automatic_sources import SharedRosterCache,SharedRosterReview
             p0_shared_cache=SharedRosterCache(shared_reports)
-            app.bot_data['current_roster_review']=roster_review or SharedRosterReview(p0_shared_cache)
+            app.bot_data['current_roster_review']=(BudgetedRosterOnly() if p0_view is not None else roster_review or SharedRosterReview(p0_shared_cache))
         else:
             app.bot_data['current_roster_review']=roster_review or CurrentRosterReview(
                 root/'current-roster',report_archive=shared_reports,
@@ -237,10 +241,11 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         # /analyze launches the bounded optional data continuation by itself.
         # Production-only services have no such opt-in. This never edits a
         # stored forecast or introduces uncalibrated player score corrections.
-        app.bot_data['auto_nba_player_pipeline']=dict(
-            reviewer=app.bot_data['current_roster_review'],
-            assets=getattr(nba_service,'assets',None),directory=root/'player-shadow',
-            chat_id=chat_id,cooldown_seconds=300)
+        if p0_view is None:
+            app.bot_data['auto_nba_player_pipeline']=dict(
+                reviewer=app.bot_data['current_roster_review'],
+                assets=getattr(nba_service,'assets',None),directory=root/'player-shadow',
+                chat_id=chat_id,cooldown_seconds=300)
     from hybrid_engine.isolated_execution import optional_source_thread
     from hybrid_engine.runtime_reports import RuntimeLedgerReports, failure
     journal=DeliveryJournal(root/'telegram-delivery.sqlite');results=ProspectiveResults(archive,root/'official-results')
@@ -661,14 +666,16 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                                      bridge=provider_bridge,spawn=app.create_task)
     # Explicit isolated opt-in, installed outside V1/V3/premium wrappers.
     # Preserve the existing first forecast service and ledger unchanged.
-    p0_root=os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT')
+    p0_root=str(p0_view.root) if p0_view is not None else os.getenv('ZEYNAL_NBA_P0_ARCHIVE_ROOT')
     if nba_service is not None and not replay_only and p0_root:
         from hybrid_engine.current_assessment import nba_p0_archive_assessment
         from hybrid_engine.production_mobile_ui import nba_p0_mobile_report
         from hybrid_engine.accuracy_delivery import release_sha
         p0_root=local_path(p0_root);p0_output=root/'nba-p0-current-assessments'
         from hybrid_engine.p0_automatic_sources import P0AutomaticSources
-        p0_sources=P0AutomaticSources(p0_root,p0_shared_cache)
+        p0_sources=P0AutomaticSources(p0_root,p0_shared_cache,archive_view=p0_view)
+        if p0_view is not None:
+            app.bot_data['p0_segment_startup']=dict(status='P0_SEGMENT_OPT_IN_ACTIVE',baseline_sha256=p0_view.baseline_sha256,real_runtime_acceptance=False,request_limit=16)
         p0_base=app.bot_data['verified_analysis_service']
         from hybrid_engine.p0_source_guard import AsyncSingleFlight
         p0_flight=AsyncSingleFlight()
@@ -747,9 +754,12 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                         except (ValueError,KeyError,TypeError,OSError,RuntimeError,AttributeError):
                             quotes=[];price_status='P0_NATIVE_PRICE_READMISSION_FAILED'
                     def calculate(review_pin):
-                        return nba_p0_archive_assessment(p0_root,review_pin,original=stored,
-                            live=True,release_sha=release_sha(),output=p0_output,
-                            quotes=quotes,price_status=price_status)
+                        def run():
+                            return nba_p0_archive_assessment(p0_root,review_pin,original=stored,
+                                live=True,release_sha=release_sha(),output=p0_output,
+                                quotes=quotes,price_status=price_status)
+                        if p0_view is None:return run()
+                        with p0_view.cycle():return run()
                     try:
                         candidate=calculate(pin)
                     except Abstain as exc:
@@ -777,10 +787,14 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         app.bot_data['verified_analysis_service']=P0CurrentDisplay()
         app.bot_data['nba_p0_archive_root']=str(p0_root)
         from hybrid_engine.p0_background import P0Background
-        app.bot_data['nba_p0_background']=P0Background(nba_service.ledger,p0_sources,
-            lambda original,pin:nba_p0_archive_assessment(p0_root,pin,original=original,
-                live=True,release_sha=release_sha(),output=p0_output,quotes=(),
-                price_status='P0_BACKGROUND_NO_PRICE_REQUEST'),release_sha)
+        def background_calculate(original,pin):
+            def run():
+                return nba_p0_archive_assessment(p0_root,pin,original=original,
+                    live=True,release_sha=release_sha(),output=p0_output,quotes=(),
+                    price_status='P0_BACKGROUND_NO_PRICE_REQUEST')
+            if p0_view is None:return run()
+            with p0_view.cycle():return run()
+        app.bot_data['nba_p0_background']=P0Background(nba_service.ledger,p0_sources,background_calculate,release_sha)
 
     async def journal_write(key,event):
         request=app.bot.request
@@ -1084,6 +1098,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
             if study:lines.extend(study.render().splitlines())
             p0_worker=app.bot_data.get('nba_p0_background')
             if p0_worker:lines.extend(p0_worker.render())
+            segment=app.bot_data.get('p0_segment_startup')
+            if segment:lines.append('P0 depolama: '+segment['status']+' · Baseline SHA '+segment['baseline_sha256'][:16]+' · canlı kabul ayrı')
             cycle=app.bot_data.get('research_cycle')
             if cycle:lines.extend(cycle.render().splitlines())
             history=app.bot_data.get('historical_player_review')
