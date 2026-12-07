@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import threading
 import time
 from unittest.mock import patch
 
@@ -104,6 +105,7 @@ class FrozenInputs:
         self.record(p,raw,fp,expected)
         return raw.decode("utf-8")
     def build(self,year,cutoff):
+        if threading.active_count()!=1:raise ValueError("COHORT_DEDICATED_PROCESS_REQUIRED")
         original_read=Path.read_text;original_exists=Path.exists
         owner=self
         def read(path,*a,**kw):
@@ -149,7 +151,7 @@ def identity(snapshot_sha,cutoff,year,env):
     return dict(format="FROZEN_EXACT_COHORT_CACHE_V1",snapshot_sha256=snapshot_sha,
                 cutoff_utc=cutoff,league="NBA",season_start_year=year,implementation=env)
 
-def cached_cohort(inputs,out,scope,*,strict=False):
+def cached_cohort(inputs,out,scope,*,strict=False,expected_sha=None):
     start=time.perf_counter()
     key=digest(scope)
     path=out/("cohort-"+key+".json")
@@ -159,12 +161,14 @@ def cached_cohort(inputs,out,scope,*,strict=False):
         wrapper=json.loads(raw);body=wrapper["payload"]
         if digest(body)!=wrapper["sha256"] or body["scope"]!=scope or digest(body["rows"])!=body["cohort_sha256"]:
             raise ValueError("COHORT_CACHE_PIN")
+        if expected_sha is not None and body["cohort_sha256"]!=expected_sha:raise ValueError("COHORT_SEMANTIC_PARITY_FAILED")
         inputs.validate(body["dependencies"],strict=strict)
         rows=body["rows"]
     else:
         rows=inputs.build(scope["season_start_year"],scope["cutoff_utc"])
         deps=inputs.dependencies();inputs.validate(deps)
         body=dict(scope=scope,dependencies=deps,rows=rows,cohort_sha256=digest(rows))
+        if expected_sha is not None and body["cohort_sha256"]!=expected_sha:raise ValueError("COHORT_SEMANTIC_PARITY_FAILED")
         raw=json.dumps(dict(payload=body,sha256=digest(body)),sort_keys=True,allow_nan=False,separators=(",",":")).encode()
         if len(raw)>MAX_RESULT:raise ValueError("COHORT_CACHE_SIZE")
         fs=os.statvfs(out)
@@ -198,10 +202,10 @@ def run(root,pin,out,env,year,emit,strict=False):
         baseline=dict(seconds=round(time.perf_counter()-start,3),rows=len(original),cohort_sha256=digest(original))
         baseline["model"]=model_semantic(original,cutoff);del original
         emit(dict(phase="original",**baseline))
-        a=FrozenInputs(root,data,snap);cold_rows,cold=cached_cohort(a,out,scope,strict=strict)
+        a=FrozenInputs(root,data,snap);cold_rows,cold=cached_cohort(a,out,scope,strict=strict,expected_sha=baseline["cohort_sha256"])
         cold["model"]=model_semantic(cold_rows,cutoff);del cold_rows
         emit(dict(phase="cold",**cold))
-        b=FrozenInputs(root,data,snap);warm_rows,warm=cached_cohort(b,out,scope,strict=strict)
+        b=FrozenInputs(root,data,snap);warm_rows,warm=cached_cohort(b,out,scope,strict=strict,expected_sha=baseline["cohort_sha256"])
         warm["model"]=model_semantic(warm_rows,cutoff);del warm_rows
         emit(dict(phase="warm",**warm))
         parity=baseline["cohort_sha256"]==cold["cohort_sha256"]==warm["cohort_sha256"] and baseline["model"]["sha256"]==cold["model"]["sha256"]==warm["model"]["sha256"]

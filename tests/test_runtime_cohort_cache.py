@@ -65,6 +65,55 @@ class CohortCacheTests(unittest.TestCase):
         with patch.object(FeatureStore,"cohort",fake):c.cached_cohort(self.reader(),self.out,self.scope)
         box.parent.mkdir(parents=True);box.write_text("{}")
         with self.assertRaisesRegex(ValueError,"COHORT_MISSING_INPUT_APPEARED"):c.cached_cohort(self.reader(),self.out,self.scope)
+    def test_mismatch_does_not_publish_cache(self):
+        with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):
+            with self.assertRaisesRegex(ValueError,"COHORT_SEMANTIC_PARITY_FAILED"):
+                c.cached_cohort(self.reader(),self.out,self.scope,expected_sha="0"*64)
+        self.assertEqual(list(self.out.glob("cohort-*.json")),[])
+
+    def test_native_receipt_and_box_replay_with_real_producer(self):
+        from tests.test_hybrid_foundation import box_fixture
+        from tests.test_season_archive_audit import NOW
+        from hybrid_engine.adaptive_data import native_catalog
+        from hybrid_engine.boxes import url_for
+        row,receipt=box_fixture()
+        receipt["document"]["header"]["competitions"][0]["status"]["type"]["name"]="STATUS_FINAL"
+        receipt["document_sha256"]=digest(receipt["document"])
+        self.feed.unlink();self.old.unlink()
+        self.source.write_text(json.dumps(receipt))
+        native=native_catalog(receipt,"NBA",2026)
+        fpin=digest(native["payload"]["fixtures"])
+        ref=dict(self.ref,sha256=digest(receipt),fixtures_sha256=fpin)
+        name="feed-"+digest(dict(league="NBA",year=2026,fixtures=fpin))+".json"
+        self.old=self.evidence/name;self.old.write_text(json.dumps(dict(payload=ref,sha256=digest(ref))))
+        new=dict(ref,path=str(self.source));self.feed=self.inputs/name
+        self.feed.write_text(json.dumps(dict(payload=new,sha256=digest(new))))
+        self.manifest=dict(inputs=dict(nba_feed_count=1,original_file_pins={
+            "adaptive-v2/inputs/"+name:c.raw_pin(self.old.read_bytes()),
+            "live-nba/assets/"+self.source.name:c.raw_pin(self.source.read_bytes())}))
+        original=c.roots(self.data).cohort("NBA",2026,NOW)
+        self.assertEqual(len(original),1)
+        r=original[0][0]
+        box=self.inputs/"boxes/box-receipts"/(digest(dict(provider=r["provider"],url=url_for(r)))+".json")
+        box.parent.mkdir(parents=True);box.write_text(json.dumps(receipt))
+        self.manifest["inputs"]["original_file_pins"][box.relative_to(self.data).as_posix()]=c.raw_pin(box.read_bytes())
+        original=c.roots(self.data).cohort("NBA",2026,NOW)
+        self.assertTrue(original[0][0]["box"]["regulation_eligible"])
+        scope=dict(self.scope,cutoff_utc=NOW)
+        cold,_=c.cached_cohort(self.reader(),self.out,scope,expected_sha=digest(original))
+        warm,meta=c.cached_cohort(self.reader(),self.out,scope,expected_sha=digest(original))
+        self.assertEqual(digest(original),digest(cold))
+        self.assertEqual(digest(cold),digest(warm))
+        self.assertEqual(meta["physical_reads"],0)
+
+    def test_real_dynamic_fit_semantic_ignores_only_preparation_clock(self):
+        from tests.test_adaptive_research import cohort
+        rows=cohort(80);cutoff=rows[60][0]["fixture_start_utc"]-1800
+        with patch("time.time",return_value=cutoff+1):a=c.model_semantic(rows,cutoff)
+        with patch("time.time",return_value=cutoff+2):b=c.model_semantic(json.loads(json.dumps(rows,sort_keys=True)),cutoff)
+        self.assertEqual(a["sha256"],b["sha256"])
+        self.assertGreaterEqual(a["training_games"],30)
+
     def test_strict_reads_actual_bytes(self):
         with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):c.cached_cohort(self.reader(),self.out,self.scope)
         _,warm=c.cached_cohort(self.reader(),self.out,self.scope,strict=True)
