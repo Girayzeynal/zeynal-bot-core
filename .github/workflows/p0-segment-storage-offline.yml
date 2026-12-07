@@ -27,5 +27,6 @@ jobs:
           sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- "$(command -v python)" -B -m unittest discover -s tests -p test_p0_native_storage_integration.py -v
           sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- "$(command -v python)" -B -m unittest discover -s tests -p test_p0_guarded_writers.py -v
           sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- "$(command -v python)" -B -m unittest discover -s tests -p test_p0_segment_startup.py -v
+          sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- "$(command -v python)" -B -m unittest discover -s tests -p test_p0_segment_provision.py -v
           sudo unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- "$(command -v python)" -B -m unittest discover -s tests -p test_iddaa_v3_references.py -v
           python -B -m py_compile hybrid_engine/test_bot.py hybrid_engine/iddaa_v3_references.py hybrid_engine/p0_segment_startup.py hybrid_engine/current_roster.py

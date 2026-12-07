@@ -387,7 +387,8 @@ class NativeP0Archive:
             _insert_bytes(native/_CONTROL,value,active)
         # The legacy cooldown is copied unchanged, not reset or extended.
         manifest=dict(format="P0_NATIVE_BASELINE_V1",files=rows,active_cap=active_cap,
-                      history_cap=history_cap,physical_floor=physical_floor)
+                      history_cap=history_cap,physical_floor=physical_floor,
+                      legacy_root=str(legacy),legacy_control_sha256=None if value is None else sha256(value))
         body=_json_bytes(manifest)
         _insert_bytes(workspace/"baseline.json",body,active)
         return cls(workspace,sha256(body))
@@ -407,6 +408,8 @@ class NativeP0Archive:
             raise StorageRefused("P0_STORAGE_BASELINE_FORMAT")
         self.baseline_sha256=baseline_sha256
         self.baseline=row["files"]
+        self.legacy_root=row.get("legacy_root")
+        self.legacy_control_sha256=row.get("legacy_control_sha256")
         self.active_cap=row["active_cap"]; self.history_cap=row["history_cap"]
         self.physical_floor=row["physical_floor"]
         if (any(type(v) is not int or not 0<v<=NATIVE_CAP for v in (self.active_cap,self.history_cap))
@@ -416,6 +419,23 @@ class NativeP0Archive:
         self._owner=None
         self._sealed=None
         self._published=None
+
+    def verify_legacy(self, legacy):
+        """Admission only: original path, file bytes and original cooldown pin."""
+        legacy=_root(legacy)
+        if str(legacy)!=self.legacy_root:
+            raise StorageRefused("P0_SEGMENT_LEGACY_BINDING")
+        sizes=_native_inventory(legacy)
+        if set(sizes)!=set(self.baseline) or any(sizes[k]!=v["size"] for k,v in self.baseline.items()):
+            raise StorageRefused("P0_SEGMENT_LEGACY_CHANGED")
+        if any(_stream_pin(legacy/k)!=v for k,v in self.baseline.items()):
+            raise StorageRefused("P0_SEGMENT_LEGACY_CHANGED")
+        try:control=_read(legacy/_CONTROL,32)
+        except FileNotFoundError:control=None
+        if (None if control is None else sha256(control))!=self.legacy_control_sha256:
+            raise StorageRefused("P0_SEGMENT_LEGACY_COOLDOWN_CHANGED")
+        if _native_inventory(legacy)!=sizes:
+            raise StorageRefused("P0_SEGMENT_LEGACY_CHANGED")
 
     def _assert_owner(self):
         if self._owner!=(os.getpid(),threading.get_ident()):

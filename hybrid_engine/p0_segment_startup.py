@@ -33,6 +33,7 @@ def open_startup_view(env, data_root, *, nba_enabled, replay_only):
     if not legacy.is_dir():
         raise StorageRefused("P0_SEGMENT_LEGACY_ROOT_REQUIRED")
     view=NativeP0Archive(workspace,pin)
+    view.verify_legacy(legacy)
     with view.cycle():
         pass
     return view
