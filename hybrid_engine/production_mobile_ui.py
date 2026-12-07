@@ -305,7 +305,7 @@ def decision_keyboard(token,*,section=None,page=0,pages=1):
     # Same eight actions, compact final row; callback IDs are unchanged.
     rows[-2:]=[[InlineKeyboardButton('🗃 V1 Arşiv',callback_data='zdec:'+token+':archive'),
         InlineKeyboardButton('🏠 Özet',callback_data='zdec:'+token+':summary'),
-        InlineKeyboardButton('🔄 Yenile',callback_data='zdec:'+token+':refresh')]]
+        InlineKeyboardButton('🔄 Kayıtları yenile',callback_data='zdec:'+token+':refresh')]]
     return InlineKeyboardMarkup(rows)
 
 
@@ -419,6 +419,8 @@ def p0_market_lines(entry,now,*,period=None,top=None):
 
 def decision_three_market_pages(entry,now):
     """Three bounded mobile views; all source records stay in the original cache."""
+    from hybrid_engine.iddaa_v3_references import references, reference_block
+    refs=references(entry,now)
     rows=decision_market_rows(entry,now)
     current=[r for r in rows if r['fresh']]
     chosen=decision_unique_market(current or rows)
@@ -437,7 +439,10 @@ def decision_three_market_pages(entry,now):
             a.append(decision_short_market(row))
             if row['odds']:a.append('   Oran: '+html.escape(row['odds']))
         if len(group)>2:a.append('   +'+str(len(group)-2)+' farklı barem · Model / Kaynak')
-    if not main:a.append('Bu V3 kaydına bağlı ana barem yok.')
+    main_refs=[r for r in refs if r['period']=='FULL']
+    if main_refs:
+        a+=['']+reference_block(main_refs)
+    elif not main:a.append('Bu V3 kaydına bağlı ana barem veya kapsamı belirli İddaa referansı yok.')
     a+=['',note,'Δ yuvarlak skor farkıdır; avantaj veya güven puanı değildir.']
     b=['🇹🇷 <b>İddaa Programı (2/3)</b>',note]
     iddaa=entry.get('section_pages',{}).get('iddaa',[])
@@ -466,10 +471,15 @@ def decision_three_market_pages(entry,now):
     c=['📊 <b>Periyot Piyasa (3/3)</b>','V3 · '+status]
     for period in ('1. çeyrek','2. çeyrek','3. çeyrek','4. çeyrek','İlk yarı','İkinci yarı'):
         group=[r for r in chosen if r['period']==period]
-        if not group:c.append('• '+period+': bağlı barem yok.');continue
+        from hybrid_engine.iddaa_v3_references import PERIOD, reference_text
+        period_key={v:k for k,v in PARTS.items()}.get(period)
+        period_refs=[r for r in refs if r['period']==period_key]
+        if not group and not period_refs:c.append('• '+period+': bağlı barem yok.');continue
         for kind in dict.fromkeys(r['kind'] for r in group):
             g=[r for r in group if r['kind']==kind]
             c.append(decision_short_market(g[0])+((' · +'+str(len(g)-1)+' alternatif') if len(g)>1 else ''))
+        if period_refs:
+            c+=reference_block(period_refs)
     c+=['',note]
     def bounded(lines):
         out=[]
