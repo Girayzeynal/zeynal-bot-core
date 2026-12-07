@@ -74,6 +74,42 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn(result["runtime"]["stages"][name]["state"],("COMMITTED","DEFERRED_BACKOFF"))
         self.assertEqual((legacy/"proof.json").read_bytes(),b"original")
 
+    def test_over_budget_full_acceptance_after_resume(self):
+        import os
+        import subprocess
+        import sys
+        from unittest.mock import patch
+        from live_analysis_ledger import LiveAnalysisLedger
+        from hybrid_engine.runtime_snapshot_acceptance import prepare
+        from hybrid_engine import snapshot_input_batches as b
+        legacy=self.root/"legacy";legacy.mkdir();(legacy/"proof.json").write_bytes(b"original")
+        v=NativeP0Archive.create(legacy,self.root/"active",physical_floor=0)
+        with v.cycle():pass
+        source=self.root/"source";assets=source/"live-nba/assets";assets.mkdir(parents=True)
+        (source/"adaptive-v2/inputs").mkdir(parents=True)
+        LiveAnalysisLedger(source/"live-nba/nba-hybrid.sqlite")
+        for index in range(10):(assets/f"extra-{index}.json").write_text('{"proof":"synthetic"}')
+        dest=self.root/"result"
+        with patch.multiple(b,OLD_FILES=3,OLD_BYTES=30,BATCH_FILES=3,BATCH_BYTES=64,MAX_SINGLE=32,RESERVE=0):
+            with self.assertRaises(b.SnapshotDeferred):
+                prepare(source,v.workspace,v.baseline_sha256,dest,max_batches=1)
+            self.assertFalse((dest/"snapshot.json").exists())
+            prepared=prepare(source,v.workspace,v.baseline_sha256,dest,resume=True)
+        self.assertTrue(prepared["inputs"]["original_byte_limit_exceeded"])
+        self.assertTrue(prepared["inputs"]["original_file_limit_exceeded"])
+        self.assertEqual(prepared["inputs"]["files"],10)
+        self.assertEqual(prepared["inputs"]["copied_bytes"],prepared["inputs"]["bytes"])
+        checkout=Path(__file__).resolve().parents[1]
+        sha=subprocess.check_output(["git","rev-parse","HEAD"],cwd=checkout,text=True).strip()
+        env=dict(os.environ,PYTHONPATH=str(checkout),ZEYNAL_RELEASE_SHA=sha,PYTHONDONTWRITEBYTECODE="1")
+        cmd=[sys.executable,"-B","-c","import asyncio,sys; from hybrid_engine.runtime_snapshot_acceptance import first_turn; asyncio.run(first_turn(sys.argv[1]))",str(dest)]
+        subprocess.run(cmd,env=env,cwd=checkout,timeout=60,check=True,capture_output=True,text=True)
+        report=json.loads((dest/"first-turn.json").read_text())
+        self.assertEqual(report["status"],"OFFLINE_FIRST_TURN_OBSERVED")
+        self.assertEqual(report["provider_queries"],0)
+        self.assertFalse(report["actual_telegram_delivery_verified"])
+        self.assertEqual((legacy/"proof.json").read_bytes(),b"original")
+
     def test_feed_path_remap_preserves_original_wrapper(self):
         source=self.root/"source";data=self.root/"copy";ev=self.root/"evidence"
         assets=source/"live-nba/assets";assets.mkdir(parents=True)

@@ -66,7 +66,8 @@ def budget_report(plan):
     count=len(plan);size=sum(v[0] for v in plan.values())
     roots={name:dict(files=sum(k.startswith(name+"/") for k in plan),
                      bytes=sum(v[0] for k,v in plan.items() if k.startswith(name+"/"))) for name in ROOTS}
-    return dict(files=count,bytes=size,root_counts=roots,original_limit_files=OLD_FILES,
+    feed_wrappers=sum(Path(k).parent==Path("adaptive-v2/inputs") and Path(k).name.startswith("feed-") for k in plan)
+    return dict(files=count,bytes=size,root_counts=roots,feed_wrapper_files=feed_wrappers,original_limit_files=OLD_FILES,
                 original_limit_bytes=OLD_BYTES,original_file_limit_exceeded=count>OLD_FILES,
                 original_byte_limit_exceeded=size>OLD_BYTES,
                 batch_file_limit=BATCH_FILES,batch_byte_limit=BATCH_BYTES,
@@ -83,7 +84,10 @@ def make_plan(source):
 
 
 def diagnose(source):
-    return budget_report(make_plan(local_path(source)))
+    source=local_path(source);report=budget_report(make_plan(source));fs=os.statvfs(source)
+    return dict(report,source_filesystem_available_bytes=fs.f_bavail*fs.f_frsize,
+                source_filesystem_available_inodes=fs.f_favail,physical_reserve_bytes=RESERVE,
+                count_scope="JSON_FILES_NOT_FIXTURE_COUNT")
 
 
 @contextmanager
@@ -195,7 +199,7 @@ def copy_batches(source,data,evidence,*,max_batches=None,progress=None):
             raise ValueError("SNAPSHOT_CHECKPOINT_PIN")
         if progress:progress(dict(status="SNAPSHOT_INPUT_PLAN",**budget,cursor=count,checkpoint_sha256=chain))
         def defer(reason):
-            state.update(state="DEFERRED_BACKOFF",reason=reason,retry_at_utc=int(time.time())+LEASE_TTL)
+            state.update(state="DEFERRED_BACKOFF",reason=reason,retry_at_utc=int(time.time())+(LEASE_TTL if reason=="PHYSICAL_RESERVE" else 0))
             with db:put(state)
             return SnapshotDeferred(dict(status="SNAPSHOT_COPY_DEFERRED",reason=reason,
                 cursor=state["cursor"],total_files=budget["files"],copied_bytes=state["copied_bytes"],
@@ -230,6 +234,10 @@ def copy_batches(source,data,evidence,*,max_batches=None,progress=None):
             for seq,key,meta in rows:
                 expected=tuple(json.loads(meta))
                 if pending and (nbytes+expected[0]>BATCH_BYTES or time.monotonic()-start>=LEASE_TTL):break
+                fs=os.statvfs(data)
+                if fs.f_bavail*fs.f_frsize<expected[0]+RESERVE or fs.f_favail<16:
+                    if pending:break
+                    raise defer("PHYSICAL_RESERVE")
                 origin=source/key;target=target_for(key,data,evidence)
                 row=copy_atomic(origin,target,expected,temp,heartbeat)
                 pending.append((encoded(row),seq));nbytes+=row["size"]

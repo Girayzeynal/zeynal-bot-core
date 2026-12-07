@@ -26,8 +26,6 @@ from hybrid_engine.p0_segment_provision import held_existing_lock
 from hybrid_engine.data import local_path
 from hybrid_engine.snapshot_input_batches import copy_batches, diagnose, exclusive, SnapshotDeferred
 
-MAX_FILES=16000
-MAX_BYTES=2*1024**3
 MAX_DB_BYTES=512*1024**2
 ACTIVE_RELEASE="13bc02ce0837e97961acc66039238f820de4b1e9"
 
