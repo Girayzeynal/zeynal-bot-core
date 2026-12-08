@@ -109,14 +109,18 @@ def build_private_application(args,config):
         try:write_once(session/"attempt.json",dict(update_id=update.update_id,release_sha=release,at_utc=now))
         except FileExistsError:return
         marker=_update.set(update.update_id)
-        actual=False;worker_ok=False
+        actual=False;worker_ok=False;stage='COMMAND_JOURNAL'
         try:
             cmd=dict(kind="COMMAND_RECEIVED",update_id=update.update_id,command="/v3cutover",
                 chat_id=config["chat_id"],bot_id=config["bot_id"],is_bot=False,request_sha256=digest(m.text),
                 user_message_at_utc=int(m.date.timestamp()),received_at_utc=now)
             if not await context.bot.request.append_journal(journal,"received:"+str(update.update_id),cmd):
                 raise ValueError("PRIVATE_COMMAND_JOURNAL_UNAVAILABLE")
+            stage='WORKER'
+            write_once(session/"worker-start.json",dict(release_sha=release,
+                command_update_id=update.update_id,at_utc=int(time.time())))
             code,r=await asyncio.to_thread(run_worker,repo,release,workspace)
+            stage='WORKER_VALIDATION'
             write_once(session/"worker.json",r)
             worker_ok=code==0 and validate_worker(r,release,now)
             if not worker_ok:raise ValueError("PRIVATE_CURRENT_WORKER_NOT_ACCEPTED")
@@ -129,6 +133,7 @@ def build_private_application(args,config):
                   "\nÇalışma süresi: "+str(r["seconds"])+" sn\nNormal yayın: KAPALI")
             write_once(session/"send-intent.json",dict(update_id=update.update_id,worker_sha256=pin,
                 message_sha256=digest(text),at_utc=int(time.time())))
+            stage='TELEGRAM_SEND'
             sent=await context.bot.send_message(chat_id=config["chat_id"],text=text,
                 disable_notification=True,protect_content=True)
             if (sent.chat.id!=config["chat_id"] or sent.chat.type!="private" or
@@ -148,11 +153,21 @@ def build_private_application(args,config):
                 message_id=sent.message_id,message_sha256=digest(text),delivery_event_sha256=digest(ack),
                 command_update_id=update.update_id,publication_enabled=False,provider_queries=0,
                 production_changed=False,automatic_retry=False))
+        except asyncio.CancelledError:
+            # Cancellation is not an Exception on Python 3.10. Preserve an
+            # explicit non-success record; never retry or suppress cancellation.
+            if not (session/"receipt.json").exists():
+                write_once(session/"receipt.json",dict(status="CONTROLLED_LIVE_STAGING_NOT_ACCEPTED",
+                    release_sha=release,error_type="CancelledError",failure_stage=stage,
+                    current_worker_pass=worker_ok,live_v3_worker_integration_verified=False,
+                    actual_telegram_delivery_verified=False,publication_enabled=False,
+                    provider_queries=0,production_changed=False,automatic_retry=False))
+            raise
         except Exception as exc:
             # No exception text from transport/credentials. Never retry a send.
             if not (session/"receipt.json").exists():
                 write_once(session/"receipt.json",dict(status="CONTROLLED_LIVE_STAGING_NOT_ACCEPTED",
-                    release_sha=release,error_type=type(exc).__name__,current_worker_pass=worker_ok,
+                    release_sha=release,error_type=type(exc).__name__,failure_stage=stage,current_worker_pass=worker_ok,
                     live_v3_worker_integration_verified=False,actual_telegram_delivery_verified=False,
                     publication_enabled=False,provider_queries=0,production_changed=False,automatic_retry=False))
         finally:_update.reset(marker)
