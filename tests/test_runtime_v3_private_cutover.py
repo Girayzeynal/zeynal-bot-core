@@ -45,3 +45,41 @@ class PrivateCutoverTests(TestCase):
         self.assertEqual(view.cohort("NBA",2026,100),[])
         self.assertEqual(view.adapter.cohort.call_count,2)
         self.assertEqual(view.adapter.last["reference_mode"],"CURRENT_RECOMPUTE_AFTER_GENERATION_CHANGE")
+
+
+    def test_real_child_lock_identity_and_shutdown(self):
+        import os,sys,subprocess,signal,fcntl
+        with TemporaryDirectory() as d:
+            root=Path(d).resolve();repo=root/"repo";repo.mkdir()
+            lock=root/"test-bot.lock";lock.touch()
+            (repo/"main.py").write_text(
+                "import os,fcntl,time\n"
+                "fd=os.open("+repr(str(lock))+",os.O_RDWR)\n"
+                "os.dup2(fd,9)\n"
+                "fcntl.flock(9,fcntl.LOCK_EX)\n"
+                "open("+repr(str(root/"ready"))+",'w').close()\n"
+                "time.sleep(60)\n")
+            token="1234:synthetic-not-a-real-token"
+            env=dict(os.environ,PYTHONPATH=str(repo),ZEYNAL_RELEASE_SHA="a"*40,
+                ZEYNAL_TEST_BOT_TOKEN=token,ZEYNAL_TEST_BOT_ID="1234",
+                ZEYNAL_TEST_CHAT_ID="7",ZEYNAL_TEST_BOT_USERNAME="SandboxTestBot")
+            argv=[sys.executable,"-B","main.py","--staging","--data-directory",str(root/"zeynal-test-isolated/data"),
+                "--archive-directory",str(root/"zeynal-test-isolated/archive")]
+            child=subprocess.Popen(argv,cwd=repo,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                deadline=time.monotonic()+5
+                while not (root/"ready").exists() and time.monotonic()<deadline:time.sleep(.02)
+                self.assertTrue((root/"ready").exists())
+                old=s.proc_record(child.pid,token,lock,root);self.assertIsNotNone(old)
+                self.assertIsNone(s.proc_record(child.pid,"another-token",lock,root))
+                self.assertTrue(s.same_process(old,token,lock,root))
+                fd=os.open(lock,os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    child.send_signal(signal.SIGINT)
+                    self.assertTrue(s.acquire_after_exit(fd,old,seconds=5))
+                    child.wait(timeout=5)
+                    self.assertFalse(s.old_alive(old))
+                finally:os.close(fd)
+            finally:
+                if child.poll() is None:child.kill();child.wait()

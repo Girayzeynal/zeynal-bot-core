@@ -43,12 +43,14 @@ def read_small(path,limit):
 
 def proc_start(pid):
     raw=Path("/proc")/str(pid)/"stat"
-    return read_small(raw,8192).decode().rsplit(")",1)[1].split()[19]
+    fields=read_small(raw,8192).decode().rsplit(")",1)[1].split()
+    return None if fields[0] in ("Z","X") else fields[19]
 
 def proc_record(pid,token,lock,home):
     p=Path("/proc")/str(pid)
     try:
         start=proc_start(pid)
+        if start is None:return None
         argv=[x.decode() for x in read_small(p/"cmdline",65536).split(b"\0") if x]
         env=dict(x.decode().split("=",1) for x in read_small(p/"environ",512*1024).split(b"\0") if b"=" in x)
         if env.get("ZEYNAL_TEST_BOT_TOKEN")!=token or env.get("ZEYNAL_V3_PRIVATE_CUTOVER")=="1":return None
@@ -107,10 +109,36 @@ def read_json(path):
     if path.is_symlink():raise ValueError("CUTOVER_RECEIPT_SYMLINK")
     return json.loads(read_small(path,2*1024**2))
 
+def old_alive(old):
+    try:return proc_start(old["pid"])==old["start"]
+    except (FileNotFoundError,ProcessLookupError):return False
+
+def acquire_after_exit(fd,old,seconds=30):
+    deadline=time.monotonic()+seconds
+    while True:
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:pass
+        else:
+            if not old_alive(old):return True
+        if time.monotonic()>=deadline:return False
+        time.sleep(.25)
+
+def await_document(child,path,seconds):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        if path.exists():
+            try:return read_json(path)
+            except json.JSONDecodeError:pass # writer may be finishing its durable record
+        if child.poll() is not None:break
+        time.sleep(.25)
+    return None
+
 def stop_owned(child):
     if child.poll() is not None:return True
     child.send_signal(signal.SIGINT)
-    try:child.wait(timeout=35);return True
+    # main_async drains its own admitted handler before stopping polling.
+    # The worker child has a 117s hard timeout. Never overlap pollers.
+    try:child.wait(timeout=140);return True
     except subprocess.TimeoutExpired:return False
 
 def main():
@@ -123,10 +151,7 @@ def main():
     if not workspace.is_dir() or workspace.stat().st_mode&0o077:raise ValueError("PRIVATE_WORKSPACE_REQUIRED")
     prior_witness(workspace/"reference-1fa3db4.json")
     old_result=read_json(workspace/"fast-result-a8b4ecc.json")
-    if (old_result.get("release_sha")!=BASE or old_result.get("status")!="CURRENT_STAGING_V3_CANARY_PASS"
-        or old_result.get("current_staging_worker_integration_verified") is not True
-        or old_result.get("historical_replay") is not False or old_result.get("production_changed") is not False
-        or not all(v is True for v in old_result.get("gates",{}).values())
+    if (not validate_worker(old_result,BASE,0)
         or old_result.get("audit",{}).get("completed_native_rows")!=155
         or old_result.get("cohort",{}).get("rows")!=309):
         raise ValueError("PREVIOUS_DEVICE_ACCEPTANCE_REQUIRED")
@@ -153,44 +178,39 @@ def main():
             raise ValueError("CUTOVER_NOT_AUTHORIZED")
         if not same_process(old,token,lock,home):raise ValueError("OLD_PROCESS_IDENTITY_CHANGED")
         fd=os.open(lock,os.O_RDWR|os.O_NOFOLLOW)
-        stopped=False;child=None;restored=False
+        stopped=False;child=None;signal_sent=False
         try:
             # Confirm a live owner holds this exact lock before stopping.
             try:
                 fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:pass
             else:raise ValueError("OLD_SINGLE_POLLER_LOCK_NOT_HELD")
-            os.kill(old["pid"],signal.SIGINT)
-            deadline=time.monotonic()+30
-            while time.monotonic()<deadline:
-                try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                except BlockingIOError:time.sleep(.25);continue
-                # No replacement while the original process still exists.
-                try:still=proc_start(old["pid"])==old["start"]
-                except (OSError,ValueError,IndexError):still=False
-                if still:time.sleep(.25);continue
-                stopped=True;break
+            os.kill(old["pid"],signal.SIGINT);signal_sent=True
+            stopped=acquire_after_exit(fd,old)
             if not stopped:raise ValueError("OLD_POLLER_DID_NOT_EXIT_NO_NEW_POLLER")
             clean_repo(old["repo"],old["sha"]);clean_repo(repo,a.release_sha)
             active=control/"active-release";pointer(active,old["repo"]);pointer(active,repo)
             env=candidate_env(old,repo,a.release_sha,session,nonce)
             os.set_inheritable(fd,True)
-            child=subprocess.Popen(old["argv"],executable=old["exe"],cwd=active,env=env,pass_fds=(fd,))
-            ready=session/"ready.json";receipt=session/"receipt.json"
-            deadline=time.monotonic()+35
-            while time.monotonic()<deadline and child.poll() is None and not ready.exists():time.sleep(.25)
-            if not ready.exists() or read_json(ready).get("release_sha")!=a.release_sha:raise ValueError("CANDIDATE_NOT_READY")
-            print("Send to your existing private Telegram test bot:",read_json(ready)["command"],flush=True)
-            deadline=time.monotonic()+245
-            while time.monotonic()<deadline and child.poll() is None and not receipt.exists():time.sleep(.25)
-            if not receipt.exists():raise ValueError("PRIVATE_E2E_RECEIPT_NOT_OBSERVED")
-            r=read_json(receipt)
+            # Candidate logs remain private. No raw Bot API URLs in console.
+            with (session/"candidate.log").open("xb") as log:
+                child=subprocess.Popen(old["argv"],executable=old["exe"],cwd=active,env=env,pass_fds=(fd,),
+                    stdout=log,stderr=subprocess.STDOUT)
+            ready=await_document(child,session/"ready.json",35)
+            if ready is None or ready.get("release_sha")!=a.release_sha:raise ValueError("CANDIDATE_NOT_READY")
+            print("Send to your existing private Telegram test bot:",ready["command"],flush=True)
+            r=await_document(child,session/"receipt.json",245)
+            if r is None or r.get("release_sha")!=a.release_sha:raise ValueError("PRIVATE_E2E_RECEIPT_NOT_OBSERVED")
             print(json.dumps(r,sort_keys=True),flush=True)
         finally:
             # Never create a second poller if candidate termination is uncertain.
             if child is not None and not stop_owned(child):
                 print("CANDIDATE_STOP_UNCONFIRMED_NO_ROLLBACK_POLLER_STARTED",flush=True)
                 return 2
+            # A Ctrl+C during the old shutdown must not silently abandon a
+            # stopped bot. Recover only after its process AND lock are free.
+            if signal_sent and not stopped:
+                stopped=acquire_after_exit(fd,old,seconds=5)
             if stopped:
                 try:
                     clean_repo(old["repo"],old["sha"])
@@ -198,11 +218,15 @@ def main():
                     write_once(session/"rollback-start.json",dict(release_sha=old["sha"],
                         status="ORIGINAL_STAGING_RESTART_REQUESTED_NOT_YET_OBSERVED",at_utc=int(time.time())))
                     print("Restoring exact previous staging in THIS terminal:",old["sha"],flush=True)
-                    os.set_inheritable(fd,True)
+                    # The normal launcher originally supplied FD 9. Preserve
+                    # that exact lock descriptor across the rollback exec.
+                    if fd!=9:
+                        os.dup2(fd,9,inheritable=True);os.close(fd);fd=9
+                    else:os.set_inheritable(fd,True)
                     os.chdir(old["repo"])
                     os.execve(old["exe"],old["argv"],old["env"])
-                except OSError:
-                    print("ROLLBACK_EXEC_FAILED_KEEP_POLLING_LOCK_SAFE",flush=True)
+                except (OSError,ValueError,subprocess.SubprocessError):
+                    print("ROLLBACK_EXEC_FAILED_NO_SECOND_POLLER_STARTED",flush=True)
             os.close(fd)
     return 2
 

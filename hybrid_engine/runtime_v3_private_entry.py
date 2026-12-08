@@ -27,6 +27,9 @@ def write_once(path,value):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,"w") as f:
         json.dump(value,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
 
 def validate_worker(r,release,started):
     audit=r.get("audit") or {};cohort=r.get("cohort") or {};g=r.get("gates") or {}
