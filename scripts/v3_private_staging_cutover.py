@@ -133,6 +133,30 @@ def await_document(child,path,seconds):
         time.sleep(.25)
     return None
 
+# Human/Telegram arrival and admitted computation have independent deadlines.
+COMMAND_WAIT_SECONDS = 245
+RECEIPT_WAIT_SECONDS = 150  # 117s worker + bounded journal/Telegram delivery headroom
+
+
+def await_private_receipt(child, session, release, ready):
+    attempt = await_document(child, session/"attempt.json", COMMAND_WAIT_SECONDS)
+    if attempt is None:
+        raise ValueError("PRIVATE_COMMAND_NOT_OBSERVED")
+    if (not isinstance(attempt, dict) or attempt.get("release_sha") != release
+        or type(attempt.get("update_id")) is not int or attempt["update_id"] < 0
+        or type(attempt.get("at_utc")) is not int
+        or type(ready.get("ready_at_utc")) is not int
+        or not ready["ready_at_utc"] <= attempt["at_utc"] <= int(time.time())):
+        raise ValueError("PRIVATE_COMMAND_ATTEMPT_BINDING")
+    receipt = await_document(child, session/"receipt.json", RECEIPT_WAIT_SECONDS)
+    if receipt is None or receipt.get("release_sha") != release:
+        raise ValueError("PRIVATE_E2E_RECEIPT_NOT_OBSERVED_AFTER_COMMAND")
+    if (receipt.get("status") == "CONTROLLED_LIVE_STAGING_PRIVATE_E2E_PASS"
+        and receipt.get("command_update_id") != attempt["update_id"]):
+        raise ValueError("PRIVATE_RECEIPT_COMMAND_BINDING")
+    return receipt
+
+
 def stop_owned(child):
     if child.poll() is not None:return True
     child.send_signal(signal.SIGINT)
@@ -201,8 +225,7 @@ def main():
             ready=await_document(child,session/"ready.json",35)
             if ready is None or ready.get("release_sha")!=a.release_sha:raise ValueError("CANDIDATE_NOT_READY")
             print("Send to your existing private Telegram test bot:",ready["command"],flush=True)
-            r=await_document(child,session/"receipt.json",245)
-            if r is None or r.get("release_sha")!=a.release_sha:raise ValueError("PRIVATE_E2E_RECEIPT_NOT_OBSERVED")
+            r=await_private_receipt(child,session,a.release_sha,ready)
             print(json.dumps(r,sort_keys=True),flush=True)
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,KeyboardInterrupt) as exc:
             reason=str(exc) if isinstance(exc,ValueError) and re.fullmatch("[A-Z0-9_]{1,120}",str(exc)) else type(exc).__name__
