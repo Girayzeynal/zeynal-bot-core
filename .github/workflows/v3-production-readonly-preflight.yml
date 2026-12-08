@@ -1,0 +1,18 @@
+name: V3 production preflight offline checks
+on:
+  push:
+    branches: [feat/v3-production-readonly-preflight-20261208]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -B -m unittest discover -s tests -p test_v3_production_readonly_preflight.py -v
