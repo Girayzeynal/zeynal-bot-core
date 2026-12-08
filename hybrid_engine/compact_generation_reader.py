@@ -116,6 +116,8 @@ class CompactGeneration:
         self.path=self.root/"generation.sqlite";self.manifest_path=self.root/"manifest.json"
         self.identity=stamp(self.path,MAX_BYTES)
         self.manifest_identity=stamp(self.manifest_path,MAX_MANIFEST)
+        if self.identity[2]+self.manifest_identity[2]>=MAX_BYTES:
+            raise ValueError("INFERENCE_5_MIB_LIMIT")
         no_sidecars(self.path)
         with self.manifest_path.open("rb") as f:wrapper=json.loads(f.read(MAX_MANIFEST))
         self.manifest=verify_seal(wrapper,key);self.manifest_sha256=wrapper["sha256"]
@@ -127,7 +129,8 @@ class CompactGeneration:
             or m.get("audit_count")!=AUDIT_COUNT or m.get("native_pin_count")!=PIN_COUNT
             or m.get("source_cohort_parity") is not True
             or not all(hexpin(m.get(k)) for k in ("cohort_sha256","audit_sha256","source_pins_sha256",
-                "source_ledger_sha256","model_sha256","file_sha256","fixtures_sha256","calibration_sha256"))
+                "source_ledger_sha256","model_sha256","file_sha256","fixtures_sha256","calibration_sha256",
+                "calibration_labels_sha256","historical_snapshot_sha256","historical_audit_sha256"))
             or type(m.get("cutoff_utc")) is not int or type(m.get("created_at_utc")) is not int
             or not 0<m["cutoff_utc"]<=m["created_at_utc"]<=int(time.time())
             or m.get("file_bytes")!=self.identity[2] or file_sha(self.path)!=m["file_sha256"]):
