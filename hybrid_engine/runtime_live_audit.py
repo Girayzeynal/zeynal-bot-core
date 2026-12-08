@@ -23,6 +23,9 @@ from hybrid_engine.runtime_live_cohort import Generation
 from hybrid_engine.runtime_incremental_audit import (
     dependencies,ledger_pin,file_stamp,IntegrityRefused,verified_source)
 from hybrid_engine.data import Abstain,local_path
+from hybrid_engine import runtime_live_evidence
+from unittest.mock import patch
+from collections import OrderedDict
 
 class AuditDeferred(Abstain):
     pass
@@ -36,20 +39,53 @@ def implementation():
     from hybrid_engine.issue90_research import pins
     files=[Path(__file__),Path(plan.__file__),Path(prediction_audit.__file__),
            Path(forecast_error_review.__file__),Path(runtime_live_cohort.__file__),
-           Path(runtime_cohort_cache.__file__),Path(storage.__file__)]
+           Path(runtime_cohort_cache.__file__),Path(storage.__file__),Path(runtime_live_evidence.__file__)]
     return digest(dict(science=pins(),adapter={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}))
 
 def key_for(scope,p,refs):
     return digest(dict(scope=scope,snapshot_sha256=digest(p),assets=refs))
 
+class VerifiedReader:
+    """One bounded raw read per dependency while resident; canonical validation
+    remains mandatory for newly audited rows. Scoped to the canary process."""
+    def __init__(self,gen,root):
+        self.gen=gen;self.root=root;self.pins={};self.cache=OrderedDict();self.size=0;self.hash_calls=0
+    def raw_pin(self,name):
+        if name not in self.pins:
+            raw=self.gen.read_bytes(self.root/name,4*1024*1024)
+            self.pins[name]=dict(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+            self.hash_calls+=1
+            self.remember(name,raw)
+        return self.pins[name]
+    def remember(self,name,raw):
+        old=self.cache.pop(name,None)
+        if old is not None:self.size-=len(old)
+        while self.cache and self.size+len(raw)>32*1024**2:
+            _,v=self.cache.popitem(last=False);self.size-=len(v)
+        self.cache[name]=raw;self.size+=len(raw)
+    def read(self,ref):
+        name=ref["file"]
+        if Path(name).name!=name:raise ValueError("AUDIT_ASSET_PATH")
+        self.raw_pin(name)
+        raw=self.cache.get(name)
+        if raw is None:
+            raw=self.gen.read_bytes(self.root/name,4*1024**2)
+            if dict(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())!=self.pins[name]:
+                raise ValueError("LIVE_AUDIT_RAW_PIN_CHANGED")
+            self.hash_calls+=1;self.remember(name,raw)
+        else:self.cache.move_to_end(name)
+        body=json.loads(raw)
+        if digest(body)!=ref["sha256"]:raise ValueError("AUDIT_ASSET_PIN")
+        return body
+
 class LiveAudit:
-    def __init__(self,directory,ledger,assets,*,slice_seconds=35):
+    def __init__(self,directory,ledger,assets,*,slice_seconds=35,historical=None):
         self.root=local_path(directory);self.ledger=local_path(ledger);self.assets=local_path(assets)
         if any(self.root==p or p in self.root.parents or self.root in p.parents for p in (self.ledger.parent,self.assets)):
             raise ValueError("LIVE_AUDIT_SCRATCH_OVERLAP")
         if not self.root.is_dir():raise ValueError("LIVE_AUDIT_SCRATCH_REQUIRED")
         if not 10<=slice_seconds<=60:raise ValueError("LIVE_AUDIT_SLICE_RANGE")
-        self.slice=slice_seconds
+        self.slice=slice_seconds;self.historical=historical
         self.scope=digest(dict(implementation=implementation(),ledger=str(self.ledger),assets=str(self.assets)))
         self.cache=self.root/("audit-"+self.scope+".sqlite")
         self.last=None
@@ -103,22 +139,57 @@ class LiveAudit:
             key=key_for(self.scope,snapshot,refs)
             if key in old:current[key]=old[key]
             jobs.append((pos,snapshot,key))
-        new=0;reused=0;complete=True
+        new=0;reused=0;transferred=0;complete=True
+        reader=VerifiedReader(gen,self.assets)
+        # Previously committed transferred rows bind exact asset metadata AND
+        # original raw pins. Restore just those verified dependency pins.
+        if self.historical is not None:
+            for pos,snapshot,key in jobs:
+                value=current.get(key)
+                if value is None:continue
+                for name,rawpin in value.get("historical_raw_pins",{}).items():
+                    if rawpin!=self.historical.expected(name):raise ValueError("LIVE_AUDIT_IMPORTED_PIN")
+                    reader.pins[name]=rawpin
         for pos,snapshot,key in jobs:
             row=p["rows"][pos]
             value=current.get(key)
             if value is None:
                 if time.monotonic()-start>=self.slice-8:
                     complete=False;break
-                audit=prediction_audit.audit_snapshot(snapshot,self.assets)
-                if not verified_source(audit,digest(snapshot)):raise ValueError("LIVE_AUDIT_SOURCE_NOT_VERIFIED")
-                profile=forecast_error_review.input_profile(snapshot,self.assets,source_audit=audit)
-                prepared=prediction_audit.Assets(self.assets).read(snapshot["prepared_asset"])
-                inputs=dict(inputs_available_max_utc=snapshot["source_data_time_utc"],
-                    model_fit_cutoff_utc=snapshot["parameter_fit_cutoff_utc"],
-                    model_training_ids=list(prepared["payload"]["model"]["training_ids"]),
-                    prepared_artifact_sha256=snapshot["prepared_artifact_sha256"])
-                value=dict(key=key,snapshot_sha256=digest(snapshot),source_audit=audit,input_profile=profile,calibration_inputs=inputs)
+                historical=self.historical.row(snapshot) if self.historical is not None else None
+                rawpins={}
+                if historical is not None:
+                    for name,pin in dependencies(snapshot):
+                        expected=self.historical.expected(name)
+                        if expected is None or reader.raw_pin(name)!=expected:
+                            historical=None;break
+                        rawpins[name]=expected
+                        # Check between files as well as rows; never publish
+                        # an incompletely transferred row.
+                        if time.monotonic()-start>=self.slice-8:
+                            complete=False;break
+                    if not complete:break
+                if historical is not None:
+                    value=dict(key=key,snapshot_sha256=digest(snapshot),
+                        **{k:deepcopy(historical[k]) for k in ("source_audit","input_profile","calibration_inputs")},
+                        historical_raw_pins=rawpins)
+                    transferred+=1
+                else:
+                    # Original science is unchanged. Patch only in this
+                    # dedicated, synchronous canary process; never in a bot.
+                    def assets(directory):
+                        if Path(directory)!=self.assets:raise ValueError("LIVE_AUDIT_READER_SCOPE")
+                        return reader
+                    with patch.object(prediction_audit,"Assets",assets),patch.object(forecast_error_review,"Assets",assets):
+                        audit=prediction_audit.audit_snapshot(snapshot,self.assets)
+                        if not verified_source(audit,digest(snapshot)):raise ValueError("LIVE_AUDIT_SOURCE_NOT_VERIFIED")
+                        profile=forecast_error_review.input_profile(snapshot,self.assets,source_audit=audit)
+                        prepared=reader.read(snapshot["prepared_asset"])
+                    inputs=dict(inputs_available_max_utc=snapshot["source_data_time_utc"],
+                        model_fit_cutoff_utc=snapshot["parameter_fit_cutoff_utc"],
+                        model_training_ids=list(prepared["payload"]["model"]["training_ids"]),
+                        prepared_artifact_sha256=snapshot["prepared_artifact_sha256"])
+                    value=dict(key=key,snapshot_sha256=digest(snapshot),source_audit=audit,input_profile=profile,calibration_inputs=inputs)
                 current[key]=value;new+=1
             else:reused+=1
             if value["snapshot_sha256"]!=digest(snapshot) or not verified_source(value["source_audit"],digest(snapshot)):
@@ -131,7 +202,9 @@ class LiveAudit:
         self.last=dict(status="LIVE_AUDIT_FINALIZING" if complete else "LIVE_AUDIT_DEFERRED",
             generation_sha256=generation,ledger_sha256=before[0],new_rows=new,reused_rows=reused,
             completed_native_rows=len(current),total_native_rows=len(jobs),seconds=elapsed,
-            integrity_mode="CANONICAL_NATIVE_PIN_PLUS_UNCHANGED_FILE_METADATA")
+            transferred_rows=transferred,unique_raw_pins=len(reader.pins),raw_hash_calls=reader.hash_calls,
+            physical_reads=gen.reads,physical_bytes=gen.bytes,
+            integrity_mode="HISTORICAL_RAW_PIN_REVALIDATED_OR_NATIVE_SCIENCE_PLUS_CURRENT_METADATA")
         if not complete:raise AuditDeferred("LIVE_AUDIT_DEFERRED")
         result=plan.finish(self.ledger,p,p["rows"],assets_directory=self.assets)
         if (ledger_identity(self.ledger)!=before or gen.verify()!=generation or

@@ -29,6 +29,7 @@ from hybrid_engine.europe_prematch import publication_lock
 from hybrid_engine.runtime_cohort_cache import roots
 from hybrid_engine.runtime_live_cohort import V3StoreView
 from hybrid_engine.runtime_live_audit import LiveAudit,AuditDeferred,ledger_identity,implementation
+from hybrid_engine.runtime_live_evidence import HistoricalRows,prior_witness
 from hybrid_engine.research_diagnostics import ObservedResearch,ResearchCycle
 from hybrid_engine.runtime_stage_state import StageJournal
 from hybrid_engine.snapshot_input_batches import exclusive
@@ -153,7 +154,7 @@ class GenerationResearch(Research):
         return p
 
 
-def build_worker(data):
+def build_worker(data,*,compare=True,witness=None):
     ledger=data/"live-nba/nba-hybrid.sqlite";assets=data/"live-nba/assets"
     w=AdaptiveWorker.__new__(AdaptiveWorker)
     w.root=data/"adaptive-v2";w.nba=SimpleNamespace(ledger=SimpleNamespace(path=ledger),assets=assets)
@@ -161,16 +162,16 @@ def build_worker(data):
     # No original asset harvesting from this canary. A newly appended original
     # during the turn is a generation change, not permission to ingest.
     w.seen={x["snapshot_sha256"] for x in read_confirmed(ledger)}
-    w.store=ReadOnlyStore(roots(data));w.transport=w.verify=deny
+    w.store=ReadOnlyStore(roots(data),compare=compare,witness=witness);w.transport=w.verify=deny
     return w
 
-async def one_turn(data,workspace,release):
+async def one_turn(data,workspace,release,*,compare=True,witness=None,historical=None):
     started=time.monotonic();stamp=int(time.time())
     ledger=data/"live-nba/nba-hybrid.sqlite";before=ledger_identity(ledger)
-    worker=build_worker(data)
+    worker=build_worker(data,compare=compare,witness=witness)
     scratch=workspace/"audit";scratch.mkdir(mode=0o700,exist_ok=True)
     turn=Path(tempfile.mkdtemp(prefix="turn-",dir=workspace))
-    adapter=LiveAudit(scratch,ledger,data/"live-nba/assets",slice_seconds=35)
+    adapter=LiveAudit(scratch,ledger,data/"live-nba/assets",slice_seconds=35 if compare else 60,historical=historical)
     base=GenerationResearch(turn/"study",worker,adapter);study=ObservedResearch(base)
     cycle=ResearchCycle(worker,study);cycle.operational_journal=StageJournal(turn/"journal")
     app=SimpleNamespace(bot_data={})
@@ -207,6 +208,9 @@ def main():
     p.add_argument("--workspace",required=True,type=Path)
     p.add_argument("--release-sha",required=True)
     p.add_argument("--current-staging-canary",action="store_true")
+    p.add_argument("--skip-reference-recompute",action="store_true")
+    p.add_argument("--prior-reference",type=Path)
+    p.add_argument("--reuse-verified-historical-rows",action="store_true")
     args=p.parse_args()
     if not args.current_staging_canary:p.error("explicit current staging canary opt-in required")
     if len(args.release_sha)!=40 or any(c not in "0123456789abcdef" for c in args.release_sha):raise ValueError("CANARY_RELEASE_PIN")
@@ -225,8 +229,14 @@ def main():
                      "subprocess.Popen","os.system","os.posix_spawn","os.exec"):
             raise PermissionError("CANARY_NETWORK_OR_CHILD_FORBIDDEN")
     sys.addaudithook(guard)
+    if args.skip_reference_recompute and args.prior_reference is None:raise ValueError("CANARY_PRIOR_REFERENCE_REQUIRED")
+    witness=prior_witness(args.prior_reference) if args.skip_reference_recompute else None
+    historical=None
+    if args.reuse_verified_historical_rows:
+        old=Path.home()/"zeynal-first-turn-v3.PDom8x"
+        historical=HistoricalRows(old/"snapshot",old/"v3-worker-accept.OP3VJg/verified-audit.json")
     with exclusive(workspace/"canary.lock"):
-        result=asyncio.run(one_turn(data,workspace,head))
+        result=asyncio.run(one_turn(data,workspace,head,compare=not args.skip_reference_recompute,witness=witness,historical=historical))
     print(json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
     return 0 if result["current_staging_worker_integration_verified"] else 75 if result["status"].endswith("DEFERRED") else 2
 

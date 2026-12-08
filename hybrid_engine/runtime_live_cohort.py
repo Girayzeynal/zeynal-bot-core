@@ -63,7 +63,7 @@ class Generation:
         self.used[path]=value
         return value
 
-    def read(self,path,limit):
+    def read_bytes(self,path,limit):
         expected=self.stamp(path)
         if expected is None or expected[0]>limit:raise ValueError("LIVE_GENERATION_FILE_LIMIT_OR_MISSING")
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -75,7 +75,10 @@ class Generation:
             if len(raw)!=expected[0] or tuple(c.fingerprint(os.fstat(f.fileno())))!=expected:
                 raise ValueError("LIVE_GENERATION_CHANGED")
         self.reads+=1;self.bytes+=len(raw)
-        return json.loads(raw)
+        return raw
+
+    def read(self,path,limit):
+        return json.loads(self.read_bytes(path,limit))
 
     def verify(self):
         fresh={parent:self.scan(parent) for parent in self.directories}
@@ -112,6 +115,7 @@ class Selection(index.Index):
     """Use accepted Index.replay, but never its frozen-snapshot persistence."""
     def __init__(self,store,year,gen,memo):
         self.store=store;self.year=year;self.gen=gen;self.memo=memo
+        self.clock_max=0;self.clock_complete=True
         self.counts=dict(normalized_feeds=0,reused_feeds=0,deferred_feeds=0,
                          normalized_boxes=0,reused_boxes=0,deferred_boxes=0)
         names=gen.feed_names(gen.entries(store.root))
@@ -141,19 +145,25 @@ class Selection(index.Index):
         key=("source",str(p),fp,digest(ref),self.year)
         item=self.memo.get(key)
         if item is not None and item["ingested"]>cutoff:
-            self.counts["deferred_feeds"]+=1;return []
+            self.clock_complete=False;self.counts["deferred_feeds"]+=1;return []
         if item is not None and "versions" in item:
-            self.counts["reused_feeds"]+=1;return item["versions"]
+            self.counts["reused_feeds"]+=1;return self.note_versions(item["ingested"],item["versions"])
         receipt=self.gen.read(p,c.MAX_FILE)
         if digest(receipt)!=ref["sha256"]:raise ValueError("ADAPTIVE_SOURCE_REFERENCE_PIN")
         ingested=receipt["ingested_at_utc"]
         if ingested>cutoff:
-            self.memo.put(key,dict(ingested=ingested));self.counts["deferred_feeds"]+=1;return []
+            self.clock_complete=False;self.memo.put(key,dict(ingested=ingested));self.counts["deferred_feeds"]+=1;return []
         native=a.native_catalog(receipt,"NBA",self.year)
         if digest(native["payload"]["fixtures"])!=ref["fixtures_sha256"]:
             raise ValueError("ADAPTIVE_FEED_NATIVE_CONTENT_PIN")
         versions=index.plain_versions(a.historical_rows([(native,native["sha256"])]))
         self.memo.put(key,dict(ingested=ingested,versions=versions));self.counts["normalized_feeds"]+=1
+        return self.note_versions(ingested,versions)
+
+    def note_versions(self,ingested,versions):
+        self.clock_max=max(self.clock_max,ingested)
+        for group in versions:
+            for row in group:self.clock_max=max(self.clock_max,a.available_at(row,a.STRICT))
         return versions
 
     def box(self,row,cutoff):
@@ -164,25 +174,27 @@ class Selection(index.Index):
         key=("box",str(path),fp,digest(row))
         item=self.memo.get(key)
         if item is not None and item["ingested"]>cutoff:
-            self.counts["deferred_boxes"]+=1;return None
+            self.clock_complete=False;self.counts["deferred_boxes"]+=1;return None
         if item is not None and "box" in item:
             self.counts["reused_boxes"]+=1;box=item["box"]
         else:
             receipt=self.gen.read(path,c.MAX_FILE);ingested=receipt["ingested_at_utc"]
             if ingested>cutoff:
-                self.memo.put(key,dict(ingested=ingested));self.counts["deferred_boxes"]+=1;return None
+                self.clock_complete=False;self.memo.put(key,dict(ingested=ingested));self.counts["deferred_boxes"]+=1;return None
             box=a.normalize_box(row,receipt)
             if type(box) is not dict or "archive_evidence" in box or getattr(box,"_witness",None) is not None:
                 raise ValueError("INDEX_RUNTIME_WITNESS_NOT_SERIALIZABLE")
             self.memo.put(key,dict(ingested=ingested,box=box));self.counts["normalized_boxes"]+=1
-        return deepcopy(box) if a.effective_box_time(box)<=cutoff else None
+        effective=a.effective_box_time(box)
+        self.clock_max=max(self.clock_max,effective)
+        return deepcopy(box) if effective<=cutoff else None
 
 class LiveCohort:
     """Per-worker adapter; no monkey patch, no cache shared with V1/V2."""
     def __init__(self,store):
         self.store=store;self.memo=Memo();self.lock=threading.Lock();self.last=None
 
-    def cohort(self,league,year,cutoff,*,compare=False):
+    def cohort(self,league,year,cutoff,*,compare=False,witness=None):
         if league!="NBA":raise ValueError("LIVE_GENERATION_NBA_ONLY")
         if type(cutoff) is not int or not 0<cutoff<=int(time.time()):raise ValueError("INDEX_PAST_CUTOFF_REQUIRED")
         if not self.lock.acquire(blocking=False):raise ValueError("LIVE_GENERATION_BUSY")
@@ -192,15 +204,24 @@ class LiveCohort:
             gen=Generation(self.store);selected=Selection(self.store,year,gen,self.memo)
             rows=selected.replay(cutoff)
             pin=gen.verify();seconds=round(time.monotonic()-start,3)
-            reference_seconds=None
+            reference_seconds=None;parity=False;reference_mode="NOT_COMPARED"
             if compare:
                 t=time.monotonic();reference=self.store.cohort(league,year,cutoff)
                 reference_seconds=round(time.monotonic()-t,3)
                 if gen.verify()!=pin or digest(reference)!=digest(rows):
                     raise ValueError("LIVE_GENERATION_PARITY_OR_CHANGE")
+                parity=True;reference_mode="CURRENT_RECOMPUTE"
+            elif witness is not None:
+                # Prior equality is transferable only if the dependency generation,
+                # selected cohort AND all relevant clock boundaries agree.
+                prior=witness["cutoff_utc"]
+                parity=(pin==witness["generation_sha256"] and digest(rows)==witness["cohort_sha256"]
+                    and (prior==cutoff or (selected.clock_complete and selected.clock_max<=min(prior,cutoff))))
+                reference_mode="PRIOR_EQUALITY_SAME_GENERATION_AND_CLOCK_INTERVAL" if parity else "PRIOR_EQUALITY_NOT_TRANSFERABLE"
             self.last=dict(status="CURRENT_GENERATION_COHORT_OBSERVED",cutoff_utc=cutoff,
                 generation_sha256=pin,cohort_sha256=digest(rows),rows=len(rows),
-                seconds=seconds,reference_seconds=reference_seconds,reference_parity=compare,
+                seconds=seconds,reference_seconds=reference_seconds,reference_parity=parity,reference_mode=reference_mode,
+                availability_clock_max=selected.clock_max,availability_clock_complete=selected.clock_complete,
                 physical_reads=gen.reads,physical_bytes=gen.bytes,cache_bytes=self.memo.size,
                 dependency_count=len(gen.used),**selected.counts)
             return rows
@@ -211,9 +232,11 @@ class LiveCohort:
 
 class V3StoreView:
     """Explicit dependency injection for V3 only; other worker reads untouched."""
-    def __init__(self,original):
-        self.original=original;self.adapter=LiveCohort(original)
+    def __init__(self,original,*,compare=True,witness=None):
+        self.original=original;self.adapter=LiveCohort(original);self.compare=compare;self.witness=witness
     def cohort(self,league,year,cutoff):
-        return self.adapter.cohort(league,year,cutoff,compare=True)
+        rows=self.adapter.cohort(league,year,cutoff,compare=self.compare,witness=self.witness)
+        if not self.adapter.last["reference_parity"]:raise ValueError("LIVE_COHORT_REFERENCE_NOT_VERIFIED")
+        return rows
     def __getattr__(self,name):
         return getattr(self.original,name)
