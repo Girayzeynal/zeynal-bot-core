@@ -1893,6 +1893,12 @@ def build_candidate_application(args, build_app, *, staging=False):
     config=configuration(os.environ)
     if staging and (config['status']=='NOT_CONFIGURED' or args.preflight or args.replay_only or not args.nba_model):
         raise ValueError('STAGING_REQUIRES_DEDICATED_BOT_AND_PINNED_NBA_MODEL')
+    # Explicit controlled cutover uses the real staging entry and real Bot API,
+    # but never builds production services or starts normal provider jobs.
+    if os.getenv('ZEYNAL_V3_PRIVATE_CUTOVER')=='1':
+        if not staging:raise ValueError('PRIVATE_CUTOVER_STAGING_ONLY')
+        from hybrid_engine.runtime_v3_private_entry import build_private_application
+        return build_private_application(args,config)
     # Capture dedicated data credentials before blanking the legacy production
     # bootstrap key. Never inject data keys into main.py or its scheduler.
     from hybrid_engine.provider_access import credentials,ProviderAccess

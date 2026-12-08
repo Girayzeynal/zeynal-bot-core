@@ -47,6 +47,19 @@ def deny(*args,**kwargs):
 class ReadOnlyStore(V3StoreView):
     ingest=observe=acquire_boxes=deny
 
+class AutoReferenceStore(ReadOnlyStore):
+    """Only recompute the reference when the current generation invalidates
+    the previously observed equivalence. Reuse this process's admitted memo."""
+    def cohort(self,league,year,cutoff):
+        rows=self.adapter.cohort(league,year,cutoff,compare=False,witness=self.witness)
+        if self.adapter.last["reference_parity"]:return rows
+        first=dict(self.adapter.last)
+        rows=self.adapter.cohort(league,year,cutoff,compare=True)
+        self.adapter.last.update(reference_mode="CURRENT_RECOMPUTE_AFTER_GENERATION_CHANGE",
+            initial_selection_seconds=first["seconds"],initial_selection_physical_reads=first["physical_reads"],
+            initial_selection_physical_bytes=first["physical_bytes"])
+        return rows
+
 class GenerationResearch(Research):
     def __init__(self,directory,worker,audit):
         super().__init__(directory,worker)
@@ -154,7 +167,7 @@ class GenerationResearch(Research):
         return p
 
 
-def build_worker(data,*,compare=True,witness=None):
+def build_worker(data,*,compare=True,witness=None,auto_reference=False):
     ledger=data/"live-nba/nba-hybrid.sqlite";assets=data/"live-nba/assets"
     w=AdaptiveWorker.__new__(AdaptiveWorker)
     w.root=data/"adaptive-v2";w.nba=SimpleNamespace(ledger=SimpleNamespace(path=ledger),assets=assets)
@@ -162,13 +175,14 @@ def build_worker(data,*,compare=True,witness=None):
     # No original asset harvesting from this canary. A newly appended original
     # during the turn is a generation change, not permission to ingest.
     w.seen={x["snapshot_sha256"] for x in read_confirmed(ledger)}
-    w.store=ReadOnlyStore(roots(data),compare=compare,witness=witness);w.transport=w.verify=deny
+    view=AutoReferenceStore if auto_reference else ReadOnlyStore
+    w.store=view(roots(data),compare=compare,witness=witness);w.transport=w.verify=deny
     return w
 
-async def one_turn(data,workspace,release,*,compare=True,witness=None,historical=None):
+async def one_turn(data,workspace,release,*,compare=True,witness=None,historical=None,auto_reference=False):
     started=time.monotonic();stamp=int(time.time())
     ledger=data/"live-nba/nba-hybrid.sqlite";before=ledger_identity(ledger)
-    worker=build_worker(data,compare=compare,witness=witness)
+    worker=build_worker(data,compare=compare,witness=witness,auto_reference=auto_reference)
     scratch=workspace/"audit";scratch.mkdir(mode=0o700,exist_ok=True)
     turn=Path(tempfile.mkdtemp(prefix="turn-",dir=workspace))
     adapter=LiveAudit(scratch,ledger,data/"live-nba/assets",slice_seconds=35 if compare else 60,historical=historical)
@@ -210,6 +224,7 @@ def main():
     p.add_argument("--current-staging-canary",action="store_true")
     p.add_argument("--skip-reference-recompute",action="store_true")
     p.add_argument("--prior-reference",type=Path)
+    p.add_argument("--auto-reference-recompute",action="store_true")
     p.add_argument("--reuse-verified-historical-rows",action="store_true")
     args=p.parse_args()
     if not args.current_staging_canary:p.error("explicit current staging canary opt-in required")
@@ -230,13 +245,14 @@ def main():
             raise PermissionError("CANARY_NETWORK_OR_CHILD_FORBIDDEN")
     sys.addaudithook(guard)
     if args.skip_reference_recompute and args.prior_reference is None:raise ValueError("CANARY_PRIOR_REFERENCE_REQUIRED")
+    if args.auto_reference_recompute and not args.skip_reference_recompute:raise ValueError("CANARY_AUTO_REFERENCE_REQUIRES_PRIOR")
     witness=prior_witness(args.prior_reference) if args.skip_reference_recompute else None
     historical=None
     if args.reuse_verified_historical_rows:
         old=Path.home()/"zeynal-first-turn-v3.PDom8x"
         historical=HistoricalRows(old/"snapshot",old/"v3-worker-accept.OP3VJg/verified-audit.json")
     with exclusive(workspace/"canary.lock"):
-        result=asyncio.run(one_turn(data,workspace,head,compare=not args.skip_reference_recompute,witness=witness,historical=historical))
+        result=asyncio.run(one_turn(data,workspace,head,compare=not args.skip_reference_recompute,witness=witness,historical=historical,auto_reference=args.auto_reference_recompute))
     print(json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
     return 0 if result["current_staging_worker_integration_verified"] else 75 if result["status"].endswith("DEFERRED") else 2
 

@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Exclusive temporary cutover of the existing LOCAL staging bot.
+
+Exact process identity and rollback config are captured in memory before
+requesting shutdown. No tokens are printed or saved. If proc/lock evidence
+is inaccessible, refuse before stopping anything. The original staging
+release is restored in the foreground after the private one-shot test.
+No Fly.io / production deploy or normal-publication switch is implemented.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from hybrid_engine.data import local_path
+from hybrid_engine.runtime_v3_private_entry import write_once,validate_worker
+from hybrid_engine.runtime_live_evidence import prior_witness,HistoricalRows
+
+BASE="a8b4eccd577466d4c9ab9ddf6f5395883deb2595"
+SHA=re.compile("[0-9a-f]{40}")
+
+def git(repo,*args):
+    return subprocess.check_output(["git",*args],cwd=repo,text=True,stderr=subprocess.DEVNULL,timeout=12).strip()
+
+def clean_repo(repo,sha):
+    if not SHA.fullmatch(sha) or git(repo,"rev-parse","HEAD")!=sha or git(repo,"status","--porcelain"):
+        raise ValueError("EXACT_CLEAN_CHECKOUT_REQUIRED")
+
+def read_small(path,limit):
+    with path.open("rb") as f:r=f.read(limit+1)
+    if len(r)>limit:raise ValueError("CUTOVER_INPUT_LIMIT")
+    return r
+
+def proc_start(pid):
+    raw=Path("/proc")/str(pid)/"stat"
+    return read_small(raw,8192).decode().rsplit(")",1)[1].split()[19]
+
+def proc_record(pid,token,lock,home):
+    p=Path("/proc")/str(pid)
+    try:
+        start=proc_start(pid)
+        argv=[x.decode() for x in read_small(p/"cmdline",65536).split(b"\0") if x]
+        env=dict(x.decode().split("=",1) for x in read_small(p/"environ",512*1024).split(b"\0") if b"=" in x)
+        if env.get("ZEYNAL_TEST_BOT_TOKEN")!=token or env.get("ZEYNAL_V3_PRIVATE_CUTOVER")=="1":return None
+        if not (len(argv)>=3 and "main.py" in argv[:3] and "--staging" in argv[:4]):return None
+        if "--data-directory" not in argv or argv[argv.index("--data-directory")+1]!=str(home/"zeynal-test-isolated/data"):return None
+        if "--archive-directory" not in argv or argv[argv.index("--archive-directory")+1]!=str(home/"zeynal-test-isolated/archive"):return None
+        if env.get("ZEYNAL_TEST_BOT_ID")!=token.split(":",1)[0]:return None
+        if not re.fullmatch("[1-9][0-9]{0,15}",env.get("ZEYNAL_TEST_CHAT_ID","")):return None
+        if not any(x in env.get("ZEYNAL_TEST_BOT_USERNAME","").lower() for x in ("test","sandbox","research")):return None
+        if not os.path.samefile(p/"fd/9",lock) or proc_start(pid)!=start:return None
+        repo=local_path(env["PYTHONPATH"]);sha=env["ZEYNAL_RELEASE_SHA"]
+        exe=shutil.which(argv[0],path=env.get("PATH"))
+        if exe is None or not Path(exe).is_absolute() or not SHA.fullmatch(sha):return None
+        return dict(pid=pid,start=start,argv=argv,env=env,repo=repo,sha=sha,exe=exe)
+    except (OSError,ValueError,IndexError,KeyError,UnicodeError):return None
+
+def running_staging(token,lock,home):
+    rows=[]
+    for item in Path("/proc").iterdir():
+        if not item.name.isdigit():continue
+        r=proc_record(int(item.name),token,lock,home)
+        if r is not None:rows.append(r)
+    if len(rows)!=1:raise ValueError("EXACT_RUNNING_STAGING_PROCESS_NOT_OBSERVED")
+    r=rows[0];clean_repo(r["repo"],r["sha"])
+    return r
+
+def same_process(old,token,lock,home):
+    current=proc_record(old["pid"],token,lock,home)
+    return bool(current and current["start"]==old["start"] and current["argv"]==old["argv"]
+        and current["sha"]==old["sha"] and current["repo"]==old["repo"])
+
+def pointer(path,target):
+    if path.exists() and not path.is_symlink():raise ValueError("CUTOVER_POINTER_TYPE")
+    tmp=path.with_name(".pointer-"+secrets.token_hex(8))
+    try:
+        tmp.symlink_to(target,target_is_directory=True);os.replace(tmp,path)
+        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+    finally:
+        if tmp.is_symlink():tmp.unlink()
+
+def candidate_env(old,repo,release,session,nonce):
+    # Only dedicated staging identity, never sports or production credentials.
+    allowed=("HOME","PATH","LANG","LC_ALL","TZ","LD_LIBRARY_PATH","VIRTUAL_ENV","PYTHONHOME",
+        "SSL_CERT_FILE","SSL_CERT_DIR","TMPDIR","TERM","PORT","ZEYNAL_TEST_BOT_TOKEN",
+        "ZEYNAL_TEST_BOT_ID","ZEYNAL_TEST_BOT_USERNAME","ZEYNAL_TEST_CHAT_ID")
+    env={k:old["env"][k] for k in allowed if k in old["env"]}
+    env.update(PYTHONPATH=str(repo),PYTHONDONTWRITEBYTECODE="1",ZEYNAL_RELEASE_SHA=release,
+        ZEYNAL_V3_PRIVATE_CUTOVER="1",ZEYNAL_V3_PRIVATE_SESSION=str(session),ZEYNAL_V3_PRIVATE_NONCE=nonce,
+        OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1",TZ="Europe/Istanbul",
+        ENABLE_LEGACY_SCHEDULER="0")
+    return env
+
+def read_json(path):
+    if path.is_symlink():raise ValueError("CUTOVER_RECEIPT_SYMLINK")
+    return json.loads(read_small(path,2*1024**2))
+
+def stop_owned(child):
+    if child.poll() is not None:return True
+    child.send_signal(signal.SIGINT)
+    try:child.wait(timeout=35);return True
+    except subprocess.TimeoutExpired:return False
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--release-sha",required=True);p.add_argument("--controlled-private-cutover",action="store_true")
+    a=p.parse_args()
+    if not a.controlled_private_cutover:p.error("explicit opt-in required")
+    os.umask(0o077);home=Path.home();repo=local_path(Path(__file__).resolve().parents[1]);clean_repo(repo,a.release_sha)
+    workspace=local_path(home/"zeynal-live-v3-canary")
+    if not workspace.is_dir() or workspace.stat().st_mode&0o077:raise ValueError("PRIVATE_WORKSPACE_REQUIRED")
+    prior_witness(workspace/"reference-1fa3db4.json")
+    old_result=read_json(workspace/"fast-result-a8b4ecc.json")
+    if (old_result.get("release_sha")!=BASE or old_result.get("status")!="CURRENT_STAGING_V3_CANARY_PASS"
+        or old_result.get("current_staging_worker_integration_verified") is not True
+        or old_result.get("historical_replay") is not False or old_result.get("production_changed") is not False
+        or not all(v is True for v in old_result.get("gates",{}).values())
+        or old_result.get("audit",{}).get("completed_native_rows")!=155
+        or old_result.get("cohort",{}).get("rows")!=309):
+        raise ValueError("PREVIOUS_DEVICE_ACCEPTANCE_REQUIRED")
+    hist=home/"zeynal-first-turn-v3.PDom8x"
+    HistoricalRows(hist/"snapshot",hist/"v3-worker-accept.OP3VJg/verified-audit.json")
+    token_path=local_path(home/".zeynal-elite-test-token")
+    token=read_small(token_path,512).decode().strip()
+    if not re.fullmatch("[1-9][0-9]{0,15}:[A-Za-z0-9_-]{20,128}",token):raise ValueError("TEST_TOKEN_FORMAT")
+    lock=local_path(home/"zeynal-test-isolated/test-bot.lock")
+    if not lock.is_file():raise ValueError("EXISTING_POLLING_LOCK_REQUIRED")
+    old=running_staging(token,lock,home)
+    if old["repo"]==repo:raise ValueError("SEPARATE_ROLLBACK_CHECKOUT_REQUIRED")
+    control=workspace/"private-cutovers";control.mkdir(mode=0o700,exist_ok=True)
+    if local_path(control)!=control or control.stat().st_mode&0o077:raise ValueError("CUTOVER_DIRECTORY_SCOPE")
+    with (control/"controller.lock").open("a") as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        session=Path(tempfile.mkdtemp(prefix="session-",dir=control));nonce=secrets.token_hex(12)
+        write_once(session/"rollback.json",dict(old_release_sha=old["sha"],old_repo=str(old["repo"]),
+            old_pid=old["pid"],old_process_start=old["start"],argv_sha256=hashlib.sha256(json.dumps(old["argv"]).encode()).hexdigest(),
+            candidate_release_sha=a.release_sha,production_changed=False,normal_publication_enabled=False))
+        print("Rollback SHA:",old["sha"],"\nCandidate:",a.release_sha,"\nEvidence:",session,flush=True)
+        print("Existing staging will be stopped only for ONE private acceptance, then restored here.",flush=True)
+        if input("Type CUTOVER to authorize the temporary staging switch: ").strip()!="CUTOVER":
+            raise ValueError("CUTOVER_NOT_AUTHORIZED")
+        if not same_process(old,token,lock,home):raise ValueError("OLD_PROCESS_IDENTITY_CHANGED")
+        fd=os.open(lock,os.O_RDWR|os.O_NOFOLLOW)
+        stopped=False;child=None;restored=False
+        try:
+            # Confirm a live owner holds this exact lock before stopping.
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:pass
+            else:raise ValueError("OLD_SINGLE_POLLER_LOCK_NOT_HELD")
+            os.kill(old["pid"],signal.SIGINT)
+            deadline=time.monotonic()+30
+            while time.monotonic()<deadline:
+                try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:time.sleep(.25);continue
+                # No replacement while the original process still exists.
+                try:still=proc_start(old["pid"])==old["start"]
+                except (OSError,ValueError,IndexError):still=False
+                if still:time.sleep(.25);continue
+                stopped=True;break
+            if not stopped:raise ValueError("OLD_POLLER_DID_NOT_EXIT_NO_NEW_POLLER")
+            clean_repo(old["repo"],old["sha"]);clean_repo(repo,a.release_sha)
+            active=control/"active-release";pointer(active,old["repo"]);pointer(active,repo)
+            env=candidate_env(old,repo,a.release_sha,session,nonce)
+            os.set_inheritable(fd,True)
+            child=subprocess.Popen(old["argv"],executable=old["exe"],cwd=active,env=env,pass_fds=(fd,))
+            ready=session/"ready.json";receipt=session/"receipt.json"
+            deadline=time.monotonic()+35
+            while time.monotonic()<deadline and child.poll() is None and not ready.exists():time.sleep(.25)
+            if not ready.exists() or read_json(ready).get("release_sha")!=a.release_sha:raise ValueError("CANDIDATE_NOT_READY")
+            print("Send to your existing private Telegram test bot:",read_json(ready)["command"],flush=True)
+            deadline=time.monotonic()+245
+            while time.monotonic()<deadline and child.poll() is None and not receipt.exists():time.sleep(.25)
+            if not receipt.exists():raise ValueError("PRIVATE_E2E_RECEIPT_NOT_OBSERVED")
+            r=read_json(receipt)
+            print(json.dumps(r,sort_keys=True),flush=True)
+        finally:
+            # Never create a second poller if candidate termination is uncertain.
+            if child is not None and not stop_owned(child):
+                print("CANDIDATE_STOP_UNCONFIRMED_NO_ROLLBACK_POLLER_STARTED",flush=True)
+                return 2
+            if stopped:
+                try:
+                    clean_repo(old["repo"],old["sha"])
+                    pointer(control/"active-release",old["repo"])
+                    write_once(session/"rollback-start.json",dict(release_sha=old["sha"],
+                        status="ORIGINAL_STAGING_RESTART_REQUESTED_NOT_YET_OBSERVED",at_utc=int(time.time())))
+                    print("Restoring exact previous staging in THIS terminal:",old["sha"],flush=True)
+                    os.set_inheritable(fd,True)
+                    os.chdir(old["repo"])
+                    os.execve(old["exe"],old["argv"],old["env"])
+                except OSError:
+                    print("ROLLBACK_EXEC_FAILED_KEEP_POLLING_LOCK_SAFE",flush=True)
+            os.close(fd)
+    return 2
+
+if __name__=="__main__":
+    try:raise SystemExit(main())
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,KeyboardInterrupt) as exc:
+        # Never print exception arguments that might contain secrets.
+        reason=str(exc) if isinstance(exc,ValueError) and re.fullmatch("[A-Z0-9_]{1,120}",str(exc)) else type(exc).__name__
+        print(json.dumps(dict(status="CONTROLLED_CUTOVER_REFUSED",reason=reason,
+            production_changed=False,normal_publication_enabled=False)),flush=True)
+        raise SystemExit(2)
