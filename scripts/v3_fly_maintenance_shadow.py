@@ -16,7 +16,7 @@ from hybrid_engine.compact_generation_reader import hexpin
 from hybrid_engine.sequential_runtime import meminfo, MIB
 
 def _is_legacy_main_process(cmdline, executable):
-    argv=cmdline.split(b"\\0")
+    argv=cmdline.split(b"\0")
     return (any(v in (b"main.py",b"/app/main.py") for v in argv[:4])
             and b"--staging" not in argv
             and Path(executable).name.startswith("python"))
