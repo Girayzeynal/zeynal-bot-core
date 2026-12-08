@@ -18,6 +18,7 @@ from core.team_identity import digest
 from hybrid_engine import runtime_audit_plan as plan
 from hybrid_engine import prediction_audit,forecast_error_review
 from hybrid_engine import runtime_cohort_sqlite as storage
+from hybrid_engine import runtime_live_cohort,runtime_cohort_cache
 from hybrid_engine.runtime_live_cohort import Generation
 from hybrid_engine.runtime_incremental_audit import (
     dependencies,ledger_pin,file_stamp,IntegrityRefused,verified_source)
@@ -34,7 +35,8 @@ def implementation():
     # Cache invalidated across any accepted V3 source-pin change.
     from hybrid_engine.issue90_research import pins
     files=[Path(__file__),Path(plan.__file__),Path(prediction_audit.__file__),
-           Path(forecast_error_review.__file__)]
+           Path(forecast_error_review.__file__),Path(runtime_live_cohort.__file__),
+           Path(runtime_cohort_cache.__file__),Path(storage.__file__)]
     return digest(dict(science=pins(),adapter={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}))
 
 def key_for(scope,p,refs):
@@ -126,7 +128,7 @@ class LiveAudit:
         if ledger_identity(self.ledger)!=before:raise ValueError("LIVE_AUDIT_LEDGER_CHANGED")
         self.save(current)
         elapsed=round(time.monotonic()-start,3)
-        self.last=dict(status="LIVE_AUDIT_COMPLETE" if complete else "LIVE_AUDIT_DEFERRED",
+        self.last=dict(status="LIVE_AUDIT_FINALIZING" if complete else "LIVE_AUDIT_DEFERRED",
             generation_sha256=generation,ledger_sha256=before[0],new_rows=new,reused_rows=reused,
             completed_native_rows=len(current),total_native_rows=len(jobs),seconds=elapsed,
             integrity_mode="CANONICAL_NATIVE_PIN_PLUS_UNCHANGED_FILE_METADATA")
@@ -137,5 +139,5 @@ class LiveAudit:
             raise ValueError("LIVE_AUDIT_FINAL_GENERATION_CHANGED")
         if time.monotonic()-start>self.slice:
             raise AuditDeferred("LIVE_AUDIT_SLICE_EXCEEDED")
-        self.last["seconds"]=round(time.monotonic()-start,3)
+        self.last.update(status="LIVE_AUDIT_COMPLETE",seconds=round(time.monotonic()-start,3))
         return result
