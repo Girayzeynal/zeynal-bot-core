@@ -91,7 +91,7 @@ def decode(raw, pin):
 def row_iter(db, table):
     if table not in TABLES and table != "generation_manifest":
         raise ValueError("COMPACT_TABLE")
-    for key, raw, pin in db.execute(f"SELECT k, body, sha256 FROM {table} ORDER BY k"):
+    for key, raw, pin in db.execute(f"SELECT k, CASE WHEN length(body)<=? THEN body END, sha256 FROM {table} ORDER BY k", (MAX_ROW,)):
         if not isinstance(key, str) or not 0 < len(key) <= 256:
             raise ValueError("COMPACT_ROW_KEY")
         portable(key)
@@ -187,7 +187,7 @@ class CompactGeneration:
                 or not 0 < v["size"] <= 4*1024**2):
                 raise ValueError("COMPACT_NATIVE_PIN")
             pins[key] = v["canonical_sha256"]
-        used = set()
+        used = set(); audits = {}
         for key, v, _ in row_iter(self.db, "audit_rows"):
             a = v["audit"]["source_audit"]
             if (key != v["audit"]["snapshot_sha256"] or not hexpin(key)
@@ -196,6 +196,7 @@ class CompactGeneration:
                 or v["audit"]["findings"] or not v["audit"].get("calibration_inputs")
                 or v["audit"]["input_profile"]["snapshot_sha256"] != key):
                 raise ValueError("COMPACT_AUDIT_ROW")
+            audits[key] = (v["audit"]["fixture_id"], v["audit"]["model_digest"])
             for name, pin in v["dependencies"]:
                 if pins.get(name) != pin:
                     raise ValueError("COMPACT_DEPENDENCY_CLOSURE")
@@ -207,14 +208,33 @@ class CompactGeneration:
             or model["payload"].get("cutoff_utc") != m["cutoff_utc"]
             or model["payload"].get("production_enabled") is not False):
             raise ValueError("COMPACT_MODEL_PIN")
-        if self._get("calibration_state", "state").get("publication_enabled") is not False:
+        state = self._get("calibration_state", "state")
+        if state.get("publication_enabled") is not False or state.get("status") != "NOT_CALIBRATED":
             raise ValueError("COMPACT_CALIBRATION_PUBLICATION")
+        labels = set()
+        for k, v, _ in row_iter(self.db, "calibration_state"):
+            if k == "state":
+                continue
+            pin = v["snapshot_sha256"]
+            if (k != "label-"+pin or audits.get(pin) != (v["fixture_id"],v["model_digest"])
+                or v.get("league") != "NBA" or pin in labels):
+                raise ValueError("COMPACT_LABEL_AUDIT_BINDING")
+            labels.add(pin)
+        if labels != set(audits) or state.get("label_count") != len(labels):
+            raise ValueError("COMPACT_LABEL_CLOSURE")
+        for key, v, _ in row_iter(self.db, "fixture_inputs"):
+            t = v["target"]; pin = v["original_snapshot_sha256"]
+            if (key != t["fixture_id"] or pin not in audits or audits[pin][0] != key
+                or t["league"] != "NBA" or t["season"] != m.get("season")
+                or v.get("fixture_evidence") != "FROZEN_NATIVE_PREMATCH_NOT_CURRENT_STATUS"
+                or not 0 < v["original_generated_at_utc"] < t["fixture_start_utc"]):
+                raise ValueError("COMPACT_FIXTURE_AUDIT_BINDING")
 
     def _get(self, table, key):
         self.check_stable()
         if table not in TABLES:
             raise ValueError("COMPACT_TABLE")
-        r = self.db.execute(f"SELECT body,sha256 FROM {table} WHERE k=?", (key,)).fetchone()
+        r = self.db.execute(f"SELECT CASE WHEN length(body)<=? THEN body END,sha256 FROM {table} WHERE k=?", (MAX_ROW,key)).fetchone()
         if r is None:
             raise ValueError("COMPACT_RECORD_NOT_FOUND")
         return decode(*r)
