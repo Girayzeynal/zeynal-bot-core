@@ -9,6 +9,20 @@ from scripts import v3_fly_maintenance_shadow as runner
 from hybrid_engine import sequential_runtime
 
 class MaintenanceShadowTests(TestCase):
+    def test_legacy_process_argv_uses_nul_delimiters(self):
+        self.assertTrue(runner._is_legacy_main_process(
+            b"/usr/local/bin/python\\0-u\\0main.py\\0",
+            "/usr/local/bin/python"))
+        self.assertTrue(runner._is_legacy_main_process(
+            b"python\\0/app/main.py\\0",
+            "/usr/bin/python3"))
+        self.assertFalse(runner._is_legacy_main_process(
+            b"python\\0--staging\\0main.py\\0",
+            "/usr/bin/python3"))
+        self.assertFalse(runner._is_legacy_main_process(
+            b"python\\0worker.py\\0",
+            "/usr/bin/python3"))
+
     def test_legacy_process_absence_gate(self):
         # The test process is not main.py; maintenance mode accepts no legacy bot.
         self.assertEqual(runner.assert_legacy_absent(), (0, "maintenance-window"))
