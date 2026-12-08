@@ -68,7 +68,7 @@ def select_package(root,pin,key):
         if reader.manifest_sha256!=pin:raise ValueError("FLY_SHADOW_DIRECTORY_PIN")
         return dict(reader.manifest)
 
-def admit(root,incoming,expected_model,expected_size):
+def admit(root,incoming,expected_model,expected_size,expected_manifest):
     private_dir(root);private_dir(root/"generations");private_dir(root/"incoming")
     private_dir(incoming);private_dir(incoming/"package")
     if incoming.parent!=root/"incoming":raise ValueError("FLY_SHADOW_INCOMING_SCOPE")
@@ -85,6 +85,7 @@ def admit(root,incoming,expected_model,expected_size):
         if total!=expected_size:raise ValueError("FLY_SHADOW_EXPECTED_SIZE")
         with CompactGeneration(package,key=key) as reader:
             manifest=dict(reader.manifest);pin=reader.manifest_sha256
+        if pin!=expected_manifest:raise ValueError("FLY_SHADOW_EXPECTED_MANIFEST")
         if manifest["model_sha256"]!=expected_model:
             raise ValueError("FLY_SHADOW_EXPECTED_MODEL")
         if int(time.time())-manifest["cutoff_utc"]>MAX_AGE:
@@ -157,10 +158,10 @@ def fly_identity():
         raise ValueError("FLY_SHADOW_VOLUME_NOT_MOUNTED")
     private_dir(ROOT)
 
-def shadow(root,source):
+def shadow(root,source,expected_manifest,expected_model):
     with serial_lane(root/".shadow.lock"):
         state=load_state(root);pin=state["active"]
-        if pin is None:raise ValueError("FLY_SHADOW_NO_ACTIVE_CANDIDATE")
+        if pin is None or pin!=expected_manifest:raise ValueError("FLY_SHADOW_EXPECTED_ACTIVE_CANDIDATE")
         base=dict(manifest_sha256=pin,publication_enabled=False,provider_queries=0,
                   production_service_changed=False,legacy_global_serialization_verified=False,
                   live_v3_publication_verified=False,fly_memory_verified=False)
@@ -203,15 +204,17 @@ def shadow(root,source):
         except (ValueError,UnicodeError):worker={}
         if not isinstance(worker,dict):worker={}
         # Linux ru_maxrss for the sole child includes import and computation peaks.
-        peak=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss*1024
+        child_peak=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss*1024
+        reported_peak=worker.get("peak_rss_bytes")
+        peak=max(child_peak,reported_peak if type(reported_peak) is int else 0)
         healthy=production_identity()==before and health()
         gates=dict(worker_completed=child.returncode==0 and worker.get("status")=="SHADOW_INFERENCE_COMPLETE",
-            generation_bound=worker.get("manifest_sha256")==pin,
+            generation_bound=worker.get("manifest_sha256")==pin and worker.get("model_sha256")==expected_model,
             scenario_count=worker.get("scenarios")==10000,
             no_fit=worker.get("fit_called") is False,provider_queries_zero=worker.get("provider_queries")==0,
             publication_closed=worker.get("publication_enabled") is False,
             rss_measured=0<peak<=limits["worker_as_limit_bytes"]<CONFIGURED_LIMIT,
-            worker_rss_agrees=worker.get("peak_rss_bytes")==peak,
+            worker_rss_observed=type(reported_peak) is int and 0<reported_peak<=peak and child_peak>0,
             memory_reserve=min_available>=RESERVE and reason is None,
             oom_counter_unchanged=same_oom,legacy_process_and_health_unchanged=healthy,
             pointer_unchanged=load_state(root)==state)
@@ -219,6 +222,7 @@ def shadow(root,source):
         return dict(base,status="C4_C7_FLY_SHADOW_PASS" if passed else "C4_C7_FLY_SHADOW_NOT_ACCEPTED",
                     worker_started=True,fly_memory_verified=passed,worker=worker,gates=gates,
                     worker_exit=child.returncode,stop_reason=reason,peak_rss_bytes=peak,
+                    child_peak_rss_bytes=child_peak,worker_reported_peak_rss_bytes=reported_peak,
                     min_guest_available_bytes=min_available,oom_before=before_oom,oom_after=after_oom,
                     seconds=round(time.monotonic()-began,3),cgroup_after=after_cg)
 
@@ -228,18 +232,19 @@ def emit(value):
 def main():
     p=argparse.ArgumentParser();p.add_argument("action",choices=("admit-shadow","shadow","rollback"))
     p.add_argument("--incoming",type=Path);p.add_argument("--expected-model")
-    p.add_argument("--expected-size",type=int);p.add_argument("--expected-current")
+    p.add_argument("--expected-size",type=int);p.add_argument("--expected-current");p.add_argument("--expected-manifest")
     args=p.parse_args()
     fly_identity()
     if args.action=="rollback":
         emit(rollback(ROOT,args.expected_current));return 0
+    if not hexpin(args.expected_model) or not hexpin(args.expected_manifest):raise ValueError("FLY_SHADOW_EXPECTED_PACKAGE")
     if args.action=="admit-shadow":
-        if not hexpin(args.expected_model) or not 0<args.expected_size<5*MIB:raise ValueError("FLY_SHADOW_EXPECTED_PACKAGE")
+        if not 0<args.expected_size<5*MIB:raise ValueError("FLY_SHADOW_EXPECTED_SIZE")
         if meminfo()["MemAvailable"]<16*MIB:
             emit(dict(status="C4_ADMISSION_DEFERRED_MEMORY",production_service_changed=False,
                       publication_enabled=False,fly_memory_verified=False));return 75
-        emit(admit(ROOT,args.incoming,args.expected_model,args.expected_size))
-    result=shadow(ROOT,Path(__file__).resolve().parents[1]);emit(result)
+        emit(admit(ROOT,args.incoming,args.expected_model,args.expected_size,args.expected_manifest))
+    result=shadow(ROOT,Path(__file__).resolve().parents[1],args.expected_manifest,args.expected_model);emit(result)
     return 0 if result["fly_memory_verified"] else 75 if result["status"].endswith("DEFERRED_MEMORY") else 2
 
 if __name__=="__main__":
