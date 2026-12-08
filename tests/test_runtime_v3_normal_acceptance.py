@@ -87,8 +87,19 @@ def test_normal_env_preserves_isolated_config_and_holds_quota(tmp_path):
     assert old["env"]["ODDS_API_KEY"]=="synthetic"
 
 def test_prior_worker_hash_mismatch(tmp_path):
-    (tmp_path/"receipt.json").write_text(json.dumps({"status":"CONTROLLED_LIVE_STAGING_PRIVATE_E2E_PASS"}))
-    (tmp_path/"worker.json").write_text("{}")
-    (tmp_path/"attempt.json").write_text("{}")
+    import hashlib
+    w=worker()
+    raw=json.dumps(w).encode()
+    (tmp_path/"worker.json").write_bytes(raw)
+    a=dict(release_sha=n.WORKER_SHA,at_utc=w["current_clock_utc"],update_id=7)
+    (tmp_path/"attempt.json").write_text(json.dumps(a))
+    r=dict(status="CONTROLLED_LIVE_STAGING_PRIVATE_E2E_PASS",release_sha=n.WORKER_SHA,
+           live_v3_worker_integration_verified=True,actual_telegram_delivery_verified=True,
+           production_changed=False,provider_queries=0,publication_enabled=False,
+           worker_receipt_sha256=hashlib.sha256(raw).hexdigest(),command_update_id=7,
+           generation_sha256=w["cohort"]["generation_sha256"],audit=w["audit"])
+    (tmp_path/"receipt.json").write_text(json.dumps(r))
+    assert n.verify_prior(tmp_path)==hashlib.sha256((tmp_path/"receipt.json").read_bytes()).hexdigest()
+    (tmp_path/"worker.json").write_bytes(raw+b" ")
     with pytest.raises(ValueError,match="NORMAL_PRIOR_PRIVATE_E2E_REFUSED"):
         n.verify_prior(tmp_path)
