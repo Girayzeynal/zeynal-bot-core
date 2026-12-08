@@ -65,7 +65,7 @@ class InferenceTests(TestCase):
             self.assertEqual(reader.model(),self.model)
             self.assertEqual(reader.db.execute("PRAGMA cache_size").fetchone()[0],-2048)
             self.assertEqual(reader.db.execute("PRAGMA mmap_size").fetchone()[0],0)
-            self.assertEqual({x[0] for x in reader.db.execute("SELECT name FROM sqlite_master WHERE type='table'")},set(TABLES))
+            self.assertEqual({x[0] for x in reader.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")},set(TABLES))
             self.assertEqual(reader.calibration()["parameters"],None)
             with self.assertRaises(sqlite3.OperationalError):
                 reader.db.execute("DELETE FROM model_artifacts")
@@ -75,6 +75,7 @@ class InferenceTests(TestCase):
                 compact=predict_compact(reader,self.target["fixture_id"],cutoff_utc=at)
             self.assertEqual(assert_parity(original,compact)["scenarios"],10000)
             self.assertEqual(compact.metadata["model_sha256"],self.model["sha256"])
+            print("SYNTHETIC_INFERENCE_PARITY=true size_bytes="+str(r["size_bytes"])+" scenarios=10000",flush=True)
 
     def test_wrong_key_refused(self):
         self.build()
