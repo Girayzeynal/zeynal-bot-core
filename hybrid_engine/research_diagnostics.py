@@ -223,6 +223,9 @@ class ResearchCycle:
         while True:
             self.publication_requested.clear()
             await self.once(app)
+            acceptance=getattr(self,'normal_v3_acceptance',None)
+            if acceptance is not None and not self.requested_fixtures:
+                await acceptance.tick(app)
             try:
                 await asyncio.wait_for(self.publication_requested.wait(),timeout=RESEARCH_POLL_SECONDS)
             except (asyncio.TimeoutError,TimeoutError):
