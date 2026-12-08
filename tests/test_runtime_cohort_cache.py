@@ -40,6 +40,7 @@ class CohortCacheTests(unittest.TestCase):
         self.assertEqual(rows,again);self.assertEqual(cold["cohort_sha256"],warm["cohort_sha256"])
         self.assertFalse(cold["cache_hit"]);self.assertTrue(warm["cache_hit"])
         self.assertGreater(cold["physical_reads"],0);self.assertEqual(warm["physical_reads"],0)
+        self.assertEqual(cold["raw_hash_calls"],cold["physical_reads"])
         self.assertEqual(warm["dependency_count"],3)
     def test_cutoff_isolation(self):
         with patch.object(FeatureStore,"cohort",lambda store,*args:self.fake(store,*args)):

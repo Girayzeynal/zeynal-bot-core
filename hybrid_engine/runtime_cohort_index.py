@@ -11,12 +11,13 @@ import json
 import os
 from pathlib import Path
 import sys
-import tempfile
+import sqlite3
 import time
 
 from core.team_identity import digest
 from hybrid_engine import adaptive_data as a
 from hybrid_engine import runtime_cohort_cache as c
+from hybrid_engine import runtime_cohort_sqlite as storage
 from hybrid_engine import runtime_v3_profile as profile
 from hybrid_engine.archive_audit import file_sha
 from hybrid_engine.data import Abstain,local_path
@@ -27,7 +28,7 @@ MAX_INDEX=64*1024**2
 MAX_BOXES=8192
 
 def scope_for(pin,year,env):
-    return dict(format="FROZEN_NORMALIZED_FEED_INDEX_V1",snapshot_sha256=pin,
+    return dict(format="FROZEN_NORMALIZED_FEED_SQLITE_V2",snapshot_sha256=pin,
                 league="NBA",season_start_year=year,implementation=env)
 
 def plain_versions(versions):
@@ -36,42 +37,26 @@ def plain_versions(versions):
             raise ValueError("INDEX_RUNTIME_WITNESS_NOT_SERIALIZABLE")
     return versions
 
-def write_index(path,body):
-    raw=json.dumps(dict(payload=body,sha256=digest(body)),sort_keys=True,
-                   separators=(",",":"),allow_nan=False).encode()
-    if len(raw)>MAX_INDEX:raise ValueError("INDEX_SIZE")
-    fs=os.statvfs(path.parent)
-    if fs.f_bavail*fs.f_frsize<c.RESERVE+len(raw):raise ValueError("INDEX_DISK_RESERVE")
-    if path.is_symlink():raise ValueError("INDEX_PATH")
-    fd,tmp=tempfile.mkstemp(prefix=".cohort-index-",dir=path.parent)
-    try:
-        with os.fdopen(fd,"wb") as f:
-            f.write(raw);f.flush();os.fsync(f.fileno())
-        os.replace(tmp,path)
-        d=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(d)
-        finally:os.close(d)
-    finally:
-        if os.path.exists(tmp):os.unlink(tmp)
-
 class Index:
-    def __init__(self,inputs,out,scope,*,strict=False):
+    def __init__(self,inputs,out,scope,*,strict=False,memo_cutoff=None):
         self.i=inputs;self.scope=scope;self.year=scope["season_start_year"];self.strict=strict
-        self.path=out/("index-"+digest(scope)+".json")
+        self.path=out/("index-"+digest(scope)+".sqlite")
         self.hit=self.path.exists()
         self.changed=False;self.index_read_seconds=0.0;self.index_pin_seconds=0.0
+        self.memo=None;self.write_stats=dict(index_transactions=0,index_write_seconds=0.0,index_encoded_bytes=0)
         self.counts=dict(normalized_feeds=0,reused_feeds=0,deferred_feeds=0,
                          normalized_boxes=0,reused_boxes=0,deferred_boxes=0)
         if self.hit:
-            begin=time.perf_counter();raw,_=c.bounded_read(self.path,MAX_INDEX)
-            w=json.loads(raw);self.body=w["payload"]
-            self.index_read_seconds=time.perf_counter()-begin;begin=time.perf_counter()
-            if digest(self.body)!=w["sha256"] or self.body["scope"]!=scope:
-                raise ValueError("INDEX_CHECKPOINT_PIN")
-            self.index_pin_seconds=time.perf_counter()-begin
-            deps=self.body["dependencies"];self.i.validate(deps,strict=strict)
-            self.i.reads=deepcopy(deps["files"]);self.i.missing=set(deps["missing"])
-            self.check_bindings()
+            begin=time.perf_counter()
+            self.body,deps,self.memo=storage.read(self.path,scope,memo_cutoff)
+            self.index_read_seconds=time.perf_counter()-begin
+            # For a narrow memo use its own admitted closure. This avoids
+            # reloading every normalized feed and box at a repeated cutoff.
+            if self.memo is not None:
+                deps=self.memo["dependencies"]
+            self.i.validate(deps,strict=strict)
+            self.i.reads=deps["files"].copy();self.i.missing=set(deps["missing"])
+            if self.memo is None:self.check_bindings()
         else:
             self.body=dict(scope=scope,feeds=[],boxes={})
             self.load_feeds()
@@ -191,22 +176,31 @@ class Index:
             rows.append([row])
         return rows
 
-    def complete(self,rows,expected_sha):
+    def complete(self,rows,expected_sha,cutoff):
         if digest(rows)!=expected_sha:raise ValueError("INDEX_COHORT_PARITY_FAILED")
         deps=self.i.dependencies()
         self.i.validate(deps)
         self.body["dependencies"]=deps;self.check_bindings()
-        if self.changed:write_index(self.path,self.body)
+        if self.changed or not self.hit:
+            self.write_stats=storage.save(self.path,self.body,cutoff,rows,expected_sha,self.counts)
 
-def cached(inputs,out,scope,cutoff,*,expected_sha,strict=False):
+def cached(inputs,out,scope,cutoff,*,expected_sha,strict=False,memo=False):
     start=time.perf_counter()
-    idx=Index(inputs,out,scope,strict=strict)
-    rows=idx.replay(cutoff)
-    idx.complete(rows,expected_sha)
+    if type(cutoff) is not int or not 0<cutoff<=int(time.time()):raise ValueError("INDEX_PAST_CUTOFF_REQUIRED")
+    idx=Index(inputs,out,scope,strict=strict,memo_cutoff=cutoff if memo else None)
+    if idx.memo is not None:
+        rows=idx.memo["rows"]
+        if idx.memo["cohort_sha256"]!=expected_sha or digest(rows)!=expected_sha:
+            raise ValueError("INDEX_COHORT_PARITY_FAILED")
+        # No normalization or selection performed on a memo hit. Do not
+        # report replayed rows as per-feed reuse work.
+    else:
+        rows=idx.replay(cutoff)
+        idx.complete(rows,expected_sha,cutoff)
     return rows,dict(seconds=round(time.perf_counter()-start,3),rows=len(rows),
-        cohort_sha256=digest(rows),index_hit=idx.hit,index_updated=idx.changed,
+        cohort_sha256=expected_sha,index_hit=idx.hit,index_updated=idx.changed,cutoff_memo_hit=idx.memo is not None,
         dependency_count=len(inputs.reads),index_read_seconds=round(idx.index_read_seconds,3),
-        index_pin_seconds=round(idx.index_pin_seconds,3),**idx.counts,**inputs.stats())
+        index_pin_seconds=round(idx.index_pin_seconds,3),**idx.write_stats,**idx.counts,**inputs.stats())
 
 def fit_result(rows,cutoff):
     try:return dict(status="FIT_RETURNED",**c.model_semantic(rows,cutoff))
@@ -227,18 +221,23 @@ class Acceptance:
         if self.before!=self.snap["sqlite"]["sha256"]:raise ValueError("INDEX_LEDGER_PIN")
         if type(self.cutoff) is not int or not 21600<self.cutoff<=int(time.time()):raise ValueError("INDEX_CUTOFF")
         self.out.mkdir(mode=0o700,exist_ok=True)
-        self.pin=pin;self.env=env;self.year=year;self.strict=strict;self.scope=scope_for(pin,year,env)
+        self.pin=pin;self.env=env;self.year=year;self.strict=strict;self.scope=scope_for(pin,year,env);self.references={}
         self.phases=(("EARLIER",self.cutoff-21600),("LATEST",self.cutoff),("BACKWARD",self.cutoff-21600))
 
     def phase(self,name,at):
         start=time.perf_counter()
-        original=c.roots(self.data).cohort("NBA",self.year,at)
-        baseline_seconds=round(time.perf_counter()-start,3);sha=digest(original)
-        original_model=fit_result(original,at);del original
-        rows,meta=cached(c.FrozenInputs(self.root,self.data,self.snap),self.out,self.scope,at,expected_sha=sha,strict=self.strict)
+        reused=at in self.references
+        if reused:
+            sha,original_model=self.references[at];baseline_seconds=0.0
+        else:
+            original=c.roots(self.data).cohort("NBA",self.year,at)
+            baseline_seconds=round(time.perf_counter()-start,3);sha=digest(original)
+            original_model=fit_result(original,at);del original
+            self.references[at]=(sha,original_model)
+        rows,meta=cached(c.FrozenInputs(self.root,self.data,self.snap),self.out,self.scope,at,expected_sha=sha,strict=self.strict,memo=True)
         model=fit_result(rows,at);del rows
         if not model_equal(original_model,model):raise ValueError("INDEX_MODEL_PARITY_FAILED")
-        return dict(status="COHORT_INDEX_PHASE_OBSERVED",phase=name,cutoff_utc=at,baseline_seconds=baseline_seconds,
+        return dict(status="COHORT_INDEX_PHASE_OBSERVED",phase=name,cutoff_utc=at,baseline_seconds=baseline_seconds,baseline_reused=reused,
                     model=model,model_semantic_parity=True,**meta,**c.phase_budget(start))
 
     def finish(self,records,suite_start):
@@ -248,6 +247,7 @@ class Acceptance:
             phases=records,cohort_parity=True,model_semantic_parity=True,
             model_fit_observed=all(x["model"]["status"]=="FIT_RETURNED" for x in records),
             phase_budget_pass=not any(x["work_over_budget"] for x in records),
+            backward_target_pass=records[-1]["seconds"]<2 and records[-1]["cutoff_memo_hit"],
             suite_seconds=round(time.perf_counter()-suite_start,3),budget_scope="INDEPENDENT_ACCEPTANCE_PHASES_NOT_LIVE_TICK",
             ledger_bytes_unchanged=True,ledger_matches_original_snapshot=True,
             provider_queries=0,production_changed=False,
@@ -312,13 +312,14 @@ def main():
     try:
         env=environment_identity();env["cohort_index_sha256"]=file_sha(Path(__file__))
         env["cohort_cache_sha256"]=file_sha(Path(c.__file__))
+        env["cohort_sqlite_sha256"]=file_sha(Path(storage.__file__))
         def deny(event,params):
             if event in ("socket.connect","socket.getaddrinfo","socket.gethostbyname","socket.gethostbyaddr","socket.sendto",
                          "subprocess.Popen","os.system","os.posix_spawn","os.exec"):raise PermissionError("INDEX_NETWORK_FORBIDDEN")
         sys.addaudithook(deny)
         call=(args.snapshot,args.snapshot_sha,args.output,env,args.season,emit,args.strict_rehash)
         emit(asyncio.run(monitored(*call)) if args.phased_loop else run(*call));return 0
-    except (OSError,ValueError,KeyError,TypeError,IntegrityRefused) as exc:
+    except (OSError,ValueError,KeyError,TypeError,IntegrityRefused,sqlite3.Error) as exc:
         emit(dict(status="COHORT_INDEX_REFUSED",reason=profile.safe_reason(exc),
                   provider_queries=0,production_changed=False));return 2
 

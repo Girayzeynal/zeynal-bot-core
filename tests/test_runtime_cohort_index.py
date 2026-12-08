@@ -103,7 +103,7 @@ class IndexTests(TestCase):
     def test_parity_failure_does_not_publish(self):
         with self.assertRaisesRegex(ValueError,"INDEX_COHORT_PARITY_FAILED"):
             i.cached(self.reader(),self.out,self.scope,NOW,expected_sha="0"*64)
-        self.assertEqual(list(self.out.glob("index-*.json")),[])
+        self.assertEqual(list(self.out.glob("index-*.sqlite")),[])
 
     def test_cached_index_refuses_changed_missing_box(self):
         rows,_=self.replay(NOW);row=rows[0][0]
@@ -114,10 +114,40 @@ class IndexTests(TestCase):
 
     def test_cached_index_digest_tamper_refused(self):
         rows,_=self.replay(NOW)
-        path=next(self.out.glob("index-*.json"));w=json.loads(path.read_text())
-        w["payload"]["feeds"][0]["ingested"]=1;path.write_text(json.dumps(w))
+        import sqlite3
+        path=next(self.out.glob("index-*.sqlite"))
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE records SET raw=? WHERE kind='feed'",(b'{}',))
         with self.assertRaisesRegex(ValueError,"INDEX_CHECKPOINT_PIN"):
             i.cached(self.reader(),self.out,self.scope,NOW,expected_sha=digest(rows))
+
+
+    def test_cutoff_memo_avoids_full_replay_but_validates_inputs(self):
+        early,_=self.replay(self.ingested-1)
+        later,_=self.replay(NOW)
+        with patch.object(i.Index,"replay",side_effect=AssertionError("memo recompute")):
+            rows,m=i.cached(self.reader(),self.out,self.scope,self.ingested-1,expected_sha=digest(early),memo=True)
+        self.assertEqual(rows,early);self.assertTrue(m["cutoff_memo_hit"])
+        self.assertEqual(m["physical_reads"],0);self.assertEqual(m["index_transactions"],0)
+        self.assertGreater(m["metadata_stat_calls"],0)
+        # Editing bytes in place does not change directory mtime. Must refuse.
+        p=self.data/"live-nba/assets/source-first.json"
+        before=p.parent.stat().st_mtime_ns
+        p.write_bytes(p.read_bytes()+b" ")
+        self.assertEqual(p.parent.stat().st_mtime_ns,before)
+        with self.assertRaisesRegex(ValueError,"COHORT_METADATA_CHANGED"):
+            i.cached(self.reader(),self.out,self.scope,self.ingested-1,expected_sha=digest(early),memo=True)
+
+    def test_one_bulk_transaction_and_memo_tamper(self):
+        import sqlite3
+        rows,m=self.replay(NOW)
+        self.assertEqual(m["index_transactions"],1)
+        self.assertEqual(m["raw_hash_calls"],m["physical_reads"])
+        path=next(self.out.glob("index-*.sqlite"))
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE records SET raw=? WHERE kind='memo'",(b'{}',))
+        with self.assertRaisesRegex(ValueError,"INDEX_CHECKPOINT_PIN"):
+            i.cached(self.reader(),self.out,self.scope,NOW,expected_sha=digest(rows),memo=True)
 
 
 class PhasedAcceptanceTests(TestCase):

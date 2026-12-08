@@ -74,7 +74,8 @@ class FrozenInputs:
     def __init__(self,snapshot,data,manifest):
         self.snapshot=snapshot;self.data=data;self.store=roots(data)
         self.pins=manifest["inputs"]["original_file_pins"]
-        self.reads={};self.missing=set();self.expected_feed={};self.physical_reads=0;self.physical_bytes=0
+        self.reads={};self.missing=set();self.read_parents={};self.physical_reads=0;self.physical_bytes=0
+        self.raw_hash_calls=0;self.raw_hash_seconds=0.0
         self.metadata_checks=0;self.metadata_scans=0;self.metadata_stat_calls=0;self.metadata_seconds=0.0
         self.feed_order=self.members()
         # The remapped wrapper isn't itself pinned by the original manifest.
@@ -89,20 +90,45 @@ class FrozenInputs:
         p=local_path(p)
         if not p.is_relative_to(self.data):raise ValueError("COHORT_PATH_OUTSIDE_COPY")
         return p.relative_to(self.data).as_posix()
-    def record(self,p,raw,fp,expected):
-        if raw_pin(raw)!=expected:raise ValueError("COHORT_RAW_PIN")
+    def record(self,p,actual,fp,expected):
+        if actual!=expected:raise ValueError("COHORT_RAW_PIN")
         key=str(p);value=dict(pin=expected,stamp=fp)
         if key in self.reads and self.reads[key]!=value:raise ValueError("COHORT_REPEAT_PIN")
         if len(self.reads)>=MAX_DEPS and key not in self.reads:raise ValueError("COHORT_DEPENDENCY_LIMIT")
         self.reads[key]=value
+    def read_once(self,p,limit):
+        parent=p.parent
+        if parent not in self.read_parents:
+            initial=directory_stamp(parent)
+            if initial is None:raise ValueError("COHORT_SOURCE_PARENT_MISSING")
+            self.read_parents[parent]=initial
+        # O_NOFOLLOW on the leaf, parent identity checked at admission and
+        # at bulk validation. Hash the bytes from this same bounded read once.
+        fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as f:
+            before=os.fstat(f.fileno());fp=fingerprint(before)
+            if not stat.S_ISREG(before.st_mode) or before.st_size>limit:
+                raise ValueError("COHORT_INPUT_LIMIT_OR_TYPE")
+            raw=f.read(limit+1)
+            if len(raw)!=before.st_size or fingerprint(os.fstat(f.fileno()))!=fp:
+                raise ValueError("COHORT_INPUT_CHANGED")
+        after=p.lstat()
+        if not stat.S_ISREG(after.st_mode) or fingerprint(after)!=fp:
+            raise ValueError("COHORT_INPUT_CHANGED")
+        start=time.perf_counter();actual=raw_pin(raw)
+        self.raw_hash_seconds+=time.perf_counter()-start;self.raw_hash_calls+=1
+        self.physical_reads+=1;self.physical_bytes+=len(raw)
+        return raw,fp,actual
+
     def read(self,p,limit=MAX_FILE):
-        p=local_path(p);rel=self.rel(p)
-        raw,fp=bounded_read(p,limit);self.physical_reads+=1;self.physical_bytes+=len(raw)
+        p=self.path_for(str(p))
+        if not p.is_relative_to(self.data):raise ValueError("COHORT_PATH_OUTSIDE_COPY")
+        rel=p.relative_to(self.data).as_posix()
+        raw,fp,actual=self.read_once(p,limit)
         if p.parent==self.store.root and p.name.startswith("feed-"):
             original=self.snapshot/"evidence/feeds"/p.name
-            original_raw,original_fp=bounded_read(original,4096)
-            self.physical_reads+=1;self.physical_bytes+=len(original_raw)
-            self.record(original,original_raw,original_fp,self.pins.get(rel))
+            original_raw,original_fp,original_pin=self.read_once(original,4096)
+            self.record(original,original_pin,original_fp,self.pins.get(rel))
             old=json.loads(original_raw);ref=old["payload"]
             if digest(ref)!=old["sha256"] or ref["league"]!="NBA":raise ValueError("COHORT_ORIGINAL_FEED_PIN")
             old_path=Path(ref["path"])
@@ -114,10 +140,10 @@ class FrozenInputs:
             new=dict(ref,path=str(self.data/candidates[0]))
             remapped=dict(payload=new,sha256=digest(new))
             if json.loads(raw)!=remapped:raise ValueError("COHORT_FEED_REMAP_PIN")
-            expected=raw_pin(raw)
+            expected=actual
         else:
             expected=self.pins.get(rel)
-        self.record(p,raw,fp,expected)
+        self.record(p,actual,fp,expected)
         return raw.decode("utf-8")
     def build(self,year,cutoff):
         if threading.active_count()!=1:raise ValueError("COHORT_DEDICATED_PROCESS_REQUIRED")
@@ -170,6 +196,7 @@ class FrozenInputs:
         parents=set(expected)|set(absent)|{self.store.root}
         for parent in sorted(parents):
             before=directory_stamp(parent)
+            if parent in self.read_parents and before!=self.read_parents[parent]:raise ValueError("COHORT_DIRECTORY_CHANGED")
             wanted=expected[parent];missing=absent[parent]
             self.metadata_checks+=len(wanted)+len(missing)
             found={};feed_order=[]
@@ -202,7 +229,8 @@ class FrozenInputs:
     def stats(self):
         return dict(physical_reads=self.physical_reads,physical_bytes=self.physical_bytes,
                     metadata_checks=self.metadata_checks,metadata_scans=self.metadata_scans,
-                    metadata_stat_calls=self.metadata_stat_calls,metadata_seconds=round(self.metadata_seconds,3))
+                    metadata_stat_calls=self.metadata_stat_calls,metadata_seconds=round(self.metadata_seconds,3),
+                    raw_hash_calls=self.raw_hash_calls,raw_hash_seconds=round(self.raw_hash_seconds,3))
 
 
 def identity(snapshot_sha,cutoff,year,env):
