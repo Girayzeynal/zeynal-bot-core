@@ -5,7 +5,8 @@ Exact process identity and rollback config are captured in memory before
 requesting shutdown. No tokens are printed or saved. If proc/lock evidence
 is inaccessible, refuse before stopping anything. The original staging
 release is restored in the foreground after the private one-shot test.
-No Fly.io / production deploy or normal-publication switch is implemented.
+Normal-scheduler acceptance is a separate opt-in using the same rollback.
+No Fly.io / production deploy or new V3 publication switch is implemented.
 """
 import argparse
 import fcntl
@@ -105,6 +106,20 @@ def candidate_env(old,repo,release,session,nonce):
         ENABLE_LEGACY_SCHEDULER="0")
     return env
 
+def normal_candidate_env(old,repo,release,session,worker_repo,prior):
+    # Keep the original isolated staging configuration, not production secrets
+    # from this controller. Hold commercial providers for this acceptance only.
+    env=dict(old["env"])
+    for key in ("ZEYNAL_V3_PRIVATE_CUTOVER","ZEYNAL_V3_PRIVATE_SESSION","ZEYNAL_V3_PRIVATE_NONCE"):
+        env.pop(key,None)
+    env.update(PYTHONPATH=str(repo),PYTHONDONTWRITEBYTECODE="1",ZEYNAL_RELEASE_SHA=release,
+        ZEYNAL_V3_NORMAL_ACCEPTANCE="1",ZEYNAL_V3_NORMAL_SESSION=str(session),
+        ZEYNAL_V3_NORMAL_PRIOR=str(prior),ZEYNAL_V3_NORMAL_WORKER_REPO=str(worker_repo),
+        ZEYNAL_TEST_PROVIDER_QUOTA_HOLD="1",ZEYNAL_STAGING_ACCEPTANCE_NO_ODDS="1",
+        ODDS_API_KEY="",THE_ODDS_API_KEY="",ENABLE_LEGACY_SCHEDULER="0")
+    return env
+
+
 def read_json(path):
     if path.is_symlink():raise ValueError("CUTOVER_RECEIPT_SYMLINK")
     return json.loads(read_small(path,2*1024**2))
@@ -167,9 +182,17 @@ def stop_owned(child):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--release-sha",required=True);p.add_argument("--controlled-private-cutover",action="store_true")
+    p.add_argument("--release-sha",required=True)
+    modes=p.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--controlled-private-cutover",action="store_true")
+    modes.add_argument("--controlled-normal-scheduler",action="store_true")
+    p.add_argument("--worker-repo",type=Path)
+    p.add_argument("--prior-session",type=Path)
     a=p.parse_args()
-    if not a.controlled_private_cutover:p.error("explicit opt-in required")
+    if a.controlled_normal_scheduler and not (a.worker_repo and a.prior_session):
+        p.error("worker repo and prior session required")
+    if a.controlled_private_cutover and (a.worker_repo or a.prior_session):
+        p.error("normal scheduler options not allowed in private mode")
     os.umask(0o077);home=Path.home();repo=local_path(Path(__file__).resolve().parents[1]);clean_repo(repo,a.release_sha)
     workspace=local_path(home/"zeynal-live-v3-canary")
     if not workspace.is_dir() or workspace.stat().st_mode&0o077:raise ValueError("PRIVATE_WORKSPACE_REQUIRED")
@@ -181,6 +204,14 @@ def main():
         raise ValueError("PREVIOUS_DEVICE_ACCEPTANCE_REQUIRED")
     hist=home/"zeynal-first-turn-v3.PDom8x"
     HistoricalRows(hist/"snapshot",hist/"v3-worker-accept.OP3VJg/verified-audit.json")
+    if a.controlled_normal_scheduler:
+        from hybrid_engine.runtime_v3_normal_acceptance import WORKER_SHA,verify_prior
+        worker_repo=local_path(a.worker_repo)
+        prior=local_path(a.prior_session)
+        if prior.parent!=workspace/"private-cutovers" or not prior.is_dir() or prior.stat().st_mode&0o077:
+            raise ValueError("NORMAL_PRIOR_SCOPE")
+        clean_repo(worker_repo,WORKER_SHA)
+        verify_prior(prior)
     token_path=local_path(home/".zeynal-elite-test-token")
     token=read_small(token_path,512).decode().strip()
     if not re.fullmatch("[1-9][0-9]{0,15}:[A-Za-z0-9_-]{20,128}",token):raise ValueError("TEST_TOKEN_FORMAT")
@@ -197,7 +228,9 @@ def main():
             old_pid=old["pid"],old_process_start=old["start"],argv_sha256=hashlib.sha256(json.dumps(old["argv"]).encode()).hexdigest(),
             candidate_release_sha=a.release_sha,production_changed=False,normal_publication_enabled=False))
         print("Rollback SHA:",old["sha"],"\nCandidate:",a.release_sha,"\nEvidence:",session,flush=True)
-        print("Existing staging will be stopped only for ONE private acceptance, then restored here.",flush=True)
+        print("Existing staging will be stopped for ONE "+
+            ("normal scheduler" if a.controlled_normal_scheduler else "private")+
+            " acceptance, then restored here.",flush=True)
         if input("Type CUTOVER to authorize the temporary staging switch: ").strip()!="CUTOVER":
             raise ValueError("CUTOVER_NOT_AUTHORIZED")
         if not same_process(old,token,lock,home):raise ValueError("OLD_PROCESS_IDENTITY_CHANGED")
@@ -216,16 +249,32 @@ def main():
             if not stopped:raise ValueError("OLD_POLLER_DID_NOT_EXIT_NO_NEW_POLLER")
             clean_repo(old["repo"],old["sha"]);clean_repo(repo,a.release_sha)
             active=control/"active-release";pointer(active,old["repo"]);pointer(active,repo)
-            env=candidate_env(old,repo,a.release_sha,session,nonce)
+            env=(normal_candidate_env(old,repo,a.release_sha,session,worker_repo,prior)
+                 if a.controlled_normal_scheduler else candidate_env(old,repo,a.release_sha,session,nonce))
             os.set_inheritable(fd,True)
             # Candidate logs remain private. No raw Bot API URLs in console.
             with (session/"candidate.log").open("xb") as log:
                 child=subprocess.Popen(old["argv"],executable=old["exe"],cwd=active,env=env,pass_fds=(fd,),
                     stdout=log,stderr=subprocess.STDOUT)
-            ready=await_document(child,session/"ready.json",35)
-            if ready is None or ready.get("release_sha")!=a.release_sha:raise ValueError("CANDIDATE_NOT_READY")
-            print("Send to your existing private Telegram test bot:",ready["command"],flush=True)
-            r=await_private_receipt(child,session,a.release_sha,ready)
+            if a.controlled_normal_scheduler:
+                ready=await_document(child,session/"scheduler-ready.json",120)
+                if ready is None or ready.get("host_release_sha")!=a.release_sha:
+                    raise ValueError("NORMAL_SCHEDULER_NOT_READY")
+                print("Normal polling ready; no Telegram command required.",flush=True)
+                attempt=await_document(child,session/"scheduler-attempt.json",600)
+                if attempt is None or attempt.get("host_release_sha")!=a.release_sha:
+                    raise ValueError("NORMAL_SCHEDULER_STAGE_NOT_OBSERVED")
+                r=await_document(child,session/"scheduler-receipt.json",150)
+                if (r is None or r.get("host_release_sha")!=a.release_sha
+                    or r.get("worker_release_sha")!=WORKER_SHA
+                    or r.get("prior_private_receipt_sha256")!=ready.get("prior_private_receipt_sha256")
+                    or r.get("scheduler_started_at_utc")!=attempt.get("scheduler_started_at_utc")):
+                    raise ValueError("NORMAL_SCHEDULER_RECEIPT_NOT_OBSERVED")
+            else:
+                ready=await_document(child,session/"ready.json",35)
+                if ready is None or ready.get("release_sha")!=a.release_sha:raise ValueError("CANDIDATE_NOT_READY")
+                print("Send to your existing private Telegram test bot:",ready["command"],flush=True)
+                r=await_private_receipt(child,session,a.release_sha,ready)
             print(json.dumps(r,sort_keys=True),flush=True)
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,KeyboardInterrupt) as exc:
             reason=str(exc) if isinstance(exc,ValueError) and re.fullmatch("[A-Z0-9_]{1,120}",str(exc)) else type(exc).__name__
