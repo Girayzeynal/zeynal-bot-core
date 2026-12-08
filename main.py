@@ -631,8 +631,9 @@ async def main_async(staging_args=None):
         polling = True
         logger.info("Bot polling started")
         if staging:
-            from hybrid_engine.runtime_v3_normal_acceptance import install as install_normal_v3_acceptance
-            install_normal_v3_acceptance(app)
+            if os.getenv('ZEYNAL_V3_NORMAL_ACCEPTANCE')=='1':
+                from hybrid_engine.runtime_v3_normal_acceptance import install as install_normal_v3_acceptance
+                install_normal_v3_acceptance(app)
             await asyncio.Event().wait()
             return
         if os.getenv('ZEYNAL_VERIFIED_RESULT_POLL','0')=='1':
