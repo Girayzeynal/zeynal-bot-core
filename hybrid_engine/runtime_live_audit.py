@@ -147,7 +147,13 @@ class LiveAudit:
             for pos,snapshot,key in jobs:
                 value=current.get(key)
                 if value is None:continue
-                for name,rawpin in value.get("historical_raw_pins",{}).items():
+                imported=value.get("historical_raw_pins")
+                if imported is None:continue
+                expected_row=self.historical.row(snapshot)
+                if (expected_row is None or set(imported)!={name for name,pin in dependencies(snapshot)}
+                    or any(value[k]!=expected_row[k] for k in ("source_audit","input_profile","calibration_inputs"))):
+                    raise ValueError("LIVE_AUDIT_IMPORTED_ROW_BINDING")
+                for name,rawpin in imported.items():
                     if rawpin!=self.historical.expected(name):raise ValueError("LIVE_AUDIT_IMPORTED_PIN")
                     reader.pins[name]=rawpin
         for pos,snapshot,key in jobs:

@@ -53,3 +53,41 @@ class FastAcceptanceTests(TestCase):
             selected.clock_max=100;witness["generation_sha256"]="different"
             adapter.cohort("NBA",2026,200,witness=witness)
             self.assertFalse(adapter.last["reference_parity"])
+
+
+    def test_verified_historical_row_transfers_and_warm_reuses(self):
+        with TemporaryDirectory() as d:
+            root=Path(d).resolve();assets=root/"source/assets";assets.mkdir(parents=True)
+            db=root/"source/ledger.sqlite";db.write_bytes(b"ledger")
+            scratch=root/"audit";scratch.mkdir()
+            raw=b'{"value":1}';(assets/"a.json").write_bytes(raw)
+            ref=dict(file="a.json",sha256=c.digest({"value":1}))
+            snapshot=dict(input_asset=ref,prepared_asset=ref,source_assets=[ref])
+            snapsha=c.digest(snapshot)
+            source_audit=dict(snapshot_sha256=snapsha,status="VERIFIED_WITH_LIMITATIONS",
+                frozen_history_features_reconstructed=True,replay_only=False)
+            row=dict(source_audit=source_audit,input_profile=dict(snapshot_sha256=snapsha),calibration_inputs={})
+            historical=SimpleNamespace(row=lambda _:row,
+                expected=lambda name:dict(size=len(raw),sha256=hashlib.sha256(raw).hexdigest()))
+            def prepare(*args,**kwargs):
+                return dict(before="ledger",integrity="ok",jobs=[(0,snapshot)],rows=[{}])
+            def finish(path,p,rows,**kwargs):
+                self.assertEqual(rows,[row])
+                return dict(database_bytes_unchanged=True,performance_status="READ_ONLY_NATIVE_VERIFIED")
+            with patch.object(a,"implementation",return_value="a"*64), \
+                 patch.object(a,"ledger_identity",return_value=("ledger",1)), \
+                 patch.object(a.plan,"prepare",side_effect=prepare), \
+                 patch.object(a.plan,"finish",side_effect=finish), \
+                 patch.object(a.prediction_audit,"audit_snapshot",side_effect=AssertionError("scientific rerun")):
+                adapter=a.LiveAudit(scratch,db,assets,historical=historical)
+                adapter.run()
+                self.assertEqual(adapter.last["status"],"LIVE_AUDIT_COMPLETE")
+                self.assertEqual(adapter.last["transferred_rows"],1)
+                self.assertEqual(adapter.last["raw_hash_calls"],1)
+                self.assertEqual(adapter.last["physical_reads"],1)
+                adapter.run()
+                self.assertEqual(adapter.last["reused_rows"],1)
+                self.assertEqual(adapter.last["physical_reads"],0)
+                # A changed asset must no longer be admitted by the old row.
+                (assets/"a.json").write_bytes(b'{"value":2}')
+                with self.assertRaisesRegex(AssertionError,"scientific rerun"):adapter.run()
