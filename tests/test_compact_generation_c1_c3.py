@@ -1,5 +1,6 @@
 """Synthetic structural tests: never native acceptance or production evidence."""
 import os
+import errno
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from hybrid_engine.boxes import checked_stats
 from hybrid_engine.compact_generation_reader import (
     CompactGeneration, AUDIT_COUNT, PIN_COUNT, FORMAT, MAX_BYTES,
     digest, file_sha, science_pins)
-from hybrid_engine.compact_generation_export import write_snapshot
+from hybrid_engine.compact_generation_export import write_snapshot, publish_verified, failure_details
 from hybrid_engine.compact_v3_adapter import predict_compact, assert_parity
 
 def synthetic():
@@ -160,3 +161,28 @@ class CompactTests(TestCase):
         r=self.build()
         with self.assertRaisesRegex(ValueError,"COMPACT_LABEL_CLOSURE"):
             self.reader(r)
+
+    def test_atomic_publish_no_hardlink_or_overwrite(self):
+        r=self.build()
+        target=self.path.parent/"accepted.sqlite"
+        with patch("os.link",side_effect=OSError(errno.EPERM,"hardlink refused")):
+            publish_verified(self.path,target,r["file_sha256"])
+        self.assertFalse(self.path.exists())
+        self.assertEqual(file_sha(target),r["file_sha256"])
+        self.path.write_bytes(b"second candidate")
+        with self.assertRaises(Exception):
+            publish_verified(self.path,target,file_sha(self.path))
+        self.assertEqual(file_sha(target),r["file_sha256"])
+        self.assertEqual(self.path.read_bytes(),b"second candidate")
+
+    def test_oserror_diagnostic_keeps_errno_not_full_path(self):
+        try:
+            raise OSError(errno.EPERM,"private exception detail","/private/secret/evidence.json")
+        except OSError as exc:
+            result=failure_details(exc)
+        self.assertEqual(result["errno"],errno.EPERM)
+        self.assertEqual(result["errno_name"],"EPERM")
+        self.assertEqual(result["filename"],"evidence.json")
+        self.assertNotIn("/private/secret",str(result))
+        self.assertNotIn("private exception detail",str(result))
+        self.assertTrue(result["frames"])
