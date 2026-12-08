@@ -186,7 +186,9 @@ def main():
             except BlockingIOError:pass
             else:raise ValueError("OLD_SINGLE_POLLER_LOCK_NOT_HELD")
             os.kill(old["pid"],signal.SIGINT);signal_sent=True
-            stopped=acquire_after_exit(fd,old)
+            # Existing StageJournal shields and drains admitted scientific work.
+            # Do not mistake a graceful long shutdown for a free polling slot.
+            stopped=acquire_after_exit(fd,old,seconds=180)
             if not stopped:raise ValueError("OLD_POLLER_DID_NOT_EXIT_NO_NEW_POLLER")
             clean_repo(old["repo"],old["sha"]);clean_repo(repo,a.release_sha)
             active=control/"active-release";pointer(active,old["repo"]);pointer(active,repo)
@@ -202,6 +204,12 @@ def main():
             r=await_document(child,session/"receipt.json",245)
             if r is None or r.get("release_sha")!=a.release_sha:raise ValueError("PRIVATE_E2E_RECEIPT_NOT_OBSERVED")
             print(json.dumps(r,sort_keys=True),flush=True)
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,KeyboardInterrupt) as exc:
+            reason=str(exc) if isinstance(exc,ValueError) and re.fullmatch("[A-Z0-9_]{1,120}",str(exc)) else type(exc).__name__
+            failure=dict(status="CONTROLLED_CUTOVER_NOT_ACCEPTED",reason=reason,old_signal_sent=signal_sent,
+                old_exit_confirmed=stopped,production_changed=False,normal_publication_enabled=False)
+            write_once(session/"controller-failure.json",failure)
+            print(json.dumps(failure,sort_keys=True),flush=True)
         finally:
             # Never create a second poller if candidate termination is uncertain.
             if child is not None and not stop_owned(child):
