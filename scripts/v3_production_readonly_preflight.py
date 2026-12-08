@@ -101,10 +101,11 @@ def db_inventory(path):
                 "THEN s.payload END, s.sha256, r.snapshot_sha256 "
                 "FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r "
                 "USING(league,fixture_id,model_digest) LIMIT 1001")
-            counts = {}; native = 0; incomplete = 0; mismatch = 0; total = 0
+            counts = {}; native = 0; incomplete = 0; mismatch = 0; total = 0; size = 0
             for league, raw, sha, receipt_sha in rows:
                 total += 1
-                if total > 1000:
+                size += len(raw.encode('utf-8')) if isinstance(raw, str) else 0
+                if total > 1000 or size > 48 * 1024 * 1024 or time.monotonic() >= deadline:
                     result["sample_truncated"] = True
                     break
                 label = league if league in ("NBA", "EUROLEAGUE", "EUROCUP") else "OTHER"
@@ -158,6 +159,7 @@ def inspect():
                   main_default_process_count=len(processes),
                   data_mount_present=os.path.ismount("/data"),
                   provider_queries=0, production_changed=False, publication_enabled=False,
+                  publication_scope='NEW_V3_PREFLIGHT_ONLY_NOT_EXISTING_PRODUCTION',
                   production_live_v3_worker_integration_verified=False,
                   rollback_identity_verified=False)
     if app != APP or len(processes) != 1:
