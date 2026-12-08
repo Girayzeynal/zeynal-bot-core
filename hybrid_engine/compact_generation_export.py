@@ -5,6 +5,8 @@ Native audit cache is reused only through the existing generation validator.
 Any changed baseline count refuses this acceptance; no truncation.
 """
 import argparse
+import errno
+import traceback
 from contextlib import closing
 import json
 import os
@@ -29,6 +31,32 @@ from hybrid_engine.forward_nba_results import read_confirmed
 from hybrid_engine.snapshot_input_batches import exclusive
 from hybrid_engine.time_policy import PREMATCH_MINIMUM_LEAD_SECONDS
 from types import SimpleNamespace
+from hybrid_engine.p0_segment_storage import _rename_noreplace, _sync_dir
+
+_STAGE = "INITIALIZE"
+
+def stage(name):
+    global _STAGE
+    _STAGE = name
+    print(json.dumps(dict(stage=name),sort_keys=True),file=sys.stderr,flush=True)
+
+def failure_details(exc):
+    # Never echo exception strings, file paths or locals that may contain secrets.
+    frames = traceback.extract_tb(exc.__traceback__)
+    code = getattr(exc, "errno", None)
+    return dict(stage=_STAGE, errno=code, errno_name=errno.errorcode.get(code),
+                filename=Path(exc.filename).name if isinstance(getattr(exc,"filename",None),str) else None,
+                frames=[dict(module=Path(f.filename).name,function=f.name,line=f.lineno)
+                        for f in frames[-8:]])
+
+def publish_verified(pending, output, expected_sha):
+    # Reuse the existing PRoot-safe, kernel-enforced no-replace publication.
+    # Never hard-link or replace a previously accepted generation.
+    _rename_noreplace(pending, output)
+    _sync_dir(output.parent)
+    _sync_dir(pending.parent)
+    if pending.exists() or file_sha(output) != expected_sha:
+        raise ValueError("COMPACT_ATOMIC_PUBLICATION_PIN")
 
 def write_snapshot(path, tables, meta):
     """Fresh file only; never overwrite an admitted generation."""
@@ -143,9 +171,13 @@ def compile_generation(data, workspace, old_snapshot, old_report, output, year):
         raise ValueError("COMPACT_FRESH_OUTPUT_REQUIRED")
     if not output.parent.is_dir():
         raise ValueError("COMPACT_OUTPUT_PARENT")
+    stage("HISTORICAL_EVIDENCE")
     historical = HistoricalRows(old_snapshot,old_report)
+    stage("CANARY_LOCK")
     with exclusive(workspace/"canary.lock"):
+        stage("NATIVE_AUDIT")
         originals, audit_rows, pins, report, audit_meta, ledger_before, asset_gen = verified_audit(data,workspace,historical)
+        stage("COHORT_REFERENCE")
         cutoff = int(time.time())
         worker = build_worker(data, compare=False,
                               witness=prior_witness(workspace/"reference-1fa3db4.json"),
@@ -154,7 +186,9 @@ def compile_generation(data, workspace, old_snapshot, old_report, output, year):
         cohort_meta = worker.store.adapter.last
         if not cohort_meta["reference_parity"] or digest(cohort) != cohort_meta["cohort_sha256"]:
             raise ValueError("COMPACT_REFERENCE_COHORT_PARITY")
+        stage("MODEL_FIT")
         model = nba_dynamic.fit(cohort,cutoff_utc=cutoff)
+        stage("FIXTURE_LABEL_BINDING")
         fixtures = {}
         for entry in originals:
             p = entry["snapshot"]
@@ -199,7 +233,9 @@ def compile_generation(data, workspace, old_snapshot, old_report, output, year):
         # Use a private staging directory; never expose the final path before parity.
         with tempfile.TemporaryDirectory(prefix=".compact-",dir=output.parent) as temp:
             pending = Path(temp)/"generation.sqlite"
+            stage("SQLITE_COMPILE")
             receipt = write_snapshot(pending,tables,meta)
+            stage("SQLITE_READER_AND_PARITY")
             with CompactGeneration(pending,expected_file_sha256=receipt["file_sha256"],
                                    expected_manifest_sha256=receipt["manifest_sha256"]) as reader:
                 # Independent fit from SQLite at the same data cutoff. The real
@@ -226,14 +262,12 @@ def compile_generation(data, workspace, old_snapshot, old_report, output, year):
                                          markets=sig["markets"]))
                 if not outcomes:
                     raise ValueError("COMPACT_NO_NUMERICAL_PARITY_FIXTURE")
+            stage("SOURCE_STABILITY")
             if (ledger_identity(data/"live-nba/nba-hybrid.sqlite") != ledger_before or
                 asset_gen.verify() != audit_meta["generation_sha256"]):
                 raise ValueError("COMPACT_SOURCE_CHANGED_DURING_EXPORT")
-            # O_EXCL-equivalent atomic publication, no overwrite on name race.
-            os.link(pending,output)
-            fd=os.open(output.parent,os.O_RDONLY|os.O_DIRECTORY)
-            try:os.fsync(fd)
-            finally:os.close(fd)
+            stage("ATOMIC_GENERATION_PUBLICATION")
+            publish_verified(pending,output,receipt["file_sha256"])
         return dict(status="COMPACT_C1_C3_DEVICE_PASS",parity=True,refit_parity=True,
                     source_cohort_parity=True,scenarios=10000,size_limit_bytes=MAX_BYTES,
                     audit_rows=AUDIT_COUNT,source_pins=PIN_COUNT,cohort_rows=len(cohort),
@@ -270,7 +304,7 @@ def main():
             reason=reason if reason.isascii() and reason.replace("_","").isalnum() and len(reason)<120
             else "COMPACT_EXPORT_OR_EVIDENCE_FAILURE",
             error_type=type(exc).__name__,provider_queries=0,publication_enabled=False,
-            production_changed=False)),flush=True)
+            production_changed=False,**failure_details(exc))),flush=True)
         return 2
 
 if __name__=="__main__":
