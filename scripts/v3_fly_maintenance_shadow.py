@@ -15,16 +15,20 @@ from scripts import v3_fly_shadow as core
 from hybrid_engine.compact_generation_reader import hexpin
 from hybrid_engine.sequential_runtime import meminfo, MIB
 
+def _is_legacy_main_process(cmdline, executable):
+    argv=cmdline.split(b"\\0")
+    return (any(v in (b"main.py",b"/app/main.py") for v in argv[:4])
+            and b"--staging" not in argv
+            and Path(executable).name.startswith("python"))
+
 def assert_legacy_absent():
     found=[]
     for p in Path("/proc").iterdir():
         if not p.name.isdigit():
             continue
         try:
-            argv=(p/"cmdline").read_bytes().split(b"\\0")
-            if not any(v in (b"main.py",b"/app/main.py") for v in argv[:4]):
-                continue
-            if b"--staging" in argv or not Path(os.readlink(p/"exe")).name.startswith("python"):
+            if not _is_legacy_main_process((p/"cmdline").read_bytes(),
+                                           os.readlink(p/"exe")):
                 continue
             found.append(int(p.name))
         except (OSError,IndexError):
