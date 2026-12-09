@@ -178,8 +178,17 @@ def rotation_score_delta(cut,cohort,inputs):
     rotations=inputs['scenarios']['teams']
     # Retain every directory ID. Unseen players get no allocated historical
     # role (not a DNP inference); the missing support is explicitly reported.
-    base=[{pid:rotations[s]['baseline_hypothetical_minutes'].get(pid,0.)
-           for pid in inputs['rosters'][s]['players']} for s in sides]
+    # Current production packets carry an explicit roster directory. Older
+    # archived/synthetic rotation inputs may predate that envelope; retain
+    # their complete baseline key set rather than failing or dropping players.
+    directories=inputs.get('rosters') or {}
+    base=[]
+    for s in sides:
+        players_for_side=(directories.get(s) or {}).get('players')
+        if not isinstance(players_for_side,(list,tuple)):
+            players_for_side=sorted(rotations[s]['baseline_hypothetical_minutes'])
+        base.append({pid:rotations[s]['baseline_hypothetical_minutes'].get(pid,0.)
+                     for pid in players_for_side})
     control,control_pace,control_rating=predict(base,control=True)
     baseline,baseline_pace,baseline_rating=predict(base)
     gate=nba_participation_gate(review,cut.cutoff_utc)
