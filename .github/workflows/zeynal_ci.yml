@@ -1,0 +1,142 @@
+name: Zeynal hybrid CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: zeynal-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-userland-runner:
+    name: detect-userland-runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      online: ${{ steps.detect.outputs.online }}
+    steps:
+      - name: Detect an online UserLAnd runner without waiting for a queued job
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" --jq '.runners[] | select(.status == "online" and any(.labels[]; .name == "userland")) | .id' || true)"
+          if [[ -n "$ids" ]]; then
+            echo "online=true" >> "$GITHUB_OUTPUT"
+            echo "USERLAND_RUNNER_ONLINE=true"
+          else
+            echo "online=false" >> "$GITHUB_OUTPUT"
+            echo "USERLAND_RUNNER_ONLINE=false; native job will be skipped"
+          fi
+
+  cloud-ci:
+    name: cloud-ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MALLOC_ARENA_MAX: '1'
+      ZEYNAL_OFFLINE_CI: '1'
+      TELEGRAM_BOT_TOKEN: ''
+      BOT_TOKEN: ''
+      ODDS_API_KEY: ''
+      API_SPORTS_KEY: ''
+      API_BASKETBALL_KEY: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build isolated offline test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/Dockerfile.zeynal-ci <<'EOF'
+          FROM python:3.11-slim
+          ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MALLOC_ARENA_MAX=1 ZEYNAL_OFFLINE_CI=1
+          WORKDIR /app
+          COPY requirements.txt requirements-test.txt ./
+          RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
+          COPY . .
+          CMD ["sh", "-c", "python -m compileall -q core hybrid_engine scripts tests && python -m pytest -q -ra -p no:cacheprovider tests"]
+          EOF
+          docker build --pull -f /tmp/Dockerfile.zeynal-ci -t zeynal-offline-ci .
+      - name: Run complete unit, integration, V3 format and Iddaa suite with network disabled
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges zeynal-offline-ci
+
+  userland-native-ci:
+    name: userland-native-ci
+    needs: [detect-userland-runner]
+    if: needs.detect-userland-runner.outputs.online == 'true'
+    runs-on: [self-hosted, userland]
+    timeout-minutes: 20
+    continue-on-error: false
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MALLOC_ARENA_MAX: '1'
+      ZEYNAL_OFFLINE_CI: '1'
+      TELEGRAM_BOT_TOKEN: ''
+      BOT_TOKEN: ''
+      ODDS_API_KEY: ''
+      API_SPORTS_KEY: ''
+      API_BASKETBALL_KEY: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native proot runtime and run the same synthetic suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          test -f /etc/os-release
+          . /etc/os-release
+          printf 'NATIVE_OS=%s\n' "${PRETTY_NAME:-unknown}"
+          python3 -m venv "$RUNNER_TEMP/zeynal-native-venv"
+          "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m pip install --disable-pip-version-check -r requirements.txt -r requirements-test.txt
+          "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m compileall -q core hybrid_engine scripts tests
+          "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m pytest -q -ra -p no:cacheprovider tests
+
+  ci-summary:
+    name: ci-summary
+    if: always()
+    needs: [detect-userland-runner, cloud-ci, userland-native-ci]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce cloud PASS and native PASS when runner was online
+        env:
+          RUNNER_ONLINE: ${{ needs.detect-userland-runner.outputs.online }}
+          CLOUD_RESULT: ${{ needs.cloud-ci.result }}
+          NATIVE_RESULT: ${{ needs.userland-native-ci.result }}
+        run: |
+          set -euo pipefail
+          echo "cloud-ci=$CLOUD_RESULT"
+          echo "userland-runner-online=$RUNNER_ONLINE"
+          echo "userland-native-ci=$NATIVE_RESULT"
+          test "$CLOUD_RESULT" = success
+          if [[ "$RUNNER_ONLINE" = true ]]; then
+            test "$NATIVE_RESULT" = success
+          else
+            test "$NATIVE_RESULT" = skipped
+          fi
