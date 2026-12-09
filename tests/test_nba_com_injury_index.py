@@ -60,8 +60,10 @@ class OfficialNBAComDirectoryTests(TestCase):
         self.assertFalse(result["forecast_changed"])
 
     def test_other_primary_denials_do_not_trigger_alternate_page(self):
+        original_root=self.root
         for http in (401,404,429,500):
             with self.subTest(http=http):
+                self.root=original_root/('http-'+str(http))
                 self.calls.clear()
                 self.primary_code=http
                 result=self.review()
