@@ -64,7 +64,9 @@ class ExplicitOfficialLinkTests(TestCase):
         for status in ('SOURCE_HTTP_ERROR','SOURCE_UNAVAILABLE'):
             with self.assertRaisesRegex(ValueError,'SOURCE_UNAVAILABLE'):
                 self.import_one(getter=lambda *a,**k:dict(status=status,http_status=302))
-        self.assertFalse(self.directory.exists())
+        # Keep the source failure/backoff journal; refusal means no PDF or link publication.
+        self.assertFalse(list(self.directory.glob('link-*')))
+        self.assertFalse(list(self.directory.glob('pdf-*')))
 
     def test_receipt_pin_clock_and_body_type_are_validated(self):
         for kind in ('pin','future','url','signature'):
@@ -107,11 +109,17 @@ class ExplicitOfficialLinkTests(TestCase):
     def test_revised_content_uses_later_explicit_archive_and_rejects_same_time_conflict(self):
         from hybrid_engine.boxes import publish_json
         self.import_one(); original=select_link(self.directory,'2026/2027',NOW)[0]
-        changed=dict(original,pdf_sha256='0'*64,received_at_utc=NOW+5,first_archived_at_utc=NOW+5)
+        revised_pdf=b'%PDF-1.7\nREVISED_SYNTHETIC'
+        revised_pin=hashlib.sha256(revised_pdf).hexdigest()
+        (self.directory/('pdf-'+revised_pin+'.pdf')).write_bytes(revised_pdf)
+        changed=dict(original,pdf_sha256=revised_pin,received_at_utc=NOW+5,first_archived_at_utc=NOW+5)
         path=self.directory/('link-'+digest(dict(url=URL,pdf_sha256=changed['pdf_sha256']))+'.json')
         publish_json(path,dict(payload=changed,sha256=digest(changed)))
-        self.assertEqual(select_link(self.directory,'2026/2027',NOW+5)[0]['pdf_sha256'],'0'*64)
-        conflicting=dict(changed,pdf_sha256='1'*64)
+        self.assertEqual(select_link(self.directory,'2026/2027',NOW+5)[0]['pdf_sha256'],revised_pin)
+        conflicting_pdf=b'%PDF-1.7\nCONFLICTING_SYNTHETIC'
+        conflicting_pin=hashlib.sha256(conflicting_pdf).hexdigest()
+        (self.directory/('pdf-'+conflicting_pin+'.pdf')).write_bytes(conflicting_pdf)
+        conflicting=dict(changed,pdf_sha256=conflicting_pin)
         path=self.directory/('link-'+digest(dict(url=URL,pdf_sha256=conflicting['pdf_sha256']))+'.json')
         publish_json(path,dict(payload=conflicting,sha256=digest(conflicting)))
         with self.assertRaisesRegex(ValueError,'AMBIGUOUS_CONTENT'): select_link(self.directory,'2026/2027',NOW+5)
@@ -178,10 +186,14 @@ class Explicit403FallbackTests(TestCase):
         self.assertEqual(len(r['records']),1); self.assertNotIn('official_discovery_mode',r)
 
     def test_other_http_codes_do_not_activate_403_fallback(self):
+        original_root=self.root
         for status in (401,404,429,500):
+            # Independent journals prevent the previous case's real cooldown
+            # from suppressing the next synthetic HTTP response.
+            self.root=original_root/('http-'+str(status))
             r=self.service(http=status).review(self.context)
             self.assertNotIn('official_discovery_mode',r)
-            self.assertEqual(r['official_http_status'],status)
+            self.assertEqual(r['official_http_status'],status
 
     def test_stale_link_does_not_refresh_its_clock_or_bypass_denial(self):
         self.fake.now=NOW+MAX_AGE+1
