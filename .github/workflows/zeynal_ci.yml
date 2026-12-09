@@ -28,11 +28,23 @@ jobs:
       - name: Detect an online UserLAnd runner without waiting for a queued job
         id: detect
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_RUNNER_STATUS_TOKEN }}
+          GH_RUNNER_STATUS_TOKEN: ${{ secrets.GH_RUNNER_STATUS_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" --jq '.runners[] | select(.status == "online" and any(.labels[]; .name == "userland")) | .id' || true)"
+          if [[ -z "${GH_RUNNER_STATUS_TOKEN:-}" ]]; then
+            echo "online=false" >> "$GITHUB_OUTPUT"
+            echo "USERLAND_RUNNER_ONLINE=unknown; GH_RUNNER_STATUS_TOKEN is not configured, native job will be skipped"
+            exit 0
+          fi
+          response="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" 2>/dev/null || printf '{}')"
+          if ! jq -e '.runners | type == "array"' >/dev/null 2>&1 <<< "$response"; then
+            echo "online=false" >> "$GITHUB_OUTPUT"
+            echo "USERLAND_RUNNER_ONLINE=unknown; runner API access unavailable, native job will be skipped"
+            exit 0
+          fi
+          ids="$(jq -r '.runners[] | select(.status == "online" and any(.labels[]; .name == "userland")) | .id' <<< "$response")"
           if [[ -n "$ids" ]]; then
             echo "online=true" >> "$GITHUB_OUTPUT"
             echo "USERLAND_RUNNER_ONLINE=true"
