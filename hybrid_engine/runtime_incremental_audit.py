@@ -296,9 +296,11 @@ class Session:
             self.saved+=1
         return profile
     def run(self,db):
-        # The CLI entry point runs this adapter in its own process. Do not use
-        # active_count() as a process-isolation test: unrelated runtime/library
-        # threads can exist without sharing this process's patched call path.
+        # Global function patches are permitted only from the dedicated CLI's
+        # main thread. Background-thread invocation inside a bot process is
+        # refused; unrelated library threads do not falsely reject the CLI.
+        if threading.current_thread() is not threading.main_thread():
+            raise IntegrityRefused('AUDIT_DEDICATED_PROCESS_REQUIRED')
         # The three original functions and scientific code pins stay unchanged.
         with ExitStack() as stack:
             stack.enter_context(patch.object(prediction_audit,"Assets",self.reader))
