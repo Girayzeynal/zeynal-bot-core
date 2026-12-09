@@ -26,6 +26,17 @@ def main():
             if name.startswith("/data/") and not name.startswith("/data/v3-compact/"):
                 raise PermissionError("SHADOW_LEGACY_DATA_FORBIDDEN")
     sys.addaudithook(deny)
+    # The inference worker never fits. nba_dynamic imports adaptive_models only
+    # for fit-time cohort preparation; loading that research stack pulls in
+    # unnecessary hierarchy/player dependencies and breaches the 192 MiB RSS
+    # envelope. Install a fail-closed fit-only stub before importing the pinned
+    # predictor. Prediction equations and all compact science pins stay intact.
+    import types
+    fit_module=types.ModuleType('hybrid_engine.adaptive_models')
+    def forbidden_fit_input(*a,**k):raise RuntimeError('SHADOW_FIT_FORBIDDEN')
+    fit_module.checked_rows=forbidden_fit_input
+    fit_module.box_rows=forbidden_fit_input
+    sys.modules.setdefault('hybrid_engine.adaptive_models',fit_module)
     from hybrid_engine.compact_generation_reader import CompactGeneration,read_key,MAX_AGE
     from hybrid_engine.compact_v3_adapter import predict_compact,numerical_signature
     from hybrid_engine import nba_dynamic
