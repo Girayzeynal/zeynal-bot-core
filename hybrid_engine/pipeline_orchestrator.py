@@ -818,10 +818,13 @@ class QuantCalibrationCriticAgent:
                 else:
                     count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
                 continuation_enabled=bool(self.state.get('a3_index_dir') or
-                    os.environ.get('ZEYNAL_A3_INDEX_DIR') or self.state.get('a3_rolling_only'))
+                    os.environ.get('ZEYNAL_A3_INDEX_DIR') or self.state.get('a3_rolling_only') or
+                    self.paired_continuation_requested)
                 if count>MAX_PROTOCOLS and not continuation_enabled:
-                    # Refuse before reading any label archive unless bounded
-                    # continuation has an explicit index/rolling-mode enablement.
+                    # First pass is a cheap inventory-only preflight. Mark the
+                    # next cycle for bounded continuation, but do not read any
+                    # expensive label archive in this invocation.
+                    self.paired_continuation_requested=True
                     raise ValueError('PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET')
                 if count>MAX_PROTOCOLS or continuation_enabled:
                     # The explicitly enabled continuation reads at most PAGE_SIZE
