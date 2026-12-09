@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime,timezone
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -158,10 +159,11 @@ class Explicit403FallbackTests(TestCase):
             return dict(status='SOURCE_HTTP_ERROR',http_status=404,retry_after=300)
         return self.fake(url,deadline=deadline)
 
-    def service(self,http=403,archive=True,extractor=extract):
+    def service(self,http=403,archive=True,extractor=extract,report_archive=None):
         self.http=http
+        selected_archive=(self.links if report_archive is None else report_archive) if archive else None
         return CurrentRosterReview(self.root/'reviews',getter=self.getter,extractor=extractor,
-            clock=lambda:self.fake.now,report_archive=self.links if archive else None)
+            clock=lambda:self.fake.now,report_archive=selected_archive)
 
     def test_exact_403_can_use_explicit_pdf_but_retains_index_failure_and_no_latest_claim(self):
         r=self.service().review(self.context)
@@ -187,11 +189,19 @@ class Explicit403FallbackTests(TestCase):
 
     def test_other_http_codes_do_not_activate_403_fallback(self):
         original_root=self.root
+        original_links=self.links
         for status in (401,404,429,500):
-            # Independent journals prevent the previous case's real cooldown
-            # from suppressing the next synthetic HTTP response.
+            # Backoff is deliberately host-scoped for 401/403/429. Give each
+            # synthetic response its own journal and copy only the immutable
+            # explicit-link evidence; changing the review directory alone does
+            # not isolate the shared report-archive backoff journal.
             self.root=original_root/('http-'+str(status))
-            r=self.service(http=status).review(self.context)
+            isolated_links=self.root/'official-links'
+            isolated_links.mkdir(parents=True)
+            for source in original_links.iterdir():
+                if source.is_file() and source.name.startswith(('link-','pdf-')):
+                    shutil.copy2(source,isolated_links/source.name)
+            r=self.service(http=status,report_archive=isolated_links).review(self.context)
             self.assertNotIn('official_discovery_mode',r)
             self.assertEqual(r['official_http_status'],status)
 
