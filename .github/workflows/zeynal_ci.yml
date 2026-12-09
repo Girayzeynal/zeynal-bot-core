@@ -82,6 +82,7 @@ jobs:
           FROM python:3.11-slim
           ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MALLOC_ARENA_MAX=1 ZEYNAL_OFFLINE_CI=1
           WORKDIR /app
+          RUN apt-get update && apt-get install -y --no-install-recommends git fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
           COPY requirements.txt requirements-test.txt ./
           RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
           COPY . .
@@ -94,7 +95,7 @@ jobs:
       - name: Run complete unit, integration, V3 format and Iddaa suite with network disabled
         run: |
           set -euo pipefail
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges zeynal-offline-ci
+          docker run --rm --network none --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges zeynal-offline-ci
 
   userland-native-ci:
     name: userland-native-ci
