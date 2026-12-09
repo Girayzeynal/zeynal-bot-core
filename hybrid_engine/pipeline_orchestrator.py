@@ -817,11 +817,16 @@ class QuantCalibrationCriticAgent:
                     count,reused=len(self.paired_continuation.members),True
                 else:
                     count,reused=self.paired_budget.count(self.root,protocols,MAX_PROTOCOLS)
-                if count>MAX_PROTOCOLS or self.state.get('a3_index_dir') or os.environ.get('ZEYNAL_A3_INDEX_DIR') or self.state.get('a3_rolling_only'):
-                    # An over-budget witness is not a failed audit: start the
-                    # existing bounded continuation immediately. The continuation
-                    # reads at most PAGE_SIZE protocols per advance and never
-                    # publishes partial cohorts as a complete result.
+                continuation_enabled=bool(self.state.get('a3_index_dir') or
+                    os.environ.get('ZEYNAL_A3_INDEX_DIR') or self.state.get('a3_rolling_only'))
+                if count>MAX_PROTOCOLS and not continuation_enabled:
+                    # Refuse before reading any label archive unless bounded
+                    # continuation has an explicit index/rolling-mode enablement.
+                    raise ValueError('PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET')
+                if count>MAX_PROTOCOLS or continuation_enabled:
+                    # The explicitly enabled continuation reads at most PAGE_SIZE
+                    # protocols per advance and never publishes partial cohorts
+                    # as a complete result.
                     self.paired_continuation_requested=True
                     performance['paired_preflight']=dict(mode='BOUNDED_CONTINUATION',
                         observed_at_least=count,limit=MAX_PROTOCOLS,seconds=round(time.monotonic()-started,3))
