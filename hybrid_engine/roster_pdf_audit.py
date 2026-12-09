@@ -52,7 +52,7 @@ def audit(directory, matchup, game_date, *, clock=time.time, extractor=None):
     if (document.is_symlink() or not document.is_file() or
             not 8<=document.stat().st_size<=8*1024*1024 or
             hashlib.sha256(document.read_bytes()).hexdigest()!=info['pdf_sha256']):
-        raise ValueError('OFFLINE_PDF_CONTENT_PIN_FAILED')
+        raise ValueError('CONTENT_PIN_FAILED')
     if extractor is None:
         from hybrid_engine.current_roster import pdf_extract
         extractor=pdf_extract
@@ -97,7 +97,7 @@ def main():
     except (ValueError,OSError,KeyError,TypeError) as exc:
         valid={'OFFLINE_PDF_MATCHUP_REQUIRED','OFFLINE_PDF_DATE_REQUIRED',
                'OFFLINE_PDF_ARCHIVE_UNAVAILABLE','OFFLINE_PDF_ARCHIVE_BUDGET',
-               'OFFLINE_PDF_LINK_SYMLINK_REFUSED','OFFLINE_PDF_CONTENT_PIN_FAILED',
+               'OFFLINE_PDF_LINK_SYMLINK_REFUSED','CONTENT_PIN_FAILED',
                'OFFLINE_PDF_EXTRACTION_INVALID','OFFLINE_PDF_EXTRACTED_ROWS_PIN_FAILED'}
         report=dict(format='READ_ONLY_OFFICIAL_NBA_PDF_ARCHIVE_AUDIT_V1',
                     status='BLOCKED',reason=str(exc) if str(exc) in valid else
