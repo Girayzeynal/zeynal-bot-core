@@ -53,7 +53,7 @@ def read_entry(path,directory,now):
         raise ValueError('EXPLICIT_REPORT_PDF_PATH')
     body=pdf.read_bytes()
     if not body.startswith(b'%PDF-') or hashlib.sha256(body).hexdigest()!=pin:
-        raise ValueError('EXPLICIT_REPORT_PDF_PIN')
+        raise ValueError('CONTENT_PIN_FAILED')
     return p,w['sha256']
 
 
