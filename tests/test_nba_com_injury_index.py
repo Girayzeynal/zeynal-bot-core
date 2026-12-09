@@ -87,6 +87,17 @@ class OfficialNBAComDirectoryTests(TestCase):
         self.assertNotIn(f.PDF_URL,self.calls)
         self.assertEqual(result["official_code"],"NO_RECENT_PUBLISHED_REPORT")
 
+    def test_fresh_http_200_without_pdf_links_overrides_prior_403_cooldown(self):
+        self.mirror_code=403
+        first=self.review()
+        self.assertEqual(first["index_failure"]["http_status"],403)
+        self.mirror_code=200
+        self.html=b'<html><main><p>No report links published yet</p></main></html>'
+        second=self.review()
+        self.assertEqual(second["official_code"],"NO_RECENT_PUBLISHED_REPORT")
+        self.assertFalse(second["latest_report_verified"])
+        self.assertNotIn(f.PDF_URL,self.calls)
+
     def test_security_allowlist_excludes_tampered_official_index(self):
         for url in (NBA_COM_INJURY_INDEX+"?key=secret",
                     NBA_COM_INJURY_INDEX+"/",

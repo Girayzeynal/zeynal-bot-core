@@ -80,7 +80,7 @@ class P1IntegrationTests(TestCase):
         history=[dict(canonical_id=r['fixture_id'],start_ts_utc=r['fixture_start_utc'],home_team_id=r['home_team_id'],
             away_team_id=r['away_team_id'],periods=r['periods'],provider_fixture_ids=r['provider_fixture_ids']) for r in rows[:-1]]
         args=(history,t['home_team_id'],t['away_team_id'],[b for b,_ in bundles[:-1]],t,cutoff)
-        candidate=dict(player_delta=dict(home=4.,away=-2.),prediction=dict(home=100.,away=90.),rotation_input_kind='CONDITIONAL_HISTORICAL_ANCHOR')
+        candidate=dict(player_delta=dict(home=4.,away=-2.),historical_player_delta=dict(home=4.,away=-2.),conditional_delta=dict(home=4.,away=-2.),prediction=dict(home=100.,away=90.),primary_scenario='S1',rotation_input_kind='CONDITIONAL_HISTORICAL_ANCHOR',participation_gate=dict(eligible=False,reasons=['SYNTHETIC_TEST_GATE_NOT_ADMITTED']))
         with patch('time.time',return_value=cutoff),patch('hybrid_engine.integrated_player.rotation_score_delta',return_value=candidate):
             p,_=project_live_scores(*args,rotation_inputs={})
         c=p['components'];r=c['player']

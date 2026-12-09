@@ -203,7 +203,11 @@ def rotation_score_delta(cut,cohort,inputs):
         out=set()
         for pid,rows in grouped.items():
             if pid not in base[i]:continue
-            if {'ESPN','NBA_OFFICIAL_PDF'}<={r['source'] for r in rows} and all(r['status'] in ('Out','Suspended') for r in rows) and any(r['source']=='NBA_OFFICIAL_PDF' and r.get('identity_status')=='EXACT_ESPN_ROSTER_MATCH' for r in rows):
+            if ({'ESPN','NBA_OFFICIAL_PDF'}<={r['source'] for r in rows}
+                    and len({r['source'] for r in rows})>=2
+                    and all(r['status'] in ('Out','Suspended') for r in rows)
+                    and all(r.get('team_id')==cut.target[s+'_team_id'] and r.get('player_id')==pid for r in rows)):
+
                 out.add(pid)
             elif (_official_only_diagnostic_permission(review,rows,cut.cutoff_utc) and
                   any(src.get('url')==review['official_report']['source_url'] and
@@ -228,8 +232,21 @@ def rotation_score_delta(cut,cohort,inputs):
                         priors[i][pid]=dict(prior,minutes_when_playing=float(np.mean(active[:6])))
         confirmed.append(out)
     current=[checked_scenario_minutes(base[i],confirmed[i]) for i in range(2)]
+    # Apply each validated status prior exactly once to conditional minutes,
+    # then renormalize the complete team rotation to 240 regulation minutes.
+    # The probability is a historical status prior, not a target-calibrated
+    # availability probability and never opens the production participation gate.
+    prior_applied=False
+    for i in range(2):
+        weighted=dict(current[i])
+        for pid,prior in priors[i].items():
+            if pid in weighted:
+                weighted[pid]=float(prior['minutes_when_playing'])*float(prior['probability'])
+                prior_applied=True
+        if any(weighted.get(pid)!=current[i].get(pid) for pid in priors[i]):
+            current[i]=dict(zip(sorted(weighted),capped_rotation([weighted[k] for k in sorted(weighted)])))
     # S2 is an explicit OUT scenario. Uncertain players retain historical
-    # roles; the existing learned priors remain disclosed, not applied twice.
+    # roles except for the single-pass, probability-weighted minute prior.
     if inputs['minutes'] is not None and not official_only and not uncertain and gate['eligible']:
         packet=validate_minutes(inputs['minutes'],asof_utc=cut.cutoff_utc,fixture=cut.target)
         current=[{p['player_id']:p['expected_minutes'] for p in packet[s]} for s in sides]
@@ -258,7 +275,7 @@ def rotation_score_delta(cut,cohort,inputs):
             candidate,_,_=predict(hypothetical)
             sensitivity.append(dict(player_id=p,side=sides[i],assumption='OUT_IF_NOT_AVAILABLE',
                 score_delta_from_selected=(candidate-adjusted).tolist(),
-                probability=None))
+                probability=(1.0-priors[i][p]['probability']) if p in priors[i] else None))
         except (ValueError,KeyError,TypeError):continue
     # Recompute after sensitivity loop (which uses its own candidate).
     candidate,candidate_pace,candidate_rating=predict(current)
@@ -275,9 +292,11 @@ def rotation_score_delta(cut,cohort,inputs):
         pace_score_delta=by_side(pace_delta),rating_score_delta=by_side(rating_delta),
         pace_control=control_pace,pace_historical=baseline_pace,pace_selected=selected_pace,
         rating_control=by_side(control_rating),rating_historical=by_side(baseline_rating),rating_selected=by_side(selected_rating),
-        rotation_input_kind=('VALIDATED_MINUTE_PRIOR' if gate['eligible'] and inputs['minutes'] is not None else 'CONDITIONAL_HISTORICAL_ANCHOR'),
+        rotation_input_kind=('VALIDATED_MINUTE_PRIOR' if gate['eligible'] and inputs['minutes'] is not None else 'HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR' if prior_applied else 'CONDITIONAL_HISTORICAL_ANCHOR'),
         availability_priors={s:priors[i] for i,s in enumerate(sides)},
-        expected_minutes={s:selected[i] for i,s in enumerate(sides)},
+        expected_minutes={s:current[i] for i,s in enumerate(sides)},
+        primary_expected_minutes={s:selected[i] for i,s in enumerate(sides)},
+        prior_applied=prior_applied,
         official_only_out_player_ids=sorted(official_only) if gate['eligible'] else [],
         conditional_official_only_out_player_ids=sorted(official_only),
         represented_minutes={s:sum(v for pid,v in selected[i].items() if pid in players) for i,s in enumerate(sides)},

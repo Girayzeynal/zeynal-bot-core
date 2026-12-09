@@ -197,7 +197,13 @@ def persistent_roster_request(directory,getter,url,*,deadline,clock=time.time,pu
         except BlockingIOError:return dict(status='ROSTER_SOURCE_BUSY_NO_REQUEST')
         now=int(clock());active=roster_source_backoff(root,now)
         blocked=[active[k] for k in (url,urlsplit(url).hostname) if k in active]
-        if blocked:
+        # The NBA.com injury index is a separate first-party publication path.
+        # A prior 403 is not proof that a later request cannot return a fresh
+        # HTTP 200. Permit one bounded live check of this exact allowlisted URL;
+        # only a validated RECEIVED/200 response proceeds. Any new denial keeps
+        # its normal immutable backoff receipt and remains fail-closed.
+        fresh_index_probe=bool(url==NBA_COM_INJURY_INDEX and blocked)
+        if blocked and not fresh_index_probe:
             row=max(blocked,key=lambda x:x['next_attempt_utc'])
             return dict(status='ROSTER_SOURCE_COOLDOWN',http_status=row.get('http_status'),
                 next_attempt_utc=row['next_attempt_utc'],prior_failure_url=row['url'],
@@ -207,6 +213,11 @@ def persistent_roster_request(directory,getter,url,*,deadline,clock=time.time,pu
         except (TimeoutError,subprocess.TimeoutExpired):
             result=dict(status='SOURCE_TIMEOUT')
         if not isinstance(result,dict):result=dict(status='SOURCE_UNAVAILABLE')
+        if fresh_index_probe and result.get('status')!='RECEIVED':
+            row=max(blocked,key=lambda x:x['next_attempt_utc'])
+            return dict(status='ROSTER_SOURCE_COOLDOWN',http_status=row.get('http_status'),
+                next_attempt_utc=row['next_attempt_utc'],prior_failure_url=row['url'],
+                actual_http_attempted=True)
         if result.get('status') in ('SOURCE_HTTP_ERROR','SOURCE_UNAVAILABLE','SOURCE_TIMEOUT'):
             observed=int(clock());http=result.get('http_status')
             floor=21600 if http in (401,403) else 1800 if http==429 else 300
