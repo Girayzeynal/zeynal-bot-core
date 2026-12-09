@@ -193,7 +193,7 @@ class Explicit403FallbackTests(TestCase):
             self.root=original_root/('http-'+str(status))
             r=self.service(http=status).review(self.context)
             self.assertNotIn('official_discovery_mode',r)
-            self.assertEqual(r['official_http_status'],status
+            self.assertEqual(r['official_http_status'],status)
 
     def test_stale_link_does_not_refresh_its_clock_or_bypass_denial(self):
         self.fake.now=NOW+MAX_AGE+1
