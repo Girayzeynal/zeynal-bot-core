@@ -154,7 +154,7 @@ def publish_json(path,value):
     path=Path(path)
     body=(json.dumps(value,sort_keys=True,allow_nan=False)+'\n').encode()
     tmp=path.parent/('.tmp.'+str(os.getpid())+'.'+uuid.uuid4().hex+'.json')
-    with central_io('ATOMIC_JSON_EXCLUSIVE_CHECK',path):
+    with central_io('EXCLUSIVE_JSON_CREATE',path):
         if os.path.lexists(path):raise FileExistsError(errno.EEXIST,'IMMUTABLE_SEAL_EXISTS',str(path))
     with central_io('ATOMIC_JSON_TEMP_CREATE',tmp):
         fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -760,13 +760,15 @@ class QuantCalibrationCriticAgent:
         self.state=state;self.root=root;self.cache=QuantReportCache();self.active_job=None;self.paired_budget=PairedBudgetWitness()
         self.paired_continuation=None
         self.paired_continuation_requested=False
+        self.paired_continuation_cutoff=None
         self.deadline=None
 
     def _advance_paired(self,reader,now):
         from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
         try:
             if self.paired_continuation is None:
-                self.paired_continuation=PairedArchiveContinuation(self.root,reader,now+POLL,
+                self.paired_continuation=PairedArchiveContinuation(self.root,reader,
+                    self.paired_continuation_cutoff if self.paired_continuation_cutoff is not None else now+POLL,
                     index_dir=self.state.get('a3_index_dir'),window_only=self.state.get('a3_rolling_only',False))
             return self.paired_continuation.advance(now,deadline=self.deadline)
         except ERRORS:
@@ -790,7 +792,10 @@ class QuantCalibrationCriticAgent:
             # Only an already reopened central commit marker authorizes a
             # restart prefix. Unaccepted worker results remain derived hints.
             checkpoint.commit(scan,terminal)
-        if terminal:self.paired_continuation=None
+        if terminal:
+            self.paired_continuation=None
+            self.paired_continuation_requested=False
+            self.paired_continuation_cutoff=None
 
     def audit(self,now):
         # Never extend a caller's earlier deadline; cap each A3 invocation.
@@ -825,6 +830,7 @@ class QuantCalibrationCriticAgent:
                     # next cycle for bounded continuation, but do not read any
                     # expensive label archive in this invocation.
                     self.paired_continuation_requested=True
+                    if self.paired_continuation_cutoff is None:self.paired_continuation_cutoff=now+POLL
                     raise ValueError('PAIRED_AUDIT_PROTOCOL_SCAN_BUDGET')
                 if count>MAX_PROTOCOLS or continuation_enabled:
                     # The explicitly enabled continuation reads at most PAGE_SIZE
@@ -1337,7 +1343,7 @@ class PipelineOrchestrator:
                     elif idx==2:
                         # 80s cooperative/worker budget, leaving 10s for
                         # sealing and readback. Never admit late worker output.
-                        remaining=max(0,min(80,self.limits[idx]-10-(self.monotonic()-started)))
+                        remaining=(80 if self.limits[idx]<0 else max(0,min(80,self.limits[idx]-10-(self.monotonic()-started))))
                         r=self._bounded_quant(int(self.clock()),remaining)
                     else:r=self.presenter.present(prior)
                     if self.monotonic()-started>self.limits[idx]:

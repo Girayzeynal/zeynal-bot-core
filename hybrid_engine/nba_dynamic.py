@@ -119,6 +119,21 @@ def historical_replay(wrapper,target,*,origin_utc,method='RQMC_HALTON_8D'):
     return f
 
 
+def _small_cholesky(matrix):
+    """8x8 Cholesky without loading a BLAS/LAPACK runtime in the shadow worker."""
+    size=matrix.shape[0]
+    lower=[[0.0]*size for _ in range(size)]
+    for i in range(size):
+        for j in range(i+1):
+            value=float(matrix[i,j])-sum(lower[i][k]*lower[j][k] for k in range(j))
+            if i==j:
+                if not value>0.0:raise ValueError('DYNAMIC_COVARIANCE_NOT_POSITIVE_DEFINITE')
+                lower[i][j]=value**0.5
+            else:
+                lower[i][j]=value/lower[j][j]
+    return np.asarray(lower,dtype=float)
+
+
 def _simulate(wrapper,target,cutoff_utc,method):
     p=wrapper['payload'];history=p['training']
     profiles=[];counts=[]
@@ -135,7 +150,8 @@ def _simulate(wrapper,target,cutoff_utc,method):
     rw=np.asarray([2**(-(cutoff_utc-r['start'])/(14*86400)) for r in recent.values()])
     rp=np.asarray([r['pace'] for r in recent.values()]);pace=float(np.average(rp,weights=rw))
     x=np.asarray([_vector(p['teams'],target[s+'_team_id'],target[o+'_team_id'],s=='home') for s,o in (('home','away'),('away','home'))])
-    rates=x@np.asarray(p['coefficients']);means=rates*pace/100
+    # Tiny matrix products use einsum to avoid BLAS thread-pool resident memory.
+    rates=np.einsum('ij,j->i',x,np.asarray(p['coefficients']),optimize=False);means=rates*pace/100
     if np.any(means<50) or np.any(means>180):raise Abstain('DYNAMIC_SCORE_OUT_OF_RANGE')
     profile=np.asarray(profiles).T;quarter=profile*means
     project=np.zeros((8,2))
@@ -143,8 +159,12 @@ def _simulate(wrapper,target,cutoff_utc,method):
         for s in range(2):project[2*q+s,s]=profile[q,s]*pace/100
     # Residual covariance already includes game-to-game pace variation; do not
     # add that variance twice. Parameter uncertainty is projected separately.
-    covariance=np.asarray(p['residual_covariance'])+project@(x@np.asarray(p['parameter_covariance'])@x.T)@project.T
-    paths=np.maximum(0,np.rint(quarter.reshape(8)+_normals(10000,method,POLICY['seed'])@np.linalg.cholesky(covariance).T)).astype(np.int32).reshape(-1,4,2)
+    parameter_projection=np.einsum('ij,jk,lk->il',x,np.asarray(p['parameter_covariance']),x,optimize=False)
+    projected=np.einsum('ia,ab,jb->ij',project,parameter_projection,project,optimize=False)
+    covariance=np.asarray(p['residual_covariance'])+projected
+    normals=_normals(10000,method,POLICY['seed'])
+    cholesky=_small_cholesky(covariance)
+    paths=np.maximum(0,np.rint(quarter.reshape(8)+np.einsum('ni,ji->nj',normals,cholesky,optimize=False))).astype(np.int32).reshape(-1,4,2)
     return Forecast(VERSION,quarter,samples=paths,metadata=dict(method=method,seed=POLICY['seed'],scenarios=10000,
         model_sha256=wrapper['sha256'],fit_cutoff_utc=p['cutoff_utc'],box_pace=pace,
         effective_pace_game_ids=sorted(recent),half_life_days=14.,recency_weighted_efficiency=True,
