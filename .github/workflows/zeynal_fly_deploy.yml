@@ -76,10 +76,10 @@ jobs:
           volumes="$(flyctl volumes list --app "$FLY_STAGING_APP" --json)"
           count="$(jq 'length' <<< "$volumes")"
           test "$count" = 0 || { echo "Refusing deploy: staging app has persistent volumes"; exit 1; }
-          releases="$(flyctl releases --app "$FLY_STAGING_APP" --json)"
-          previous="$(jq -r 'if type == "array" then (.[0].Version // .[0].version // empty) else (.releases[0].Version // .releases[0].version // empty) end' <<< "$releases")"
-          [[ "$previous" =~ ^[0-9]+$ ]] || { echo "Refusing deploy: no verifiable prior release for rollback"; exit 1; }
-          echo "PREVIOUS_RELEASE=$previous" >> "$GITHUB_ENV"
+          releases="$(flyctl releases --app "$FLY_STAGING_APP" --image --json)"
+          previous_image="$(jq -r 'if type == "array" then (.[0].ImageRef // .[0].image_ref // empty) else (.releases[0].ImageRef // .releases[0].image_ref // empty) end' <<< "$releases")"
+          [[ "$previous_image" == registry.fly.io/*@sha256:* ]] || { echo "Refusing deploy: no verifiable previous image for rollback"; exit 1; }
+          echo "PREVIOUS_IMAGE=$previous_image" >> "$GITHUB_ENV"
       - name: Generate volume-free staging configuration
         shell: bash
         run: |
@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           flyctl deploy --app "$FLY_STAGING_APP" --config "$RUNNER_TEMP/fly.staging.toml" --remote-only --yes
       - name: Verify staging health and rollback the previous release on failure
-        if: always() && steps.deploy.outcome == 'success'
+        if: always() && steps.deploy.outcome != 'skipped' && steps.deploy.outcome != 'cancelled'
         shell: bash
         run: |
           set -euo pipefail
@@ -130,12 +130,12 @@ jobs:
             fi
             sleep 10
           done
-          if [[ "$healthy" = true ]]; then
+          if [[ "$healthy" = true && "${{ steps.deploy.outcome }}" = "success" ]]; then
             echo "STAGING_HEALTH_PASS"
             exit 0
           fi
-          echo "STAGING_HEALTH_FAILED; rolling back to release $PREVIOUS_RELEASE"
-          flyctl releases rollback "$PREVIOUS_RELEASE" --app "$FLY_STAGING_APP" --yes
+          echo "STAGING_HEALTH_FAILED_OR_DEPLOY_COMMAND_FAILED; restoring previous image"
+          flyctl deploy --app "$FLY_STAGING_APP" --config "$RUNNER_TEMP/fly.staging.toml" --image "$PREVIOUS_IMAGE" --remote-only --yes
           for attempt in $(seq 1 12); do
             code="$(curl --silent --show-error --max-time 5 -o /tmp/zeynal-health-rollback.txt -w '%{http_code}' "https://$FLY_STAGING_APP.fly.dev/health" || true)"
             if [[ "$code" = 200 ]]; then
