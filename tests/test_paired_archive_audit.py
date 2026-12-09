@@ -150,12 +150,12 @@ class ArchiveAuditTests(TestCase):
         self.assertEqual(report['protocols'],[])
 
 
-    def test_continuation_matches_across_33_protocols_at_fixed_cutoff(self):
+    def test_continuation_matches_across_32_protocols_in_eight_pages_at_fixed_cutoff(self):
         from hybrid_engine.paired_archive_audit import MAX_PROTOCOLS, lookup_labels
         from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation, PAGE_SIZE
         self.label('1')
         v2,p2=self.plan('adaptive-v2','protocol-v2')
-        for i in range(MAX_PROTOCOLS-1):
+        for i in range(MAX_PROTOCOLS-2):
             self.plan('nba-v3','protocol-'+str(i).zfill(3))
         v3,p3=self.plan('nba-v3','protocol-v3')
         self.capture('adaptive-v2',v2,p2,'1',100,104)
@@ -172,17 +172,17 @@ class ArchiveAuditTests(TestCase):
             self.assertEqual(result['common_fixtures'],[])
             # The reader's row can change later; the admitted label cut stays frozen.
             self.labels[0]['actual']=[1,2]
-            for i in range(1,9):
+            for i in range(1,8):
                 result=scan.advance(13000+900*i)
                 self.assertLessEqual(result['coverage']['page_scanned'],PAGE_SIZE)
-                if i<8:
+                if i<7:
                     self.assertEqual(result['coverage']['state'],'PENDING')
                     self.assertEqual(result['common_fixtures'],[])
             self.assertEqual(read.call_count,1)
         self.assertEqual(result['coverage']['state'],'COMPLETE')
-        self.assertEqual(result['coverage']['scanned'],MAX_PROTOCOLS+1)
+        self.assertEqual(result['coverage']['scanned'],MAX_PROTOCOLS)
         self.assertEqual(result['coverage']['cutoff_utc'],13000)
-        self.assertEqual(len(result['protocols']),MAX_PROTOCOLS+1)
+        self.assertEqual(len(result['protocols']),MAX_PROTOCOLS)
         shared,=result['common_fixtures']
         self.assertEqual((shared['n'],shared['original_total_mae'],shared['v2_total_mae'],
                           shared['candidate_total_mae']),(1,16,4,8))

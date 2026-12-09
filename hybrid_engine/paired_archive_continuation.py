@@ -22,7 +22,7 @@ from hybrid_engine.paired_archive_audit import (
 from hybrid_engine.paired_incremental_index import ProtocolIndex, validator_pin, select_window, window_summary
 from hybrid_engine.paired_detail_policy import merge_fixture_details, summarize_details
 
-PAGE_SIZE = 16
+PAGE_SIZE = 4
 MAX_PARALLEL_READERS = 4
 MAX_MEMBERS = 4 * MAX_PROTOCOLS  # separate bounded metadata inventory
 MAX_RETAINED_PAIRS = 8192

@@ -46,7 +46,8 @@ class P1IntegrationTests(TestCase):
         r=self.compute();self.assertEqual(r['confirmed_absences']['home'],['1'])
         self.assertEqual(r['unresolved_player_ids'],['2']);self.assertIsNone(r['conditional_sensitivity'][0]['probability'])
         self.assertAlmostEqual(r['minutes_total']['home'],240.)
-        self.assertGreater(abs(r['rotation_delta']['home']),1e-6)
+        self.assertGreater(abs(r['conditional_rotation_delta']['home']),1e-6)
+        self.assertFalse(r['participation_gate']['eligible'])
     def test_unseen_player_prior_does_not_drop_known_rotation(self):
         self.base[0]['1']=20.
         self.base[0]['999']=10.
@@ -65,7 +66,9 @@ class P1IntegrationTests(TestCase):
         self.assertEqual(result['rotation_input_kind'],'HISTORICAL_STATUS_WEIGHTED_MINUTE_PRIOR')
         self.assertAlmostEqual(result['minutes_total']['home'],240.)
         self.assertLess(result['expected_minutes']['home']['1'],before['expected_minutes']['home']['1'])
-        self.assertNotEqual(result['player_delta'],before['player_delta'])
+        self.assertEqual(result['primary_expected_minutes'],before['primary_expected_minutes'])
+        self.assertEqual(result['player_delta'],before['player_delta'])
+        self.assertNotEqual(result['conditional_delta'],before['conditional_delta'])
         self.assertAlmostEqual(result['conditional_sensitivity'][0]['probability'],.489)
         self.assertIsNone(result['availability_probability'])
         self.assertFalse(result['lineup_verified'])
@@ -80,7 +83,7 @@ class P1IntegrationTests(TestCase):
         history=[dict(canonical_id=r['fixture_id'],start_ts_utc=r['fixture_start_utc'],home_team_id=r['home_team_id'],
             away_team_id=r['away_team_id'],periods=r['periods'],provider_fixture_ids=r['provider_fixture_ids']) for r in rows[:-1]]
         args=(history,t['home_team_id'],t['away_team_id'],[b for b,_ in bundles[:-1]],t,cutoff)
-        candidate=dict(player_delta=dict(home=4.,away=-2.),historical_player_delta=dict(home=4.,away=-2.),conditional_delta=dict(home=4.,away=-2.),prediction=dict(home=100.,away=90.),primary_scenario='S1',rotation_input_kind='CONDITIONAL_HISTORICAL_ANCHOR',participation_gate=dict(eligible=False,reasons=['SYNTHETIC_TEST_GATE_NOT_ADMITTED']))
+        candidate=dict(player_delta=dict(home=4.,away=-2.),historical_player_delta=dict(home=4.,away=-2.),conditional_delta=dict(home=4.,away=-2.),prediction=dict(home=100.,away=90.),primary_scenario='S1',rotation_input_kind='CONDITIONAL_HISTORICAL_ANCHOR',participation_gate=dict(eligible=False,reasons=['SYNTHETIC_TEST_GATE_NOT_ADMITTED']),source_review={},source_review_sha256='a'*64,training_sha256='b'*64,source_valid_until_utc=cutoff)
         with patch('time.time',return_value=cutoff),patch('hybrid_engine.integrated_player.rotation_score_delta',return_value=candidate):
             p,_=project_live_scores(*args,rotation_inputs={})
         c=p['components'];r=c['player']
