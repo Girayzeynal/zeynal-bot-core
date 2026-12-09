@@ -59,6 +59,12 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(second.assets.stats["canonical_decodes"],0)
     def test_historical_failure_is_not_cached_as_success(self):
         from unittest.mock import patch
+        # Manufacture a validly pinned but historically inconsistent input
+        # asset. The fixture's unmodified source has become valid after its
+        # reconstruction rules evolved, so make the negative case explicit.
+        raw=json.loads((self.assets/self.original['input_asset']['file']).read_text())
+        raw['inputs_digest']='0'*64
+        self.original['input_asset']=self.f.asset(raw)
         s=self.session()
         with self.assertRaises(ValueError) as reference:
             prediction_audit.audit_snapshot(self.original,self.assets)
