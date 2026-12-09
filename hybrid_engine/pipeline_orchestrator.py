@@ -159,6 +159,10 @@ def publish_json(path,value):
     with central_io('ATOMIC_JSON_TEMP_CREATE',tmp):
         fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     try:
+        # os.open mode is filtered by the caller's umask (including 0o777).
+        # Set the required owner-only mode explicitly on this newly-created
+        # inode before writing; never chmod or replace a pre-existing archive.
+        os.fchmod(fd,0o600)
         with os.fdopen(fd,'wb') as stream:
             stream.write(body)
             stream.flush()
