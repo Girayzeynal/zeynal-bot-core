@@ -1106,7 +1106,12 @@ def compact_report(report):
             '\nAyrıştırma SHA: '+str(paired['extraction_sha256']))
     if report.get('nba_p0_current_assessment'):
         parts.append(nba_p0_assessment_page(report['nba_p0_current_assessment']))
-    parts.extend(split_blocks(market_summary(p['prediction'].get('market') or [],p['prediction'].get('market_sources')),limit=3200))
+    # Keep the three primary cards in the user-facing order: score, periods,
+    # then model-vs-market summary. Methodology/source notes follow the summary.
+    methodology=parts.pop(2)
+    summary=split_blocks(market_summary(p['prediction'].get('market') or [],p['prediction'].get('market_sources')),limit=3200)
+    parts[2:2]=summary
+    parts.append(methodology)
     return dict(report,html=parts[0],html_parts=parts,
                 compact_candidate_summary=True,presentation_version=UI_VERSION)
 
