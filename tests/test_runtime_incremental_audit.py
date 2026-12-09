@@ -65,6 +65,9 @@ class CacheTests(unittest.TestCase):
         raw=json.loads((self.assets/self.original['input_asset']['file']).read_text())
         raw['inputs_digest']='0'*64
         self.original['input_asset']=self.f.asset(raw)
+        ref=self.original['input_asset'];asset=self.assets/ref['file']
+        self.pins['live-nba/assets/'+asset.name]=dict(size=asset.stat().st_size,
+            sha256=hashlib.sha256(asset.read_bytes()).hexdigest())
         s=self.session()
         with self.assertRaises(ValueError) as reference:
             prediction_audit.audit_snapshot(self.original,self.assets)
