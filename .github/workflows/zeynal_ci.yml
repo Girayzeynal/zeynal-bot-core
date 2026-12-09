@@ -85,7 +85,9 @@ jobs:
           COPY requirements.txt requirements-test.txt ./
           RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
           COPY . .
-          ENV PYTHONPYCACHEPREFIX=/tmp/pycache
+          RUN useradd --create-home --uid 10001 ci && chown -R ci:ci /app
+          USER ci
+          ENV HOME=/home/ci PYTHONPYCACHEPREFIX=/tmp/pycache
           CMD ["sh", "-c", "python -m compileall -q core hybrid_engine scripts tests && python -m pytest -q -ra -p no:cacheprovider tests"]
           EOF
           docker build --pull -f /tmp/Dockerfile.zeynal-ci -t zeynal-offline-ci .
@@ -125,7 +127,7 @@ jobs:
           python3 --version
           test -f /etc/os-release
           . /etc/os-release
-          printf 'NATIVE_OS=%s\n' "${PRETTY_NAME:-unknown}"
+          printf 'NATIVE_OS=%s\\n' "${PRETTY_NAME:-unknown}"
           python3 -m venv "$RUNNER_TEMP/zeynal-native-venv"
           "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m pip install --disable-pip-version-check -r requirements.txt -r requirements-test.txt
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/zeynal-native-pycache" "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m compileall -q core hybrid_engine scripts tests
