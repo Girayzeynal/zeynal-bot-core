@@ -14,7 +14,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: zeynal-ci-${{ github.workflow }}-${{ github.ref }}
+  group: zeynal-ci-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
