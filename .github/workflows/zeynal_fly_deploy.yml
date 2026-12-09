@@ -1,0 +1,151 @@
+name: Zeynal controlled Fly staging deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Only the isolated staging app is permitted'
+        required: true
+        type: choice
+        options:
+          - staging
+      approval:
+        description: 'Type DEPLOY-STAGING to authorize this one staging deployment'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: zeynal-fly-staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify-ci:
+    name: verify-exact-commit-ci
+    if: github.event.inputs.target == 'staging' && github.event.inputs.approval == 'DEPLOY-STAGING'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ci_run_id: ${{ steps.verify.outputs.run_id }}
+    steps:
+      - name: Require successful cloud CI and native CI when a runner was online
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow zeynal_ci.yml --commit "$GITHUB_SHA" --limit 10 --json databaseId,conclusion,status --jq '[.[] | select(.status == "completed" and .conclusion == "success")][0].databaseId // empty')"
+          test -n "$run_id" || { echo "No successful zeynal_ci.yml run for exact commit $GITHUB_SHA"; exit 1; }
+          gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs[] | [.name,.conclusion] | @tsv'
+          cloud="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs[] | select(.name == "cloud-ci") | .conclusion')"
+          native="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs[] | select(.name == "userland-native-ci") | .conclusion')"
+          summary="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs[] | select(.name == "ci-summary") | .conclusion')"
+          test "$cloud" = success
+          test "$summary" = success
+          test "$native" = success -o "$native" = skipped
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    name: deploy-isolated-staging-only
+    needs: [verify-ci]
+    if: needs.verify-ci.result == 'success' && github.event.inputs.target == 'staging' && github.event.inputs.approval == 'DEPLOY-STAGING'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: staging
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_STAGING_APP: ${{ secrets.FLY_STAGING_APP }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Fail closed unless isolated staging has no attached volumes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN"
+          test -n "$FLY_STAGING_APP"
+          test "$FLY_STAGING_APP" != "zeynal-bot-core"
+          test "$FLY_STAGING_APP" != "zeynal-app-data"
+          flyctl status --app "$FLY_STAGING_APP"
+          volumes="$(flyctl volumes list --app "$FLY_STAGING_APP" --json)"
+          count="$(jq 'length' <<< "$volumes")"
+          test "$count" = 0 || { echo "Refusing deploy: staging app has persistent volumes"; exit 1; }
+          releases="$(flyctl releases --app "$FLY_STAGING_APP" --json)"
+          previous="$(jq -r 'if type == "array" then (.[0].Version // .[0].version // empty) else (.releases[0].Version // .releases[0].version // empty) end' <<< "$releases")"
+          [[ "$previous" =~ ^[0-9]+$ ]] || { echo "Refusing deploy: no verifiable prior release for rollback"; exit 1; }
+          echo "PREVIOUS_RELEASE=$previous" >> "$GITHUB_ENV"
+      - name: Generate volume-free staging configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/fly.staging.toml" <<EOF
+          app = "$FLY_STAGING_APP"
+          primary_region = "ams"
+          kill_signal = "SIGINT"
+          kill_timeout = "5s"
+
+          [build]
+          dockerfile = "Dockerfile"
+
+          [env]
+          PYTHONUNBUFFERED = "1"
+
+          [http_service]
+          internal_port = 8080
+          force_https = true
+          auto_start_machines = true
+          auto_stop_machines = false
+          min_machines_running = 1
+
+          [[http_service.checks]]
+          interval = "10s"
+          timeout = "2s"
+          method = "GET"
+          path = "/health"
+          EOF
+          ! grep -Eq 'mounts|zeynal_data|/data' "$RUNNER_TEMP/fly.staging.toml"
+      - name: Deploy only to isolated staging app
+        id: deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          flyctl deploy --app "$FLY_STAGING_APP" --config "$RUNNER_TEMP/fly.staging.toml" --remote-only --yes
+      - name: Verify staging health and rollback the previous release on failure
+        if: always() && steps.deploy.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          healthy=false
+          for attempt in $(seq 1 18); do
+            code="$(curl --silent --show-error --max-time 5 -o /tmp/zeynal-health.txt -w '%{http_code}' "https://$FLY_STAGING_APP.fly.dev/health" || true)"
+            if [[ "$code" = 200 ]]; then
+              healthy=true
+              break
+            fi
+            sleep 10
+          done
+          if [[ "$healthy" = true ]]; then
+            echo "STAGING_HEALTH_PASS"
+            exit 0
+          fi
+          echo "STAGING_HEALTH_FAILED; rolling back to release $PREVIOUS_RELEASE"
+          flyctl releases rollback "$PREVIOUS_RELEASE" --app "$FLY_STAGING_APP" --yes
+          for attempt in $(seq 1 12); do
+            code="$(curl --silent --show-error --max-time 5 -o /tmp/zeynal-health-rollback.txt -w '%{http_code}' "https://$FLY_STAGING_APP.fly.dev/health" || true)"
+            if [[ "$code" = 200 ]]; then
+              echo "STAGING_ROLLBACK_HEALTH_PASS"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "CRITICAL: staging rollback health check also failed"
+          exit 1
+      - name: Explicitly state production state was not targeted
+        if: always()
+        run: echo "This workflow targets only FLY_STAGING_APP; production app, V1/V3 archives and production SQLite are outside the deployment target."
