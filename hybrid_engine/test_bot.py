@@ -1872,7 +1872,10 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
     # Register the zui handler first: the first matching callback handler is
     # also used by deterministic staging probes. The patterns remain disjoint.
     app.add_handler(CallbackQueryHandler(premium_callback,
-        pattern=r'^zui:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|iddaa)(?::[0-9]{1,3})?    app.add_handler(CommandHandler('test',self_test),group=-50)
+        pattern=r'^zui:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|iddaa)(?::[0-9]{1,3})?$'),group=-50)
+    app.add_handler(CallbackQueryHandler(decision_cached_callback,
+        pattern=r'^zdec:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|refresh)(?::[0-9]{1,3})?$'),group=-50)
+    app.add_handler(CommandHandler('test',self_test),group=-50)
     app.add_handler(TypeHandler(Update,authorized),group=-100);app.add_error_handler(error)
     return journal,results
 
