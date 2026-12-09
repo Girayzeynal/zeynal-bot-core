@@ -493,7 +493,7 @@ class CurrentRosterReview:
                  bounded_public_pdf_fallback=False, publisher=None, byte_publisher=None):
         self.directory = local_path(directory); self.directory.mkdir(parents=True, exist_ok=True)
         self.getter = getter; self.extractor = extractor; self.clock = clock
-        self.publisher=publisher or publish_json;self.byte_publisher=byte_publisher
+        self.publisher=publisher;self.byte_publisher=byte_publisher
         self.guarded_publication=publisher is not None
         self.lock = threading.Lock(); self.cache = {}; self.sources = {}; self.cooldowns = {}
         self.last_source_failure=None
@@ -501,6 +501,9 @@ class CurrentRosterReview:
         self.bounded_public_pdf_fallback=bool(bounded_public_pdf_fallback)
         self.failure_codes={}
         self.backoff_directory=self.report_archive if self.report_archive is not None else self.directory
+
+    def _publish(self,path,payload):
+        (self.publisher or publish_json)(path,payload)
 
     def _public_pdf_after_two_403s(self,deadline):
         """Public CDN fallback, not an index or proof of being the latest report.
@@ -548,9 +551,9 @@ class CurrentRosterReview:
             raise ValueError('ROSTER_SOURCE_COOLDOWN')
         if self.guarded_publication:
             self.byte_publisher(self.backoff_directory/'.nba-source-access.lock',b'')
-            r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock,publisher=self.publisher,sealed_lock=True)
+            r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock,publisher=self._publish,sealed_lock=True)
         else:
-            r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock)
+            r = persistent_roster_request(self.backoff_directory,self.getter,url,deadline=deadline,clock=self.clock,publisher=self._publish)
         if not isinstance(r,dict):r=dict(status='SOURCE_UNAVAILABLE')
         if r.get('status') != 'RECEIVED':
             self.cooldowns[url] = max(now+max(30,retry_delay(r.get('retry_after'),now=now)),r.get('next_attempt_utc',0))
@@ -571,7 +574,7 @@ class CurrentRosterReview:
             raise ValueError('ROSTER_SOURCE_PIN_OR_CLOCK')
         # Content-addressed JSON envelope stores exact bytes via hex, never overwrite.
         pin = digest({k: v for k, v in r.items() if k != 'body'})
-        self.publisher(self.directory/('source-'+pin+'.json'), {**{k: v for k, v in r.items() if k != 'body'}, 'body_hex': body.hex()})
+        self._publish(self.directory/('source-'+pin+'.json'), {**{k: v for k, v in r.items() if k != 'body'}, 'body_hex': body.hex()})
         while self.sources and (len(self.sources) >= 16 or sum(len(x['body']) for x in self.sources.values())+len(body) > MAX_BYTES):
             self.sources.pop(next(iter(self.sources)))
         if len(body) <= MAX_BYTES: self.sources[url] = r
@@ -584,7 +587,7 @@ class CurrentRosterReview:
             model_digest=context.get('model_digest'),
             original_snapshot_sha256=context['original_snapshot_sha256'], prediction_utc=context['prediction_generated_at_utc'],
             fixture_start_utc=context['fixture_start_utc'], observed_at_utc=now,
-            record_class='SOURCE_ACCESS_PROBE_NOT_FORECAST_LINKED' if context.get('source_probe') is True else 'CURRENT_OBSERVATION_NOT_FORECAST_INPUT', forecast_changed=False,
+            record_class='SOURCE_ACCESS_PROBE_NOT_FORECAST_LINKED' if context.get('source_probe') is True else 'CURRENT_OBSERVATION_NOT_FORECAST_INPUT', latest_report_verified=False, forecast_changed=False,
             model_adjustment_applied=False, lineup_verified=False, confidence_index=None,
             actual_telegram_delivery_verified=False, records=[], sources=[], warnings=[])
         if now >= context['fixture_start_utc']:
@@ -748,7 +751,7 @@ class CurrentRosterReview:
                                 len(extraction['rows']) > 500):
                             raise ValueError('ROSTER_EXTRACTION_PIN')
                         extraction_pin=digest(extraction)
-                        self.publisher(self.directory/('pdf-extraction-'+extraction_pin+'.json'),extraction)
+                        self._publish(self.directory/('pdf-extraction-'+extraction_pin+'.json'),extraction)
                         base['official_extraction_receipt_sha256']=extraction_pin
                         directories = {}; base['directory_witnesses']={}
                         stage='PLAYER_IDENTITIES'
@@ -805,7 +808,7 @@ class CurrentRosterReview:
             base['source_available_after_original_forecast'] = (None if base['prediction_utc'] is None else
                 any(s['observed_at_utc'] > base['prediction_utc'] for s in base['sources']))
             wrapped = dict(payload=base, sha256=digest(base))
-            self.publisher(self.directory/('review-'+wrapped['sha256']+'.json'), wrapped)
+            self._publish(self.directory/('review-'+wrapped['sha256']+'.json'), wrapped)
             if len(self.cache) >= 32: self.cache.pop(next(iter(self.cache)))
             self.cache[key] = deepcopy(base)
             return base

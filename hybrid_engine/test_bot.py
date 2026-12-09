@@ -1942,7 +1942,8 @@ def build_candidate_application(args, build_app, *, staging=False):
         auto_europe=os.getenv('ZEYNAL_TEST_EUROPE_AUTO_ENABLED','1')=='1'
         app.bot_data['europe_auto_scheduler_enabled']=bool(scheduler and not args.replay_only and auto_europe)
         if app.bot_data['europe_auto_scheduler_enabled']:tasks.append(background_task(scheduler.run(app)))
-        if staging and not args.replay_only and app.bot_data.get('europe_services',{}).get('EUROLEAGUE') is not None:
+        if (staging and not args.replay_only and os.getenv('ZEYNAL_TEST_EUROPE_RENEWAL_ENABLED','1')=='1'
+                and app.bot_data.get('europe_services',{}).get('EUROLEAGUE') is not None):
             from hybrid_engine.euroleague_model_renewal import EuroLeagueModelRenewal
             maintenance=EuroLeagueModelRenewal(app.bot_data['europe_services']['EUROLEAGUE'].models)
             app.bot_data['euroleague_model_renewal']=maintenance

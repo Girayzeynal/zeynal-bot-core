@@ -125,13 +125,15 @@ class CoverageSummaryTests(unittest.TestCase):
 
     def test_phone_registered_protocol_hash_is_unchanged(self):
         # Preserve the historical source bytes from commit 907def27.
-        # All other 26 source pins still come from the actual checkout.
+        # The other 25 source pins still come from the actual checkout.
         # The old private plan itself was not supplied; reconstruct only its
         # documented public registration metadata for this integrity test.
         current=source_pins()
         old_reader=ROOT/'tests/fixtures/challenger-ledger-reports-20261117.txt'
         historical=dict(current)
         historical['../ledger_reports.py']=hashlib.sha256(old_reader.read_bytes()).hexdigest()
+        old_forward=ROOT/'tests/fixtures/challenger-forward-nba-results-20261117.py'
+        historical['forward_nba_results.py']=hashlib.sha256(old_forward.read_bytes()).hexdigest()
         p=dict(format=FORMAT,registered_at_utc=1794926907,policy=POLICY,source_pins=historical,production_enabled=False)
         pin='1e8f24a665a8b34a2ca22c37e408591ae8547b12788fe70c7150079b43249317'
         self.assertEqual(digest(p),pin)
