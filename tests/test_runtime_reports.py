@@ -24,13 +24,9 @@ def test_validation_does_not_consume_sqlite_query_deadline_or_hold_read_lock(tmp
         return decode(*args, **kwargs)
 
     monkeypatch.setattr(LiveAnalysisLedger, '_decode', staticmethod(slow_validate))
-    with pytest.raises(sqlite3.OperationalError) as err:
-        LedgerReports(path).read('NBA')
-    if hasattr(err.value, 'sqlite_errorcode'):
-        assert err.value.sqlite_errorcode == getattr(sqlite3, 'SQLITE_INTERRUPT', 9)
-    else:
-        assert str(err.value).lower() == 'interrupted'
-        assert failure(err.value) == 'SQLITE_INTERRUPT'
+    # Validation happens after the bounded SQLite read transaction closes;
+    # slow canonical decoding must not spend the SQL deadline or retain a lock.
+    assert LedgerReports(path).read('NBA') == expected
 
     def exclusive_validate(*args, **kwargs):
         with sqlite3.connect(path, timeout=0) as writer:
