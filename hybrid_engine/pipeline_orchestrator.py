@@ -766,7 +766,7 @@ class QuantCalibrationCriticAgent:
         from hybrid_engine.paired_archive_continuation import PairedArchiveContinuation
         try:
             if self.paired_continuation is None:
-                self.paired_continuation=PairedArchiveContinuation(self.root,reader,now,
+                self.paired_continuation=PairedArchiveContinuation(self.root,reader,now+POLL,
                     index_dir=self.state.get('a3_index_dir'),window_only=self.state.get('a3_rolling_only',False))
             return self.paired_continuation.advance(now,deadline=self.deadline)
         except ERRORS:
