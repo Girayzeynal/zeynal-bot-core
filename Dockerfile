@@ -39,6 +39,7 @@ EXPOSE 8080
 STOPSIGNAL SIGINT
 
 ARG RELEASE_SHA=UNKNOWN
+RUN printf '%s\\n' "$RELEASE_SHA" > /app/.release-sha && chmod 0444 /app/.release-sha
 ENV ZEYNAL_RELEASE_SHA=$RELEASE_SHA
 
 CMD ["python", "-u", "main.py"]
