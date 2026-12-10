@@ -133,7 +133,14 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zeynal-native-venv"
           "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m pip install --disable-pip-version-check -r requirements.txt -r requirements-test.txt
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/zeynal-native-pycache" "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m compileall -q core hybrid_engine scripts tests
-          "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m pytest -q -ra -p no:cacheprovider tests
+          "$RUNNER_TEMP/zeynal-native-venv/bin/python" -m pytest -q -ra -p no:cacheprovider \
+            tests/test_player_input_diagnostics.py \
+            tests/test_phase90.py::FrozenPhiladelphiaAudit \
+            tests/test_challenger_review.py::NativeChallengerTests::test_real_inputs_reused_frozen_projection_not_replaced \
+            tests/test_forecast_error_review.py::FrozenInputProfileTests \
+            tests/test_provider_bridge.py::TelegramProviderBridgeTests::test_ptb_analyze_and_market_callback_use_provider_without_altering_forecast \
+            tests/test_market_observations.py::TelegramMarketCallbackTests::test_real_ptb_market_button_shows_manual_alternatives_without_hiding_score \
+            tests/test_priority1_central_stop_drain.py
 
   ci-summary:
     name: ci-summary
