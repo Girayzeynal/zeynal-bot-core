@@ -296,10 +296,12 @@ class Session:
             self.saved+=1
         return profile
     def run(self,db):
-        if threading.active_count()!=1:raise IntegrityRefused("AUDIT_DEDICATED_PROCESS_REQUIRED")
-        # The three original functions and scientific code pins are unchanged.
-        # Patches live only inside this single-purpose process; never install
-        # them in Telegram workers or other threads.
+        # Global function patches are permitted only from the dedicated CLI's
+        # main thread. Background-thread invocation inside a bot process is
+        # refused; unrelated library threads do not falsely reject the CLI.
+        if threading.current_thread() is not threading.main_thread():
+            raise IntegrityRefused('AUDIT_DEDICATED_PROCESS_REQUIRED')
+        # The three original functions and scientific code pins stay unchanged.
         with ExitStack() as stack:
             stack.enter_context(patch.object(prediction_audit,"Assets",self.reader))
             stack.enter_context(patch.object(forecast_error_review,"Assets",self.reader))

@@ -60,8 +60,10 @@ class OfficialNBAComDirectoryTests(TestCase):
         self.assertFalse(result["forecast_changed"])
 
     def test_other_primary_denials_do_not_trigger_alternate_page(self):
+        original_root=self.root
         for http in (401,404,429,500):
             with self.subTest(http=http):
+                self.root=original_root/('http-'+str(http))
                 self.calls.clear()
                 self.primary_code=http
                 result=self.review()
@@ -84,6 +86,17 @@ class OfficialNBAComDirectoryTests(TestCase):
         self.assertFalse(result["latest_report_verified"])
         self.assertNotIn(f.PDF_URL,self.calls)
         self.assertEqual(result["official_code"],"NO_RECENT_PUBLISHED_REPORT")
+
+    def test_fresh_http_200_without_pdf_links_overrides_prior_403_cooldown(self):
+        self.mirror_code=403
+        first=self.review()
+        self.assertEqual(first["index_failure"]["http_status"],403)
+        self.mirror_code=200
+        self.html=b'<html><main><p>No report links published yet</p></main></html>'
+        second=self.review()
+        self.assertEqual(second["official_code"],"NO_RECENT_PUBLISHED_REPORT")
+        self.assertFalse(second["latest_report_verified"])
+        self.assertNotIn(f.PDF_URL,self.calls)
 
     def test_security_allowlist_excludes_tampered_official_index(self):
         for url in (NBA_COM_INJURY_INDEX+"?key=secret",

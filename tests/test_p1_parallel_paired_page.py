@@ -65,8 +65,8 @@ def test_scan_cache_reuses_only_authenticated_identical_bytes(monkeypatch):
     assert len(calls) == 3
 
 
-def test_larger_page_keeps_four_workers_and_protocol_limit():
-    assert pac.PAGE_SIZE == 16
+def test_four_protocol_pages_keep_four_workers_and_protocol_limit():
+    assert pac.PAGE_SIZE == 4
     assert pac.MAX_PARALLEL_READERS == 4
     assert pac.PAGE_SIZE <= pac.MAX_PROTOCOLS
 
