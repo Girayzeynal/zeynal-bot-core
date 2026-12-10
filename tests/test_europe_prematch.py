@@ -392,3 +392,21 @@ class EuropeanAutomaticTelegramTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(all(len(p.encode('utf-16-le'))//2<=4096 for p in sent))
                     finally:await app.shutdown()
             finally:await runner.cleanup()
+
+class EuropeanTestBotExecutorTests(unittest.TestCase):
+    def test_test_bot_default_executor_allows_background_and_manual_io_to_progress(self):
+        from hybrid_engine.test_bot import configure_test_executor
+
+        class Loop:
+            executor=None
+            def set_default_executor(self,executor):
+                self.executor=executor
+
+        loop=Loop()
+        executor=configure_test_executor(loop)
+        try:
+            self.assertIs(loop.executor,executor)
+            self.assertEqual(executor._max_workers,4)
+        finally:
+            executor.shutdown(wait=True)
+
