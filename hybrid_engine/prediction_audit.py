@@ -108,8 +108,41 @@ def audit_snapshot(snapshot,directory,*,replay=False):
     # actually computed from the frozen, pre-issue history. No live backfill.
     rebuilt=feature_cut(([row] for row in cut['history']),cut['target'],mode=cut['evaluation_class'])
     stored_input_digest=cut.get('inputs_digest')
+    # Rebuild the digest from the exact archived target, mode, source traces
+    # and STORED feature values. This verifies the archived digest without
+    # hashing ARM-recomputed floats, which may differ at sub-picopoint scale.
+    from hybrid_engine.availability import effective_box_time
+    from hybrid_engine.data import available_at
+    rows=cut['history']; target=cut['target']; mode=cut['evaluation_class']
+    source_pins=[dict(fixture_id=r['fixture_id'], catalog=r['source_catalog_sha256'],
+        observed_at_utc=r['observed_at_utc'], ingested_at_utc=r['ingested_at_utc'],
+        available_at_utc=available_at(r,mode), archive_evidence=r.get('archive_evidence'),
+        regulation_scores=[sum(r['periods'][s][:4]) for s in ('home','away')])
+        for r in rows]
+    for side in ('home','away'):
+        tid=target[side+'_team_id']
+        recent_ids=set(cut['features'][side]['recent_game_ids'])
+        recent=[r for r in rows if tid in (r['home_team_id'],r['away_team_id'])
+                and r['fixture_id'] in recent_ids]
+        for r in recent:
+            source_pins.append(dict(fixture_id=r['fixture_id'],catalog=r['source_catalog_sha256'],
+                observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc']))
+            candidates=r.get('box_versions',[r.get('box')])
+            candidates=[b for b in candidates if b and
+                (mode=='AVAILABILITY_ASSUMED_RESEARCH' or effective_box_time(b)<=target['fixture_start_utc']-1)
+                and (not b.get('teams') or
+                     [b['teams'][s]['points'] for s in ('home','away')]==r['final_scores'])]
+            box=max(candidates,key=lambda b:effective_box_time(b)) if candidates else None
+            if box and len(r['periods']['home'])==len(r['periods']['away'])==4:
+                source_pins.append(dict(box_source=box['source'],fixture_id=r['fixture_id'],
+                    available_at_utc=effective_box_time(box),archive_evidence=box.get('archive_evidence')))
+    stored_features={side:{k:v for k,v in cut['features'][side].items() if k!='boxes'}
+                     for side in ('home','away')}
+    expected_input_digest=digest(dict(target=target,mode=mode,
+        sources=sorted(source_pins,key=digest),features=stored_features))
     if (not isinstance(stored_input_digest, str) or len(stored_input_digest) != 64 or
             any(c not in '0123456789abcdef' for c in stored_input_digest) or
+            stored_input_digest!=expected_input_digest or
             not _feature_tree_matches(rebuilt.features, cut['features'])):
         raise ValueError('AUDIT_HISTORY_FEATURE_RECONSTRUCTION_CONFLICT')
     verified=[];native_status=[]
