@@ -1,5 +1,6 @@
 """Synthetic HTTP/schema tests and frozen-model integration; not real API/E2E."""
 from copy import deepcopy
+import asyncio
 from datetime import datetime, timezone
 import io
 import json
@@ -693,6 +694,10 @@ class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
                     **{'from':dict(id=23,is_bot=False,first_name='Synthetic')},text=command,
                     entities=[dict(type='bot_command',offset=0,length=8)])), app.bot)
                 await app.process_update(update)
+                for _ in range(200):
+                    if any('112.5' in s and '221.8' in s for s in sent):
+                        break
+                    await asyncio.sleep(0.01)
                 self.assertTrue(any('112.5' in s and '221.8' in s for s in sent))
                 self.assertTrue(fake.calls)
                 token = next(iter(app.bot_data['premium_reports']))
