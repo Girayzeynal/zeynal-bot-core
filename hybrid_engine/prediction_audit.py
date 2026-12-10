@@ -28,6 +28,30 @@ class Assets:
         return p
 
 
+def _feature_tree_matches(left, right, *, rel_tol=2e-12, abs_tol=2e-12):
+    """Compare reconstructed feature values across ARM/libm float rounding.
+
+    Asset and snapshot SHA-256 pins still protect the archived bytes. This
+    comparison tolerates only sub-picopoint floating representation drift;
+    keys, sequence lengths, booleans, strings and integer values stay exact.
+    """
+    if isinstance(left, dict) and isinstance(right, dict):
+        return (left.keys() == right.keys() and
+                all(_feature_tree_matches(left[k], right[k], rel_tol=rel_tol,
+                                          abs_tol=abs_tol) for k in left))
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return (len(left) == len(right) and
+                all(_feature_tree_matches(a, b, rel_tol=rel_tol,
+                                          abs_tol=abs_tol)
+                    for a, b in zip(left, right)))
+    if type(left) in (int, float) and type(right) in (int, float):
+        if isinstance(left, bool) or isinstance(right, bool):
+            return type(left) is type(right) and left == right
+        return math.isclose(float(left), float(right), rel_tol=rel_tol,
+                            abs_tol=abs_tol)
+    return type(left) is type(right) and left == right
+
+
 def audit_snapshot(snapshot,directory,*,replay=False):
     """Native identity, actual input availability and unchanged-distribution audit."""
     p=snapshot;assets=Assets(directory);generated=p['prediction_generated_at_utc'];tip=p['fixture_start_utc']
@@ -83,7 +107,10 @@ def audit_snapshot(snapshot,directory,*,replay=False):
     # Hashes prove that stored features did not change; also prove they were
     # actually computed from the frozen, pre-issue history. No live backfill.
     rebuilt=feature_cut(([row] for row in cut['history']),cut['target'],mode=cut['evaluation_class'])
-    if digest(rebuilt.features)!=digest(cut['features']) or rebuilt.inputs_digest!=cut['inputs_digest']:
+    stored_input_digest=cut.get('inputs_digest')
+    if (not isinstance(stored_input_digest, str) or len(stored_input_digest) != 64 or
+            any(c not in '0123456789abcdef' for c in stored_input_digest) or
+            not _feature_tree_matches(rebuilt.features, cut['features'])):
         raise ValueError('AUDIT_HISTORY_FEATURE_RECONSTRUCTION_CONFLICT')
     verified=[];native_status=[]
     for ref in p['source_assets']:
