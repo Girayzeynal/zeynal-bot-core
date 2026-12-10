@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime,timezone
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -64,7 +65,9 @@ class ExplicitOfficialLinkTests(TestCase):
         for status in ('SOURCE_HTTP_ERROR','SOURCE_UNAVAILABLE'):
             with self.assertRaisesRegex(ValueError,'SOURCE_UNAVAILABLE'):
                 self.import_one(getter=lambda *a,**k:dict(status=status,http_status=302))
-        self.assertFalse(self.directory.exists())
+        # Keep the source failure/backoff journal; refusal means no PDF or link publication.
+        self.assertFalse(list(self.directory.glob('link-*')))
+        self.assertFalse(list(self.directory.glob('pdf-*')))
 
     def test_receipt_pin_clock_and_body_type_are_validated(self):
         for kind in ('pin','future','url','signature'):
@@ -107,11 +110,17 @@ class ExplicitOfficialLinkTests(TestCase):
     def test_revised_content_uses_later_explicit_archive_and_rejects_same_time_conflict(self):
         from hybrid_engine.boxes import publish_json
         self.import_one(); original=select_link(self.directory,'2026/2027',NOW)[0]
-        changed=dict(original,pdf_sha256='0'*64,received_at_utc=NOW+5,first_archived_at_utc=NOW+5)
+        revised_pdf=b'%PDF-1.7\nREVISED_SYNTHETIC'
+        revised_pin=hashlib.sha256(revised_pdf).hexdigest()
+        (self.directory/('pdf-'+revised_pin+'.pdf')).write_bytes(revised_pdf)
+        changed=dict(original,pdf_sha256=revised_pin,received_at_utc=NOW+5,first_archived_at_utc=NOW+5)
         path=self.directory/('link-'+digest(dict(url=URL,pdf_sha256=changed['pdf_sha256']))+'.json')
         publish_json(path,dict(payload=changed,sha256=digest(changed)))
-        self.assertEqual(select_link(self.directory,'2026/2027',NOW+5)[0]['pdf_sha256'],'0'*64)
-        conflicting=dict(changed,pdf_sha256='1'*64)
+        self.assertEqual(select_link(self.directory,'2026/2027',NOW+5)[0]['pdf_sha256'],revised_pin)
+        conflicting_pdf=b'%PDF-1.7\nCONFLICTING_SYNTHETIC'
+        conflicting_pin=hashlib.sha256(conflicting_pdf).hexdigest()
+        (self.directory/('pdf-'+conflicting_pin+'.pdf')).write_bytes(conflicting_pdf)
+        conflicting=dict(changed,pdf_sha256=conflicting_pin)
         path=self.directory/('link-'+digest(dict(url=URL,pdf_sha256=conflicting['pdf_sha256']))+'.json')
         publish_json(path,dict(payload=conflicting,sha256=digest(conflicting)))
         with self.assertRaisesRegex(ValueError,'AMBIGUOUS_CONTENT'): select_link(self.directory,'2026/2027',NOW+5)
@@ -150,10 +159,11 @@ class Explicit403FallbackTests(TestCase):
             return dict(status='SOURCE_HTTP_ERROR',http_status=404,retry_after=300)
         return self.fake(url,deadline=deadline)
 
-    def service(self,http=403,archive=True,extractor=extract):
+    def service(self,http=403,archive=True,extractor=extract,report_archive=None):
         self.http=http
+        selected_archive=(self.links if report_archive is None else report_archive) if archive else None
         return CurrentRosterReview(self.root/'reviews',getter=self.getter,extractor=extractor,
-            clock=lambda:self.fake.now,report_archive=self.links if archive else None)
+            clock=lambda:self.fake.now,report_archive=selected_archive)
 
     def test_exact_403_can_use_explicit_pdf_but_retains_index_failure_and_no_latest_claim(self):
         r=self.service().review(self.context)
@@ -178,8 +188,20 @@ class Explicit403FallbackTests(TestCase):
         self.assertEqual(len(r['records']),1); self.assertNotIn('official_discovery_mode',r)
 
     def test_other_http_codes_do_not_activate_403_fallback(self):
+        original_root=self.root
+        original_links=self.links
         for status in (401,404,429,500):
-            r=self.service(http=status).review(self.context)
+            # Backoff is deliberately host-scoped for 401/403/429. Give each
+            # synthetic response its own journal and copy only the immutable
+            # explicit-link evidence; changing the review directory alone does
+            # not isolate the shared report-archive backoff journal.
+            self.root=original_root/('http-'+str(status))
+            isolated_links=self.root/'official-links'
+            isolated_links.mkdir(parents=True)
+            for source in original_links.iterdir():
+                if source.is_file() and source.name.startswith(('link-','pdf-')):
+                    shutil.copy2(source,isolated_links/source.name)
+            r=self.service(http=status,report_archive=isolated_links).review(self.context)
             self.assertNotIn('official_discovery_mode',r)
             self.assertEqual(r['official_http_status'],status)
 

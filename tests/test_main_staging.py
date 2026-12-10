@@ -109,6 +109,7 @@ class MainStagingTests(IsolatedAsyncioTestCase):
                 "--europe-directory", str(europe), "--nba-model", prepared["path"], "--nba-model-sha", prepared["sha256"]])
             isolated_env={k:v for k,v in ENV.items() if k.startswith("ZEYNAL_TEST_")}
             isolated_env['ZEYNAL_RELEASE_SHA']='a'*40
+            isolated_env['ZEYNAL_TEST_EUROPE_RENEWAL_ENABLED']='0'
             stack.enter_context(patch.dict(os.environ, isolated_env, clear=True))
             stack.enter_context(patch.object(Application, "process_update", observe))
             stack.enter_context(patch.object(main, "PORT", 0))

@@ -104,7 +104,7 @@ class FlyShadowTests(TestCase):
         path,r=self.upload("worker")
         env=dict(os.environ,OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1",
                  MALLOC_ARENA_MAX="1",PYTHONDONTWRITEBYTECODE="1")
-        p=subprocess.run([sys.executable,"-B","-m","hybrid_engine.fly_shadow_worker",
+        p=subprocess.run([sys.executable,"-S","-B","-m","hybrid_engine.fly_shadow_worker",
               "--package",str(path/"package"),"--key",str(path/"key.upload"),
               "--as-limit",str(192*MIB)],env=env,capture_output=True,text=True,timeout=60)
         self.assertEqual(p.returncode,0,p.stdout+" "+p.stderr[-2000:])
@@ -113,5 +113,7 @@ class FlyShadowTests(TestCase):
         self.assertEqual(v["model_sha256"],self.model["sha256"])
         self.assertFalse(v["publication_enabled"])
         self.assertFalse(v["fit_called"])
-        self.assertLessEqual(v["peak_rss_bytes"],192*MIB)
+        self.assertLessEqual(v["tracemalloc_peak_bytes"],64*MIB)
+        self.assertLessEqual(v["peak_rss_bytes"],192*MIB,
+            msg="worker VmHWM exceeds 192 MiB: "+json.dumps(v,sort_keys=True))
         print("SYNTHETIC_SHADOW_RSS_BYTES="+str(v["peak_rss_bytes"]),flush=True)
