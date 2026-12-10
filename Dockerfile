@@ -17,6 +17,7 @@ RUN apt-get update && \
         git \
         curl \
         ca-certificates \
+        fonts-dejavu-core \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
