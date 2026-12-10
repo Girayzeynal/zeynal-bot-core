@@ -24,7 +24,14 @@ class Abstain(ValueError):
 
 def local_path(value):
     p = Path(value).absolute()
-    if p == Path('/data') or Path('/data') in p.parents or p.resolve() != p:
+    data_root = Path('/data')
+    resolved = p.resolve(strict=False)
+    # Reject both lexical and resolved paths inside the production volume.
+    # The explicit resolved-parent check also catches symlinked ancestors
+    # without requiring the final path to exist.
+    if (p == data_root or data_root in p.parents or
+            resolved == data_root or data_root in resolved.parents or
+            resolved != p):
         raise ValueError('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED')
     return p
 
