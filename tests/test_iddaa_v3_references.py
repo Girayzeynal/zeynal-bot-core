@@ -52,9 +52,9 @@ class IddaaV3ReferencesTests(unittest.TestCase):
         self.assertEqual({r["line"] for r in rows if r["scope"]=="UZ"},{"221.5","-9.5","115.5","105.5"})
         self.assertEqual({r["line"] for r in rows if r["scope"]=="NS"},{"113.5","59.5","53.5","-5.5"})
         main,raw,period=decision_three_market_pages(e,NOW)
-        for value in ("Toplam [UZ] 221,5","Ev TT [UZ] 115,5","Dep TT [UZ] 105,5","Handikap [UZ] -9,5"):
+        for value in ("Toplam [Uzatma dahil] 221,5","Ev TT [Uzatma dahil] 115,5","Dep TT [Uzatma dahil] 105,5","Handikap [Uzatma dahil] -9,5"):
             self.assertIn(value,main)
-        for value in ("Toplam [NS] 113,5","Ev TT [NS] 59,5","Dep TT [NS] 53,5","Handikap [NS] -5,5"):
+        for value in ("Toplam [Normal süre] 113,5","Ev TT [Normal süre] 59,5","Dep TT [Normal süre] 53,5","Handikap [Normal süre] -5,5"):
             self.assertIn(value,period)
         self.assertNotIn("bağlı ana barem yok",main)
         self.assertNotIn("İlk yarı: bağlı barem yok",period)
@@ -67,7 +67,7 @@ class IddaaV3ReferencesTests(unittest.TestCase):
         result=period_view(entry(),body,NOW)
         self.assertIn("112,0 | İddaa NS 113,5 · kaynak referansı",result)
         self.assertIn("56,7 | geçerli bağlı barem yok",result)
-        self.assertIn("Ev TT [NS] 59,5",result)
+        self.assertIn("Ev TT [Normal süre] 59,5",result)
         self.assertNotIn("221,5",result)
         self.assertNotIn("→",result)
 
@@ -130,7 +130,7 @@ class CachedCallbackTests(unittest.IsolatedAsyncioTestCase):
             await globals_[handler.name](update,None)
         edits=[c for c in calls if c[0]=="edit"]
         self.assertEqual(len(edits),1)
-        self.assertIn("Toplam [UZ] 221,5",edits[0][1])
+        self.assertIn("Toplam [Uzatma dahil] 221,5",edits[0][1])
         self.assertIn("CLV=None",edits[0][1])
         self.assertEqual(e,before)
         self.assertTrue(any(b.callback_data.startswith("zdec:abcdef123456:") for r in edits[0][2]["reply_markup"].inline_keyboard for b in r))
