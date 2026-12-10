@@ -114,5 +114,6 @@ class FlyShadowTests(TestCase):
         self.assertFalse(v["publication_enabled"])
         self.assertFalse(v["fit_called"])
         self.assertLessEqual(v["tracemalloc_peak_bytes"],64*MIB)
-        self.assertLessEqual(v["peak_rss_bytes"],192*MIB)
+        self.assertLessEqual(v["peak_rss_bytes"],192*MIB,
+            msg="worker VmHWM exceeds 192 MiB: "+json.dumps(v,sort_keys=True))
         print("SYNTHETIC_SHADOW_RSS_BYTES="+str(v["peak_rss_bytes"]),flush=True)

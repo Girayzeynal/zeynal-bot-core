@@ -60,6 +60,16 @@ def _weighted(values,weights):
     return sum(v*w for v,w in zip(values,weights))/total
 
 
+def _peak_rss_bytes():
+    # /proc status belongs to this post-exec process image; getrusage.ru_maxrss
+    # can retain the forked test parent's historical high-water mark.
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            fields=line.split()
+            if len(fields)>=2 and fields[1].isdigit():return int(fields[1])*1024
+    raise ValueError("SHADOW_RSS_METRIC_UNAVAILABLE")
+
+
 def _predict(model,target,cutoff):
     p=model["payload"]
     if (p.get("format")!=VERSION or p.get("policy")!=POLICY
@@ -204,7 +214,7 @@ def main():
     result['tracemalloc_current_bytes']=traced_current
     result['tracemalloc_peak_bytes']=traced_peak
     tracemalloc.stop()
-    result['peak_rss_bytes']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
+    result['peak_rss_bytes']=_peak_rss_bytes()
     print(json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
 
 
