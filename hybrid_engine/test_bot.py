@@ -30,6 +30,21 @@ SAFE_FAILURE_CODES=frozenset(('TEST_BOT_SERVER_IDENTITY_MISMATCH','TEST_BOT_HAS_
     'NBA_REPLAY_NATIVE_FIXTURE_IDENTITY'))
 
 
+def configure_test_executor(loop):
+    """Keep scheduled source scans from starving interactive analysis.
+
+    The isolated bot runs European PREMATCH, result collection and optional
+    NBA/research workers beside Telegram handlers. A one-thread default
+    executor serializes every asyncio.to_thread call across those workloads.
+    Keep this pool bounded, but allow independent I/O and local archive reads
+    to make progress concurrently.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    executor=ThreadPoolExecutor(max_workers=4,thread_name_prefix='hybrid-test')
+    loop.set_default_executor(executor)
+    return executor
+
+
 def failure_report(exc):
     # Only fixed internal codes may leave the process. API exception strings can
     # contain credential-bearing URLs; never echo them as diagnostic detail.
@@ -769,9 +784,8 @@ def main():
     app.bot_data['test_results']=results
     # Commands must arrive from the authorized HUMAN test chat; bot self-messages
     # are never counted as real command-input E2E evidence.
-    from concurrent.futures import ThreadPoolExecutor
     loop=asyncio.new_event_loop();asyncio.set_event_loop(loop)
-    loop.set_default_executor(ThreadPoolExecutor(max_workers=1,thread_name_prefix='hybrid-test'))
+    configure_test_executor(loop)
     app.run_polling(bootstrap_retries=0,drop_pending_updates=False)
 
 
