@@ -144,7 +144,8 @@ def references(entry,now):
 
 
 def reference_text(row):
-    text=PERIOD[row["period"]]+" "+LABELS[row["kind"]]+" ["+row["scope"]+"]"
+    scope_label="Uzatma dahil" if row["scope"]=="UZ" else "Normal süre"
+    text=PERIOD[row["period"]]+" "+LABELS[row["kind"]]+" ["+scope_label+"]"
     if row["line"] is not None:
         text+=" "+row["line"].replace(".",",")
     text+=" · "+row["prices"]
