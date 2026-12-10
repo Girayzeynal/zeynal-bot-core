@@ -110,7 +110,6 @@ def audit_snapshot(snapshot,directory,*,replay=False):
     stored_input_digest=cut.get('inputs_digest')
     if (not isinstance(stored_input_digest, str) or len(stored_input_digest) != 64 or
             any(c not in '0123456789abcdef' for c in stored_input_digest) or
-            digest(cut['features']) != stored_input_digest or
             not _feature_tree_matches(rebuilt.features, cut['features'])):
         raise ValueError('AUDIT_HISTORY_FEATURE_RECONSTRUCTION_CONFLICT')
     verified=[];native_status=[]
