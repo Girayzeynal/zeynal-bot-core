@@ -31,7 +31,7 @@ jobs:
     outputs:
       ci_run_id: ${{ steps.verify.outputs.run_id }}
     steps:
-      - name: Require successful cloud CI and native CI when a runner was online
+      - name: Require successful cloud CI and an actual native CI PASS
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,7 +46,11 @@ jobs:
           summary="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs[] | select(.name == "ci-summary") | .conclusion')"
           test "$cloud" = success
           test "$summary" = success
-          test "$native" = success -o "$native" = skipped
+          if [[ "$native" != success ]]; then
+            echo "Refusing staging deploy: userland-native-ci must be a real PASS; got '$native'."
+            exit 1
+          fi
+          echo "NATIVE_CI_REQUIRED_PASS=$native"
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
 
   deploy-staging:
