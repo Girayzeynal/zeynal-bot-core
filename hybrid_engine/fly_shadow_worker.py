@@ -17,6 +17,7 @@ import resource
 import struct
 import sys
 import time
+import tracemalloc
 from statistics import NormalDist
 
 
@@ -154,6 +155,13 @@ def main():
     if any(os.environ.get(k)!="1" for k in ("OPENBLAS_NUM_THREADS","OMP_NUM_THREADS","MKL_NUM_THREADS")):
         raise ValueError("SHADOW_THREAD_LIMIT")
     resource.setrlimit(resource.RLIMIT_AS,(args.as_limit,args.as_limit))
+    tracemalloc.start(1)
+    gc.collect()
+    if len(os.listdir('/proc/self/task')) != 1:
+        raise ValueError('SHADOW_SINGLE_THREAD_REQUIRED')
+    forbidden = {'numpy','scipy','hybrid_engine.compact_v3_adapter','hybrid_engine.nba_dynamic'}
+    if forbidden.intersection(sys.modules):
+        raise ValueError('SHADOW_HEAVY_IMPORT_FORBIDDEN')
     def deny(event,values):
         if event.startswith("socket.") or event in ("subprocess.Popen","os.system","os.posix_spawn","os.exec"):
             raise PermissionError("SHADOW_PROVIDER_OR_CHILD_FORBIDDEN")
@@ -191,7 +199,12 @@ def main():
                       fixture_evidence="FROZEN_NATIVE_PREMATCH_NOT_CURRENT_STATUS")
         del model,target,eligible
         gc.collect()
-    result["peak_rss_bytes"]=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
+    gc.collect()
+    traced_current,traced_peak=tracemalloc.get_traced_memory()
+    result['tracemalloc_current_bytes']=traced_current
+    result['tracemalloc_peak_bytes']=traced_peak
+    tracemalloc.stop()
+    result['peak_rss_bytes']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
     print(json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
 
 
