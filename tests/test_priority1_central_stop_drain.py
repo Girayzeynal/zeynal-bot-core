@@ -22,10 +22,8 @@ def test_cancel_during_collector_retains_uncommitted_generation(tmp_path,monkeyp
         try:
             assert await asyncio.to_thread(entered.wait,5)
             task.cancel()
-            for _ in range(100):
-                if o._stop_requested.is_set():break
-                await asyncio.sleep(.01)
-            assert o._stop_requested.is_set() and not task.done()
+            assert await asyncio.to_thread(o._stop_requested.wait, 5)
+            assert not task.done()
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):
