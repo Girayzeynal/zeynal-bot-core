@@ -132,6 +132,8 @@ class CoverageSummaryTests(unittest.TestCase):
         old_reader=ROOT/'tests/fixtures/challenger-ledger-reports-20261117.txt'
         historical=dict(current)
         historical['../ledger_reports.py']=hashlib.sha256(old_reader.read_bytes()).hexdigest()
+        old_audit=ROOT/'tests/fixtures/challenger-prediction-audit-20261117.py'
+        historical['prediction_audit.py']=hashlib.sha256(old_audit.read_bytes()).hexdigest()
         old_forward=ROOT/'tests/fixtures/challenger-forward-nba-results-20261117.py'
         historical['forward_nba_results.py']=hashlib.sha256(old_forward.read_bytes()).hexdigest()
         p=dict(format=FORMAT,registered_at_utc=1794926907,policy=POLICY,source_pins=historical,production_enabled=False)
