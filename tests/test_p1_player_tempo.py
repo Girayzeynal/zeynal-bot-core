@@ -78,7 +78,7 @@ class P1IntegrationTests(TestCase):
         with self.assertRaises(Abstain):self.compute()
         self.inputs['valid_until_utc']=1100;self.games=self.games[:5]
         with self.assertRaises(Abstain):self.compute()
-    def test_production_single_delta_and_archive_fallback(self):
+    def test_production_single_delta_and_rejects_legacy_archive_fallback(self):
         bundles=cohort();rows=[v[0] for v in historical_rows(bundles)];t=rows[-1];cutoff=t['fixture_start_utc']-1
         history=[dict(canonical_id=r['fixture_id'],start_ts_utc=r['fixture_start_utc'],home_team_id=r['home_team_id'],
             away_team_id=r['away_team_id'],periods=r['periods'],provider_fixture_ids=r['provider_fixture_ids']) for r in rows[:-1]]
@@ -93,8 +93,11 @@ class P1IntegrationTests(TestCase):
         self.assertIn('unconditional_player_minutes',p['missing_data']);self.assertIn('injuries',p['missing_data'])
         with patch('time.time',return_value=cutoff),patch('hybrid_engine.integrated_player.rotation_score_delta',side_effect=Abstain('NATIVE_FAIL')),patch('hybrid_engine.integrated_player.paired_player',return_value=dict(candidate)) as archive:
             p,_=project_live_scores(*args,rotation_inputs={},player_directory='/synthetic')
-        archive.assert_called_once();self.assertEqual(p['components']['native_rotation_fit_reason'],'NATIVE_FAIL')
-        self.assertEqual(p['components']['player']['rotation_input_kind'],'ARCHIVED_MINUTE_PRIOR')
+        archive.assert_not_called()
+        self.assertEqual(p['components']['native_rotation_fit_reason'],'NATIVE_FAIL')
+        self.assertEqual(p['components']['player_reason'],'NATIVE_FAIL')
+        self.assertNotIn('player',p['components'])
+        self.assertEqual(p['components']['player_effect'],'NOT_APPLIED')
 
 
 class HistoricalAvailabilityPriorTests(TestCase):

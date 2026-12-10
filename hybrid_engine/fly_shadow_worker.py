@@ -23,7 +23,7 @@ from statistics import NormalDist
 VERSION = "NBA_RECENCY_OPPONENT_RATE_CORRELATED_RQMC_V3"
 POLICY = dict(half_life_days=14.,minimum_games=30,minimum_team_games=6,maximum_team_age_days=14,
     maximum_history_games=3000,scenarios=10000,seed=20261118,coefficient_prior_sd=5.,
-    covariance_shrinkage=.5,minimum_lead_seconds=300)
+    covariance_shrinkage=.5,minimum_lead_seconds=300,refresh_seconds=21600)
 BASES = (2,3,5,7,11,13,17,19)
 SCENARIOS = 10000
 
