@@ -62,43 +62,83 @@ jobs:
                     for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
                 return h.hexdigest()
             def snapshot_db(src,dst):
-                if not src.is_file():
-                    return {'status':'NOT_PRESENT'}
                 before=sha(src)
                 side_before={s:sha(src.with_name(src.name+s)) for s in ('-wal','-shm') if src.with_name(src.name+s).is_file()}
                 uri=src.resolve().as_uri()+'?mode=ro'
                 db=sqlite3.connect(uri,uri=True,timeout=1.0)
                 try:
                     db.execute('PRAGMA query_only=ON')
+                    integrity=db.execute('PRAGMA integrity_check(1)').fetchone()[0]
+                    tables=sorted(r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'"))
                     out=sqlite3.connect(dst)
                     try: db.backup(out,pages=256,sleep=0.05)
                     finally: out.close()
                 finally: db.close()
                 after=sha(src)
                 side_after={s:sha(src.with_name(src.name+s)) for s in ('-wal','-shm') if src.with_name(src.name+s).is_file()}
-                return {'status':'SNAPSHOT_CREATED','source_sha256_before':before,'source_sha256_after':after,
+                return {'integrity':integrity,'tables':tables,'source_sha256_before':before,'source_sha256_after':after,
                         'source_main_file_unchanged':before==after,'source_sidecars_before':side_before,
                         'source_sidecars_after':side_after,'source_sidecars_unchanged':side_before==side_after,
                         'snapshot_sha256':sha(dst),'snapshot_bytes':dst.stat().st_size}
             try:
+                inventory=[]; candidates=[]; scanned=0
+                for p in source.rglob('*'):
+                    if p.is_symlink():
+                        inventory.append({'path':str(p.relative_to(source)),'type':'SYMLINK'})
+                        continue
+                    if not p.is_file(): continue
+                    scanned+=1
+                    if scanned>30000: raise RuntimeError('DATA_INVENTORY_FILE_BUDGET_EXCEEDED')
+                    rel=str(p.relative_to(source))
+                    size=p.stat().st_size
+                    inventory.append({'path':rel,'bytes':size})
+                    if p.suffix.lower() in ('.sqlite','.sqlite3','.db'):
+                        candidates.append(p)
                 (work/'live-nba').mkdir()
-                nba=snapshot_db(source/'live-nba/nba-hybrid.sqlite',work/'live-nba/nba-hybrid.sqlite')
-                journal=snapshot_db(source/'telegram-delivery.sqlite',work/'telegram-delivery.sqlite')
-                assets=source/'live-nba/assets'
+                db_reports=[]; ledger_found=False; journal_found=False
+                for src in sorted(candidates):
+                    if src.stat().st_size>1073741824:
+                        db_reports.append({'path':str(src.relative_to(source)),'status':'SKIPPED_SIZE_LIMIT'})
+                        continue
+                    try:
+                        uri=src.resolve().as_uri()+'?mode=ro'
+                        db=sqlite3.connect(uri,uri=True,timeout=1.0)
+                        try:
+                            db.execute('PRAGMA query_only=ON')
+                            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                            integrity=db.execute('PRAGMA integrity_check(1)').fetchone()[0]
+                        finally: db.close()
+                        item={'path':str(src.relative_to(source)),'bytes':src.stat().st_size,'integrity':integrity,'tables':sorted(tables)}
+                        if {'live_analysis_snapshots','live_analysis_commit_receipts','verified_analysis_results'}<=tables and not ledger_found:
+                            item['role']='NBA_LIVE_LEDGER'
+                            item.update(snapshot_db(src,work/'live-nba/nba-hybrid.sqlite'))
+                            ledger_found=True
+                        elif 'delivery_events' in tables and not journal_found:
+                            item['role']='TELEGRAM_DELIVERY_JOURNAL'
+                            item.update(snapshot_db(src,work/'telegram-delivery.sqlite'))
+                            journal_found=True
+                        else:
+                            item['role']='OTHER_SQLITE'
+                        db_reports.append(item)
+                    except Exception as exc:
+                        db_reports.append({'path':str(src.relative_to(source)),'status':'READ_ONLY_OPEN_FAILED','error_type':type(exc).__name__})
+                assets_candidates=[p for p in source.rglob('assets') if p.is_dir() and not p.is_symlink()]
+                assets_candidates.sort(key=lambda p:(0 if str(p.relative_to(source))=='live-nba/assets' else 1,str(p)))
                 asset_status='NOT_PRESENT'
-                if assets.is_dir():
-                    total=0; count=0
+                if assets_candidates and ledger_found:
+                    assets=assets_candidates[0]; total=0; count=0
                     for p in assets.rglob('*'):
                         if p.is_symlink(): raise RuntimeError('ASSET_SYMLINK_REFUSED')
                         if p.is_file():
                             count+=1; total+=p.stat().st_size
                             if count>20000 or total>536870912: raise RuntimeError('ASSET_COPY_BUDGET_EXCEEDED')
                     shutil.copytree(assets,work/'live-nba/assets')
-                    asset_status={'status':'COPIED_TO_EPHEMERAL_AUDIT_DIRECTORY','files':count,'bytes':total}
+                    asset_status={'source_relative_path':str(assets.relative_to(source)),'files':count,'bytes':total}
                 report=inspect(work)
-                print(json.dumps({'status':'READ_ONLY_AUDIT_FINISHED','nba_snapshot':nba,
-                    'telegram_snapshot':journal,'assets':asset_status,
-                    'device_verification':report},ensure_ascii=False,allow_nan=False))
+                print(json.dumps({'status':'READ_ONLY_AUDIT_FINISHED','files_scanned':scanned,
+                    'data_inventory':inventory,'sqlite_databases':db_reports,
+                    'ledger_snapshot_created':ledger_found,'telegram_journal_snapshot_created':journal_found,
+                    'assets':asset_status,'device_verification':report},ensure_ascii=False,allow_nan=False))
             finally:
                 shutil.rmtree(work,ignore_errors=True)
         shell: bash
