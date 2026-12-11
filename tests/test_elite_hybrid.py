@@ -183,7 +183,7 @@ class LifecycleTests(IsolatedAsyncioTestCase):
             self.assertFalse(second['new_record']);self.assertEqual(first['snapshot'],second['snapshot'])
             t=timeline(second,service,NOW+1200)
             self.assertEqual(t['first_archived_at_utc'],NOW);self.assertEqual(t['response_prepared_at_utc'],NOW+1200)
-            self.assertIsNone(t['prediction_generated_at_utc'])
+            self.assertEqual(t['prediction_generated_at_utc'],NOW)
 
     async def test_after_tipoff_hybrid_replay_is_explicit_and_read_only(self):
         archive=FrozenArchive(ARCHIVE);r=next(iter(archive.records.values()));g=r['fixture']
