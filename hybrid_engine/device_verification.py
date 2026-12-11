@@ -103,8 +103,11 @@ def inspect(directory):
                 comparison=comparison_summary(full),
                 quality_groups=(full.get('current_quality') or {}).get('groups',[]))
             # monitor groups contain only aggregate cohort IDs/metrics, not raw inputs.
-        except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):
-            result['nba']=dict(status='NOT_VERIFIED_NATIVE_ARCHIVE_AUDIT_FAILED')
+        except Exception as exc:
+            reason = str(exc)
+            reason_code = reason if reason.isascii() and reason.replace('_', '').isalnum() else 'UNCLASSIFIED_VALIDATION_ERROR'
+            result['nba']=dict(status='NOT_VERIFIED_NATIVE_ARCHIVE_AUDIT_FAILED',
+                audit_failure=dict(reason_code=reason_code, error_type=type(exc).__name__))
     result['telegram']=read_journal(root/'telegram-delivery.sqlite',asof_utc=now)
     result['remaining_checks']=[code for code,ok in (
         ('NATIVE_DEVICE_ARCHIVE',result['nba'].get('status')=='READ_ONLY_NATIVE_VERIFIED' and result['nba'].get('all_original_input_sources_verified')),
