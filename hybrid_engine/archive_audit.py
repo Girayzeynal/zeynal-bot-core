@@ -21,6 +21,39 @@ def file_sha(path):
     return h.hexdigest()
 
 
+
+def _production_verified_profile(p):
+    return (p.get('record_type')=='LIVE_PREMATCH_PREDICTION' and
+        p.get('evaluation_class')=='LIVE_RECORDED' and
+        p.get('model_version')=='FAZ13_SCORE_MATCHUP_PERIODS_V1' and
+        isinstance(p.get('input_clocks'),list) and isinstance(p.get('source_digest'),str))
+
+
+def _audit_production_receipts(p, snapshot_created):
+    pins=p.get('input_clocks')
+    if type(pins) is not list or not pins or digest(pins)!=p.get('source_digest'):
+        raise ValueError('PRODUCTION_SOURCE_DIGEST_MISMATCH')
+    for pin in pins:
+        if type(pin) is not dict:
+            raise ValueError('PRODUCTION_SOURCE_RECEIPT_INVALID')
+        url=pin.get('source_url',pin.get('url'))
+        sha=pin.get('document_sha256')
+        observed,ingested=pin.get('observed_at_utc'),pin.get('ingested_at_utc')
+        if (type(url) is not str or not url.startswith('https://') or
+            type(sha) is not str or len(sha)!=64 or
+            any(ch not in '0123456789abcdef' for ch in sha.lower()) or
+            type(observed) is not int or type(ingested) is not int or
+            not 0<observed<=ingested<=snapshot_created):
+            raise ValueError('PRODUCTION_SOURCE_RECEIPT_INVALID')
+        if 'http_status' in pin and pin['http_status']!=200:
+            raise ValueError('PRODUCTION_SOURCE_HTTP_STATUS_INVALID')
+        if 'provider' in pin and (type(pin['provider']) is not str or not pin['provider']):
+            raise ValueError('PRODUCTION_SOURCE_PROVIDER_INVALID')
+    return dict(status='METADATA_PINNED_RAW_DOCUMENT_NOT_REPLAY_VERIFIED',
+        receipt_count=len(pins),source_digest=p['source_digest'],
+        source_receipt_metadata_verified=True,raw_document_replay_verified=False)
+
+
 def audit_ledger(path,*,assets_directory=None):
     path=local_path(path)
     if not path.is_file():raise ValueError('AUDIT_EXISTING_RESEARCH_LEDGER_REQUIRED')
@@ -52,9 +85,13 @@ def audit_ledger(path,*,assets_directory=None):
                     snapshot_created_at_utc=p['created_at_utc'],first_archived_at_utc=archived,fixture_start_utc=p['fixture_start_utc'])
                 if created!=p['created_at_utc']:row['findings'].append('INDEX_CREATED_CLOCK_CONFLICT')
                 generated=p.get('prediction_generated_at_utc')
-                if generated is None:row['findings'].append('GENERATION_CLOCK_SEPARATELY_UNRECORDED')
+                if generated is None:
+                    row['generation_clock_status']='LEGACY_GENERATION_CLOCK_UNRECORDED'
                 elif type(generated) is not int or not 0<generated<=p['created_at_utc']<p['fixture_start_utc']:
                     row['findings'].append('INVALID_OR_POSTTIPOFF_GENERATION')
+                    row['generation_clock_status']='INVALID'
+                else:
+                    row['generation_clock_status']='RECORDED_AND_PRETIPOFF'
                 if receipt is None:row['findings'].append('UNCONFIRMED_SNAPSHOT_EXCLUDED_FROM_LIVE_REPORTS')
                 elif receipt!=pin or type(archived) is not int or not created<=archived<p.get('record_deadline_utc',p['fixture_start_utc']):
                     row['findings'].append('COMMIT_PROOF_CONFLICT')
@@ -67,9 +104,17 @@ def audit_ledger(path,*,assets_directory=None):
                     for pid in p['provider_fixture_ids']:aliases[pid].add(fid)
                 if pin in pins_seen:row['findings'].append('REPEATED_SNAPSHOT_SHA')
                 pins_seen.add(pin);versions[fid].add(model)
-                if assets_directory is not None and p.get('input_asset') and p.get('prepared_asset'):
-                    asset_jobs.append((row,p))
-                else:row['source_audit_status']='BLOCKED_NATIVE_ASSETS_NOT_SUPPLIED_OR_LEGACY_RECORD'
+                if _production_verified_profile(p):
+                    row['audit_profile']='PRODUCTION_VERIFIED_ANALYSIS'
+                    row['source_audit']=_audit_production_receipts(p,p['created_at_utc'])
+                    row['source_audit_status']=row['source_audit']['status']
+                elif p.get('input_asset') and p.get('prepared_asset'):
+                    row['audit_profile']='HYBRID_RESEARCH'
+                    if assets_directory is not None:asset_jobs.append((row,p))
+                    else:row['source_audit_status']='BLOCKED_HYBRID_ASSETS_DIRECTORY_NOT_SUPPLIED'
+                else:
+                    row['audit_profile']='UNCLASSIFIED'
+                    row['source_audit_status']='BLOCKED_UNKNOWN_ARCHIVE_PROFILE'
             except Exception as exc:
                 # Fixed type only: never echo raw SQL/API/credential-bearing text.
                 row['findings'].append('ROW_VALIDATION_FAILED');row['error_type']=type(exc).__name__
@@ -96,7 +141,9 @@ def audit_ledger(path,*,assets_directory=None):
         performance=LedgerReports(path).read('NBA')
         performance_status='READ_ONLY_NATIVE_VERIFIED'
     except Exception as exc:
-        performance=None;performance_status='BLOCKED_INVALID_ARCHIVE_OR_NATIVE_RESULT';issues.append(dict(code='LIVE_REPORT_REFUSED',error_type=type(exc).__name__))
+        performance=None;performance_status='BLOCKED_INVALID_ARCHIVE_OR_NATIVE_RESULT'
+        reason=str(exc) if isinstance(exc,ValueError) and str(exc).isascii() and str(exc).replace('_','').isalnum() else 'UNCLASSIFIED_VALIDATION_ERROR'
+        issues.append(dict(code='LIVE_REPORT_REFUSED',error_type=type(exc).__name__,reason_code=reason))
     after=file_sha(path)
     return dict(format='READ_ONLY_NBA_LEDGER_AUDIT_V1',observed_at_utc=int(time.time()),sqlite_integrity=integrity,
         snapshots_examined=len(rows),unique_fixtures=len({r['fixture_id'] for r in rows}),rows=rows,issues=issues,
