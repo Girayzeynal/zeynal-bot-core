@@ -68,3 +68,11 @@ def test_unverified_market_never_authorizes_play():
 def test_insufficient_history_fails_closed():
     with pytest.raises(ValueError, match="INSUFFICIENT_VERIFIED_QUARTER_HISTORY"):
         historical_quarter_matrix(_games(1)[:5], 1, 2)
+
+
+
+def test_doubtful_player_without_availability_probability_fails_closed():
+    with pytest.raises(ValueError, match="DOUBTFUL_AVAILABILITY_PROBABILITY_REQUIRED"):
+        injury_rotation_adjustment([25, 24, 26, 23], [{
+            "status": "DOUBTFUL", "minutes": 20, "points_per_minute": 0.5,
+        }])
