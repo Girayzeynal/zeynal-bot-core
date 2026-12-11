@@ -48,6 +48,7 @@ def keyboard(token,*,section=None,page=0,pages=1):
         [InlineKeyboardButton('📈 Piyasa',callback_data='zui:'+token+':market'),
          InlineKeyboardButton('🛡 Model / Kaynak',callback_data='zui:'+token+':audit')],
         [InlineKeyboardButton('🏥 Kadro / Sakatlık',callback_data='zui:'+token+':roster')],
+        [InlineKeyboardButton('🗃 İlk Tahmin — Arşiv',callback_data='zui:'+token+':archive')],
         [InlineKeyboardButton('🏠 Özet',callback_data='zui:'+token+':summary')]]
     if pages>1 and section is not None:
         nav=[]
