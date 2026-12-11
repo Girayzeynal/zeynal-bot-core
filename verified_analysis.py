@@ -141,6 +141,7 @@ class VerifiedAnalyzeService:
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
             prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],report['away']['provider_id'])
+            prediction_generated_at_utc=int(time.time())
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -154,7 +155,7 @@ class VerifiedAnalyzeService:
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
                 league=code,season=report['season_id'],fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],scope='REGULATION_ONLY',
-                record_deadline_utc=g['start_ts_utc'],
+                record_deadline_utc=g['start_ts_utc'],prediction_generated_at_utc=prediction_generated_at_utc,
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
@@ -171,6 +172,8 @@ class VerifiedAnalyzeService:
 def render_analysis(p):
     esc=html.escape;x=p['prediction'];h=esc(p['home']['official_name']);a=esc(p['away']['official_name'])
     start=datetime.fromtimestamp(p['fixture_start_utc'],IST);created=datetime.fromtimestamp(p['created_at_utc'],IST)
+    generated=p.get('prediction_generated_at_utc')
+    generation_line=(f"Üretim: {datetime.fromtimestamp(generated,IST):%d.%m.%Y %H:%M:%S} TSİ | Kalıcı kayıt: {created:%d.%m.%Y %H:%M:%S} TSİ" if type(generated) is int and generated>0 else f"Kayıt: {created:%d.%m.%Y %H:%M:%S} TSİ | Tahmin üretim saati: ayrı kaydedilmedi")
     lines=[f"<b>🏀 {esc(p['league'])} | MAÇ ÖNCESİ ANALİZ</b>",f'{h} – {a}',
         f"Başlangıç: {start:%d.%m.%Y %H:%M} TSİ | Normal süre: {'48' if p['league']=='NBA' else '40'} dk",
         f"<b>Skor: {x['home']:.2f} – {x['away']:.2f} | Toplam: {x['total']:.2f}</b>",
@@ -188,7 +191,7 @@ def render_analysis(p):
         f"Kaynak: {esc(p['provider'])} | Tempo, kadro, sakatlık, rotasyon ve piyasa doğrulanmadı.",
         'Skor modeli geçmiş atılan/yenilen sayıları kullanır; çeyrekler geçmiş periyot ortalamalarıdır.',
         'Olasılıklar kalibre edilmedi; skor korelasyonu 0 varsayımıdır. Uzatma dahil değil.',
-        f"Kayıt: {created:%d.%m.%Y %H:%M:%S} TSİ | LIVE_PREMATCH_PREDICTION",
+        f"{generation_line} | LIVE_PREMATCH_PREDICTION",
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
     return '\n'.join(lines)
