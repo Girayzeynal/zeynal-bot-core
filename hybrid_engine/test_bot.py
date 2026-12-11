@@ -176,6 +176,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.nba_replay import NBAReplayArchive
         nba_replay=NBAReplayArchive()
     root=local_path(data_directory);root.mkdir(parents=True,exist_ok=True)
+    from hybrid_engine.iddaa_bulletin import Bulletin
+    bulletin=Bulletin(root/'iddaa-bulletin')
     # Shared typed evidence gate for NBA and Europe; an empty dict is not a data provider.
     app.bot_data.setdefault('verified_roster_packets',{})
     from hybrid_engine.market_observations import ObservationStore
@@ -858,7 +860,313 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         except Exception as exc:
             if 'Message is not modified' not in str(exc):
                 raise
-    app.add_handler(CallbackQueryHandler(premium_callback,pattern=r'^zui:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster)(?::[0-9]{1,3})?$'),group=-50)
+    async def decision_cached_callback(update,context):
+        # The decision keyboard already emits zdec IDs. This separate handler
+        # is deliberately cache-only; no provider refresh or score generation.
+        query=update.callback_query
+        if query is None or update.effective_chat is None or update.effective_chat.id!=chat_id:
+            return
+        parts=(query.data or '').split(':')
+        if len(parts) not in (3,4) or parts[0]!='zdec':
+            return
+        _,token,section=parts[:3]
+        page=int(parts[3]) if len(parts)==4 else 0
+        cache=app.bot_data.get('premium_reports',{})
+        entry=cache.get(token)
+        if not entry or entry.get('chat_id')!=chat_id or entry.get('decision_card') is not True:
+            await query.answer('Bu raporun oturumu sona erdi. /analyze ile tekrar açın.',show_alert=True)
+            return
+        from hybrid_engine.production_mobile_ui import decision_keyboard,decision_three_market_pages,decision_expiry_note
+        from hybrid_engine.iddaa_v3_references import with_cached_pages,period_view
+        from hybrid_engine.telegram_premium_ui import page_view
+        now=int(time.time())
+        if section in ('market','period','refresh'):
+            entry=await asyncio.to_thread(with_cached_pages,entry,bulletin.root,now)
+        if section=='refresh':
+            section='summary';page=0
+            await query.answer('Mevcut kayıtlar okundu. Yeni skor için /analyze kullanın.')
+        else:
+            await query.answer()
+        if section=='roster' and entry.get('section_pages',{}).get('p0_roster'):
+            fixed=entry['section_pages']['p0_roster']
+            additional=entry['section_pages'].get('roster',[])
+            values=[*fixed,*(['<b>AYRI KADRO GÖZLEMİ — P0 ROTASYON GİRDİSİ DEĞİL</b>'] if additional else []),*additional]
+            entry=dict(entry,sections=dict(entry['sections'],roster='\n\n'.join(values)),
+                       section_pages=dict(entry['section_pages'],roster=values))
+        try:
+            if section=='market':
+                values=decision_three_market_pages(entry,now)
+                if not 0<=page<len(values):return
+                body,count=values[page],len(values)
+            else:
+                body,count=page_view(entry,section,page,now=now)
+                if section=='period' and page==0:
+                    body=period_view(entry,body,now)
+                body=decision_expiry_note(entry,section,body,now)
+                if section=='audit' and entry.get('p0_candidate_sha256') and now>=min(entry.get('p0_candidate_valid_until_utc',0),entry['tipoff_utc']-900):
+                    body='⚠️ P0 adayının kaynak süresi doldu; aşağıdaki değerler arşivdir.\n\n'+body
+        except (ValueError,KeyError,TypeError):
+            return
+        try:
+            sent=await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,
+                reply_markup=decision_keyboard(token,section=section,page=page,pages=count))
+            if section=='audit' and page==0 and entry.get('p0_initial_delivery_key'):
+                from telegram_delivery import record_nba_p0_detail_delivery
+                try:
+                    await asyncio.to_thread(record_nba_p0_detail_delivery,journal,entry,token,body,sent,
+                        getattr(query.message,'message_id',None),getattr(update,'update_id',None))
+                except (ValueError,KeyError,TypeError,OSError,sqlite3.Error) as exc:
+                    logging.getLogger(__name__).warning('P0 detail delivery unconfirmed: %s',type(exc).__name__)
+        except Exception as exc:
+            if 'Message is not modified' not in str(exc):raise
+
+
+    app.add_handler(CallbackQueryHandler(premium_callback,pattern=r'^zui:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster)(?::[0-9]{1,3})?
+    app.add_handler(CommandHandler('test',self_test),group=-50)
+    app.add_handler(TypeHandler(Update,authorized),group=-100);app.add_error_handler(error)
+    return journal,results
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--preflight',action='store_true')
+    parser.add_argument('--archive-directory');parser.add_argument('--data-directory');parser.add_argument('--result-poll-seconds',type=int,default=300)
+    parser.add_argument('--nba-model');parser.add_argument('--nba-model-sha')
+    parser.add_argument('--decision-layer',action='store_true');parser.add_argument('--decision-audit');parser.add_argument('--decision-audit-sha')
+    parser.add_argument('--forward-euroleague-directory');parser.add_argument('--forward-nba-ledger')
+    parser.add_argument('--europe-directory',help='Isolated EuroLeague/EuroCup registries and offline model directory')
+    parser.add_argument('--nba-replay-packet');parser.add_argument('--replay-only',action='store_true')
+    args=parser.parse_args();config=configuration(os.environ)
+    # Capture dedicated data credentials before blanking the legacy production
+    # bootstrap key. Never inject data keys into main.py or its scheduler.
+    from hybrid_engine.provider_access import credentials,ProviderAccess
+    data_access=ProviderAccess(credentials())
+    if args.preflight or config['status']=='NOT_CONFIGURED':
+        print(json.dumps(dict(config,data_providers=data_access.configuration())));return
+    if not args.archive_directory or not args.data_directory:raise ValueError('ISOLATED_DIRECTORIES_REQUIRED')
+    if args.replay_only and (args.nba_model or args.nba_model_sha or args.forward_euroleague_directory or args.forward_nba_ledger or args.europe_directory):
+        raise ValueError('REPLAY_ONLY_FORBIDS_LIVE_MODELS_AND_RESULT_COLLECTION')
+    from hybrid_engine.nba_replay import NBAReplayArchive,DEFAULT_PACKET
+    nba_replay=NBAReplayArchive(local_path(args.nba_replay_packet) if args.nba_replay_packet else DEFAULT_PACKET)
+    if args.result_poll_seconds<60:raise ValueError('BOUNDED_RESULT_POLL_INTERVAL_REQUIRED')
+    if bool(args.nba_model)!=bool(args.nba_model_sha):raise ValueError('EXPLICIT_NBA_MODEL_AND_TRUSTED_PIN_REQUIRED')
+    nba_model_path=local_path(args.nba_model) if args.nba_model else None
+    forward_el=None
+    if args.forward_euroleague_directory:
+        from hybrid_engine.forward_validation import ForwardRegistry
+        forward_el=ForwardRegistry(local_path(args.forward_euroleague_directory))
+    forward_nba=local_path(args.forward_nba_ledger) if args.forward_nba_ledger else None
+    if bool(args.decision_audit)!=bool(args.decision_audit_sha):raise ValueError('EXPLICIT_AUDIT_PATH_AND_PIN_REQUIRED')
+    audit_report=None
+    if args.decision_audit:
+        from hybrid_engine.decision_integration import read_audit_report
+        if not args.decision_layer:raise ValueError('AUDIT_REQUIRES_DECISION_LAYER')
+        audit_report=read_audit_report(local_path(args.decision_audit),args.decision_audit_sha)
+    archive=FrozenArchive(args.archive_directory);root=local_path(args.data_directory);root.mkdir(parents=True,exist_ok=True)
+    os.environ['TELEGRAM_BOT_TOKEN']=os.environ['ZEYNAL_TEST_BOT_TOKEN']
+    os.environ['PREDICTION_LEDGER_DB']=str(root/'unused-live-ledger.sqlite')
+    os.environ['API_SPORTS_KEY']='';os.environ['ENABLE_LEGACY_SCHEDULER']='0'
+    os.chdir(root)
+    import main as application
+    application.TELEGRAM_BOT_TOKEN=os.environ['ZEYNAL_TEST_BOT_TOKEN']
+    journal=DeliveryJournal(root/'telegram-delivery.sqlite');transport=ControlledTransport(fetch_document)
+    original=application.Application
+    tasks=[]
+    from hybrid_engine.isolated_execution import IsolatedExecutor,background_task
+    async def ready(app):
+        me=await app.bot.get_me()
+        if me.id!=config['bot_id'] or me.username!=config['username']:raise ValueError('TEST_BOT_SERVER_IDENTITY_MISMATCH')
+        hook=await app.bot.get_webhook_info()
+        if hook.url:raise ValueError('TEST_BOT_HAS_WEBHOOK_POLLING_NOT_STARTED')
+        scheduler=app.bot_data.get('europe_prematch_scheduler')
+        if scheduler and not args.replay_only:tasks.append(background_task(scheduler.run(app)))
+        overnight=app.bot_data.get('nba_overnight_scheduler')
+        if overnight and not args.replay_only:tasks.append(background_task(overnight.run(app)))
+        adaptive=app.bot_data.get('adaptive_v2_worker')
+        if adaptive and not args.replay_only:
+            cycle=app.bot_data.get('research_cycle')
+            if cycle:tasks.append(background_task(cycle.run(app)))
+            else:tasks.append(background_task(adaptive.run(app)))
+        async def collect():
+            while True:
+                from hybrid_engine.result_poll import poll_once
+                def euroleague_results():
+                    receipt=transport('EUROLEAGUE_LIVE',OFFICIAL)
+                    result=app.bot_data['test_results'].ingest(receipt)
+                    if forward_el is not None:
+                        from hybrid_engine.forward_nba_results import report_euroleague
+                        forward_el.settle(receipt)
+                        report_euroleague(forward_el)
+                    return result
+                jobs=[('EUROLEAGUE',euroleague_results)]
+                if forward_nba is not None:
+                    from hybrid_engine.forward_nba_results import collect as collect_forward_nba
+                    jobs.append(('FORWARD_NBA',lambda:collect_forward_nba(forward_nba,root/'forward-nba-results',fetcher=transport)))
+                if nba_service is not None:
+                    from hybrid_engine.nba_ledger_settlement import settle as settle_hybrid_nba
+                    jobs.append(('LIVE_NBA',lambda:settle_hybrid_nba(nba_service.ledger,fetcher=transport)))
+                for code,service in app.bot_data.get('europe_services',{}).items():
+                    jobs.append(('EUROPE_HYBRID_'+code,service.collect_results))
+                app.bot_data['last_result_poll']=await poll_once(jobs,journal)
+                await asyncio.sleep(args.result_poll_seconds)
+        if not args.replay_only:tasks.append(background_task(collect()))
+    async def stop(app):
+        for task in tasks:task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+    class IsolatedApplication:
+        @staticmethod
+        def builder():return Application.builder().request(AuditedRequest(journal,expected_identity=config)).post_init(ready).post_shutdown(stop)
+    application.Application=IsolatedApplication
+    try:app=application.build_app()
+    finally:application.Application=original
+    nba_service=None
+    if args.nba_model:
+        from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService
+        nba_service=LiveNBAHybridService(root/'live-nba',PreparedBayes(nba_model_path,trusted_sha256=args.nba_model_sha))
+    provider_bridge=None
+    if not args.replay_only:
+        from hybrid_engine.provider_bridge import ProviderBridge
+        provider_bridge=ProviderBridge(data_access,root/'provider-evidence',
+            extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','0')=='1')
+    _,results=install_isolated_services(app,archive,root,chat_id=config['chat_id'],transport=transport,nba_service=nba_service,
+        decision_layer=args.decision_layer,audit_report=audit_report,nba_replay=nba_replay,replay_only=args.replay_only,forward_el=forward_el,provider_bridge=provider_bridge,
+        europe_directory=None if args.replay_only else local_path(args.europe_directory) if args.europe_directory else root/'europe')
+    app.bot_data['test_results']=results
+    # Commands must arrive from the authorized HUMAN test chat; bot self-messages
+    # are never counted as real command-input E2E evidence.
+    loop=asyncio.new_event_loop();asyncio.set_event_loop(loop)
+    loop.set_default_executor(IsolatedExecutor())
+    app.run_polling(bootstrap_retries=0,drop_pending_updates=False)
+
+
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:
+        print(json.dumps(failure_report(exc)))
+        raise SystemExit(2)
+),group=-50)
+    app.add_handler(CallbackQueryHandler(decision_cached_callback,pattern=r'^zdec:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|refresh)(?::[0-9]{1,3})?
+    app.add_handler(CommandHandler('test',self_test),group=-50)
+    app.add_handler(TypeHandler(Update,authorized),group=-100);app.add_error_handler(error)
+    return journal,results
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--preflight',action='store_true')
+    parser.add_argument('--archive-directory');parser.add_argument('--data-directory');parser.add_argument('--result-poll-seconds',type=int,default=300)
+    parser.add_argument('--nba-model');parser.add_argument('--nba-model-sha')
+    parser.add_argument('--decision-layer',action='store_true');parser.add_argument('--decision-audit');parser.add_argument('--decision-audit-sha')
+    parser.add_argument('--forward-euroleague-directory');parser.add_argument('--forward-nba-ledger')
+    parser.add_argument('--europe-directory',help='Isolated EuroLeague/EuroCup registries and offline model directory')
+    parser.add_argument('--nba-replay-packet');parser.add_argument('--replay-only',action='store_true')
+    args=parser.parse_args();config=configuration(os.environ)
+    # Capture dedicated data credentials before blanking the legacy production
+    # bootstrap key. Never inject data keys into main.py or its scheduler.
+    from hybrid_engine.provider_access import credentials,ProviderAccess
+    data_access=ProviderAccess(credentials())
+    if args.preflight or config['status']=='NOT_CONFIGURED':
+        print(json.dumps(dict(config,data_providers=data_access.configuration())));return
+    if not args.archive_directory or not args.data_directory:raise ValueError('ISOLATED_DIRECTORIES_REQUIRED')
+    if args.replay_only and (args.nba_model or args.nba_model_sha or args.forward_euroleague_directory or args.forward_nba_ledger or args.europe_directory):
+        raise ValueError('REPLAY_ONLY_FORBIDS_LIVE_MODELS_AND_RESULT_COLLECTION')
+    from hybrid_engine.nba_replay import NBAReplayArchive,DEFAULT_PACKET
+    nba_replay=NBAReplayArchive(local_path(args.nba_replay_packet) if args.nba_replay_packet else DEFAULT_PACKET)
+    if args.result_poll_seconds<60:raise ValueError('BOUNDED_RESULT_POLL_INTERVAL_REQUIRED')
+    if bool(args.nba_model)!=bool(args.nba_model_sha):raise ValueError('EXPLICIT_NBA_MODEL_AND_TRUSTED_PIN_REQUIRED')
+    nba_model_path=local_path(args.nba_model) if args.nba_model else None
+    forward_el=None
+    if args.forward_euroleague_directory:
+        from hybrid_engine.forward_validation import ForwardRegistry
+        forward_el=ForwardRegistry(local_path(args.forward_euroleague_directory))
+    forward_nba=local_path(args.forward_nba_ledger) if args.forward_nba_ledger else None
+    if bool(args.decision_audit)!=bool(args.decision_audit_sha):raise ValueError('EXPLICIT_AUDIT_PATH_AND_PIN_REQUIRED')
+    audit_report=None
+    if args.decision_audit:
+        from hybrid_engine.decision_integration import read_audit_report
+        if not args.decision_layer:raise ValueError('AUDIT_REQUIRES_DECISION_LAYER')
+        audit_report=read_audit_report(local_path(args.decision_audit),args.decision_audit_sha)
+    archive=FrozenArchive(args.archive_directory);root=local_path(args.data_directory);root.mkdir(parents=True,exist_ok=True)
+    os.environ['TELEGRAM_BOT_TOKEN']=os.environ['ZEYNAL_TEST_BOT_TOKEN']
+    os.environ['PREDICTION_LEDGER_DB']=str(root/'unused-live-ledger.sqlite')
+    os.environ['API_SPORTS_KEY']='';os.environ['ENABLE_LEGACY_SCHEDULER']='0'
+    os.chdir(root)
+    import main as application
+    application.TELEGRAM_BOT_TOKEN=os.environ['ZEYNAL_TEST_BOT_TOKEN']
+    journal=DeliveryJournal(root/'telegram-delivery.sqlite');transport=ControlledTransport(fetch_document)
+    original=application.Application
+    tasks=[]
+    from hybrid_engine.isolated_execution import IsolatedExecutor,background_task
+    async def ready(app):
+        me=await app.bot.get_me()
+        if me.id!=config['bot_id'] or me.username!=config['username']:raise ValueError('TEST_BOT_SERVER_IDENTITY_MISMATCH')
+        hook=await app.bot.get_webhook_info()
+        if hook.url:raise ValueError('TEST_BOT_HAS_WEBHOOK_POLLING_NOT_STARTED')
+        scheduler=app.bot_data.get('europe_prematch_scheduler')
+        if scheduler and not args.replay_only:tasks.append(background_task(scheduler.run(app)))
+        overnight=app.bot_data.get('nba_overnight_scheduler')
+        if overnight and not args.replay_only:tasks.append(background_task(overnight.run(app)))
+        adaptive=app.bot_data.get('adaptive_v2_worker')
+        if adaptive and not args.replay_only:
+            cycle=app.bot_data.get('research_cycle')
+            if cycle:tasks.append(background_task(cycle.run(app)))
+            else:tasks.append(background_task(adaptive.run(app)))
+        async def collect():
+            while True:
+                from hybrid_engine.result_poll import poll_once
+                def euroleague_results():
+                    receipt=transport('EUROLEAGUE_LIVE',OFFICIAL)
+                    result=app.bot_data['test_results'].ingest(receipt)
+                    if forward_el is not None:
+                        from hybrid_engine.forward_nba_results import report_euroleague
+                        forward_el.settle(receipt)
+                        report_euroleague(forward_el)
+                    return result
+                jobs=[('EUROLEAGUE',euroleague_results)]
+                if forward_nba is not None:
+                    from hybrid_engine.forward_nba_results import collect as collect_forward_nba
+                    jobs.append(('FORWARD_NBA',lambda:collect_forward_nba(forward_nba,root/'forward-nba-results',fetcher=transport)))
+                if nba_service is not None:
+                    from hybrid_engine.nba_ledger_settlement import settle as settle_hybrid_nba
+                    jobs.append(('LIVE_NBA',lambda:settle_hybrid_nba(nba_service.ledger,fetcher=transport)))
+                for code,service in app.bot_data.get('europe_services',{}).items():
+                    jobs.append(('EUROPE_HYBRID_'+code,service.collect_results))
+                app.bot_data['last_result_poll']=await poll_once(jobs,journal)
+                await asyncio.sleep(args.result_poll_seconds)
+        if not args.replay_only:tasks.append(background_task(collect()))
+    async def stop(app):
+        for task in tasks:task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+    class IsolatedApplication:
+        @staticmethod
+        def builder():return Application.builder().request(AuditedRequest(journal,expected_identity=config)).post_init(ready).post_shutdown(stop)
+    application.Application=IsolatedApplication
+    try:app=application.build_app()
+    finally:application.Application=original
+    nba_service=None
+    if args.nba_model:
+        from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService
+        nba_service=LiveNBAHybridService(root/'live-nba',PreparedBayes(nba_model_path,trusted_sha256=args.nba_model_sha))
+    provider_bridge=None
+    if not args.replay_only:
+        from hybrid_engine.provider_bridge import ProviderBridge
+        provider_bridge=ProviderBridge(data_access,root/'provider-evidence',
+            extended=os.getenv('ZEYNAL_TEST_ODDS_EXTENDED','0')=='1')
+    _,results=install_isolated_services(app,archive,root,chat_id=config['chat_id'],transport=transport,nba_service=nba_service,
+        decision_layer=args.decision_layer,audit_report=audit_report,nba_replay=nba_replay,replay_only=args.replay_only,forward_el=forward_el,provider_bridge=provider_bridge,
+        europe_directory=None if args.replay_only else local_path(args.europe_directory) if args.europe_directory else root/'europe')
+    app.bot_data['test_results']=results
+    # Commands must arrive from the authorized HUMAN test chat; bot self-messages
+    # are never counted as real command-input E2E evidence.
+    loop=asyncio.new_event_loop();asyncio.set_event_loop(loop)
+    loop.set_default_executor(IsolatedExecutor())
+    app.run_polling(bootstrap_retries=0,drop_pending_updates=False)
+
+
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:
+        print(json.dumps(failure_report(exc)))
+        raise SystemExit(2)
+),group=-50)
     app.add_handler(CommandHandler('test',self_test),group=-50)
     app.add_handler(TypeHandler(Update,authorized),group=-100);app.add_error_handler(error)
     return journal,results
