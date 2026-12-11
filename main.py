@@ -145,6 +145,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error('Analysis service failed: %s',type(exc).__name__)
             await update.message.reply_text('Analiz hizmeti kullanılamıyor veya süre aşıldı. Arşiv durumu doğrulanamadı.')
             return
+        report = dict(report, requested_league=league.upper())
         await reply_analysis(update,context,report,release_service)
         return
     try:
