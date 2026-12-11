@@ -122,6 +122,28 @@ jobs:
                         db_reports.append(item)
                     except Exception as exc:
                         db_reports.append({'path':str(src.relative_to(source)),'status':'READ_ONLY_OPEN_FAILED','error_type':type(exc).__name__})
+                table_profiles=[]
+                for src in sorted(candidates):
+                    try:
+                        db=sqlite3.connect(src.resolve().as_uri()+'?mode=ro',uri=True,timeout=1.0)
+                        try:
+                            db.execute('PRAGMA query_only=ON')
+                            tables=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+                            for table in tables:
+                                quoted='"'+table.replace('"','""')+'"'
+                                columns=[r[1] for r in db.execute('PRAGMA table_info('+quoted+')')]
+                                count=db.execute('SELECT COUNT(*) FROM '+quoted).fetchone()[0]
+                                groups={}
+                                for col in columns:
+                                    if col.lower() in ('model_version','model_digest','model_id','version','status','league','fixture_id','record_type'):
+                                        qc='"'+col.replace('"','""')+'"'
+                                        groups[col]=[{'value':str(v)[:100],'rows':n} for v,n in db.execute(
+                                            'SELECT '+qc+',COUNT(*) FROM '+quoted+' GROUP BY '+qc+' ORDER BY COUNT(*) DESC LIMIT 20')]
+                                table_profiles.append({'database':str(src.relative_to(source)),'table':table,
+                                    'rows':count,'columns':columns,'grouped_fields':groups})
+                        finally: db.close()
+                    except Exception as exc:
+                        table_profiles.append({'database':str(src.relative_to(source)),'status':'PROFILE_FAILED','error_type':type(exc).__name__})
                 assets_candidates=[p for p in source.rglob('assets') if p.is_dir() and not p.is_symlink()]
                 assets_candidates.sort(key=lambda p:(0 if str(p.relative_to(source))=='live-nba/assets' else 1,str(p)))
                 asset_status='NOT_PRESENT'
@@ -136,7 +158,7 @@ jobs:
                     asset_status={'source_relative_path':str(assets.relative_to(source)),'files':count,'bytes':total}
                 report=inspect(work)
                 print(json.dumps({'status':'READ_ONLY_AUDIT_FINISHED','files_scanned':scanned,
-                    'data_inventory':inventory,'sqlite_databases':db_reports,
+                    'data_inventory':inventory,'sqlite_databases':db_reports,'sqlite_table_profiles':table_profiles,
                     'ledger_snapshot_created':ledger_found,'telegram_journal_snapshot_created':journal_found,
                     'assets':asset_status,'device_verification':report},ensure_ascii=False,allow_nan=False))
             finally:
