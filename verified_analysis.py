@@ -24,12 +24,13 @@ from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 from universal_analysis import UniversalAnalyzeService,render_preflight,require_fresh_source
 from verified_history import checked_fetch,nba_history
+from hybrid_engine.period_decision_layer import build_period_layer
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1'
-MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
-    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py')})
+MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
+MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).hexdigest()
+    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','hybrid_engine/period_decision_layer.py')})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -52,13 +53,15 @@ def project_scores(history,home_id,away_id):
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         for q in range(4)] for s in ('home','away')}
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
+    multilayer=build_period_layer(history,home_id,away_id,quarters)
     simulation=None
     if min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
             home_mean=h,away_mean=a,home_std=series['home']['points_for_std'],away_std=series['away']['points_for_std'],
             score_correlation=0.0,shared_pace_std=0.0,simulations=10000,seed=20261108)))
     return dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=-h+a,quarters=quarters,halves=halves,
-        simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability']),series
+        simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability'],
+        multilayer=multilayer),series
 
 
 class VerifiedAnalyzeService:
@@ -181,6 +184,24 @@ def render_analysis(p):
         f"1H: {x['halves']['home'][0]:.2f} – {x['halves']['away'][0]:.2f}",
         f"2H: {x['halves']['home'][1]:.2f} – {x['halves']['away'][1]:.2f}"]
     lines.extend(f"{q+1}Q: {x['quarters']['home'][q]:.2f} – {x['quarters']['away'][q]:.2f}" for q in range(4))
+    layer=x.get('multilayer')
+    if layer:
+        profile=layer['historical_profile'];adjust=layer['injury_rotation'];cov=layer['covariance_simulation']
+        lines.append(f\"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}\")
+        lines.append(f\"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)\")
+        for q in range(4):
+            row=profile['matchup'][q]
+            lines.append(f\"{row['period']} tarihsel eşleşme: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f}\")
+        lines.append('<b>Sakatlık/rotasyon düzeltmesi</b>')
+        for side,label in (('home','Ev'),('away','Dep')):
+            raw=adjust[side]['raw_quarters'];rev=adjust[side]['adjusted_quarters']
+            lines.append(f\"{label}: ham {sum(raw):.1f} → revize {sum(rev):.1f} | {adjust[side]['status']}\")
+            lines.extend(adjust[side]['reasons'])
+        lines.append(f\"Kovaryanslı simülasyon: {cov['simulations']:,} | varsayım {cov['covariance_assumption']}\")
+        lines.append(f\"Simülasyon merkez skoru: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}\")
+        lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f\"{v:+.1f}\" for v in cov['cumulative_margin']))
+        lines.append('Senaryolar: '+' | '.join(f\"{k} {v}\" for k,v in sorted(cov['scenario_counts'].items())))
+        lines.append(f\"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}\")
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
