@@ -40,7 +40,7 @@ jobs:
           assert any(x.get('volume')=='vol_4581deoz3xjnp594' and x.get('path')=='/data' for x in mounts), 'Expected /data mount missing'
           assert any(v.get('id')=='vol_4581deoz3xjnp594' and v.get('attached_machine_id')=='830932f77d2598' for v in vs), 'Expected volume attachment missing'
           env=target[0].get('config',{}).get('env',{})
-          assert env.get('ZEYNAL_RELEASE_SHA')=='6e6e2dae8291c68f088d52f148c035da1cdae6d0', 'Unexpected machine release SHA; refusing audit'
+          assert env.get('ZEYNAL_RELEASE_SHA')=='0b77db9c15bab6b3d16cbc55ee46c004c1d286f0', 'Unexpected machine release SHA; refusing audit'
           volume=next(v for v in vs if v.get('id')=='vol_4581deoz3xjnp594')
           print(json.dumps({'machine_id':target[0]['id'],'machine_state':target[0].get('state'),
             'region':target[0].get('region'),'release_sha':env.get('ZEYNAL_RELEASE_SHA'),
