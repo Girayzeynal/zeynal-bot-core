@@ -1,10 +1,10 @@
 name: Fly existing-machine read-only archive audit
 
 on:
-  push:
+  workflow_run:
+    workflows: ["Fly.io existing-volume machine deployment"]
+    types: [completed]
     branches: [main]
-    paths:
-      - ".github/workflows/fly-readonly-archive-audit.yml"
 
 permissions:
   contents: read
@@ -15,6 +15,10 @@ concurrency:
 
 jobs:
   audit:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -24,10 +28,12 @@ jobs:
       - name: Verify exact existing machine and mounted volume
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          EXPECTED_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
         shell: bash
         run: |
           set -euo pipefail
           test -n "$FLY_API_TOKEN"
+          test "${#EXPECTED_RELEASE_SHA}" -eq 40
           flyctl machines list --app zeynal-bot-core --json > /tmp/machines.json
           flyctl volumes list --app zeynal-bot-core --json > /tmp/volumes.json
           python3 - <<'PY'
@@ -39,8 +45,10 @@ jobs:
           mounts=target[0].get('config',{}).get('mounts') or []
           assert any(x.get('volume')=='vol_4581deoz3xjnp594' and x.get('path')=='/data' for x in mounts), 'Expected /data mount missing'
           assert any(v.get('id')=='vol_4581deoz3xjnp594' and v.get('attached_machine_id')=='830932f77d2598' for v in vs), 'Expected volume attachment missing'
+          import os
           env=target[0].get('config',{}).get('env',{})
-          assert env.get('ZEYNAL_RELEASE_SHA')=='0b77db9c15bab6b3d16cbc55ee46c004c1d286f0', 'Unexpected machine release SHA; refusing audit'
+          expected=os.environ['EXPECTED_RELEASE_SHA']
+          assert env.get('ZEYNAL_RELEASE_SHA')==expected, 'Machine release SHA does not match successful deployment run; refusing audit'
           volume=next(v for v in vs if v.get('id')=='vol_4581deoz3xjnp594')
           print(json.dumps({'machine_id':target[0]['id'],'machine_state':target[0].get('state'),
             'region':target[0].get('region'),'release_sha':env.get('ZEYNAL_RELEASE_SHA'),
