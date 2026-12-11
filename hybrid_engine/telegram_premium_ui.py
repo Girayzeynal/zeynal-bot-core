@@ -104,6 +104,15 @@ def period_table(section_html):
             rows[current]['band']=line.strip()
     if not all(k in rows for k in ('1Q','2Q','3Q','4Q','1H','2H')):
         return section_html
+    # Halves are deterministic aggregates of the frozen quarter projections.
+    # Reconcile the presentation from quarter rows so independent rounding or
+    # stale half fields cannot contradict Q1+Q2 / Q3+Q4 in the same report.
+    for half, quarters in (('1H',('1Q','2Q')),('2H',('3Q','4Q'))):
+        rows[half].update(
+            home=sum(rows[q]['home'] for q in quarters),
+            away=sum(rows[q]['away'] for q in quarters),
+        )
+        rows[half]['total']=rows[half]['home']+rows[half]['away']
     qtotals=[rows[f'{i}Q']['total'] for i in range(1,5)]
     mean=sum(qtotals)/4
     def tempo(total):
