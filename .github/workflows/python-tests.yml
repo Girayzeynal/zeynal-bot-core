@@ -50,7 +50,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Build deployment image
-        run: docker build --tag zeynal-bot-core:ci .
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: docker build --build-arg "RELEASE_SHA=$RELEASE_SHA" --tag zeynal-bot-core:ci .
       - name: Add test-only dependencies to a separate image
         run: docker build --tag zeynal-bot-core:integration-tests --file Dockerfile.test .
       - name: Run regressions with test-only pytest layer

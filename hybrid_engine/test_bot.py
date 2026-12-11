@@ -176,6 +176,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.nba_replay import NBAReplayArchive
         nba_replay=NBAReplayArchive()
     root=local_path(data_directory);root.mkdir(parents=True,exist_ok=True)
+    from hybrid_engine.iddaa_bulletin import Bulletin
+    bulletin=Bulletin(root/'iddaa-bulletin')
     # Shared typed evidence gate for NBA and Europe; an empty dict is not a data provider.
     app.bot_data.setdefault('verified_roster_packets',{})
     from hybrid_engine.market_observations import ObservationStore
@@ -858,6 +860,66 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         except Exception as exc:
             if 'Message is not modified' not in str(exc):
                 raise
+    async def decision_cached_callback(update,context):
+        # The decision keyboard already emits zdec IDs. This separate handler
+        # is deliberately cache-only; no provider refresh or score generation.
+        query=update.callback_query
+        if query is None or update.effective_chat is None or update.effective_chat.id!=chat_id:
+            return
+        parts=(query.data or '').split(':')
+        if len(parts) not in (3,4) or parts[0]!='zdec':
+            return
+        _,token,section=parts[:3]
+        page=int(parts[3]) if len(parts)==4 else 0
+        cache=app.bot_data.get('premium_reports',{})
+        entry=cache.get(token)
+        if not entry or entry.get('chat_id')!=chat_id or entry.get('decision_card') is not True:
+            await query.answer('Bu raporun oturumu sona erdi. /analyze ile tekrar açın.',show_alert=True)
+            return
+        from hybrid_engine.production_mobile_ui import decision_keyboard,decision_three_market_pages,decision_expiry_note
+        from hybrid_engine.iddaa_v3_references import with_cached_pages,period_view
+        from hybrid_engine.telegram_premium_ui import page_view
+        now=int(time.time())
+        if section in ('market','period','refresh'):
+            entry=await asyncio.to_thread(with_cached_pages,entry,bulletin.root,now)
+        if section=='refresh':
+            section='summary';page=0
+            await query.answer('Mevcut kayıtlar okundu. Yeni skor için /analyze kullanın.')
+        else:
+            await query.answer()
+        if section=='roster' and entry.get('section_pages',{}).get('p0_roster'):
+            fixed=entry['section_pages']['p0_roster']
+            additional=entry['section_pages'].get('roster',[])
+            values=[*fixed,*(['<b>AYRI KADRO GÖZLEMİ — P0 ROTASYON GİRDİSİ DEĞİL</b>'] if additional else []),*additional]
+            entry=dict(entry,sections=dict(entry['sections'],roster='\n\n'.join(values)),
+                       section_pages=dict(entry['section_pages'],roster=values))
+        try:
+            if section=='market':
+                values=decision_three_market_pages(entry,now)
+                if not 0<=page<len(values):return
+                body,count=values[page],len(values)
+            else:
+                body,count=page_view(entry,section,page,now=now)
+                if section=='period' and page==0:
+                    body=period_view(entry,body,now)
+                body=decision_expiry_note(entry,section,body,now)
+                if section=='audit' and entry.get('p0_candidate_sha256') and now>=min(entry.get('p0_candidate_valid_until_utc',0),entry['tipoff_utc']-900):
+                    body='⚠️ P0 adayının kaynak süresi doldu; aşağıdaki değerler arşivdir.\n\n'+body
+        except (ValueError,KeyError,TypeError):
+            return
+        try:
+            sent=await query.edit_message_text(body,parse_mode='HTML',disable_web_page_preview=True,
+                reply_markup=decision_keyboard(token,section=section,page=page,pages=count))
+            if section=='audit' and page==0 and entry.get('p0_initial_delivery_key'):
+                from telegram_delivery import record_nba_p0_detail_delivery
+                try:
+                    await asyncio.to_thread(record_nba_p0_detail_delivery,journal,entry,token,body,sent,
+                        getattr(query.message,'message_id',None),getattr(update,'update_id',None))
+                except (ValueError,KeyError,TypeError,OSError,sqlite3.Error) as exc:
+                    logging.getLogger(__name__).warning('P0 detail delivery unconfirmed: %s',type(exc).__name__)
+        except Exception as exc:
+            if 'Message is not modified' not in str(exc):raise
+    app.add_handler(CallbackQueryHandler(decision_cached_callback,pattern=r'^zdec:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster|archive|refresh)(?::[0-9]{1,3})?$'),group=-50)
     app.add_handler(CallbackQueryHandler(premium_callback,pattern=r'^zui:[0-9a-f]{12}:(summary|period|market|ranges|audit|roster)(?::[0-9]{1,3})?$'),group=-50)
     app.add_handler(CommandHandler('test',self_test),group=-50)
     app.add_handler(TypeHandler(Update,authorized),group=-100);app.add_error_handler(error)
