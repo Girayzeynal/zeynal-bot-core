@@ -50,6 +50,8 @@ jobs:
           AUDIT_SCRIPT: |
             import hashlib,json,shutil,sqlite3,tempfile
             from pathlib import Path
+            import sys
+            sys.path.insert(0,'/app')
             from hybrid_engine.device_verification import inspect
 
             source=Path('/data')
