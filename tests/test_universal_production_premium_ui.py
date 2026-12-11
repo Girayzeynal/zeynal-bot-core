@@ -21,6 +21,32 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 "quarters": {"home": [20, 22, 23, 23], "away": [19, 21, 22, 22]},
                 "halves": {"home": [42, 46], "away": [40, 44]},
                 "simulation": {"total_quantiles": {"p05": 150.0, "p95": 194.0}},
+                "multilayer": {
+                    "historical_profile": {
+                        "clearest_period": "2Q", "riskiest_period": "4Q",
+                        "first_half_confidence": "MEDIUM",
+                        "matchup": [
+                            {"period": "1Q", "home_expected": 20.5, "away_expected": 19.5, "expected_margin": 1.0},
+                            {"period": "2Q", "home_expected": 22.5, "away_expected": 21.5, "expected_margin": 1.0},
+                            {"period": "3Q", "home_expected": 23.0, "away_expected": 22.0, "expected_margin": 1.0},
+                            {"period": "4Q", "home_expected": 23.5, "away_expected": 22.5, "expected_margin": 1.0},
+                        ],
+                    },
+                    "injury_rotation": {
+                        "home": {"raw_quarters": [20, 22, 23, 23], "adjusted_quarters": [20, 22, 23, 23],
+                                 "status": "UNVERIFIED_NO_PLAYER_INPUTS", "reasons": ["Oyuncu girdisi yok."]},
+                        "away": {"raw_quarters": [19, 21, 22, 22], "adjusted_quarters": [19, 21, 22, 22],
+                                 "status": "UNVERIFIED_NO_PLAYER_INPUTS", "reasons": ["Oyuncu girdisi yok."]},
+                    },
+                    "covariance_simulation": {
+                        "simulations": 10000, "home_total": 88.0, "away_total": 84.0,
+                        "home_1h": 42.0, "away_1h": 40.0, "home_2h": 46.0, "away_2h": 44.0,
+                        "cumulative_margin": [1.0, 2.0, 3.0, 4.0],
+                        "scenario_counts": {"TEMEL_KONTROL": 5000, "DIRENIS_SON_TOP": 3000, "KOPARMA": 2000},
+                        "covariance_assumption": "WITHIN_TEAM_QUARTER_COVARIANCE_CROSS_TEAM_ZERO",
+                    },
+                    "market_decision": {"market_status": "DOĞRULANMADI", "decision": "LEAN — PLAY DEĞİL"},
+                },
             },
         }
 
@@ -39,12 +65,32 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertEqual(set(entry["sections"]),
                                  {"period", "ranges", "market", "audit", "roster", "archive"})
                 self.assertIn("1. çeyrek", entry["sections"]["period"])
+                self.assertIn("ÇOK KATMANLI PERİYOT DENETİMİ", entry["sections"]["period"])
+                self.assertIn("2Q tarihsel eşleşme", entry["sections"]["period"])
+                self.assertIn("UNVERIFIED_NO_PLAYER_INPUTS", entry["sections"]["period"])
+                self.assertIn("10,000 senaryo", entry["sections"]["period"])
+                self.assertIn("Kümülatif fark", entry["sections"]["period"])
+                self.assertIn("LEAN — PLAY DEĞİL", entry["sections"]["period"])
+                self.assertIn("Çok katmanlı periyot: AKTİF", result["html"])
                 self.assertIn("P05", entry["sections"]["ranges"])
                 self.assertIn("VERİ YOK", entry["sections"]["market"])
                 self.assertIn("S1", entry["sections"]["roster"])
                 self.assertIn("S2", entry["sections"]["roster"])
                 self.assertIn("S0_CAL", entry["sections"]["roster"])
                 self.assertIn("VERİ YOK", entry["sections"]["archive"])
+
+    def test_missing_multilayer_is_explicit_and_not_recomputed(self):
+        snapshot = self.snapshot("NBA")
+        snapshot["prediction"].pop("multilayer")
+        result = present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"},
+                         {}, 123)
+        self.assertIn("çok katmanlı periyot: bu kayıtta VERİ YOK", result["html"])
+        entry_text = next(iter(result["html_parts"]))
+        self.assertNotIn("10 MAÇ", entry_text)
+        cache = {}
+        present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
+        self.assertIn("çok katmanlı periyot çıktısı bulunmuyor: VERİ YOK",
+                      next(iter(cache.values()))["sections"]["period"])
 
     def test_abstained_league_gets_status_card_without_fabricated_forecast(self):
         report = {"status": "ABSTAIN", "requested_league": "EUROCUP",
