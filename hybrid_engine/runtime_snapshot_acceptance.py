@@ -326,7 +326,7 @@ async def first_turn(dest):
         denied.append("SOURCE_FETCH_BLOCKED")
         raise ValueError("OFFLINE_ACCEPTANCE_NETWORK_FORBIDDEN")
     nba=SimpleNamespace(ledger=LiveAnalysisLedger(data/"live-nba/nba-hybrid.sqlite"),assets=data/"live-nba/assets")
-    worker=AdaptiveWorker(data/"adaptive-v2",nba=nba,fetcher=deny,research_directory=data/"new-v2-research")
+    worker=AdaptiveWorker(data/"adaptive-v2",nba=nba,fetcher=deny)
     study=ObservedResearch(Research(data/"new-v3-research",worker))
     assess=CurrentAssessments(data/"new-assessment",worker,study,overtime_research=True)
     cycle=ResearchCycle(worker,study,assess)
