@@ -237,3 +237,22 @@ def decision_discipline(market_verified, model_market_edge=None):
                 "reason": "Doğrulanmış barem var; karşılaştırılabilir model kenarı yok."}
     return {"market_status": "DOĞRULANDI", "decision": "LEAN — PLAY DEĞİL",
             "reason": "Kalibrasyon ve bağımsız edge doğrulaması olmadan PLAY kararı verilmez."}
+
+
+
+def build_period_layer(history, home_id, away_id, projected_quarters):
+    """Compose the read-only history, adjustment, simulation and decision layers."""
+    profile = historical_quarter_matrix(history, home_id, away_id, limit=10)
+    home_adjustment = injury_rotation_adjustment(projected_quarters["home"])
+    away_adjustment = injury_rotation_adjustment(projected_quarters["away"])
+    sim = covariance_simulation(
+        home_adjustment["adjusted_quarters"], away_adjustment["adjusted_quarters"],
+        profile["teams"]["home"]["game_vectors"], profile["teams"]["away"]["game_vectors"],
+        simulations=10000, seed=20261211,
+    )
+    return {
+        "historical_profile": profile,
+        "injury_rotation": {"home": home_adjustment, "away": away_adjustment},
+        "covariance_simulation": sim,
+        "market_decision": decision_discipline(False),
+    }
