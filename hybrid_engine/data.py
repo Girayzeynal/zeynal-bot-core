@@ -24,7 +24,7 @@ class Abstain(ValueError):
 
 def local_path(value):
     p = Path(value).absolute()
-    if p == Path('/data') or Path('/data') in p.parents or p.resolve(strict=False) != p:
+    if p == Path('/data') or Path('/data') in p.parents or p.resolve() != p:
         raise ValueError('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED')
     return p
 
