@@ -92,7 +92,8 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
             "points_for": [mean(row[q] for row in pf) for q in range(4)],
             "points_against": [mean(row[q] for row in pa) for q in range(4)],
             "quarter_margin": [mean(pf[i][q] - pa[i][q] for i in range(len(rows))) for q in range(4)],
-            "game_vectors": pf,\n            "opponent_vectors": pa,
+            "game_vectors": pf,
+            "opponent_vectors": pa,
         }
     matrix = []
     for q, name in enumerate(PERIODS):
