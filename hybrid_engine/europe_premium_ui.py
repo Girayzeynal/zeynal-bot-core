@@ -1,4 +1,4 @@
-"""Presentation-only European buttons using the existing authenticated NBA callback.
+"""Presentation-only European archive cards using the shared cached callback contract.
 
 No inference, training, market synthesis, downloads or forecast writes here.
 """
@@ -16,7 +16,7 @@ from hybrid_engine.telegram_premium_ui import compact_summary,keyboard,cache_rep
 from hybrid_engine.telegram_roster_bridge import read_fixture_roster_evidence
 
 SUPPORTED=('EUROPE_HYBRID_OK','FORWARD_EUROLEAGUE_OK','FROZEN_REPLAY_OK')
-VERSION='EUROPE_COMPACT_ARCHIVE_V2'
+VERSION='EUROPE_COMPACT_ARCHIVE_V1_V3'
 
 
 def publication(registry,pin):
