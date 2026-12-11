@@ -34,6 +34,8 @@ jobs:
     steps:
       - name: Checkout audit definition only
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Prove source boundary unchanged by this audit commit
         shell: bash
