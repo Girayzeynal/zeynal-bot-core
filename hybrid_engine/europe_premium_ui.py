@@ -142,8 +142,13 @@ def present(report,league,cache,chat_id,*,service=None,forward_service=None,rost
         audit.extend(['Ham normal süre ev / eşitlik / deplasman: '+
                       ' / '.join(f'%{100*x:.1f}' for x in q['winner']),
                       'Ham olay olasılığı, aralık kapsaması ve güven endeksi farklı kavramlardır.'])
+    archive=('🗃 <b>İLK TAHMİN — ARŞİV</b>\n'
+             +'Lig: '+esc(league)+'\nMaç: '+esc(g['canonical_id'])+'\n'
+             +'İlk tahmin SHA-256: '+v['forecast_sha256']+'\n'
+             +'Üretim: '+tsi(v['generated'])+'\nİlk kalıcı arşiv: '+tsi(v['archived'])+'\n'
+             +'Bu görünüm değiştirilmeyen arşiv kaydını okur; yeni tahmin üretmez.')
     sections=dict(period='\n'.join(period),ranges=ranges(v['bands']),market=market_view(report),
-                  roster=roster,audit='\n'.join(audit))
+                  roster=roster,audit='\n'.join(audit),archive=archive)
     section_pages={k:split_blocks(text.splitlines(),limit=3200) for k,text in sections.items()}
     token=secrets.token_hex(6)
     entry=dict(summary=summary,sections=sections,section_pages=section_pages,chat_id=chat_id,
