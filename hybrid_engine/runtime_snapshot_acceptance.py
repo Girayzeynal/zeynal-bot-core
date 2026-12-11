@@ -282,9 +282,6 @@ async def first_turn(dest):
     from hybrid_engine.issue90_research import Research
     from hybrid_engine.research_diagnostics import ObservedResearch,ResearchCycle
     from hybrid_engine.current_assessment import CurrentAssessments,nba_p0_archive_assessment
-    from hybrid_engine.p0_automatic_sources import SharedRosterCache,P0AutomaticSources
-    from hybrid_engine.data_agent_live import LiveDataAgent
-    from hybrid_engine.p0_background import P0Background
     from hybrid_engine.operational_identity import install_runtime,research_lines
     from hybrid_engine.runtime_identity import describe
     from hybrid_engine.isolated_execution import IsolatedExecutor,background_task
@@ -328,29 +325,18 @@ async def first_turn(dest):
     def deny(*args,**kwargs):
         denied.append("SOURCE_FETCH_BLOCKED")
         raise ValueError("OFFLINE_ACCEPTANCE_NETWORK_FORBIDDEN")
-    class OfflineAgent(LiveDataAgent):
-        def __init__(self,*args,**kwargs):super().__init__(*args,fetcher=deny,**kwargs)
-        def _native(self,provider,url):
-            denied.append("P0_NATIVE_CACHE_MISS")
-            return dict(provider=provider,source_url=url,status="OFFLINE_ACCEPTANCE_NETWORK_FORBIDDEN",actual_http_attempted=False)
-        def _roster_get(self,url,**kwargs):
-            denied.append("P0_ROSTER_CACHE_MISS")
-            return dict(status="OFFLINE_ACCEPTANCE_NETWORK_FORBIDDEN",actual_http_attempted=False)
     nba=SimpleNamespace(ledger=LiveAnalysisLedger(data/"live-nba/nba-hybrid.sqlite"),assets=data/"live-nba/assets")
     worker=AdaptiveWorker(data/"adaptive-v2",nba=nba,fetcher=deny,research_directory=data/"new-v2-research")
     study=ObservedResearch(Research(data/"new-v3-research",worker))
     assess=CurrentAssessments(data/"new-assessment",worker,study,overtime_research=True)
     cycle=ResearchCycle(worker,study,assess)
-    shared=SharedRosterCache(view.root/"roster")
-    sources=P0AutomaticSources(view.root,shared,archive_view=view,agent_factory=OfflineAgent)
     def calculate(original,review):
         with view.cycle():
             return nba_p0_archive_assessment(view.root,review,original=original,live=True,
                 release_sha=os.environ["ZEYNAL_RELEASE_SHA"],output=data/"new-p0-assessment",
                 quotes=(),price_status="OFFLINE_ACCEPTANCE_NO_PRICE_REQUEST")
-    p0=P0Background(nba.ledger,sources,calculate,lambda:os.environ["ZEYNAL_RELEASE_SHA"])
     state=dict(entry_profile="OFFLINE_FIRST_TURN_NO_POLLING",research_cycle=cycle,issue90_research=study,
-               adaptive_v2_worker=worker,current_assessments=assess,nba_p0_background=p0,
+               adaptive_v2_worker=worker,current_assessments=assess,
                nba_p0_archive_root=str(view.root),p0_segment_startup=dict(baseline_sha256=pin))
     install_runtime(state,data);journal=state["operational_journal"]
     ident=state["operational_identity"]
@@ -380,7 +366,13 @@ async def first_turn(dest):
         overtime=dict(status="DISABLED_NOT_INTEGRATED",reason="OVERTIME_WARMUP_MODULE_NOT_PRESENT",
                       provider_queries=0,source_archives_modified=False)
         await journal.periodic("overtime_history_verifier",lambda:overtime)
-        await journal.periodic("p0_prepare",p0.tick)
+        # Native automatic-source integration is absent from this checkout:
+        # its required hybrid_engine.data_agent_live module is not shipped.
+        # Record a truthful deferred stage; do not import a phantom module,
+        # claim a source pass, or attempt provider access in offline acceptance.
+        await journal.periodic("p0_prepare",lambda:dict(status="ABSTAIN",
+            reason="P0_AUTO_SOURCE_OR_ARCHIVE_BLOCKED",provider_queries=0,
+            source_archives_modified=False,detail="DATA_AGENT_LIVE_MODULE_NOT_IN_RELEASE"))
         await background_task(cycle._stage("adaptive_v2",worker.tick,app,asynchronous=True))
         await background_task(cycle._stage("issue90",study.tick,app))
     finally:
