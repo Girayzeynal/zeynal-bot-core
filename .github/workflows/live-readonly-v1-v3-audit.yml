@@ -147,7 +147,16 @@ jobs:
                   for table in tables:
                       q='"'+table.replace('"','""')+'"'
                       count=con.execute('SELECT COUNT(*) FROM '+q).fetchone()[0]
-                      item['tables'].append({'name':table,'rows':count})
+                      columns=[r[1] for r in con.execute('PRAGMA table_info('+q+')')]
+                  row={'name':table,'rows':count,'columns':columns}
+                  version_fields={}
+                  for col in columns:
+                      if any(token in col.lower() for token in ('version','model','architecture')):
+                          cq='"'+col.replace('"','""')+'"'
+                          vals=[str(v[0])[:160] for v in con.execute('SELECT DISTINCT '+cq+' FROM '+q+' WHERE '+cq+' IS NOT NULL LIMIT 20')]
+                          if vals: version_fields[col]=vals
+                  if version_fields: row['version_fields']=version_fields
+                  item['tables'].append(row)
                   item['table_count']=len(tables)
                   con.close()
               except Exception as e:
@@ -164,6 +173,7 @@ jobs:
             'root':str(ROOT),
             'inventory_before':{'files':len(before),'bytes':sum(max(0,r[1]) for r in before),'sha256_manifest':before_digest},
             'v1_v3_archive_files':archives,
+            'data_file_inventory':[{'path':r[0],'bytes':r[1],'sha256':r[3]} for r in before],
             'sqlite_db_files':db_reports,
             'inventory_after':{'files':len(after),'bytes':sum(max(0,r[1]) for r in after),'sha256_manifest':after_digest},
             'audit_window_file_changes':changed,
