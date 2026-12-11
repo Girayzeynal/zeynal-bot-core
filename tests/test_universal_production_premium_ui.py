@@ -90,7 +90,7 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         snapshot["prediction"].pop("multilayer")
         result = present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"},
                          {}, 123)
-        self.assertIn("çok katmanlı periyot: bu kayıtta veri yok", self._fold_turkish(result["html"]))
+        self.assertIn(self._fold_turkish("çok katmanlı periyot: bu kayıtta veri yok"),\n                      self._fold_turkish(result["html"]))
         entry_text = next(iter(result["html_parts"]))
         self.assertNotIn("10 MAÇ", entry_text)
         cache = {}
