@@ -282,7 +282,6 @@ async def first_turn(dest):
     from hybrid_engine.issue90_research import Research
     from hybrid_engine.research_diagnostics import ObservedResearch,ResearchCycle
     from hybrid_engine.current_assessment import CurrentAssessments,nba_p0_archive_assessment
-    from hybrid_engine.overtime_warmup import NBAOvertimeWarmup
     from hybrid_engine.p0_automatic_sources import SharedRosterCache,P0AutomaticSources
     from hybrid_engine.data_agent_live import LiveDataAgent
     from hybrid_engine.p0_background import P0Background
@@ -350,11 +349,10 @@ async def first_turn(dest):
                 release_sha=os.environ["ZEYNAL_RELEASE_SHA"],output=data/"new-p0-assessment",
                 quotes=(),price_status="OFFLINE_ACCEPTANCE_NO_PRICE_REQUEST")
     p0=P0Background(nba.ledger,sources,calculate,lambda:os.environ["ZEYNAL_RELEASE_SHA"])
-    warmup=NBAOvertimeWarmup(assess)
     state=dict(entry_profile="OFFLINE_FIRST_TURN_NO_POLLING",research_cycle=cycle,issue90_research=study,
                adaptive_v2_worker=worker,current_assessments=assess,nba_p0_background=p0,
                nba_p0_archive_root=str(view.root),p0_segment_startup=dict(baseline_sha256=pin))
-    install_runtime(state,data);journal=state["operational_journal"];warmup.operational_journal=journal
+    install_runtime(state,data);journal=state["operational_journal"]
     ident=state["operational_identity"]
     if not ident["release_verified"] or not ident["workspace_verified"]:
         raise ValueError("OFFLINE_FIRST_TURN_IDENTITY_UNVERIFIED")
@@ -376,13 +374,12 @@ async def first_turn(dest):
     try:
         app=SimpleNamespace(bot_data=state)
         await background_task(cycle._stage("current_assessment",assess.tick,app))
-        # Frozen membership, actual slice algorithm; no fixed 349 assumption.
-        for index in range(260):
-            result=await journal.periodic("overtime_history_verifier",warmup.tick,asynchronous=True,reporter=warmup.operational_report)
-            if isinstance(result,dict) and result.get("status") in ("OPERATIONAL_STAGE_ERROR","DEFERRED_BACKOFF"):break
-            if warmup.status!="ARCHIVE_CONTINUATION_PENDING":break
-            if index%16==15:print("OFFLINE_OVERTIME_PROGRESS "+json.dumps(warmup.operational_report(),sort_keys=True),flush=True)
-            await asyncio.sleep(.01)
+        # Overtime archive continuation is not integrated in this release candidate.
+        # Record that fact explicitly; do not synthesize a warmup or import a
+        # missing module. The independent research component remains disabled.
+        overtime=dict(status="DISABLED_NOT_INTEGRATED",reason="OVERTIME_WARMUP_MODULE_NOT_PRESENT",
+                      provider_queries=0,source_archives_modified=False)
+        await journal.periodic("overtime_history_verifier",lambda:overtime)
         await journal.periodic("p0_prepare",p0.tick)
         await background_task(cycle._stage("adaptive_v2",worker.tick,app,asynchronous=True))
         await background_task(cycle._stage("issue90",study.tick,app))
@@ -395,7 +392,7 @@ async def first_turn(dest):
     timing["proposed_gate"]="INSUFFICIENT_SAMPLES" if len(ordered)<20 else (
         "PASS" if timing["p95_lag_ms"]<=100 and timing["max_lag_ms"]<=250 else "LATENCY_BUDGET_EXCEEDED")
     result=dict(status="OFFLINE_FIRST_TURN_OBSERVED",runtime=describe(state,private=True),
-        research=research_lines(state),overtime=warmup.operational_report(),loop_lag=timing,
+        research=research_lines(state),overtime=overtime,loop_lag=timing,
         blocked_source_attempts=len(denied),actual_telegram_delivery_verified=False,production_changed=False,
         provider_queries=0,scope="NBA_COPY_ONLY_NO_LIVE_PUBLICATION")
     write_new(root/"first-turn.json",json.dumps(result,ensure_ascii=False,sort_keys=True).encode())

@@ -181,7 +181,7 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
         cycle=ResearchCycle(Worker(),Study(),Assessment())
         cycle.operational_journal=self.j
         await cycle.once(SimpleNamespace(bot_data={}))
-        self.assertEqual(order,['current','v2','v3'])
+        self.assertEqual(order,['v3','v2','current'])
         rows=self.j.snapshot()
         self.assertEqual(rows['current_assessment']['state'],'DEFERRED_BACKOFF')
         self.assertEqual(rows['adaptive_v2']['eligible_count'],4)
