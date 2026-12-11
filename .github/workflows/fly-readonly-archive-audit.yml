@@ -102,4 +102,4 @@ jobs:
         shell: bash
         run: |
             set -euo pipefail
-            flyctl machine exec 830932f77d2598 python3 -B -c "$AUDIT_SCRIPT" --app zeynal-bot-core --timeout 600
+            flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- python3 -B -c "$AUDIT_SCRIPT"
