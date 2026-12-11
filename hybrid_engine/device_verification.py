@@ -92,6 +92,9 @@ def inspect(directory):
                 database_bytes_unchanged=a['database_bytes_unchanged'],
                 original_input_sources_verified=verified,
                 all_original_input_sources_verified=bool(a['rows']) and verified==len(a['rows']),
+                source_receipt_metadata_pinned=sum((row.get('source_audit') or {}).get('source_receipt_metadata_verified') is True for row in a['rows']),
+                raw_source_documents_replay_verified=sum((row.get('source_audit') or {}).get('raw_document_replay_verified') is True for row in a['rows']),
+                legacy_generation_clock_unrecorded=sum(row.get('generation_clock_status')=='LEGACY_GENERATION_CLOCK_UNRECORDED' for row in a['rows']),
                 unique_fixtures=a['unique_fixtures'],native_audit_findings=dict(Counter(c for row in a['rows'] for c in row['findings'])),
                 comparison=comparison_summary(full),
                 quality_groups=(full.get('current_quality') or {}).get('groups',[]))
