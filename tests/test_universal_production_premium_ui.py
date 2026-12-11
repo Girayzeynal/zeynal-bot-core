@@ -1,9 +1,15 @@
 import unittest
+import unicodedata
 
 from hybrid_engine.universal_premium_ui import present
 
 
 class UniversalProductionPremiumUITests(unittest.TestCase):
+    @staticmethod
+    def _fold_turkish(value):
+        decomposed = unicodedata.normalize("NFKD", value.casefold())
+        return "".join(char for char in decomposed if unicodedata.category(char) != "Mn")
+
     def snapshot(self, league):
         return {
             "league": league,
@@ -84,13 +90,13 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         snapshot["prediction"].pop("multilayer")
         result = present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"},
                          {}, 123)
-        self.assertIn("çok katmanlı periyot: bu kayıtta veri yok", result["html"].casefold())
+        self.assertIn("çok katmanlı periyot: bu kayıtta veri yok", self._fold_turkish(result["html"]))
         entry_text = next(iter(result["html_parts"]))
         self.assertNotIn("10 MAÇ", entry_text)
         cache = {}
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
         self.assertIn("çok katmanlı periyot çıktısı bulunmuyor: veri yok",
-                      next(iter(cache.values()))["sections"]["period"].casefold())
+                      self._fold_turkish(next(iter(cache.values()))["sections"]["period"]))
 
     def test_abstained_league_gets_status_card_without_fabricated_forecast(self):
         report = {"status": "ABSTAIN", "requested_league": "EUROCUP",
