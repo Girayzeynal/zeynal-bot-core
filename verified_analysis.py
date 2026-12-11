@@ -24,12 +24,13 @@ from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 from universal_analysis import UniversalAnalyzeService,render_preflight,require_fresh_source
 from verified_history import checked_fetch,nba_history
+from hybrid_engine.multilayer_match_engine import analyze_layers
 
 
 IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1'
-MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
-    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py')})
+MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).hexdigest()
+    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','hybrid_engine/multilayer_match_engine.py')})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -52,13 +53,24 @@ def project_scores(history,home_id,away_id):
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         for q in range(4)] for s in ('home','away')}
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
+    # Layered V1/V3 analysis is pure computation over the same verified history.
+    # No roster correction is applied unless fixture-scoped verified evidence is passed.
+    layers=analyze_layers(home_team_id=home_id,away_team_id=away_id,raw_home=h,raw_away=a,
+        quarter_home=quarters['home'],quarter_away=quarters['away'],games=history,
+        home_sd=max(1.0,series['home']['points_for_std']),
+        away_sd=max(1.0,series['away']['points_for_std']),score_correlation=0.15,
+        simulations=10000,seed=20261211)
+    h=layers['adjusted_center']['home'];a=layers['adjusted_center']['away']
+    quarters={s:list(layers['periods'][s]) for s in ('home','away')}
+    halves={s:list(layers['halves'][s]) for s in ('home','away')}
     simulation=None
     if min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
             home_mean=h,away_mean=a,home_std=series['home']['points_for_std'],away_std=series['away']['points_for_std'],
-            score_correlation=0.0,shared_pace_std=0.0,simulations=10000,seed=20261108)))
+            score_correlation=0.15,shared_pace_std=0.0,simulations=10000,seed=20261108)))
     return dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=-h+a,quarters=quarters,halves=halves,
-        simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability']),series
+        simulation=simulation,layered_analysis=layers,
+        home_win_probability=None if simulation is None else simulation['home_regulation_win_probability']),series
 
 
 class VerifiedAnalyzeService:
@@ -181,6 +193,15 @@ def render_analysis(p):
         f"1H: {x['halves']['home'][0]:.2f} – {x['halves']['away'][0]:.2f}",
         f"2H: {x['halves']['home'][1]:.2f} – {x['halves']['away'][1]:.2f}"]
     lines.extend(f"{q+1}Q: {x['quarters']['home'][q]:.2f} – {x['quarters']['away'][q]:.2f}" for q in range(4))
+    layers=x.get('layered_analysis') or {}
+    if layers:
+        raw=layers.get('raw_center',{});adj=layers.get('adjusted_center',{})
+        lines.extend([f"Ham merkez: {raw.get('home',0):.2f} – {raw.get('away',0):.2f}",
+            f"Revize merkez: {adj.get('home',0):.2f} – {adj.get('away',0):.2f}",
+            "Rotasyon/sakatlık: "+html.escape(" | ".join(adj.get('reason',[]))),
+            "Son 10 çeyrek profili: "+html.escape(str(layers.get('historical_last10',{}).get('home',{}).get('status','VERİ YOK'))),
+            "Senaryo kümeleri: "+html.escape(str(layers.get('simulation',{}).get('scenario_clusters',{}))),
+            "Piyasa: "+html.escape(layers.get('market',{}).get('status','DOĞRULANMADI'))+" · "+html.escape(layers.get('market',{}).get('decision','LEAN — PLAY DEĞİL'))])
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
