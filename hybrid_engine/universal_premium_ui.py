@@ -91,24 +91,43 @@ def _sections(snapshot, timeline_info):
 
 
 def present(report, cache, chat_id, timeline_info=""):
-    """Attach a cached, league-neutral detail keyboard to ANALYSIS_OK reports."""
-    if not isinstance(report, dict) or report.get("status") != "ANALYSIS_OK":
+    """Attach a cached, league-neutral detail keyboard to verified or abstained analyses."""
+    if not isinstance(report, dict):
         return report
-    snapshot = report.get("snapshot")
-    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("prediction"), dict):
-        return report
-    league = str(snapshot.get("league") or "UNKNOWN")
+    unavailable = report.get("status") == "ABSTAIN"
+    if unavailable:
+        league = str(report.get("requested_league") or "UNKNOWN")
+        snapshot = {
+            "league": league, "fixture_id": "NOT_CREATED", "prediction": {},
+            "home": {}, "away": {}, "model_version": "NOT_CONFIGURED",
+            "model_digest": "NOT_AVAILABLE", "provider": "NOT_VERIFIED",
+        }
+    else:
+        if report.get("status") != "ANALYSIS_OK":
+            return report
+        snapshot = report.get("snapshot")
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("prediction"), dict):
+            return report
+        league = str(snapshot.get("league") or "UNKNOWN")
     home = html.escape(str(snapshot.get("home", {}).get("official_name", "Ev sahibi")))
     away = html.escape(str(snapshot.get("away", {}).get("official_name", "Deplasman")))
     prediction = snapshot["prediction"]
-    summary = (
-        f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
-        f"<b>{home}</b> 🆚 <b>{away}</b>\n"
-        f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\n"
-        f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\n"
-        "NOT_CALIBRATED · Güven endeksi yok.\n"
-        "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
-    )
+    if unavailable:
+        summary = (
+            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\\n"
+            "<b>TAHMİN ÜRETİLMEDİ</b> · Bu lig için doğrulanmış üretim analiz motoru hazır değil.\\n"
+            + html.escape(str(report.get("html") or "VERİ YOK / ADAY HAZIR DEĞİL"))
+            + "\\nDetay düğmeleri yalnızca eksik veri ve kapsam durumunu gösterir."
+        )
+    else:
+        summary = (
+            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\\n"
+            f"<b>{home}</b> 🆚 <b>{away}</b>\\n"
+            f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\\n"
+            f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\\n"
+            "NOT_CALIBRATED · Güven endeksi yok.\\n"
+            "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
+        )
     sections = _sections(snapshot, timeline_info)
     pages = {key: split_blocks(value.splitlines(), limit=3200) for key, value in sections.items()}
     token = secrets.token_hex(6)
@@ -123,7 +142,9 @@ def present(report, cache, chat_id, timeline_info=""):
     }
     cache_report(cache, token, entry)
     return dict(report, html_parts=[summary], html=summary,
-                reply_markup=keyboard(token), presentation_version="UNIVERSAL_V1_V3_PRODUCTION_V1")
+                reply_markup=keyboard(token),
+                presentation_version="UNIVERSAL_V1_V3_PRODUCTION_UNAVAILABLE" if unavailable
+                else "UNIVERSAL_V1_V3_PRODUCTION_V1")
 
 
 def install(app):
