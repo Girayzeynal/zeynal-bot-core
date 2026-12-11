@@ -101,8 +101,18 @@ async def reply_analysis(update,context,report,service):
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
+    if report.get('status') == 'ANALYSIS_OK':
+        from hybrid_engine.universal_premium_ui import present
+        timeline_info = '\\n'.join([
+            'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
+            'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
+            'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
+        ]) if times is not None else 'Zaman çizelgesi: doğrulanmış kayıt yok.'
+        cache = context.application.bot_data.setdefault('premium_reports', {})
+        report = present(report, cache, update.effective_chat.id, timeline_info)
     parts=list(report.get('html_parts') or [report['html']])
-    parts[-1]=render_timeline(parts[-1],times)
+    if not report.get('presentation_version'):
+        parts[-1]=render_timeline(parts[-1],times)
     journal=context.application.bot_data.get('delivery_journal')
     key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='ANALYZE')) if journal else None
     for i,text in enumerate(parts):
