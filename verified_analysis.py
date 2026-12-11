@@ -184,7 +184,8 @@ class VerifiedAnalyzeService:
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
-                missing_data=['pace','injuries','lineups','rotation','market'],calibration_status='NOT_CALIBRATED')
+                missing_data=['pace','injuries','lineups','rotation','market'],calibration_status='NOT_CALIBRATED',
+                decision='PAS',decision_reasons=['PLAYER_IMPACT_UNVERIFIED','PACE_UNVERIFIED','MARKET_UNAVAILABLE','CALIBRATION_NOT_VALIDATED'])
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
         except (ValueError,KeyError,TypeError,OSError) as exc:
@@ -212,7 +213,8 @@ def render_analysis(p):
             f"Normal süre: Ev %{100*sim['home_regulation_win_probability']:.1f} | Dep %{100*sim['away_regulation_win_probability']:.1f} | Eşitlik %{100*sim['regulation_tie_probability']:.1f}",
             f"Toplam P05–P95: {sim['total_quantiles']['p05']:.1f}–{sim['total_quantiles']['p95']:.1f}"])
     else:lines.append('Monte Carlo: doğrulanmış skor varyansı yetersiz; hesaplanmadı.')
-    lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
+    lines.extend([f"Karar: {esc(p.get('decision','PAS'))} | Bahis aksiyonu: yalnızca kalibre edilmiş veri ve piyasa doğrulamasıyla açılır.",
+        f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
         f"Kaynak: {esc(p['provider'])} | Tempo, kadro, sakatlık, rotasyon ve piyasa doğrulanmadı.",
         'Model son 10 doğrulanmış maça 5 maçlık yarı ömürle ağırlık verir; hücum üretimini rakip savunma verisiyle eşleştirir. Çeyrek dağılımı rakip periyot savunmasıyla dengelenir.',
         'Olasılıklar tarihsel olarak kalibre edilmedi; simülasyon korelasyon girdisi 0.15. Uzatma dahil değil.',
