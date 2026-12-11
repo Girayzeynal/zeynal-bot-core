@@ -48,6 +48,7 @@ def keyboard(token,*,section=None,page=0,pages=1):
         [InlineKeyboardButton('📈 Piyasa',callback_data='zui:'+token+':market'),
          InlineKeyboardButton('🛡 Model / Kaynak',callback_data='zui:'+token+':audit')],
         [InlineKeyboardButton('🏥 Kadro / Sakatlık',callback_data='zui:'+token+':roster')],
+        [InlineKeyboardButton('🗃 İlk Tahmin — Arşiv',callback_data='zui:'+token+':archive')],
         [InlineKeyboardButton('🏠 Özet',callback_data='zui:'+token+':summary')]]
     if pages>1 and section is not None:
         nav=[]
@@ -174,4 +175,5 @@ def detail_sections(parts, market_html, roster_evidence=None):
         'market':market_html,
         'roster':roster_section(roster_evidence),
         'audit':section('MODEL DENETİMİ','__END__'),
+        'archive':'🗃 <b>İLK TAHMİN — ARŞİV</b>\\nAyrı V1 arşiv kimliği bu rapor girdisinde doğrulanmadı: VERİ YOK.',
     }

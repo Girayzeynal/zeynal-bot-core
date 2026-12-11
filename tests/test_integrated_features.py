@@ -137,7 +137,7 @@ class IntegratedCommandTests(IsolatedAsyncioTestCase):
         await self.command('/models EUROCUP '+fid)
         self.assertIn('Kayıtlı BAYES_QMC:','\n'.join(self.api.sent))
         self.assertEqual(n,len(self.sources['EUROCUP'].calls));self.assertEqual(before,ui.EuropeanButtonTests.files(self))
-        self.assertEqual(len([b for row in report['reply_markup'].inline_keyboard for b in row]),6)
+        self.assertEqual(len([b for row in report['reply_markup'].inline_keyboard for b in row]),7)
 
     async def test_unauthorized_commands_and_missing_fixture_never_start_analysis(self):
         for command in ('/features','/models NBA 401000123'):

@@ -137,7 +137,7 @@ class ArchiveAliasTests(IsolatedAsyncioTestCase):
                         cache={};display=present(report,'EUROCUP',cache,17,service=service)
                         self.assertEqual(display['presentation_version'],VERSION)
                         self.assertIn('EUROCUP ANALİZ',display['html'])
-                        self.assertEqual(sum(map(len,display['reply_markup'].inline_keyboard)),6)
+                        self.assertEqual(sum(map(len,display['reply_markup'].inline_keyboard)),7)
                         self.assertEqual(first['timeline']['first_archived_at_utc'],report['timeline']['first_archived_at_utc'])
                     self.assertEqual(calls,len(source.calls))
                     self.assertEqual(before,{p:p.read_bytes() for p in root.rglob('*') if p.is_file()})

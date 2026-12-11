@@ -145,6 +145,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error('Analysis service failed: %s',type(exc).__name__)
             await update.message.reply_text('Analiz hizmeti kullanılamıyor veya süre aşıldı. Arşiv durumu doğrulanamadı.')
             return
+        report = dict(report, requested_league=league.upper())
         await reply_analysis(update,context,report,release_service)
         return
     try:
@@ -551,6 +552,9 @@ async def scheduler_loop(engines):
 
 async def main_async():
     app = build_app()
+    app.bot_data["production_premium_ui_enabled"] = True
+    from hybrid_engine.universal_premium_ui import install as install_universal_premium_ui
+    install_universal_premium_ui(app)
     from hybrid_engine.production_parity import install as install_production_parity
     install_production_parity(app)
     runner = None
