@@ -175,7 +175,7 @@ jobs:
               raise SystemExit('FAIL: one or more SQLite integrity checks did not return exactly ok')
           PY
           B64="$(base64 -w0 /tmp/live_readonly_audit.py)"
-          flyctl ssh console --app "$FLY_APP" --machine "$MACHINE_ID" --user root -C "echo '$B64' | base64 -d | python3" | tee /tmp/live-data-audit.log
+          flyctl ssh console --app "$FLY_APP" --machine "$MACHINE_ID" --user root -C "sh -c 'echo $B64 | base64 -d | python3'" | tee /tmp/live-data-audit.log
           grep -q 'LIVE_DATA_AUDIT_JSON=' /tmp/live-data-audit.log
 
       - name: Confirm no Fly mutation and report audit boundary
