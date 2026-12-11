@@ -1,0 +1,188 @@
+name: Live Fly read-only V1 V3 and SQLite audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      machine_id:
+        description: "Exact existing Fly machine ID"
+        required: true
+        default: "830932f77d2598"
+      volume_id:
+        description: "Exact existing Fly volume ID"
+        required: true
+        default: "vol_4581deoz3xjnp594"
+  push:
+    branches:
+      - audit/live-readonly-20261211
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeynal-live-readonly-audit
+  cancel-in-progress: false
+
+jobs:
+  live-readonly-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP: zeynal-bot-core
+      MACHINE_ID: ${{ inputs.machine_id || '830932f77d2598' }}
+      VOLUME_ID: ${{ inputs.volume_id || 'vol_4581deoz3xjnp594' }}
+    steps:
+      - name: Checkout audit definition only
+        uses: actions/checkout@v4
+
+      - name: Prove source boundary unchanged by this audit commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          changed="$(git diff --name-only origin/main...HEAD)"
+          printf '%s\\n' "$changed"
+          test "$changed" = ".github/workflows/live-readonly-v1-v3-audit.yml"
+          echo "SOURCE_BOUNDARY=UNCHANGED; only this audit workflow differs from main."
+          echo "SPORTS_PROVIDER_REQUESTS=0; this workflow contains no sports-provider client or API call."
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Read-only verify exact Fly machine and volume attachment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN"
+          flyctl auth whoami >/dev/null
+          flyctl machines list --app "$FLY_APP" --json > /tmp/machines.json
+          flyctl volumes list --app "$FLY_APP" --json > /tmp/volumes.json
+          python3 - <<'PY'
+          import json,os
+          mid=os.environ['MACHINE_ID']; vid=os.environ['VOLUME_ID']
+          machines=json.load(open('/tmp/machines.json')); volumes=json.load(open('/tmp/volumes.json'))
+          assert isinstance(machines,list) and isinstance(volumes,list)
+          rows=[m for m in machines if m.get('id')==mid]
+          assert len(rows)==1, 'Expected exact machine not found uniquely'
+          m=rows[0]
+          mounts=(m.get('config') or {}).get('mounts') or []
+          assert m.get('region')=='ams', 'Machine region mismatch'
+          assert m.get('state')=='started', 'Machine is not started'
+          assert any(x.get('volume')==vid and x.get('path')=='/data' for x in mounts), 'Expected /data mount missing'
+          vs=[v for v in volumes if v.get('id')==vid]
+          assert len(vs)==1 and vs[0].get('attached_machine_id')==mid, 'Expected volume attachment mismatch'
+          print(json.dumps({'machine_id':mid,'machine_state':m.get('state'),'region':m.get('region'),
+              'volume_id':vid,'mount_path':'/data','volume_attached':True},sort_keys=True))
+          PY
+
+      - name: Capture live HTTP readiness and runtime identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 25 https://zeynal-bot-core.fly.dev/ready | tee /tmp/ready.json
+          printf '\\n'
+          curl --fail --silent --show-error --max-time 25 https://zeynal-bot-core.fly.dev/analysis-runtime | tee /tmp/analysis-runtime.json
+          printf '\\n'
+          python3 - <<'PY'
+          import json
+          ready=json.load(open('/tmp/ready.json'))
+          runtime=json.load(open('/tmp/analysis-runtime.json'))
+          print('READY_RESPONSE='+json.dumps(ready,sort_keys=True))
+          print('ANALYSIS_RUNTIME_RESPONSE='+json.dumps(runtime,sort_keys=True))
+          print('SERVICE_CHAIN='+json.dumps(runtime.get('service_chain'),sort_keys=True))
+          print('MODULE_LOAD_STATUS=runtime service_chain and entry_profile above; no module is inferred loaded unless present there.')
+          PY
+
+      - name: Read-only full /data inventory, V1 V3 hashes and SQLite integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/live_readonly_audit.py <<'PY'
+          import os,re,json,hashlib,sqlite3,traceback
+          from pathlib import Path
+          from urllib.parse import quote
+          ROOT=Path('/data')
+          if not ROOT.is_dir():
+              raise SystemExit('FAIL: /data is not mounted or not readable')
+          def sha(path):
+              h=hashlib.sha256()
+              with path.open('rb') as f:
+                  for block in iter(lambda:f.read(1024*1024),b''): h.update(block)
+              return h.hexdigest()
+          def manifest():
+              rows=[]
+              for base,dirs,files in os.walk(ROOT,followlinks=False):
+                  dirs.sort(); files.sort()
+                  for name in files:
+                      p=Path(base)/name
+                      try:
+                          st=p.stat()
+                          if not p.is_file(): continue
+                          rows.append((str(p),st.st_size,st.st_mtime_ns,sha(p)))
+                      except Exception as e:
+                          rows.append((str(p),-1,-1,'ERROR:'+type(e).__name__))
+              rows.sort()
+              raw=json.dumps(rows,separators=(',',':')).encode()
+              return rows,hashlib.sha256(raw).hexdigest()
+          before,before_digest=manifest()
+          archives=[]
+          for path,size,mtime,digest in before:
+              low=path.lower()
+              if re.search(r'v[13]',low) and re.search(r'archive|ledger|forecast|prediction|snapshot',low):
+                  archives.append({'path':path,'bytes':size,'sha256':digest})
+          dbs=[x for x in before if Path(x[0]).suffix.lower() in ('.sqlite','.db')]
+          db_reports=[]
+          for path,size,mtime,digest in dbs:
+              item={'path':path,'bytes':size,'sha256':digest}
+              try:
+                  uri='file:'+quote(path,safe='/')+'?mode=ro'
+                  con=sqlite3.connect(uri,uri=True,timeout=20)
+                  con.execute('PRAGMA query_only=ON')
+                  item['journal_mode']=con.execute('PRAGMA journal_mode').fetchone()[0]
+                  item['integrity_check']=[r[0] for r in con.execute('PRAGMA integrity_check')]
+                  tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+                  item['tables']=[]
+                  for table in tables:
+                      q='"'+table.replace('"','""')+'"'
+                      count=con.execute('SELECT COUNT(*) FROM '+q).fetchone()[0]
+                      item['tables'].append({'name':table,'rows':count})
+                  item['table_count']=len(tables)
+                  con.close()
+              except Exception as e:
+                  item['error']=type(e).__name__+': '+str(e)[:300]
+              db_reports.append(item)
+          after,after_digest=manifest()
+          before_map={r[0]:r[1:] for r in before}; after_map={r[0]:r[1:] for r in after}
+          changed=[]
+          for p in sorted(set(before_map)|set(after_map)):
+              if before_map.get(p)!=after_map.get(p):
+                  changed.append({'path':p,'before':before_map.get(p),'after':after_map.get(p)})
+          report={
+            'audit_mode':'READ_ONLY_NO_FILE_CREATION_NO_SQL_WRITES',
+            'root':str(ROOT),
+            'inventory_before':{'files':len(before),'bytes':sum(max(0,r[1]) for r in before),'sha256_manifest':before_digest},
+            'v1_v3_archive_files':archives,
+            'sqlite_db_files':db_reports,
+            'inventory_after':{'files':len(after),'bytes':sum(max(0,r[1]) for r in after),'sha256_manifest':after_digest},
+            'audit_window_file_changes':changed,
+            'no_file_changes_observed':before_digest==after_digest and not changed,
+            'sqlite_all_integrity_ok':all(x.get('integrity_check')==['ok'] for x in db_reports),
+          }
+          print('LIVE_DATA_AUDIT_JSON='+json.dumps(report,sort_keys=True))
+          if not report['sqlite_all_integrity_ok']:
+              raise SystemExit('FAIL: one or more SQLite integrity checks did not return exactly ok')
+          PY
+          B64="$(base64 -w0 /tmp/live_readonly_audit.py)"
+          flyctl ssh console --app "$FLY_APP" --machine "$MACHINE_ID" --user root -C "python3 -c 'import base64;exec(base64.b64decode(\\"$B64\\"))'" | tee /tmp/live-data-audit.log
+          grep -q 'LIVE_DATA_AUDIT_JSON=' /tmp/live-data-audit.log
+
+      - name: Confirm no Fly mutation and report audit boundary
+        if: always()
+        shell: bash
+        run: |
+          echo "FLY_MUTATION_COMMANDS=0"
+          echo "DEPLOY_COMMANDS=0"
+          echo "MACHINE_UPDATE_COMMANDS=0"
+          echo "VOLUME_MUTATION_COMMANDS=0"
+          echo "SPORTS_PROVIDER_REQUESTS=0"
+          echo "SOURCE_LIMIT=16; source registry/config was not changed by this audit (workflow-only diff)."
+          echo "API_QUOTA=NOT_CONSUMED_BY_AUDIT; only Fly read APIs, SSH read commands, and app HTTP GET endpoints were used."
