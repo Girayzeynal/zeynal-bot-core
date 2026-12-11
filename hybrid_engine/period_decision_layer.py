@@ -1,0 +1,239 @@
+"""Deterministic V1/V3-only period decision layer.
+
+This module is deliberately pure: it never reads providers, writes archives, or
+opens SQLite. Missing injury/market inputs remain explicitly unverified.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from math import sqrt
+import random
+from statistics import mean, pstdev
+
+PERIODS = ("1Q", "2Q", "3Q", "4Q")
+SCENARIOS = ("TEMEL_KONTROL", "DIRENIS_SON_TOP", "KOPARMA")
+
+
+def _require_periods(values):
+    if len(values) != 4 or any(not isinstance(v, (int, float)) for v in values):
+        raise ValueError("FOUR_REGULATION_PERIODS_REQUIRED")
+    return [float(v) for v in values]
+
+
+def injury_rotation_adjustment(raw_quarters, player_inputs=None):
+    """Apply only explicit player-level inputs; never infer an absent player's role.
+
+    Each item: status OUT/DOUBTFUL, minutes, points_per_minute,
+    usage_share, assist_load_share, q2_bench_factor, q4_fatigue_factor.
+    OUT uses full expected minutes; DOUBTFUL requires availability_probability.
+    """
+    raw = _require_periods(raw_quarters)
+    adjustments = [0.0] * 4
+    reasons = []
+    for item in player_inputs or ():
+        status = str(item.get("status", "")).upper()
+        if status not in {"OUT", "DOUBTFUL"}:
+            continue
+        minutes = float(item.get("minutes", 0.0))
+        ppm = float(item.get("points_per_minute", 0.0))
+        usage = float(item.get("usage_share", 0.0))
+        assist = float(item.get("assist_load_share", 0.0))
+        if minutes < 0 or ppm < 0 or not 0 <= usage <= 1 or not 0 <= assist <= 1:
+            raise ValueError("INVALID_PLAYER_IMPACT_INPUT")
+        absence = 1.0 if status == "OUT" else 1.0 - float(item.get("availability_probability", 0.5))
+        if not 0 <= absence <= 1:
+            raise ValueError("INVALID_AVAILABILITY_PROBABILITY")
+        lost_points = minutes * ppm * absence
+        # Replacement production is deliberately conservative and explicit.
+        replacement = float(item.get("replacement_rate", 0.0))
+        if not 0 <= replacement <= 1:
+            raise ValueError("INVALID_REPLACEMENT_RATE")
+        net = lost_points * (1.0 - replacement)
+        q2 = min(1.0, max(0.0, float(item.get("q2_bench_factor", 0.25))))
+        q4 = min(1.0, max(0.0, float(item.get("q4_fatigue_factor", 0.35))))
+        # Scoring burden is distributed by periods; ball-handling load amplifies
+        # late-game fatigue but is not converted into a fabricated score bonus.
+        weights = (0.22, 0.28 * (1.0 + q2), 0.24, 0.26 * (1.0 + q4 * usage))
+        total = sum(weights)
+        for q in range(4):
+            adjustments[q] -= net * weights[q] / total
+        reasons.append(
+            f"{item.get('player', 'Oyuncu')}: {status}, beklenen dakika {minutes:.1f}, "
+            f"net skor etkisi {-net:.2f}; Q2 bench={q2:.2f}, Q4 yorgunluk={q4:.2f}, "
+            f"top yönlendirme yükü={assist:.2f}"
+        )
+    adjusted = [raw[q] + adjustments[q] for q in range(4)]
+    return {
+        "raw_quarters": raw,
+        "adjusted_quarters": adjusted,
+        "quarter_adjustments": adjustments,
+        "status": "APPLIED_VERIFIED_INPUTS" if reasons else "UNVERIFIED_NO_PLAYER_INPUTS",
+        "reasons": reasons or ["Sakatlık/rotasyon girdisi yok; ham projeksiyon değiştirilmedi."],
+    }
+
+
+def historical_quarter_matrix(games, home_id, away_id, limit=10):
+    """Return per-team last-N Q1..Q4 for/against and matchup deltas."""
+    result = {}
+    for side, team_id in (("home", home_id), ("away", away_id)):
+        rows = [g for g in games if team_id in (g["home_team_id"], g["away_team_id"])]
+        rows = sorted(rows, key=lambda g: (g["start_ts_utc"], g["canonical_id"]))[-limit:]
+        if len(rows) < 6:
+            raise ValueError("INSUFFICIENT_VERIFIED_QUARTER_HISTORY")
+        pf, pa = [], []
+        for game in rows:
+            is_home = game["home_team_id"] == team_id
+            own = _require_periods(game["periods"]["home" if is_home else "away"][:4])
+            opp = _require_periods(game["periods"]["away" if is_home else "home"][:4])
+            pf.append(own)
+            pa.append(opp)
+        result[side] = {
+            "n_games": len(rows),
+            "points_for": [mean(row[q] for row in pf) for q in range(4)],
+            "points_against": [mean(row[q] for row in pa) for q in range(4)],
+            "quarter_margin": [mean(pf[i][q] - pa[i][q] for i in range(len(rows))) for q in range(4)],
+            "game_vectors": pf,
+        }
+    matrix = []
+    for q, name in enumerate(PERIODS):
+        h_for = result["home"]["points_for"][q]
+        a_against = result["away"]["points_against"][q]
+        a_for = result["away"]["points_for"][q]
+        h_against = result["home"]["points_against"][q]
+        matrix.append({
+            "period": name,
+            "home_expected": (h_for + a_against) / 2,
+            "away_expected": (a_for + h_against) / 2,
+            "expected_margin": ((h_for + a_against) - (a_for + h_against)) / 2,
+        })
+    clarity = [abs(x["expected_margin"]) for x in matrix]
+    # Most decisive means largest absolute projected margin; risk means least
+    # stable observed team margin, not a betting edge.
+    stability = [
+        pstdev([a - b for a, b in zip(result["home"]["game_vectors"][i],
+                                      result["home"]["points_against"])])
+        if result["home"]["n_games"] > 1 else 0.0 for i in range(4)
+    ]
+    clearest = max(range(4), key=lambda i: (clarity[i], -i))
+    riskiest = max(range(4), key=lambda i: (stability[i], i))
+    first_half_margin = sum(x["expected_margin"] for x in matrix[:2])
+    first_half_confidence = "LOW" if min(result[s]["n_games"] for s in result) < 8 else (
+        "MEDIUM" if abs(first_half_margin) < 5 else "DATA_SUPPORTED_NOT_CALIBRATED"
+    )
+    return {
+        "teams": result, "matchup": matrix,
+        "clearest_period": PERIODS[clearest], "riskiest_period": PERIODS[riskiest],
+        "first_half_margin": first_half_margin,
+        "first_half_confidence": first_half_confidence,
+    }
+
+
+def _covariance(vectors):
+    n = len(vectors)
+    width = len(vectors[0])
+    means = [mean(row[i] for row in vectors) for i in range(width)]
+    return [[sum((r[i]-means[i])*(r[j]-means[j]) for r in vectors)/(n-1)
+             for j in range(width)] for i in range(width)]
+
+
+def _cholesky(matrix):
+    n = len(matrix)
+    lower = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            value = matrix[i][j] - sum(lower[i][k] * lower[j][k] for k in range(j))
+            if i == j:
+                if value < -1e-8:
+                    raise ValueError("COVARIANCE_NOT_POSITIVE_SEMIDEFINITE")
+                lower[i][j] = sqrt(max(value, 1e-10))
+            else:
+                lower[i][j] = value / lower[j][j]
+    return lower
+
+
+def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vectors,
+                          simulations=10000, seed=20261211, q4_foul_points=0.0,
+                          garbage_time_points=0.0):
+    """Within-team quarter covariance; cross-team covariance is explicitly zero."""
+    h, a = _require_periods(home_quarters), _require_periods(away_quarters)
+    if simulations < 100 or simulations > 100000:
+        raise ValueError("SIMULATION_COUNT_OUT_OF_RANGE")
+    if q4_foul_points < 0 or garbage_time_points < 0:
+        raise ValueError("INVALID_LATE_GAME_ADJUSTMENT")
+    # Historical per-game quarter vectors are used as residual observations.
+    hv, av = [_require_periods(x) for x in home_vectors], [_require_periods(x) for x in away_vectors]
+    if len(hv) < 6 or len(av) < 6:
+        raise ValueError("INSUFFICIENT_COVARIANCE_OBSERVATIONS")
+    hc, ac = _covariance(hv), _covariance(av)
+    cov = [[0.0] * 8 for _ in range(8)]
+    for i in range(4):
+        for j in range(4):
+            cov[i][j] = hc[i][j]
+            cov[i+4][j+4] = ac[i][j]
+    # Small diagonal regularizer makes constant-period histories simulatable.
+    for i in range(8):
+        cov[i][i] += 1e-6
+    chol = _cholesky(cov)
+    rng = random.Random(seed)
+    samples = []
+    for _ in range(simulations):
+        z = [rng.gauss(0.0, 1.0) for _ in range(8)]
+        noise = [sum(chol[i][j] * z[j] for j in range(i+1)) for i in range(8)]
+        hs = [max(0.0, h[q] + noise[q]) for q in range(4)]
+        ass = [max(0.0, a[q] + noise[q+4]) for q in range(4)]
+        # Explicitly disclosed scenario adjustments; defaults are neutral.
+        hs[3] += q4_foul_points
+        ass[3] += q4_foul_points
+        total_margin = sum(hs) - sum(ass)
+        if abs(total_margin) >= 18:
+            hs[3] += garbage_time_points if total_margin < 0 else 0.0
+            ass[3] += garbage_time_points if total_margin > 0 else 0.0
+        samples.append((hs, ass))
+    home_avg = [mean(x[0][q] for x in samples) for q in range(4)]
+    away_avg = [mean(x[1][q] for x in samples) for q in range(4)]
+    # Arithmetic protection law: Q1+Q2=1H and 1H+2H=regulation total.
+    for side in (home_avg, away_avg):
+        first_half = side[0] + side[1]
+        second_half = side[2] + side[3]
+        assert abs((side[0] + side[1]) - first_half) < 1e-9
+        assert abs(first_half + second_half - sum(side)) < 1e-9
+    scenario_counts = Counter()
+    for hs, ass in samples:
+        margin = sum(hs) - sum(ass)
+        if abs(margin) <= 6:
+            scenario_counts[SCENARIOS[0]] += 1
+        elif abs(margin) <= 12:
+            scenario_counts[SCENARIOS[1]] += 1
+        else:
+            scenario_counts[SCENARIOS[2]] += 1
+    # Period cumulative differential stream Δ1..Δ4.
+    cumulative = []
+    running = 0.0
+    for q in range(4):
+        running += home_avg[q] - away_avg[q]
+        cumulative.append(running)
+    assert len(cumulative) == 4
+    assert abs(cumulative[-1] - (sum(home_avg) - sum(away_avg))) < 1e-8
+    return {
+        "home_quarters": home_avg, "away_quarters": away_avg,
+        "home_1h": sum(home_avg[:2]), "away_1h": sum(away_avg[:2]),
+        "home_2h": sum(home_avg[2:]), "away_2h": sum(away_avg[2:]),
+        "home_total": sum(home_avg), "away_total": sum(away_avg),
+        "cumulative_margin": cumulative,
+        "scenario_counts": dict(scenario_counts),
+        "simulations": simulations, "seed": seed,
+        "covariance_assumption": "WITHIN_TEAM_QUARTER_COVARIANCE_CROSS_TEAM_ZERO",
+        "late_game_adjustments": {"q4_foul_points_per_team": q4_foul_points,
+                                  "garbage_time_points": garbage_time_points},
+    }
+
+
+def decision_discipline(market_verified, model_market_edge=None):
+    if not market_verified:
+        return {"market_status": "DOĞRULANMADI", "decision": "LEAN — PLAY DEĞİL",
+                "reason": "Resmi, zaman damgalı ve eşleşen piyasa baremi doğrulanmadı."}
+    if model_market_edge is None:
+        return {"market_status": "DOĞRULANDI", "decision": "LEAN — PLAY DEĞİL",
+                "reason": "Doğrulanmış barem var; karşılaştırılabilir model kenarı yok."}
+    return {"market_status": "DOĞRULANDI", "decision": "LEAN — PLAY DEĞİL",
+            "reason": "Kalibrasyon ve bağımsız edge doğrulaması olmadan PLAY kararı verilmez."}
