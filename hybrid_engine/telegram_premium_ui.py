@@ -175,4 +175,5 @@ def detail_sections(parts, market_html, roster_evidence=None):
         'market':market_html,
         'roster':roster_section(roster_evidence),
         'audit':section('MODEL DENETİMİ','__END__'),
+        'archive':'🗃 <b>İLK TAHMİN — ARŞİV</b>\\nAyrı V1 arşiv kimliği bu rapor girdisinde doğrulanmadı: VERİ YOK.',
     }
