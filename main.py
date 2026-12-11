@@ -535,6 +535,8 @@ def build_app() -> Application:
     from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
     app.add_handler(CommandHandler("accuracy", production_accuracy_command))
     app.add_handler(CommandHandler("compare", compare_command))
+    from hybrid_engine.universal_premium_ui import install as install_universal_premium_ui
+    install_universal_premium_ui(app)
     from hybrid_engine.runtime_identity import install as observe_analysis
     observe_analysis(app.bot_data)
     return app
