@@ -298,7 +298,8 @@ def nba_p0_assessment_page(wrapper):
 def decision_keyboard(token,*,section=None,page=0,pages=1):
     from telegram import InlineKeyboardButton,InlineKeyboardMarkup
     from hybrid_engine.telegram_premium_ui import keyboard
-    rows=[list(row) for row in keyboard(token,section=section,page=page,pages=pages,include_archive=True).inline_keyboard]
+    rows=[list(row) for row in keyboard(token,section=section,page=page,pages=pages).inline_keyboard]
+    rows.insert(-1,[InlineKeyboardButton('🗃 V1 Arşiv',callback_data='zui:'+token+':archive')])
     for i,row in enumerate(rows):
         rows[i]=[InlineKeyboardButton('📈 Piyasa (3)' if b.callback_data=='zui:'+token+':market' else b.text,
                     callback_data=b.callback_data.replace('zui:','zdec:',1)) for b in row]
