@@ -22,6 +22,9 @@ FAZ23_STORAGE = "faz23_storage.sqlite"
 source = "zeynal_data"
 destination = "/data"
 
+[deploy]
+strategy = "immediate"
+
 [http_service]
 internal_port = 8080
 force_https = true
