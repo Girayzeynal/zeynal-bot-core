@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 import sqlite3
+import stat
 import time
 
 from core.team_identity import digest
@@ -382,13 +383,13 @@ def recent_collection_diagnostics(directory,*,limit=3,maximum_files=512):
         for entry in listing:
             if not re.fullmatch(r'collection-[0-9a-f]{64}\.json',entry.name):
                 continue
-            if not entry.is_file(follow_symlinks=False):
+            info=entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
                 continue
-            stat=entry.stat(follow_symlinks=False)
-            if not 0<stat.st_size<=256*1024:
+            if not 0<info.st_size<=256*1024:
                 continue
             count+=1
-            candidate=(stat.st_mtime_ns,entry.name)
+            candidate=(info.st_mtime_ns,entry.name)
             if len(candidates)<maximum_files:
                 heapq.heappush(candidates,candidate)
             elif candidate>candidates[0]:

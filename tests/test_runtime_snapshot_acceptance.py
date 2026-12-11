@@ -97,7 +97,9 @@ class SnapshotTests(unittest.TestCase):
         prepared=prepare(source,v.workspace,v.baseline_sha256,dest)
         self.assertEqual(prepared["confirmed_originals"],0)
         checkout=Path(__file__).resolve().parents[1]
-        sha=subprocess.check_output(["git","rev-parse","HEAD"],cwd=checkout,text=True).strip()
+        sha=os.environ.get("ZEYNAL_RELEASE_SHA","").strip()
+        if not __import__("re").fullmatch(r"[0-9a-f]{40}",sha):
+            sha=subprocess.check_output(["git","rev-parse","HEAD"],cwd=checkout,text=True).strip()
         env=dict(os.environ,PYTHONPATH=str(checkout),ZEYNAL_RELEASE_SHA=sha,PYTHONDONTWRITEBYTECODE="1")
         cmd=[sys.executable,"-B","-c","import asyncio,sys; from hybrid_engine.runtime_snapshot_acceptance import first_turn; asyncio.run(first_turn(sys.argv[1]))",str(dest)]
         subprocess.run(cmd,env=env,cwd=checkout,timeout=60,check=True,capture_output=True,text=True)
@@ -138,7 +140,9 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(prepared["inputs"]["files"],10)
         self.assertEqual(prepared["inputs"]["copied_bytes"],prepared["inputs"]["bytes"])
         checkout=Path(__file__).resolve().parents[1]
-        sha=subprocess.check_output(["git","rev-parse","HEAD"],cwd=checkout,text=True).strip()
+        sha=os.environ.get("ZEYNAL_RELEASE_SHA","").strip()
+        if not __import__("re").fullmatch(r"[0-9a-f]{40}",sha):
+            sha=subprocess.check_output(["git","rev-parse","HEAD"],cwd=checkout,text=True).strip()
         env=dict(os.environ,PYTHONPATH=str(checkout),ZEYNAL_RELEASE_SHA=sha,PYTHONDONTWRITEBYTECODE="1")
         cmd=[sys.executable,"-B","-c","import asyncio,sys; from hybrid_engine.runtime_snapshot_acceptance import first_turn; asyncio.run(first_turn(sys.argv[1]))",str(dest)]
         subprocess.run(cmd,env=env,cwd=checkout,timeout=60,check=True,capture_output=True,text=True)

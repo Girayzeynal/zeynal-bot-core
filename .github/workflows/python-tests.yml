@@ -13,6 +13,7 @@ on:
       - "feature/issue90-chronological-engine-audit-20261118"
       - "feature/integrated-test-bot-20261119"
       - "fix/telegram-current-panels-20261122"
+      - "fix/pr169-userland-proot-native-20261210"
       - "fix/prematch-five-minute-time-policy-20261123"
       - "integration/nba-v3-calibration-20261124"
       - "feat/first-forecast-paired-diagnostics-20261124"
@@ -22,6 +23,7 @@ on:
     branches:
       - main
       - "fix/telegram-current-panels-20261122"
+      - "fix/pr169-userland-proot-native-20261210"
       - "fix/v3-request-retry-audit-20261123"
       - "dev/**"
       - "feature/hybrid-telegram-optin-20261114"
@@ -292,7 +294,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Build deployment image
-        run: docker build --tag zeynal-bot-core:ci .
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: docker build --build-arg "RELEASE_SHA=$RELEASE_SHA" --tag zeynal-bot-core:ci .
       - name: Add test-only dependencies to a separate image
         run: docker build --tag zeynal-bot-core:integration-tests --file Dockerfile.test .
       - name: Run regressions with test-only pytest layer

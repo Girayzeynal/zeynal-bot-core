@@ -4,6 +4,7 @@ import sqlite3
 import hashlib
 import re
 import subprocess
+import stat
 import time
 from pathlib import Path
 from hybrid_engine.runtime_stage_state import StageJournal,pin
@@ -19,7 +20,19 @@ def install_runtime(state,root):
     try:
         actual=subprocess.check_output(["git","rev-parse","HEAD"],cwd=Path(__file__).resolve().parents[1],
                                        text=True,stderr=subprocess.DEVNULL,timeout=3).strip()
-    except (OSError,subprocess.SubprocessError):actual=None
+    except (OSError,subprocess.SubprocessError):
+        # Production images intentionally exclude .git. Verify against the
+        # immutable SHA written into the image at build time instead.
+        marker=Path(__file__).resolve().parents[1]/".release-sha"
+        actual=None
+        try:
+            info=marker.lstat()
+            if stat.S_ISREG(info.st_mode) and 1<=info.st_size<=64:
+                candidate=marker.read_text(encoding="ascii").strip()
+                if re.fullmatch("[0-9a-f]{40}",candidate):
+                    actual=candidate
+        except (OSError,UnicodeError):
+            actual=None
     verified=bool(isinstance(release,str) and re.fullmatch("[0-9a-f]{40}",release) and release==actual)
     root=Path(root).absolute()
     native=state.get("nba_p0_archive_root")
