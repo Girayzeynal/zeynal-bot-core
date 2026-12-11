@@ -40,7 +40,9 @@ def injury_rotation_adjustment(raw_quarters, player_inputs=None):
         assist = float(item.get("assist_load_share", 0.0))
         if minutes < 0 or ppm < 0 or not 0 <= usage <= 1 or not 0 <= assist <= 1:
             raise ValueError("INVALID_PLAYER_IMPACT_INPUT")
-        absence = 1.0 if status == "OUT" else 1.0 - float(item.get("availability_probability", 0.5))
+        if status == "DOUBTFUL" and "availability_probability" not in item:
+            raise ValueError("DOUBTFUL_AVAILABILITY_PROBABILITY_REQUIRED")
+        absence = 1.0 if status == "OUT" else 1.0 - float(item["availability_probability"])
         if not 0 <= absence <= 1:
             raise ValueError("INVALID_AVAILABILITY_PROBABILITY")
         lost_points = minutes * ppm * absence
@@ -53,7 +55,7 @@ def injury_rotation_adjustment(raw_quarters, player_inputs=None):
         q4 = min(1.0, max(0.0, float(item.get("q4_fatigue_factor", 0.35))))
         # Scoring burden is distributed by periods; ball-handling load amplifies
         # late-game fatigue but is not converted into a fabricated score bonus.
-        weights = (0.22, 0.28 * (1.0 + q2), 0.24, 0.26 * (1.0 + q4 * usage))
+        weights = (0.22, 0.28 * (1.0 + q2), 0.24, 0.26 * (1.0 + q4 * (usage + assist) / 2))
         total = sum(weights)
         for q in range(4):
             adjustments[q] -= net * weights[q] / total
@@ -183,12 +185,18 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
         hs = [max(0.0, h[q] + noise[q]) for q in range(4)]
         ass = [max(0.0, a[q] + noise[q+4]) for q in range(4)]
         # Explicitly disclosed scenario adjustments; defaults are neutral.
-        hs[3] += q4_foul_points
-        ass[3] += q4_foul_points
         total_margin = sum(hs) - sum(ass)
+        # End-game fouling creates extra scoring opportunity for the trailing side.
+        if total_margin > 0:
+            ass[3] += q4_foul_points
+        elif total_margin < 0:
+            hs[3] += q4_foul_points
+        # Garbage-time bench possessions are isolated from the close-game path.
         if abs(total_margin) >= 18:
-            hs[3] += garbage_time_points if total_margin < 0 else 0.0
-            ass[3] += garbage_time_points if total_margin > 0 else 0.0
+            if total_margin < 0:
+                hs[3] += garbage_time_points
+            else:
+                ass[3] += garbage_time_points
         samples.append((hs, ass))
     home_avg = [mean(x[0][q] for x in samples) for q in range(4)]
     away_avg = [mean(x[1][q] for x in samples) for q in range(4)]
