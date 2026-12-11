@@ -1,0 +1,70 @@
+import pytest
+
+from hybrid_engine.period_decision_layer import (
+    covariance_simulation, decision_discipline, historical_quarter_matrix,
+    injury_rotation_adjustment,
+)
+
+
+def _games(team_id, offset=0):
+    rows = []
+    for n in range(10):
+        home = team_id if n % 2 == 0 else team_id + 100
+        away = team_id + 100 if n % 2 == 0 else team_id
+        own = [25+n%3, 24+n%4, 26+n%2, 23+n%5]
+        opp = [23+n%2, 25+n%3, 24+n%4, 22+n%2]
+        rows.append({
+            "home_team_id": home, "away_team_id": away,
+            "start_ts_utc": 1000+n, "canonical_id": f"{team_id}-{n}",
+            "provider_fixture_ids": [f"p{n}"],
+            "periods": {"home": own if home == team_id else opp,
+                        "away": opp if away == team_id else own},
+        })
+    return rows
+
+
+def test_injury_adjustment_is_neutral_without_verified_inputs():
+    result = injury_rotation_adjustment([25, 24, 26, 23])
+    assert result["adjusted_quarters"] == [25, 24, 26, 23]
+    assert result["status"] == "UNVERIFIED_NO_PLAYER_INPUTS"
+
+
+def test_injury_adjustment_applies_q2_q4_load_and_out_status():
+    result = injury_rotation_adjustment([25, 24, 26, 23], [{
+        "player": "P", "status": "OUT", "minutes": 30,
+        "points_per_minute": 0.7, "usage_share": 0.3,
+        "assist_load_share": 0.4, "q2_bench_factor": 0.5,
+        "q4_fatigue_factor": 0.6,
+    }])
+    assert sum(result["quarter_adjustments"]) < 0
+    assert result["quarter_adjustments"][1] < result["quarter_adjustments"][0]
+    assert result["status"] == "APPLIED_VERIFIED_INPUTS"
+
+
+def test_history_matrix_uses_last_ten_and_identifies_periods():
+    result = historical_quarter_matrix(_games(1) + _games(2), 1, 2)
+    assert result["teams"]["home"]["n_games"] == 10
+    assert len(result["matchup"]) == 4
+    assert result["clearest_period"] in {"1Q", "2Q", "3Q", "4Q"}
+    assert result["riskiest_period"] in {"1Q", "2Q", "3Q", "4Q"}
+
+
+def test_covariance_simulation_protects_half_and_cumulative_arithmetic():
+    vectors = [[24+i%3, 23+i%4, 25+i%2, 22+i%5] for i in range(10)]
+    result = covariance_simulation([25,24,26,23], [24,25,24,22],
+                                   vectors, vectors, simulations=1000)
+    assert result["home_1h"] + result["home_2h"] == pytest.approx(result["home_total"])
+    assert result["away_1h"] + result["away_2h"] == pytest.approx(result["away_total"])
+    assert len(result["cumulative_margin"]) == 4
+    assert sum(result["scenario_counts"].values()) == 1000
+
+
+def test_unverified_market_never_authorizes_play():
+    result = decision_discipline(False)
+    assert result["market_status"] == "DOĞRULANMADI"
+    assert result["decision"] == "LEAN — PLAY DEĞİL"
+
+
+def test_insufficient_history_fails_closed():
+    with pytest.raises(ValueError, match="INSUFFICIENT_VERIFIED_QUARTER_HISTORY"):
+        historical_quarter_matrix(_games(1)[:5], 1, 2)
