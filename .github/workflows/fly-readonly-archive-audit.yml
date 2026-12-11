@@ -102,4 +102,6 @@ jobs:
         shell: bash
         run: |
             set -euo pipefail
-            flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- python3 -B -c "$AUDIT_SCRIPT"
+            ENCODED_AUDIT="$(printf '%s' "$AUDIT_SCRIPT" | base64 -w0)"
+            REMOTE_COMMAND="python3 -B -c 'exec(__import__(\"base64\").b64decode(\"$ENCODED_AUDIT\"))'"
+            flyctl machine exec 830932f77d2598 "$REMOTE_COMMAND" --app zeynal-bot-core --timeout 600
