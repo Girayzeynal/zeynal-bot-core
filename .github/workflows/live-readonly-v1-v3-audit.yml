@@ -129,8 +129,9 @@ jobs:
           archives=[]
           for path,size,mtime,digest in before:
               low=path.lower()
-              if re.search(r'v[13]',low) and re.search(r'archive|ledger|forecast|prediction|snapshot',low):
-                  archives.append({'path':path,'bytes':size,'sha256':digest})
+              if re.search(r'v[13]',low):
+                  archives.append({'path':path,'bytes':size,'sha256':digest,
+                    'classification':'ARCHIVE_OR_LEDGER' if re.search(r'archive|ledger|forecast|prediction|snapshot',low) else 'VERSIONED_PATH_FILE'})
           dbs=[x for x in before if Path(x[0]).suffix.lower() in ('.sqlite','.db')]
           db_reports=[]
           for path,size,mtime,digest in dbs:
