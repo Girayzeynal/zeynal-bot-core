@@ -72,6 +72,28 @@ jobs:
           assert isinstance(release,str) and len(release)==40 and all(c in '0123456789abcdef' for c in release), 'Current machine release SHA must be independently recorded for rollback'
           open('/tmp/zeynal-previous-image.txt','w').write(image)
           open('/tmp/zeynal-previous-release-sha.txt','w').write(release)
+          import tomllib
+          fly_config=tomllib.load(open('fly.toml','rb'))
+          expected_sources=[row.get('source') for row in fly_config.get('mounts',[]) if isinstance(row,dict)]
+          target=vs[0]
+          report={
+              'machine_id': mid,
+              'machine_state': m.get('state'),
+              'machine_region': m.get('region'),
+              'machine_mounts': mounts,
+              'volume_id': vid,
+              'volume_name': target.get('name'),
+              'volume_state': target.get('state'),
+              'volume_region': target.get('region'),
+              'volume_attached_machine_id': target.get('attached_machine_id'),
+              'fly_toml_mount_sources': expected_sources,
+              'volumes_matching_fly_toml_source': [
+                  {'id': v.get('id'), 'name': v.get('name'), 'region': v.get('region'),
+                   'state': v.get('state'), 'attached_machine_id': v.get('attached_machine_id')}
+                  for v in volumes if v.get('name') in expected_sources
+              ],
+          }
+          print('READ_ONLY_FLY_VOLUME_MOUNT_DIAGNOSTIC='+json.dumps(report,sort_keys=True))
           print('Verified existing AMS machine, mounted /data, old image and old release environment')
           PY
       - name: Require existing recoverable volume snapshot before deployment
