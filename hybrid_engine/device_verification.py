@@ -96,6 +96,10 @@ def inspect(directory):
                 raw_source_documents_replay_verified=sum((row.get('source_audit') or {}).get('raw_document_replay_verified') is True for row in a['rows']),
                 legacy_generation_clock_unrecorded=sum(row.get('generation_clock_status')=='LEGACY_GENERATION_CLOCK_UNRECORDED' for row in a['rows']),
                 unique_fixtures=a['unique_fixtures'],native_audit_findings=dict(Counter(c for row in a['rows'] for c in row['findings'])),
+                live_report_refusal=next((dict(reason_code=item.get('reason_code','UNCLASSIFIED_VALIDATION_ERROR'),
+                    error_type=item.get('error_type')) for item in a.get('issues',[]) if item.get('code')=='LIVE_REPORT_REFUSED'),None),
+                audit_issues=[dict(code=item.get('code'),reason_code=item.get('reason_code'),
+                    error_type=item.get('error_type')) for item in a.get('issues',[])],
                 comparison=comparison_summary(full),
                 quality_groups=(full.get('current_quality') or {}).get('groups',[]))
             # monitor groups contain only aggregate cohort IDs/metrics, not raw inputs.
