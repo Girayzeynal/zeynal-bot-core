@@ -176,6 +176,11 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         fetch=fetcher();s=VerifiedAnalyzeService(self.ledger,fetch)
         r=await s.analyze('EUROLEAGUE','2026-11-11','Paris Basketball','Fenerbahçe Beko')
         self.assertEqual(r['status'],'ANALYSIS_OK');self.assertIn('40 dk',r['html'])
+        pclock=r['snapshot']
+        self.assertIs(type(pclock.get('prediction_generated_at_utc')),int)
+        self.assertLessEqual(pclock['prediction_generated_at_utc'],pclock['created_at_utc'])
+        self.assertLess(pclock['prediction_generated_at_utc'],pclock['fixture_start_utc'])
+        self.assertIn('Üretim:',r['html'])
         self.assertIn('Tempo, kadro',r['html']);self.assertNotIn('48 dk',r['html'])
         p=r['snapshot']['prediction'];self.assertAlmostEqual(sum(p['quarters']['home']),p['home'])
         self.assertTrue(all(c.args[0]=='EUROLEAGUE_LIVE' for c in fetch.call_args_list))
