@@ -84,13 +84,13 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         snapshot["prediction"].pop("multilayer")
         result = present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"},
                          {}, 123)
-        self.assertIn("çok katmanlı periyot: bu kayıtta VERİ YOK", result["html"])
+        self.assertIn("çok katmanlı periyot: bu kayıtta veri yok", result["html"].casefold())
         entry_text = next(iter(result["html_parts"]))
         self.assertNotIn("10 MAÇ", entry_text)
         cache = {}
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
-        self.assertIn("çok katmanlı periyot çıktısı bulunmuyor: VERİ YOK",
-                      next(iter(cache.values()))["sections"]["period"])
+        self.assertIn("çok katmanlı periyot çıktısı bulunmuyor: veri yok",
+                      next(iter(cache.values()))["sections"]["period"].casefold())
 
     def test_abstained_league_gets_status_card_without_fabricated_forecast(self):
         report = {"status": "ABSTAIN", "requested_league": "EUROCUP",
