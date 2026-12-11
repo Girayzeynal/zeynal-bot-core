@@ -215,8 +215,7 @@ def render_analysis(p):
         f"{generation_line} | LIVE_PREMATCH_PREDICTION",
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
-    return '
-'.join(lines)
+    return '\\n'.join(lines)
 
 
 def production_service():
