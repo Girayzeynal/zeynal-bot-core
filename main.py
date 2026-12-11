@@ -567,7 +567,7 @@ async def main_async():
         runner = await start_health(app)
         await app.initialize()
         initialized = True
-        await app.bot.delete_webhook(drop_pending_updates=True)
+        await app.bot.delete_webhook(drop_pending_updates=False)
         await app.start()
         started = True
         if app.updater is None:
