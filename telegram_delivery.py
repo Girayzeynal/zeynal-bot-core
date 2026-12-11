@@ -108,8 +108,11 @@ async def reply_analysis(update,context,report,service):
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
             'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
         ]) if times is not None else 'Zaman çizelgesi: doğrulanmış kayıt yok.'
-        cache = context.application.bot_data.setdefault('premium_reports', {})
-        report = present(report, cache, update.effective_chat.id, timeline_info)
+        chat = getattr(update, 'effective_chat', None)
+        chat_id = getattr(chat, 'id', None)
+        if chat_id is not None:
+            cache = context.application.bot_data.setdefault('premium_reports', {})
+            report = present(report, cache, chat_id, timeline_info)
     parts=list(report.get('html_parts') or [report['html']])
     if not report.get('presentation_version'):
         parts[-1]=render_timeline(parts[-1],times)
