@@ -130,7 +130,7 @@ class VerifiedAnalyzeService:
         token=_receipts.set([])
         try:
             if self.configuration_error:return dict(status='ABSTAIN',html=html.escape(self.configuration_error))
-            if resolve_league(league).code not in ('NBA','EUROLEAGUE'):
+            if resolve_league(league).code not in ('NBA','EUROLEAGUE','EUROCUP'):
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
@@ -157,9 +157,11 @@ class VerifiedAnalyzeService:
                     unique[cid]=row
                 games=list(unique.values())
             else:
-                url=f'https://api-live.euroleague.net/v2/competitions/E/seasons/E{year}/games'
+                competition='U' if code=='EUROCUP' else 'E'
+                url=f'https://api-live.euroleague.net/v2/competitions/{competition}/seasons/{competition}{year}/games'
                 r=await asyncio.to_thread(checked_fetch,self.fetch,'EUROLEAGUE_LIVE',url)
                 cat=archive_catalog(r['document'],provider='EUROLEAGUE_LIVE',season_start_year=year,
+                    competition_code='U' if code=='EUROCUP' else None,
                     observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
@@ -212,8 +214,8 @@ def render_analysis(p):
     else:lines.append('Monte Carlo: doğrulanmış skor varyansı yetersiz; hesaplanmadı.')
     lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
         f"Kaynak: {esc(p['provider'])} | Tempo, kadro, sakatlık, rotasyon ve piyasa doğrulanmadı.",
-        'Skor modeli geçmiş atılan/yenilen sayıları kullanır; çeyrekler geçmiş periyot ortalamalarıdır.',
-        'Olasılıklar kalibre edilmedi; skor korelasyonu 0 varsayımıdır. Uzatma dahil değil.',
+        'Model son 10 doğrulanmış maça 5 maçlık yarı ömürle ağırlık verir; hücum üretimini rakip savunma verisiyle eşleştirir. Çeyrek dağılımı rakip periyot savunmasıyla dengelenir.',
+        'Olasılıklar tarihsel olarak kalibre edilmedi; simülasyon korelasyon girdisi 0.15. Uzatma dahil değil.',
         f"{generation_line} | LIVE_PREMATCH_PREDICTION",
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
