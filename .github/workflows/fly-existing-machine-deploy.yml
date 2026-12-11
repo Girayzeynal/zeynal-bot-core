@@ -44,6 +44,8 @@ jobs:
           git fetch origin main
           test "$(git rev-parse origin/main)" = "$ZEYNAL_RELEASE_COMMIT"
           if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
+            # One-shot production release marker: only the explicitly named release commit
+            # may pass the regression-gated existing-machine deployment path.
             test "$(git log -1 --format=%s)" = "ZEYNAL_PRODUCTION_RELEASE_20261119"
           fi
       - uses: superfly/flyctl-actions/setup-flyctl@master
