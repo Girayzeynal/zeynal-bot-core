@@ -101,7 +101,8 @@ async def reply_analysis(update,context,report,service):
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
-    if report.get('status') == 'ANALYSIS_OK':
+    if (context.application.bot_data.get('production_premium_ui_enabled') is True
+            and report.get('status') in ('ANALYSIS_OK', 'ABSTAIN')):
         from hybrid_engine.universal_premium_ui import present
         timeline_info = '\\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
