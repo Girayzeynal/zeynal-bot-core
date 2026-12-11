@@ -92,7 +92,7 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
             "points_for": [mean(row[q] for row in pf) for q in range(4)],
             "points_against": [mean(row[q] for row in pa) for q in range(4)],
             "quarter_margin": [mean(pf[i][q] - pa[i][q] for i in range(len(rows))) for q in range(4)],
-            "game_vectors": pf,
+            "game_vectors": pf,\n            "opponent_vectors": pa,
         }
     matrix = []
     for q, name in enumerate(PERIODS):
@@ -110,9 +110,9 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
     # Most decisive means largest absolute projected margin; risk means least
     # stable observed team margin, not a betting edge.
     stability = [
-        pstdev([a - b for a, b in zip(result["home"]["game_vectors"][i],
-                                      result["home"]["points_against"])])
-        if result["home"]["n_games"] > 1 else 0.0 for i in range(4)
+        pstdev([result["home"]["game_vectors"][i][q] - result["home"]["opponent_vectors"][i][q]
+                for i in range(result["home"]["n_games"])])
+        for q in range(4)
     ]
     clearest = max(range(4), key=lambda i: (clarity[i], -i))
     riskiest = max(range(4), key=lambda i: (stability[i], i))
