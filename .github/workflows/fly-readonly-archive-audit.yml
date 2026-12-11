@@ -1,0 +1,105 @@
+name: Fly existing-machine read-only archive audit
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/fly-readonly-archive-audit.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeynal-fly-readonly-archive-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Verify exact existing machine and mounted volume
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN"
+          flyctl machines list --app zeynal-bot-core --json > /tmp/machines.json
+          flyctl volumes list --app zeynal-bot-core --json > /tmp/volumes.json
+          python3 - <<'PY'
+          import json
+          ms=json.load(open('/tmp/machines.json'))
+          vs=json.load(open('/tmp/volumes.json'))
+          target=[m for m in ms if m.get('id')=='830932f77d2598']
+          assert len(target)==1 and target[0].get('state')=='started', 'Expected existing machine is not uniquely started'
+          mounts=target[0].get('config',{}).get('mounts') or []
+          assert any(x.get('volume')=='vol_4581deoz3xjnp594' and x.get('path')=='/data' for x in mounts), 'Expected /data mount missing'
+          assert any(v.get('id')=='vol_4581deoz3xjnp594' and v.get('attached_machine_id')=='830932f77d2598' for v in vs), 'Expected volume attachment missing'
+          env=target[0].get('config',{}).get('env',{})
+          assert env.get('ZEYNAL_RELEASE_SHA')=='6e6e2dae8291c68f088d52f148c035da1cdae6d0', 'Unexpected machine release SHA; refusing audit'
+          print('Pinned existing machine, release SHA and original volume attachment verified')
+          PY
+
+      - name: Read-only snapshot and integrity audit on the existing machine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          AUDIT_SCRIPT: |
+            import hashlib,json,shutil,sqlite3,tempfile
+            from pathlib import Path
+            from hybrid_engine.device_verification import inspect
+
+            source=Path('/data')
+            work=Path(tempfile.mkdtemp(prefix='zeynal-ro-audit-'))
+            def sha(p):
+                h=hashlib.sha256()
+                with p.open('rb') as f:
+                    for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+                return h.hexdigest()
+            def snapshot_db(src,dst):
+                if not src.is_file():
+                    return {'status':'NOT_PRESENT'}
+                before=sha(src)
+                side_before={s:sha(src.with_name(src.name+s)) for s in ('-wal','-shm') if src.with_name(src.name+s).is_file()}
+                uri=src.resolve().as_uri()+'?mode=ro'
+                db=sqlite3.connect(uri,uri=True,timeout=1.0)
+                try:
+                    db.execute('PRAGMA query_only=ON')
+                    out=sqlite3.connect(dst)
+                    try: db.backup(out,pages=256,sleep=0.05)
+                    finally: out.close()
+                finally: db.close()
+                after=sha(src)
+                side_after={s:sha(src.with_name(src.name+s)) for s in ('-wal','-shm') if src.with_name(src.name+s).is_file()}
+                return {'status':'SNAPSHOT_CREATED','source_sha256_before':before,'source_sha256_after':after,
+                        'source_main_file_unchanged':before==after,'source_sidecars_before':side_before,
+                        'source_sidecars_after':side_after,'source_sidecars_unchanged':side_before==side_after,
+                        'snapshot_sha256':sha(dst),'snapshot_bytes':dst.stat().st_size}
+            try:
+                (work/'live-nba').mkdir()
+                nba=snapshot_db(source/'live-nba/nba-hybrid.sqlite',work/'live-nba/nba-hybrid.sqlite')
+                journal=snapshot_db(source/'telegram-delivery.sqlite',work/'telegram-delivery.sqlite')
+                assets=source/'live-nba/assets'
+                asset_status='NOT_PRESENT'
+                if assets.is_dir():
+                    total=0; count=0
+                    for p in assets.rglob('*'):
+                        if p.is_symlink(): raise RuntimeError('ASSET_SYMLINK_REFUSED')
+                        if p.is_file():
+                            count+=1; total+=p.stat().st_size
+                            if count>20000 or total>536870912: raise RuntimeError('ASSET_COPY_BUDGET_EXCEEDED')
+                    shutil.copytree(assets,work/'live-nba/assets')
+                    asset_status={'status':'COPIED_TO_EPHEMERAL_AUDIT_DIRECTORY','files':count,'bytes':total}
+                report=inspect(work)
+                print(json.dumps({'status':'READ_ONLY_AUDIT_FINISHED','nba_snapshot':nba,
+                    'telegram_snapshot':journal,'assets':asset_status,
+                    'device_verification':report},ensure_ascii=False,allow_nan=False))
+            finally:
+                shutil.rmtree(work,ignore_errors=True)
+          shell: bash
+          run: |
+            set -euo pipefail
+            flyctl machine exec 830932f77d2598 python3 -B -c "$AUDIT_SCRIPT" --app zeynal-bot-core --timeout 600
