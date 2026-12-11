@@ -27,38 +27,61 @@ from verified_history import checked_fetch,nba_history
 
 
 IST=ZoneInfo('Europe/Istanbul')
-MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1'
+MODEL_VERSION='ZEYNAL_RECENCY_MATCHUP_MONTE_CARLO_V1'
 MODEL_DIGEST=digest({f:hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py')})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
+def _weighted_mean(values, weights):
+    denominator=sum(weights)
+    if not values or denominator<=0:raise ValueError('INSUFFICIENT_WEIGHTED_OBSERVATIONS')
+    return sum(v*w for v,w in zip(values,weights))/denominator
+
+
+def _team_form(history, team_id):
+    rows=[g for g in history if team_id in (g['home_team_id'],g['away_team_id'])
+          and g.get('periods') is not None and len(g['periods'].get('home',()))>=4
+          and len(g['periods'].get('away',()))>=4]
+    rows=sorted(rows,key=lambda g:(g['start_ts_utc'],g['canonical_id']))[-10:]
+    if len(rows)<6:raise ValueError('INSUFFICIENT_VERIFIED_HISTORY')
+    n=len(rows);weights=[2.0**(-((n-1-i)/5.0)) for i in range(n)]
+    scored=[];allowed=[];q_for=[[] for _ in range(4)];q_against=[[] for _ in range(4)];game_ids=[]
+    for g in rows:
+        side='home' if g['home_team_id']==team_id else 'away';other='away' if side=='home' else 'home'
+        pf=list(g['periods'][side][:4]);pa=list(g['periods'][other][:4])
+        scored.append(sum(pf));allowed.append(sum(pa));game_ids.append(g['canonical_id'])
+        for q in range(4):q_for[q].append(pf[q]);q_against[q].append(pa[q])
+    off=_weighted_mean(scored,weights);defense=_weighted_mean(allowed,weights)
+    variance=_weighted_mean([(v-off)**2 for v in scored],weights)
+    return dict(n_games=n,game_ids=game_ids,provider_game_ids=[g['provider_fixture_ids'] for g in rows],
+        points_for=off,points_against=defense,score_std=max(7.5,variance**0.5),
+        quarters_for=[_weighted_mean(v,weights) for v in q_for],
+        quarters_against=[_weighted_mean(v,weights) for v in q_against])
+
+
 def project_scores(history,home_id,away_id):
-    series={}
-    for side,tid in [('home',home_id),('away',away_id)]:
-        games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
-        games=sorted(games,key=lambda g:(g['start_ts_utc'],g['canonical_id']))[-10:]
-        if len(games)<6:raise ValueError('INSUFFICIENT_VERIFIED_HISTORY')
-        pf=[g['periods']['home' if g['home_team_id']==tid else 'away'][:4] for g in games]
-        pa=[g['periods']['away' if g['home_team_id']==tid else 'home'][:4] for g in games]
-        series[side]=dict(n_games=len(games),game_ids=[g['canonical_id'] for g in games],
-            provider_game_ids=[g['provider_fixture_ids'] for g in games],
-            points_for=mean(sum(p) for p in pf),points_against=mean(sum(p) for p in pa),
-            points_for_std=pstdev(sum(p) for p in pf),
-            quarters_for=[mean(p[q] for p in pf) for q in range(4)],
-            quarters_against=[mean(p[q] for p in pa) for q in range(4)])
-    h=(series['home']['points_for']+series['away']['points_against'])/2
-    a=(series['away']['points_for']+series['home']['points_against'])/2
-    quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
-        for q in range(4)] for s in ('home','away')}
-    halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
-    simulation=None
-    if min(series[s]['points_for_std'] for s in series)>0:
-        simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
-            home_mean=h,away_mean=a,home_std=series['home']['points_for_std'],away_std=series['away']['points_for_std'],
-            score_correlation=0.0,shared_pace_std=0.0,simulations=10000,seed=20261108)))
-    return dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=-h+a,quarters=quarters,halves=halves,
-        simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability']),series
+    """Recency-weighted offense-vs-defense model over verified regulation results."""
+    if home_id==away_id:raise ValueError('SAME_TEAM_BOTH_SIDES')
+    series={'home':_team_form(history,home_id),'away':_team_form(history,away_id)}
+    h=0.5*(series['home']['points_for']+series['away']['points_against'])
+    a=0.5*(series['away']['points_for']+series['home']['points_against'])
+    quarters={side:[0.5*(series[side]['quarters_for'][q]+series['away' if side=='home' else 'home']['quarters_against'][q])
+        for q in range(4)] for side in ('home','away')}
+    seed_material='|'.join([str(home_id),str(away_id)]+series['home']['game_ids']+series['away']['game_ids'])
+    seed=int(hashlib.sha256(seed_material.encode()).hexdigest()[:8],16)
+    simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
+        home_mean=h,away_mean=a,home_std=series['home']['score_std'],away_std=series['away']['score_std'],
+        score_correlation=0.15,shared_pace_std=1.5,simulations=10000,seed=seed)))
+    for side,target in (('home',simulation['expected_home_score']),('away',simulation['expected_away_score'])):
+        raw=quarters[side];den=sum(raw)
+        if den<=0:raise ValueError('INVALID_PERIOD_PROFILE')
+        quarters[side]=[v*target/den for v in raw]
+    halves={side:[sum(quarters[side][:2]),sum(quarters[side][2:])] for side in ('home','away')}
+    home=simulation['expected_home_score'];away=simulation['expected_away_score']
+    return dict(home=home,away=away,total=home+away,margin=home-away,home_handicap=away-home,
+        quarters=quarters,halves=halves,simulation=simulation,
+        home_win_probability=simulation['home_regulation_win_probability']),series
 
 
 class VerifiedAnalyzeService:
