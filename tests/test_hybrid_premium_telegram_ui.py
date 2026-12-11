@@ -37,13 +37,15 @@ class PremiumTelegramUITests(unittest.TestCase):
         from hybrid_engine.telegram_premium_ui import period_table
         parts = ['<b>PERİYOT ANALİZİ</b>']
         for key, h, a in [('1Q',27,30),('2Q',29,30),('3Q',30,29),
-                          ('4Q',27,28),('1H',56,60),('2H',57,57)]:
+                          ('4Q',27,28),('1H',56,60),('2H',99,99)]:
             parts.append(f'{key}: {h:.1f} – {a:.1f} | Toplam {h+a:.1f}')
             parts.append('P25–P75 50.0–65.0 | P05–P95 45.0–70.0')
         out = period_table('\n'.join(parts))
         self.assertIn('MODEL NOTLARI', out)
         self.assertIn('Deplasman', out)
         self.assertIn('İkinci yarı toplamı ilk yarıdan düşük', out)
+        self.assertIn('Toplam: 114.0', out)
+        self.assertNotIn('Toplam: 198.0', out)
         self.assertIn('Oyuncu, sakatlık', out)
         self.assertNotIn('Cunningham', out)
         self.assertNotIn('En güçlü barem: ', out)
