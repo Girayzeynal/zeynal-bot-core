@@ -78,11 +78,16 @@ def audit_ledger(path, *, assets_directory=None):
     if report.get('performance') is None:
         try:
             LedgerReports(path).read('NBA')
-        except ValueError as exc:
+        except Exception as exc:
             reason = str(exc)
-            report['issues'] = [dict(item, reason_code=reason if reason.isascii() and
-                reason.replace('_', '').isalnum() else 'UNCLASSIFIED_VALIDATION_ERROR')
-                if item.get('code') == 'LIVE_REPORT_REFUSED' else item for item in report['issues']]
-        except Exception:
-            pass
+            reason_code = reason if reason.isascii() and reason.replace('_', '').isalnum() else 'UNCLASSIFIED_VALIDATION_ERROR'
+            found = False
+            for item in report['issues']:
+                if item.get('code') == 'LIVE_REPORT_REFUSED':
+                    item['reason_code'] = reason_code
+                    item['error_type'] = type(exc).__name__
+                    found = True
+            if not found:
+                report['issues'].append(dict(code='LIVE_REPORT_REFUSED',
+                    reason_code=reason_code, error_type=type(exc).__name__))
     return report
