@@ -6,6 +6,9 @@ primary_region = "ams"
 [build]
 dockerfile = "Dockerfile"
 
+[deploy]
+strategy = "immediate"
+
 [env]
 PYTHONUNBUFFERED = "1"
 
