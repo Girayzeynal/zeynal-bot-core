@@ -148,15 +148,15 @@ jobs:
                       q='"'+table.replace('"','""')+'"'
                       count=con.execute('SELECT COUNT(*) FROM '+q).fetchone()[0]
                       columns=[r[1] for r in con.execute('PRAGMA table_info('+q+')')]
-                  row={'name':table,'rows':count,'columns':columns}
-                  version_fields={}
-                  for col in columns:
-                      if any(token in col.lower() for token in ('version','model','architecture')):
-                          cq='"'+col.replace('"','""')+'"'
-                          vals=[str(v[0])[:160] for v in con.execute('SELECT DISTINCT '+cq+' FROM '+q+' WHERE '+cq+' IS NOT NULL LIMIT 20')]
-                          if vals: version_fields[col]=vals
-                  if version_fields: row['version_fields']=version_fields
-                  item['tables'].append(row)
+                      row={'name':table,'rows':count,'columns':columns}
+                      version_fields={}
+                      for col in columns:
+                          if any(token in col.lower() for token in ('version','model','architecture')):
+                              cq='"'+col.replace('"','""')+'"'
+                              vals=[str(v[0])[:160] for v in con.execute('SELECT DISTINCT '+cq+' FROM '+q+' WHERE '+cq+' IS NOT NULL LIMIT 20')]
+                              if vals: version_fields[col]=vals
+                      if version_fields: row['version_fields']=version_fields
+                      item['tables'].append(row)
                   item['table_count']=len(tables)
                   con.close()
               except Exception as e:
