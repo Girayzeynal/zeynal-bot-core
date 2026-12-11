@@ -76,3 +76,32 @@ def test_doubtful_player_without_availability_probability_fails_closed():
         injury_rotation_adjustment([25, 24, 26, 23], [{
             "status": "DOUBTFUL", "minutes": 20, "points_per_minute": 0.5,
         }])
+
+
+
+def test_rendered_analysis_uses_real_line_breaks():
+    from verified_analysis import render_analysis
+
+    payload = {
+        "league": "NBA",
+        "home": {"official_name": "Home"},
+        "away": {"official_name": "Away"},
+        "fixture_start_utc": 1797012000,
+        "created_at_utc": 1797000000,
+        "prediction_generated_at_utc": 1797000000,
+        "prediction": {
+            "home": 110.0, "away": 108.0, "total": 218.0,
+            "margin": 2.0, "home_handicap": -2.0,
+            "halves": {"home": [55.0, 55.0], "away": [54.0, 54.0]},
+            "quarters": {"home": [27.0, 28.0, 27.0, 28.0],
+                         "away": [26.0, 28.0, 27.0, 27.0]},
+            "multilayer": None, "simulation": None,
+        },
+        "history": {"home": {"n_games": 10}, "away": {"n_games": 10}},
+        "provider": "synthetic-test",
+        "model_version": "test", "model_digest": "a" * 64,
+        "source_digest": "b" * 64,
+    }
+    rendered = render_analysis(payload)
+    assert "\\n" not in rendered
+    assert rendered.count("\n") >= 10
