@@ -41,8 +41,15 @@ jobs:
           assert any(v.get('id')=='vol_4581deoz3xjnp594' and v.get('attached_machine_id')=='830932f77d2598' for v in vs), 'Expected volume attachment missing'
           env=target[0].get('config',{}).get('env',{})
           assert env.get('ZEYNAL_RELEASE_SHA')=='6e6e2dae8291c68f088d52f148c035da1cdae6d0', 'Unexpected machine release SHA; refusing audit'
-          print('Pinned existing machine, release SHA and original volume attachment verified')
+          volume=next(v for v in vs if v.get('id')=='vol_4581deoz3xjnp594')
+          print(json.dumps({'machine_id':target[0]['id'],'machine_state':target[0].get('state'),
+            'region':target[0].get('region'),'release_sha':env.get('ZEYNAL_RELEASE_SHA'),
+            'machine_mounts':mounts,'volume_id':volume.get('id'),'volume_name':volume.get('name'),
+            'volume_region':volume.get('region'),'volume_state':volume.get('state'),
+            'volume_attached_machine_id':volume.get('attached_machine_id')},sort_keys=True))
           PY
+          echo "READINESS_PROBE:"
+          curl --fail --silent --show-error --retry 3 --retry-delay 2 --max-time 15 https://zeynal-bot-core.fly.dev/ready | python3 -m json.tool
 
       - name: Read-only snapshot and integrity audit on the existing machine
         env:
