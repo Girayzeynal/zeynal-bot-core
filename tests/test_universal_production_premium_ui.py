@@ -46,8 +46,21 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertIn("S0_CAL", entry["sections"]["roster"])
                 self.assertIn("VERİ YOK", entry["sections"]["archive"])
 
+    def test_abstained_league_gets_status_card_without_fabricated_forecast(self):
+        report = {"status": "ABSTAIN", "requested_league": "EUROCUP",
+                  "html": "LEAGUE_MODEL_NOT_CONFIGURED"}
+        cache = {}
+        result = present(report, cache, 123)
+        self.assertIn("TAHMİN ÜRETİLMEDİ", result["html"])
+        self.assertNotIn("Skor:", result["html"])
+        entry = next(iter(cache.values()))
+        self.assertIn("S1", entry["sections"]["roster"])
+        self.assertIn("S2", entry["sections"]["roster"])
+        self.assertIn("S0_CAL", entry["sections"]["roster"])
+        self.assertIn("VERİ YOK", entry["sections"]["period"])
+
     def test_non_analysis_report_is_not_rewritten(self):
-        report = {"status": "ABSTAIN", "html": "no forecast"}
+        report = {"status": "FAILED", "html": "no forecast"}
         self.assertIs(present(report, {}, 123), report)
 
 
