@@ -35,7 +35,7 @@ def _periods(snapshot):
     if not isinstance(layer, dict):
         lines.append("Bu arşiv kaydında çok katmanlı periyot çıktısı bulunmuyor: VERİ YOK.")
         lines.append("Eski kayıt geriye dönük değiştirilmedi veya yeniden hesaplanmadı.")
-        return "\\n".join(lines)
+        return "\n".join(lines)
 
     profile = layer.get("historical_profile") or {}
     matrix = profile.get("matchup") or []
@@ -103,7 +103,7 @@ def _periods(snapshot):
         + " | " + html.escape(str(market.get("decision", "LEAN — PLAY DEĞİL")))
     )
     lines.append("NOT_CALIBRATED · Simülasyon sonucu doğrulanmış bahis olasılığı değildir.")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def _ranges(snapshot):
@@ -186,10 +186,10 @@ def present(report, cache, chat_id, timeline_info=""):
     prediction = snapshot["prediction"]
     if unavailable:
         summary = (
-            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\\n"
-            "<b>TAHMİN ÜRETİLMEDİ</b> · Bu lig için doğrulanmış üretim analiz motoru hazır değil.\\n"
+            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
+            "<b>TAHMİN ÜRETİLMEDİ</b> · Bu lig için doğrulanmış üretim analiz motoru hazır değil.\n"
             + html.escape(str(report.get("html") or "VERİ YOK / ADAY HAZIR DEĞİL"))
-            + "\\nDetay düğmeleri yalnızca eksik veri ve kapsam durumunu gösterir."
+            + "\nDetay düğmeleri yalnızca eksik veri ve kapsam durumunu gösterir."
         )
     else:
         layer = prediction.get("multilayer") or {}
@@ -198,16 +198,16 @@ def present(report, cache, chat_id, timeline_info=""):
             "🧩 Çok katmanlı periyot: AKTİF · En net "
             + html.escape(str(profile.get("clearest_period", "VERİ YOK")))
             + " · En riskli " + html.escape(str(profile.get("riskiest_period", "VERİ YOK")))
-            + " (ayrıntı: Periyotlar).\\n"
-            if layer else "🧩 Çok katmanlı periyot: bu kayıtta VERİ YOK.\\n"
+            + " (ayrıntı: Periyotlar).\n"
+            if layer else "🧩 Çok katmanlı periyot: bu kayıtta VERİ YOK.\n"
         )
         summary = (
-            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\\n"
-            f"<b>{home}</b> 🆚 <b>{away}</b>\\n"
-            f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\\n"
-            f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\\n"
+            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
+            f"<b>{home}</b> 🆚 <b>{away}</b>\n"
+            f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\n"
+            f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\n"
             + layer_line
-            + "NOT_CALIBRATED · Güven endeksi yok.\\n"
+            + "NOT_CALIBRATED · Güven endeksi yok.\n"
             "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
         )
     sections = _sections(snapshot, timeline_info)
