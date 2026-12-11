@@ -1037,17 +1037,6 @@ def main():
     app.run_polling(bootstrap_retries=0,drop_pending_updates=False)
 
 
-if __name__=='__main__':
-    try:main()
-    except Exception as exc:
-        print(json.dumps(failure_report(exc)))
-        raise SystemExit(2)
-),group=-50)
-    app.add_handler(CommandHandler('test',self_test),group=-50)
-    app.add_handler(TypeHandler(Update,authorized),group=-100);app.add_error_handler(error)
-    return journal,results
-
-
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--preflight',action='store_true')
     parser.add_argument('--archive-directory');parser.add_argument('--data-directory');parser.add_argument('--result-poll-seconds',type=int,default=300)
