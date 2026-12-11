@@ -173,19 +173,19 @@ class ResearchCycle:
                 state['work_seconds']=round(time.monotonic()-running,3)
 
     async def once(self,app):
-        # Keep stages serial so fitted source snapshots and provider budgets
-        # cannot overlap. A slow V2 acquisition must not delay a requested
-        # current V3 score beyond the five-minute pre-tipoff cutoff.
-        # Existing V2 player inputs can be incorporated on the next cycle;
-        # this current score is explicitly NOT a player-impact forecast.
+        # Serial order is V3 -> V2 -> current assessment. Each stage catches
+        # its own failure so a blocked V3 source never starves V2 or current.
+        if self.study:
+            await self._stage('issue90',self.study.tick,app)
         players=getattr(getattr(self.worker,'research',None),'players',None)
-        # First publish a genuinely current score using the prefit/fixed-slot
-        # research model. The independent V3 shadow-calibration sweep must not
-        # delay the score's pre-tipoff publication until after its deadline.
+        if players is not None:
+            from hybrid_engine.player_shadow import readiness
+            await self._stage('player_shadow',lambda:readiness(players),app)
+        if self.worker:
+            await self._stage('adaptive_v2',self.worker.tick,app,asynchronous=True)
+        if players is not None:
+            await self._stage('player_shadow',lambda:readiness(players),app)
         if self.assessments:
-            # A queued request is acknowledged only by a verified publication
-            # (or an already-published hourly slot), not by a failed attempt.
-            # Retry failed targets on later serial cycles until pre-tipoff cutoff.
             now=int(time.time())
             self.requested_fixtures=[fid for fid in self.requested_fixtures
                                      if now<self.requested_deadlines.get(fid,0)]
@@ -205,31 +205,9 @@ class ResearchCycle:
                 else:
                     self.requested_fixtures=[fid for fid in self.requested_fixtures if fid!=preferred]
                     self.requested_deadlines.pop(preferred,None)
-        # Collect native player inputs after the time-sensitive current score.
-        if players is not None:
-            from hybrid_engine.player_shadow import readiness
-            await self._stage('player_shadow',lambda:readiness(players),app)
-        await self._stage('adaptive_v2',self.worker.tick,app,asynchronous=True)
-        if players is not None:
-            await self._stage('player_shadow',lambda:readiness(players),app)
-        if self.study:await self._stage('issue90',self.study.tick,app)
         if self.player_history:
-            # Late in the serial cycle; never fit in a command or delay a
-            # known imminent publication for this optional research diagnostic.
             def history():return self.player_history.tick(case_loader=self.worker.cases)
             await self._stage('player_history',history,app)
-
-    async def run(self,app):
-        while True:
-            self.publication_requested.clear()
-            await self.once(app)
-            acceptance=getattr(self,'normal_v3_acceptance',None)
-            if acceptance is not None and not self.requested_fixtures:
-                await acceptance.tick(app)
-            try:
-                await asyncio.wait_for(self.publication_requested.wait(),timeout=RESEARCH_POLL_SECONDS)
-            except (asyncio.TimeoutError,TimeoutError):
-                pass
 
     def render(self):
         lines=['Araştırma işçisi: güncel skor → oyuncu hazırlığı → V2 → oyuncu denetimi → V3 deneyi']

@@ -57,10 +57,12 @@ class ObservedAnalysis:
             matches=set()
             for entry in self.state.get('premium_reports',{}).values():
                 ctx=entry.get('europe_context') or {}
-                if ctx.get('original_forecast_sha256')==pin and ctx.get('league')==code:
-                    matches.add((_label(ctx.get('model_version')),
-                                 _pin(ctx.get('model_digest'),64),
-                                 _pin(ctx.get('fixture_id'),64)))
+                if ctx.get('original_forecast_sha256')==pin and ctx.get('league',code)==code:
+                    version_value=_label(ctx.get('model_version'))
+                    digest_value=_pin(ctx.get('model_digest'),64)
+                    fixture_value=_label(ctx.get('fixture_id'))
+                    if version_value and digest_value:
+                        matches.add((version_value,digest_value,fixture_value))
             if len(matches)==1:
                 version,model,fixture=next(iter(matches))
         identity=dict(
