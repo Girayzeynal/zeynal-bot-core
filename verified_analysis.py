@@ -187,21 +187,21 @@ def render_analysis(p):
     layer=x.get('multilayer')
     if layer:
         profile=layer['historical_profile'];adjust=layer['injury_rotation'];cov=layer['covariance_simulation']
-        lines.append(f\"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}\")
-        lines.append(f\"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)\")
+        lines.append(f"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}")
+        lines.append(f"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)")
         for q in range(4):
             row=profile['matchup'][q]
-            lines.append(f\"{row['period']} tarihsel eşleşme: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f}\")
+            lines.append(f"{row['period']} tarihsel eşleşme: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f}")
         lines.append('<b>Sakatlık/rotasyon düzeltmesi</b>')
         for side,label in (('home','Ev'),('away','Dep')):
             raw=adjust[side]['raw_quarters'];rev=adjust[side]['adjusted_quarters']
-            lines.append(f\"{label}: ham {sum(raw):.1f} → revize {sum(rev):.1f} | {adjust[side]['status']}\")
+            lines.append(f"{label}: ham {sum(raw):.1f} → revize {sum(rev):.1f} | {adjust[side]['status']}")
             lines.extend(adjust[side]['reasons'])
-        lines.append(f\"Kovaryanslı simülasyon: {cov['simulations']:,} | varsayım {cov['covariance_assumption']}\")
-        lines.append(f\"Simülasyon merkez skoru: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}\")
-        lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f\"{v:+.1f}\" for v in cov['cumulative_margin']))
-        lines.append('Senaryolar: '+' | '.join(f\"{k} {v}\" for k,v in sorted(cov['scenario_counts'].items())))
-        lines.append(f\"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}\")
+        lines.append(f"Kovaryanslı simülasyon: {cov['simulations']:,} | varsayım {cov['covariance_assumption']}")
+        lines.append(f"Simülasyon merkez skoru: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}")
+        lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f"{v:+.1f}" for v in cov['cumulative_margin']))
+        lines.append('Senaryolar: '+' | '.join(f"{k} {v}" for k,v in sorted(cov['scenario_counts'].items())))
+        lines.append(f"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}")
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
@@ -215,7 +215,8 @@ def render_analysis(p):
         f"{generation_line} | LIVE_PREMATCH_PREDICTION",
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
-    return '\n'.join(lines)
+    return '
+'.join(lines)
 
 
 def production_service():
