@@ -70,11 +70,11 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
             report=await self.open(code);self.assertIn('reply_markup',report)
             self.assertIn(code+' ANALİZ',report['html']);self.assertIn('40 dk',report['html']);self.assertNotIn('NBA ANALİZ',report['html'])
             buttons=[b for row in report['reply_markup'].inline_keyboard for b in row]
-            self.assertEqual(len(buttons),6);token=buttons[0].callback_data.split(':')[1]
+            self.assertEqual(len(buttons),7);token=buttons[0].callback_data.split(':')[1]
             entry=self.app.bot_data['premium_reports'][token]
             before=self.files();calls=len(self.sources[code].calls)
             expected=dict(period='1Q',ranges='P50',market='Piyasa verisi doğrulanamadı',
-                          audit='Tahmin SHA-256',roster='KADRO / SAKATLIK',summary=code+' ANALİZ')
+                          audit='Tahmin SHA-256',roster='KADRO / SAKATLIK',archive='İLK TAHMİN — ARŞİV',summary=code+' ANALİZ')
             with patch('hybrid_engine.models.HierarchicalStrength.predict',side_effect=AssertionError('NO BUTTON INFERENCE')):
                 for section,text in expected.items():
                     n=len(self.api.edits);await self.click(token,section)
@@ -194,12 +194,12 @@ class EuropeanButtonTests(IsolatedAsyncioTestCase):
         self.assertIn('EUROLEAGUE ANALİZ',report['html']);self.assertNotIn('ARŞİV REPLAY',report['html'])
         self.assertEqual(self.app.bot_data['last_europe_presentation']['EUROLEAGUE']['status'],'READY')
         token=report['reply_markup'].inline_keyboard[0][0].callback_data.split(':')[1]
-        for section in ('period','ranges','market','roster','audit','summary'):
+        for section in ('period','ranges','market','roster','audit','archive','summary'):
             count=len(self.api.edits);await self.click(token,section)
             self.assertEqual(count+1,len(self.api.edits))
         self.assertEqual(before,self.files())
 
-    async def test_reported_alias_commands_reach_real_handlers_and_all_six_callbacks_offline(self):
+    async def test_reported_alias_commands_reach_real_handlers_and_all_seven_callbacks_offline(self):
         from hybrid_engine.europe_command_identity import EuropeanCommandService
         from tests.test_europe_command_identity import NativeNamedSyntheticSource,PAIRS
         for index,(home,away,hid,aid) in enumerate(PAIRS):
