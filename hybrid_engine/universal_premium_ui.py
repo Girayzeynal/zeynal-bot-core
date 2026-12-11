@@ -18,12 +18,20 @@ def _periods(snapshot):
              "Skor sırası: Ev sahibi – Deplasman. Yeni hesaplama yapılmadı."]
     quarters = prediction.get("quarters") or {}
     halves = prediction.get("halves") or {}
+    quarter_home = quarters.get("home", [])
+    quarter_away = quarters.get("away", [])
     for key, label in (("1H", "İlk yarı"), ("2H", "İkinci yarı")):
-        pair = halves.get("home", [])
-        away = halves.get("away", [])
-        index = 0 if key == "1H" else 1
-        if len(pair) > index and len(away) > index:
-            lines.append(f"<b>{label}</b>: {pair[index]:.2f} – {away[index]:.2f}")
+        index = 0 if key == "1H" else 2
+        if len(quarter_home) >= index + 2 and len(quarter_away) >= index + 2:
+            home_value = sum(quarter_home[index:index + 2])
+            away_value = sum(quarter_away[index:index + 2])
+            lines.append(f"<b>{label}</b>: {home_value:.2f} – {away_value:.2f}")
+        else:
+            pair = halves.get("home", [])
+            away = halves.get("away", [])
+            half_index = 0 if key == "1H" else 1
+            if len(pair) > half_index and len(away) > half_index:
+                lines.append(f"<b>{label}</b>: {pair[half_index]:.2f} – {away[half_index]:.2f}")
     for index in range(4):
         home = quarters.get("home", [])
         away = quarters.get("away", [])
