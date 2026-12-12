@@ -104,7 +104,37 @@ def evaluate_observation(quote,forecast,*,trusted_sha256,model_digest,prediction
         recommended_direction=None,risk_level='NOT_ESTIMABLE',verified_confidence_index=None,
         observed_price_probabilities=prices,
         comparable_model_market_edge=None,
-        comparison_status='NOT_COMPARABLE_WITHOUT_MATCHED_SETTLEMENT_AND_CALIBRATION')
+        comparison_status='NOT_COMPARABLE_WITHOUT_MATCHED_SETTLEMENT_AND_CALIBRATION',
+        clv=None,clv_status='CLOSING_TIME_NOT_VERIFIED')
     if result['reasons']:
         result.update(status='ABSTAIN',confidence_index=None,calibrated_probabilities=None)
     return result
+
+
+def evaluate_clv_pair(opening, closing, *, trusted_opening_sha256, trusted_closing_sha256):
+    """Calculate no-vig probability movement only for an exact verified quote pair."""
+    op=opening.get('payload',{}); cp=closing.get('payload',{})
+    if (opening.get('sha256')!=trusted_opening_sha256 or closing.get('sha256')!=trusted_closing_sha256 or
+            digest(op)!=trusted_opening_sha256 or digest(cp)!=trusted_closing_sha256):
+        raise ValueError('CLV_QUOTE_PIN')
+    identity=('fixture_id','market','line','bookmaker_id','settlement_scope')
+    if any(op.get(k)!=cp.get(k) for k in identity):
+        raise ValueError('CLV_MARKET_IDENTITY_MISMATCH')
+    if op.get('closing_time_verified') is not True or cp.get('closing_time_verified') is not True:
+        return dict(status='CLV_UNAVAILABLE',reason='CLOSING_TIME_NOT_VERIFIED',clv=None)
+    for row in (op,cp):
+        if (row.get('settlement_scope') not in ('REGULATION_ONLY','INCLUDING_OVERTIME') or
+                type(row.get('observed_at_utc')) is not int or
+                type(row.get('closing_observed_at_utc')) is not int or
+                row['observed_at_utc']>row['closing_observed_at_utc']):
+            raise ValueError('CLV_CLOCK_OR_SETTLEMENT_SCOPE')
+    if op['closing_observed_at_utc']>=cp['closing_observed_at_utc']:
+        raise ValueError('CLV_OPEN_CLOSE_ORDER')
+    a=implied_prices(op['decimal_over_or_home_cover'],op['decimal_under_or_away_cover'])
+    b=implied_prices(cp['decimal_over_or_home_cover'],cp['decimal_under_or_away_cover'])
+    return dict(status='VERIFIED_CLV_PAIR',identity={k:op[k] for k in identity},
+        opening_fair={'over_or_home':a['over_or_home'],'under_or_away':a['under_or_away']},
+        closing_fair={'over_or_home':b['over_or_home'],'under_or_away':b['under_or_away']},
+        clv={'over_or_home':b['over_or_home']-a['over_or_home'],
+             'under_or_away':b['under_or_away']-a['under_or_away']},
+        method='NO_VIG_PROBABILITY_DELTA_SAME_FIXTURE_MARKET_LINE_BOOKMAKER_SETTLEMENT')
