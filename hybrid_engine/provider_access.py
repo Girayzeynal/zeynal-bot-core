@@ -198,6 +198,28 @@ class ProviderAccess:
             return result
 
 
+# One process-wide access object: every ProductionMarkets/ProviderBridge instance
+# shares its quota counters, positive cache, and provider cooldown lock.
+_shared_access_lock = threading.Lock()
+_shared_access = None
+
+
+def shared_provider_access():
+    """Return the process singleton; credentials are resolved only once."""
+    global _shared_access
+    with _shared_access_lock:
+        if _shared_access is None:
+            _shared_access = ProviderAccess(credentials())
+        return _shared_access
+
+
+def _reset_shared_provider_access_for_tests():
+    """Test-only reset; production code must never rotate the shared budget."""
+    global _shared_access
+    with _shared_access_lock:
+        _shared_access = None
+
+
 def preflight(*, check=False):
     access = ProviderAccess(credentials())
     states = access.configuration()
