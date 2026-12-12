@@ -147,15 +147,38 @@ def period_table(section_html):
 
 def roster_section(evidence=None):
     """Display only fixture-scoped, timestamp-gated availability evidence."""
+    from urllib.parse import urlsplit
     lines=['🏥 <b>KADRO / SAKATLIK | KAYNAK DENETİMİ</b>']
-    if evidence is None or not evidence.get('records'):
+    records=(evidence or {}).get('records',[])
+    hosts=set()
+    for record in records:
+        for url in record.get('source_urls',[record.get('source_url')]):
+            if isinstance(url,str) and url.startswith('https://'):
+                host=urlsplit(url).hostname
+                if host:hosts.add(host.upper())
+    source_names=sorted(hosts)[:16]
+    if (evidence or {}).get('conflict_count',0):
+        source_status='CONFLICT'
+    elif any(r.get('source_count',1)>=2 for r in records):
+        source_status='MULTI_SOURCE_CONSENSUS'
+    elif records:
+        source_status='SINGLE_SOURCE_UNCONFIRMED'
+    else:
+        source_status='VERİ YOK'
+    lines.append('Kaynak doğrulama: '+source_status+' | '+str(len(source_names))+'/16 | '+
+        (', '.join(source_names) if source_names else 'kaynak kaydı yok')+
+        ' | çelişki '+str((evidence or {}).get('conflict_count',0)))
+    if not records:
         lines.append('Maça ve tahmin saatine bağlanmış doğrulanabilir oyuncu durum kaydı yok.')
     else:
-        for record in evidence['records'][:20]:
+        for record in records[:20]:
             lines.append('• '+html.escape(str(record['team_id']))+' / '+
                          html.escape(str(record['player_id']))+': <b>'+
                          html.escape(str(record['status']))+'</b>')
-            lines.append('  Kaynak: '+html.escape(str(record['source_url'])))
+            urls=record.get('source_urls',[record.get('source_url')])
+            names=sorted({urlsplit(url).hostname for url in urls
+                          if isinstance(url,str) and url.startswith('https://')})
+            lines.append('  Kaynaklar: '+html.escape(', '.join(names)))
             lines.append('  Yayın (UTC): '+datetime.fromtimestamp(record['published_at_utc'], timezone.utc).strftime('%Y-%m-%d %H:%M'))
         lines.append('Bu durumlar ilk beş veya dakika tahmini değildir.')
     lines.append('⚠️ İlk beş, rotasyon ve oyuncu etkisi doğrulanmadı; modele uygulanmadı.')
