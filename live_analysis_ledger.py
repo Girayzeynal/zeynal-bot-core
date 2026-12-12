@@ -67,9 +67,7 @@ class LiveAnalysisLedger:
         with self.connect() as db:
             row=db.execute('SELECT payload,sha256 FROM live_analysis_snapshots WHERE league=? AND fixture_id=? AND model_digest=?',
                            (league,fixture_id,model_digest)).fetchone()
-        if row is None:return None
-        payload=self._confirm_commit(self._decode(*row,expected=(league,fixture_id,model_digest)))
-        return dict(payload,record_sha256=digest(payload))
+        return None if row is None else self._confirm_commit(self._decode(*row,expected=(league,fixture_id,model_digest)))
 
     def _confirm_commit(self,p):
         """Observe the durable snapshot AFTER commit, never backdate completion.
@@ -114,8 +112,7 @@ class LiveAnalysisLedger:
                 p=json.loads(text);created=True
         # Return the exact persisted JSON representation (tuples become lists),
         # so the first response and a later idempotent read are identical.
-        confirmed=self._confirm_commit(p)
-        return dict(confirmed,record_sha256=digest(confirmed)),created
+        return self._confirm_commit(p),created
 
     def reconcile(self,catalog,*,trusted_sha256):
         c=validate_catalog(catalog,trusted_sha256=trusted_sha256)
