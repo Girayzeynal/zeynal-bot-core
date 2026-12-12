@@ -140,11 +140,11 @@ def _sections(snapshot, timeline_info):
     signals = assessment.get("signals") or {}
     eligible = assessment.get("eligible") is True
     gate = "UYGUNLUK KAPISI: VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UYGUNLUK KAPISI: UNVERIFIED_NO_PLAYER_INPUTS"
-    roster = ("🏥 <b>KADRO / SAKATLIK / ROTASYON</b>\\n"
-              + html.escape(gate) + "\\n"
-              + "S1 tarihsel rotasyon: " + ("KANIT VAR" if signals.get("S1") is True else "ADAY HAZIR DEĞİL") + "\\n"
-              + "S2 koşullu OUT: " + ("KANIT VAR" if signals.get("S2") is True else "ADAY HAZIR DEĞİL") + "\\n"
-              + "S0_CAL sapma düzeltmesi: " + ("KANIT VAR" if signals.get("S0_CAL") is True else "ADAY HAZIR DEĞİL") + "\\n"
+    roster = ("🏥 <b>KADRO / SAKATLIK / ROTASYON</b>\n"
+              + html.escape(gate) + "\n"
+              + "S1 tarihsel rotasyon: " + ("KANIT VAR" if signals.get("S1") is True else "ADAY HAZIR DEĞİL") + "\n"
+              + "S2 koşullu OUT: " + ("KANIT VAR" if signals.get("S2") is True else "ADAY HAZIR DEĞİL") + "\n"
+              + "S0_CAL sapma düzeltmesi: " + ("KANIT VAR" if signals.get("S0_CAL") is True else "ADAY HAZIR DEĞİL") + "\n"
               + ("Doğrulanmış oyuncu girdisi uygunluk kapısından geçti." if eligible else
                  "Oyuncu etkisi mevcut tahmine uygulanmadı; veri yok veya kanıt yetersiz."))
     archive = ("🗃 <b>İLK TAHMİN — ARŞİV</b>\n"
