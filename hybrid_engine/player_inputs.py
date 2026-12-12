@@ -58,11 +58,15 @@ def assess_player_input_eligibility(records, *, fixture_id, prediction_generated
             reason = "EVIDENCE_AFTER_PREDICTION_OR_CLOCK_ORDER_INVALID"
         elif row.get("rotation_verified") is not True:
             reason = "ROTATION_NOT_VERIFIED"
+        elif not isinstance(row.get("status_source_sha256"), str) or len(row["status_source_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in row["status_source_sha256"].lower()):
+            reason = "STATUS_SOURCE_PIN_MISSING"
+        elif not isinstance(row.get("status_source_url"), str) or not row["status_source_url"].startswith("https://"):
+            reason = "OFFICIAL_STATUS_SOURCE_URL_MISSING"
         elif type(row.get("minutes")) not in (int, float) or not 0 < row["minutes"] <= 48:
             reason = "EXPECTED_MINUTES_MISSING_OR_INVALID"
         elif type(row.get("points_per_minute")) not in (int, float) or row["points_per_minute"] < 0:
             reason = "POINTS_PER_MINUTE_MISSING_OR_INVALID"
-        elif not isinstance(row.get("rotation_source_sha256"), str) or len(row["rotation_source_sha256"]) != 64:
+        elif not isinstance(row.get("rotation_source_sha256"), str) or len(row["rotation_source_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in row["rotation_source_sha256"].lower()):
             reason = "ROTATION_SOURCE_PIN_MISSING"
         elif row.get("status", "").upper() == "DOUBTFUL" and (
                 type(row.get("availability_probability")) not in (int, float) or
