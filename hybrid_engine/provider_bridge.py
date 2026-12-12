@@ -376,7 +376,7 @@ class ProviderBridge:
                     injuries_verified=False, lineups_verified=False, pace_verified=False,
                     forecast_inputs_changed=False, statistics=stats,**season_info)
 
-    def collect(self, snapshot):
+    def collect(self, snapshot, *, finalize_prediction_clock=False):
         now = int(self.clock())
         config = self.access.configuration()
         report = dict(format='ISOLATED_PROVIDER_REVIEW_V1', fixture_id=snapshot['fixture_id'],
@@ -410,6 +410,10 @@ class ProviderBridge:
                 except Exception:
                     report['providers'][provider] = dict(status='PROVIDER_EVIDENCE_VALIDATION_FAILED')
             report['status'] = 'CURRENT_OBSERVATIONS_NOT_HISTORICAL_FORECAST_INPUTS'
+            if finalize_prediction_clock:
+                # The prediction timestamp is finalized only after every bounded
+                # provider attempt, so admitted observations predate generation.
+                report['prediction_utc'] = int(self.clock())
             try:
                 report['source_pin'] = self._save(report)
             except EvidenceCapacityError:

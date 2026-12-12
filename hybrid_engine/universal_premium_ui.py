@@ -8,6 +8,7 @@ import html
 import secrets
 import time
 
+from core.team_identity import digest
 from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
@@ -77,11 +78,15 @@ def _periods(snapshot):
     covariance = layer.get("covariance_simulation") or {}
     if covariance:
         lines.append(
+            f"Deterministik periyot toplamı: {sum(quarters.get('home', [])):.2f} – "
+            f"{sum(quarters.get('away', [])):.2f}"
+        )
+        lines.append(
             f"<b>Kovaryanslı simülasyon</b>: {int(covariance.get('simulations', 0)):,} senaryo"
             f" | {html.escape(str(covariance.get('covariance_assumption', 'varsayım belirtilmedi')))}"
         )
         lines.append(
-            f"Merkez skor: {float(covariance.get('home_total', 0)):.1f} – "
+            f"Simülasyon örneklem ortalaması: {float(covariance.get('home_total', 0)):.1f} – "
             f"{float(covariance.get('away_total', 0)):.1f}"
             f" | 1H {float(covariance.get('home_1h', 0)):.1f} – {float(covariance.get('away_1h', 0)):.1f}"
             f" | 2H {float(covariance.get('home_2h', 0)):.1f} – {float(covariance.get('away_2h', 0)):.1f}"
@@ -128,26 +133,43 @@ def _sections(snapshot, timeline_info):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
     model = str(snapshot.get("model_version") or "BİLİNMİYOR")
-    digest = str(snapshot.get("model_digest") or "BİLİNMİYOR")
+    model_digest = str(snapshot.get("model_digest") or "BİLİNMİYOR")
     source = str(snapshot.get("provider") or "BİLİNMİYOR")
-    market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
-              "piyasa teklifi yok: VERİ YOK.\nEdge veya bahis yönü üretilmedi.")
+    record_sha = digest(snapshot) if snapshot.get("created_at_utc") and snapshot.get("model_digest") else None
+    market_quotes = snapshot.get("market_snapshot") or []
+    if market_quotes:
+        market = ("📈 <b>PİYASA</b>\n"
+                  + f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.\n"
+                  + "Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.\nLEAN — PLAY DEĞİL")
+    else:
+        market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
+                  "piyasa teklifi yok: VERİ YOK.\nLEAN — PLAY DEĞİL")
+    assessment = snapshot.get("player_input_assessment") or {}
+    signals = assessment.get("signals") or {}
+    eligible = assessment.get("eligible") is True
+    gate = "UYGUNLUK KAPISI: VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UYGUNLUK KAPISI: UNVERIFIED_NO_PLAYER_INPUTS"
+    roster_packet = snapshot.get("roster_evidence") or {}
+    roster_observations = roster_packet.get("records") or []
+    roster_source_line = ("Resmî kadro gözlemi: " + str(len(roster_observations))
+                          + " kayıt · Kaynak durumu: " + str(roster_packet.get("status", "VERİ YOK"))
+                          + " · Kaynak sayısı: " + str(roster_packet.get("source_count", 0)))
     roster = ("🏥 <b>KADRO / SAKATLIK / ROTASYON</b>\n"
-              "Maç ve tahmin zamanına bağlanmış doğrulanmış oyuncu verisi yok: VERİ YOK.\n"
-              "S1 tarihsel rotasyon: ADAY HAZIR DEĞİL.\n"
-              "S2 koşullu OUT: ADAY HAZIR DEĞİL.\n"
-              "S0_CAL sapma düzeltmesi: ADAY HAZIR DEĞİL.\n"
-              "Oyuncu etkisi mevcut tahmine uygulanmadı.")
+              + html.escape(gate) + "\n"
+              + "S1 tarihsel rotasyon: " + ("KANIT VAR" if signals.get("S1") is True else "ADAY HAZIR DEĞİL") + "\n"
+              + "S2 koşullu OUT: " + ("KANIT VAR" if signals.get("S2") is True else "ADAY HAZIR DEĞİL") + "\n"
+              + "S0_CAL sapma düzeltmesi: " + ("KANIT VAR" if signals.get("S0_CAL") is True else "ADAY HAZIR DEĞİL") + "\n"
+              + ("Doğrulanmış oyuncu girdisi uygunluk kapısından geçti." if eligible else
+                 "Oyuncu etkisi mevcut tahmine uygulanmadı; veri yok veya kanıt yetersiz."))
     archive = ("🗃 <b>İLK TAHMİN — ARŞİV</b>\n"
                "Gösterilen kayıt, analiz servisinin döndürdüğü aynı snapshot'tır.\n"
                f"Lig: {html.escape(league)}\n"
                f"Fixture: {html.escape(str(snapshot.get('fixture_id', 'BİLİNMİYOR')))}\n"
-               f"Kayıt SHA-256: {html.escape(str(snapshot.get('snapshot_sha256') or 'ayrı kaydedilmemiş'))}\n"
+               f"Kayıt SHA-256: {html.escape(str(record_sha or 'KALICI TAHMİN KAYDI YOK'))}\n"
                "Ayrı bir V1 arşiv kimliği bu raporda doğrulanmadı: VERİ YOK. "
                "Orijinal snapshot değiştirilmedi.")
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
              f"Lig: {html.escape(league)}\nModel: {html.escape(model)}\n"
-             f"Model SHA: {html.escape(digest)}\nKaynak: {html.escape(source)}\n"
+             f"Model SHA: {html.escape(model_digest)}\nKaynak: {html.escape(source)}\n"
              "Kalibrasyon: NOT_CALIBRATED · Güven endeksi yok.\n"
              "V1/V3 adaylarının doğrulanmış lig kapsamı yoksa etkinleştirilmez.\n"
              "V2 katmanı bu üretim sunum yoluna dahil değildir.\n"

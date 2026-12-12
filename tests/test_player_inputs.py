@@ -8,7 +8,7 @@ from unittest.mock import Mock,patch
 
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
-from hybrid_engine.player_inputs import collect,load_snapshot
+from hybrid_engine.player_inputs import collect,load_snapshot,assess_player_input_eligibility
 from hybrid_engine.player_minutes import MinutesArchive
 from tests import test_player_minutes as fixtures
 
@@ -114,3 +114,47 @@ class PlayerInputTests(TestCase):
         d=result['roster_diagnostics']; self.assertEqual(d['missing_absence_count'],1)
         self.assertEqual(d['missing_absence_corroboration'][0]['missing_sources'],['NBA_OFFICIAL_PDF'])
         self.assertIsNone(result['projection'])
+
+
+
+class PlayerInputEligibilityTests(TestCase):
+    def _record(self, **changes):
+        row = dict(fixture_id='fixture-x', team_id='home-1', player_id='p-1',
+            status='OUT', model_input=True, source_verified=True, source_type='OFFICIAL',
+            published_at_utc=100, observed_at_utc=110, rotation_observed_at_utc=120,
+            rotation_verified=True, minutes=30.0, points_per_minute=0.5,
+            rotation_source_sha256='a'*64, status_source_sha256='b'*64,
+            status_source_url='https://official.example/injury-report', usage_share=0.25, assist_load_share=0.2)
+        row.update(changes)
+        return row
+
+    def _assess(self, rows):
+        return assess_player_input_eligibility(rows, fixture_id='fixture-x',
+            prediction_generated_at_utc=130, fixture_start_utc=200,
+            home_team_id='home-1', away_team_id='away-1')
+
+    def test_official_out_with_clock_and_rotation_proof_is_eligible(self):
+        result = self._assess([self._record()])
+        self.assertTrue(result['eligible'])
+        self.assertEqual(result['status'], 'VERIFIED_PLAYER_INPUTS_ELIGIBLE')
+        self.assertEqual(len(result['players']['home']), 1)
+
+    def test_headline_model_input_false_is_never_eligible(self):
+        result = self._assess([self._record(model_input=False, source_type='NEWS')])
+        self.assertFalse(result['eligible'])
+        self.assertEqual(result['status'], 'UNVERIFIED_NO_PLAYER_INPUTS')
+
+    def test_post_prediction_or_missing_rotation_evidence_fails_closed(self):
+        late = self._record(rotation_observed_at_utc=131)
+        missing = self._record(rotation_verified=False)
+        result = self._assess([late, missing])
+        self.assertFalse(result['eligible'])
+        self.assertEqual(len(result['players']['home']), 0)
+        self.assertEqual({r['reason'] for r in result['rejected']},
+                         {'EVIDENCE_AFTER_PREDICTION_OR_CLOCK_ORDER_INVALID',
+                          'ROTATION_NOT_VERIFIED'})
+
+    def test_doubtful_requires_availability_probability(self):
+        result = self._assess([self._record(status='DOUBTFUL')])
+        self.assertFalse(result['eligible'])
+        self.assertEqual(result['rejected'][0]['reason'], 'DOUBTFUL_PROBABILITY_MISSING')

@@ -3,6 +3,7 @@ import argparse
 from collections import Counter,defaultdict
 import hashlib
 import json
+import math
 from pathlib import Path
 import sqlite3
 import time
@@ -15,6 +16,85 @@ from hybrid_engine.player_minutes import MinutesArchive,projection
 from hybrid_engine.prediction_audit import audit_snapshot
 from ledger_reports import LedgerReports
 from live_analysis_ledger import LiveAnalysisLedger
+
+
+def assess_player_input_eligibility(records, *, fixture_id, prediction_generated_at_utc,
+                                    fixture_start_utc, home_team_id, away_team_id):
+    """Fail-closed admission gate for live model inputs.
+
+    Only source-attributed official OUT/DOUBTFUL observations with matching
+    fixture/team identity, pre-prediction clocks, and explicit rotation/minute
+    evidence are admitted. Headlines and registration-only evidence are never
+    model inputs.
+    """
+    rejected = []
+    accepted = {"home": [], "away": []}
+    valid_clock = (type(prediction_generated_at_utc) is int and
+                   type(fixture_start_utc) is int and
+                   0 < prediction_generated_at_utc < fixture_start_utc)
+    if not valid_clock:
+        return dict(eligible=False, status="UNVERIFIED_NO_PLAYER_INPUTS",
+                    reason="INVALID_FIXTURE_OR_PREDICTION_CLOCK", players=accepted,
+                    signals={"S1": False, "S2": False, "S0_CAL": False})
+    team_sides = {str(home_team_id): "home", str(away_team_id): "away"}
+    for index, row in enumerate(records or []):
+        reason = None
+        if not isinstance(row, dict):
+            reason = "RECORD_NOT_OBJECT"
+        elif row.get("model_input") is not True:
+            reason = "MODEL_INPUT_NOT_EXPLICITLY_ENABLED"
+        elif row.get("source_verified") is not True or row.get("source_type") != "OFFICIAL":
+            reason = "OFFICIAL_SOURCE_NOT_VERIFIED"
+        elif row.get("fixture_id") != fixture_id:
+            reason = "FIXTURE_ID_MISMATCH"
+        elif str(row.get("team_id")) not in team_sides:
+            reason = "TEAM_ID_MISMATCH"
+        elif str(row.get("status", "")).upper() not in ("OUT", "DOUBTFUL"):
+            reason = "STATUS_NOT_ADMISSIBLE"
+        elif any(type(row.get(k)) is not int for k in
+                 ("published_at_utc", "observed_at_utc", "rotation_observed_at_utc")):
+            reason = "EVIDENCE_CLOCK_MISSING"
+        elif not (0 < row["published_at_utc"] <= row["observed_at_utc"] <=
+                  row["rotation_observed_at_utc"] <= prediction_generated_at_utc):
+            reason = "EVIDENCE_AFTER_PREDICTION_OR_CLOCK_ORDER_INVALID"
+        elif row.get("rotation_verified") is not True:
+            reason = "ROTATION_NOT_VERIFIED"
+        elif not isinstance(row.get("status_source_sha256"), str) or len(row["status_source_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in row["status_source_sha256"].lower()):
+            reason = "STATUS_SOURCE_PIN_MISSING"
+        elif not isinstance(row.get("status_source_url"), str) or not row["status_source_url"].startswith("https://"):
+            reason = "OFFICIAL_STATUS_SOURCE_URL_MISSING"
+        elif type(row.get("minutes")) not in (int, float) or not math.isfinite(row["minutes"]) or not 0 < row["minutes"] <= 48:
+            reason = "EXPECTED_MINUTES_MISSING_OR_INVALID"
+        elif type(row.get("points_per_minute")) not in (int, float) or not math.isfinite(row["points_per_minute"]) or row["points_per_minute"] < 0:
+            reason = "POINTS_PER_MINUTE_MISSING_OR_INVALID"
+        elif not isinstance(row.get("rotation_source_sha256"), str) or len(row["rotation_source_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in row["rotation_source_sha256"].lower()):
+            reason = "ROTATION_SOURCE_PIN_MISSING"
+        elif row.get("status", "").upper() == "DOUBTFUL" and (
+                type(row.get("availability_probability")) not in (int, float) or
+                not math.isfinite(row["availability_probability"]) or
+                not 0 <= row["availability_probability"] <= 1):
+            reason = "DOUBTFUL_PROBABILITY_MISSING"
+        if reason:
+            rejected.append(dict(index=index, reason=reason))
+            continue
+        if any(k in row and (type(row[k]) not in (int, float) or not math.isfinite(row[k]) or not 0 <= row[k] <= 1)
+               for k in ("usage_share", "assist_load_share", "replacement_rate", "q2_bench_factor", "q4_fatigue_factor")):
+            rejected.append(dict(index=index, reason="ROTATION_FEATURE_OUT_OF_RANGE"))
+            continue
+        side = team_sides[str(row["team_id"])]
+        accepted[side].append({k: row[k] for k in (
+            "status", "minutes", "points_per_minute", "usage_share",
+            "assist_load_share", "availability_probability", "replacement_rate",
+            "q2_bench_factor", "q4_fatigue_factor", "player"
+        ) if k in row})
+    eligible = bool(accepted["home"] or accepted["away"])
+    return dict(eligible=eligible,
+                status="VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UNVERIFIED_NO_PLAYER_INPUTS",
+                reason=None if eligible else (rejected[0]["reason"] if rejected else "NO_PLAYER_RECORDS"),
+                players=accepted, rejected=rejected,
+                signals={"S1": False, "S2": eligible, "S0_CAL": False})
+
+
 
 
 def load_snapshot(ledger,fixture_id):

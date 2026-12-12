@@ -1,7 +1,7 @@
 import pytest
 
 from hybrid_engine.period_decision_layer import (
-    covariance_simulation, decision_discipline, historical_quarter_matrix,
+    build_period_layer, covariance_simulation, decision_discipline, historical_quarter_matrix,
     injury_rotation_adjustment,
 )
 
@@ -105,3 +105,24 @@ def test_rendered_analysis_uses_real_line_breaks():
     rendered = render_analysis(payload)
     assert "\\n" not in rendered
     assert rendered.count("\n") >= 10
+
+
+def test_build_period_layer_forwards_verified_player_inputs_by_side():
+    history = _games(1) + _games(2)
+    player = {
+        "player": "Verified OUT",
+        "status": "OUT",
+        "minutes": 30,
+        "points_per_minute": 0.7,
+        "usage_share": 0.3,
+        "assist_load_share": 0.4,
+    }
+    result = build_period_layer(
+        history, 1, 2,
+        {"home": [25, 24, 26, 23], "away": [24, 25, 24, 22]},
+        player_inputs={"home": [player], "away": []},
+    )
+    assert result["injury_rotation"]["home"]["status"] == "APPLIED_VERIFIED_INPUTS"
+    assert sum(result["injury_rotation"]["home"]["adjusted_quarters"]) < 98
+    assert result["injury_rotation"]["away"]["status"] == "UNVERIFIED_NO_PLAYER_INPUTS"
+    assert result["injury_rotation"]["away"]["adjusted_quarters"] == [24, 25, 24, 22]

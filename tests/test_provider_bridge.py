@@ -12,7 +12,8 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from core.team_identity import digest
-from hybrid_engine.provider_access import credentials, ProviderAccess, get_document, NoRedirect, MAX_BYTES
+from hybrid_engine.provider_access import (credentials, ProviderAccess, get_document, NoRedirect, MAX_BYTES,
+    shared_provider_access, _reset_shared_provider_access_for_tests)
 from hybrid_engine.provider_bridge import ProviderBridge, odds_observations, matches, render
 from hybrid_engine.market_views import assess
 from tests.test_market_observations import setup_native
@@ -462,3 +463,23 @@ class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+
+class SharedProviderAccessTests(unittest.TestCase):
+    def setUp(self):
+        _reset_shared_provider_access_for_tests()
+
+    def tearDown(self):
+        _reset_shared_provider_access_for_tests()
+
+    def test_singleton_shares_quota_cache_and_cooldown_state(self):
+        with patch('hybrid_engine.provider_access.credentials',
+                   return_value={'THE_ODDS_API': SECRET}):
+            first = shared_provider_access()
+            second = shared_provider_access()
+        self.assertIs(first, second)
+        self.assertIs(first.cache, second.cache)
+        self.assertIs(first.cooldown, second.cooldown)
+        self.assertIs(first.calls, second.calls)
+        self.assertIs(first.lock, second.lock)

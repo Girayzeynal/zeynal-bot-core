@@ -45,7 +45,7 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                                  "status": "UNVERIFIED_NO_PLAYER_INPUTS", "reasons": ["Oyuncu girdisi yok."]},
                     },
                     "covariance_simulation": {
-                        "simulations": 10000, "home_total": 88.0, "away_total": 84.0,
+                        "simulations": 10000, "home_total": 88.0, "away_total": 84.1,
                         "home_1h": 42.0, "away_1h": 40.0, "home_2h": 46.0, "away_2h": 44.0,
                         "cumulative_margin": [1.0, 2.0, 3.0, 4.0],
                         "scenario_counts": {"TEMEL_KONTROL": 5000, "DIRENIS_SON_TOP": 3000, "KOPARMA": 2000},
@@ -75,6 +75,9 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertIn("2Q tarihsel eşleşme", entry["sections"]["period"])
                 self.assertIn("UNVERIFIED_NO_PLAYER_INPUTS", entry["sections"]["period"])
                 self.assertIn("10,000 senaryo", entry["sections"]["period"])
+                self.assertIn("Deterministik periyot toplamı: 88.00 – 84.00", entry["sections"]["period"])
+                self.assertIn("Simülasyon örneklem ortalaması: 88.0 – 84.1", entry["sections"]["period"])
+                self.assertNotIn("Merkez skor:", entry["sections"]["period"])
                 self.assertIn("Kümülatif fark", entry["sections"]["period"])
                 self.assertIn("LEAN — PLAY DEĞİL", entry["sections"]["period"])
                 self.assertIn("Çok katmanlı periyot: AKTİF", result["html"])
@@ -84,6 +87,23 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertIn("S2", entry["sections"]["roster"])
                 self.assertIn("S0_CAL", entry["sections"]["roster"])
                 self.assertIn("VERİ YOK", entry["sections"]["archive"])
+
+    def test_archive_hash_and_market_and_player_gate_are_dynamic(self):
+        snapshot = self.snapshot("NBA")
+        snapshot["market_snapshot"] = [{"sha256": "c" * 64}]
+        snapshot["player_input_assessment"] = {
+            "eligible": True, "status": "VERIFIED_PLAYER_INPUTS_ELIGIBLE",
+            "signals": {"S1": False, "S2": True, "S0_CAL": False},
+        }
+        cache = {}
+        present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
+        sections = next(iter(cache.values()))["sections"]
+        from core.team_identity import digest
+        self.assertIn("Kayıt SHA-256: " + digest(snapshot), sections["archive"])
+        self.assertIn("1 maç ve zaman penceresi doğrulanmış teklif", sections["market"])
+        self.assertIn("LEAN — PLAY DEĞİL", sections["market"])
+        self.assertIn("S2 koşullu OUT: KANIT VAR", sections["roster"])
+        self.assertIn("S1 tarihsel rotasyon: ADAY HAZIR DEĞİL", sections["roster"])
 
     def test_missing_multilayer_is_explicit_and_not_recomputed(self):
         snapshot = self.snapshot("NBA")
@@ -119,3 +139,17 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_premium_timeline_uses_real_newline_characters(self):
+        from telegram_delivery import render_timeline
+
+        rendered = render_timeline("MODEL / KAYNAK", {
+            "prediction_generated_at_utc": 1800000000,
+            "first_archived_at_utc": 1800000001,
+            "response_prepared_at_utc": 1800000002,
+        })
+        self.assertIn("\nÜretim:", rendered)
+        self.assertIn("\nİlk kalıcı arşiv:", rendered)
+        self.assertIn("\nYanıt hazırlandı:", rendered)
+        self.assertNotIn("\\\\nÜretim:", rendered)
