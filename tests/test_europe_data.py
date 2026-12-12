@@ -35,7 +35,10 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         self.provider_home_alias=None;self.provider_away_alias=None
         self.access=ProviderAccess({'THE_ODDS_API':'SYNTHETIC_ODDS','API_BASKETBALL':'SYNTHETIC_STATS'},getter=self.getter,clock=lambda:self.now)
         bridge=ProviderBridge(self.access,self.root/'providers',clock=lambda:self.now)
-        self.reviewer=EuropeanDataReview(self.services,bridge,self.root/'current',getter=self.news,clock=lambda:self.now)
+        class NoIddaa:
+            def review(self,*args,**kwargs):return 'IDDAA_DISABLED_IN_SYNTHETIC_TEST'
+        self.reviewer=EuropeanDataReview(self.services,bridge,self.root/'current',
+            getter=self.news,clock=lambda:self.now,iddaa_bulletin=NoIddaa())
 
     def getter(self,provider,url,key,timeout):
         self.calls.append((provider,url));u=urlsplit(url);qs=parse_qs(u.query);c=self.contexts[self.active]
