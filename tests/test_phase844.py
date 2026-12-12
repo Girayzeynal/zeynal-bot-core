@@ -380,7 +380,7 @@ class NativeAuditRegressionTests(TestCase):
                 self.scope=scope
                 return dict(probabilities=[0.3,0.0,0.7],confidence_index=68.0,calibration_digest='c'*64)
         profile=ApprovedProfile()
-        result=evaluate_quote(self.d,q,r,asof_utc=NOW,calibration=profile)
+        result=evaluate_quote(distribution(),q,r,asof_utc=NOW,calibration=profile)
         self.assertEqual(result['status'],'PLAY')
         self.assertTrue(result['selected'])
         self.assertEqual(result['recommended_direction'],'OVER')
@@ -393,7 +393,7 @@ class NativeAuditRegressionTests(TestCase):
         class ApprovedProfile:
             def apply(self, probabilities, **scope):
                 return dict(probabilities=[0.3,0.0,0.7],confidence_index=68.0,calibration_digest='c'*64)
-        result=evaluate_quote(self.d,q,r,asof_utc=NOW,calibration=ApprovedProfile())
+        result=evaluate_quote(distribution(),q,r,asof_utc=NOW,calibration=ApprovedProfile())
         self.assertNotEqual(result['status'],'PLAY')
         self.assertFalse(result['selected'])
         self.assertIn('MARKET_SETTLEMENT_SCOPE_NOT_VERIFIED',result['reasons'])
