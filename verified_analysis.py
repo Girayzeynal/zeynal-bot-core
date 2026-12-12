@@ -197,8 +197,9 @@ def render_analysis(p):
             raw=adjust[side]['raw_quarters'];rev=adjust[side]['adjusted_quarters']
             lines.append(f"{label}: ham {sum(raw):.1f} → revize {sum(rev):.1f} | {adjust[side]['status']}")
             lines.extend(adjust[side]['reasons'])
+        lines.append(f"Deterministik periyot toplamı: {sum(x['quarters']['home']):.2f}-{sum(x['quarters']['away']):.2f}")
         lines.append(f"Kovaryanslı simülasyon: {cov['simulations']:,} | varsayım {cov['covariance_assumption']}")
-        lines.append(f"Simülasyon merkez skoru: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}")
+        lines.append(f"Simülasyon örneklem ortalaması: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}")
         lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f"{v:+.1f}" for v in cov['cumulative_margin']))
         lines.append('Senaryolar: '+' | '.join(f"{k} {v}" for k,v in sorted(cov['scenario_counts'].items())))
         lines.append(f"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}")
