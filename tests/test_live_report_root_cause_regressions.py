@@ -114,7 +114,7 @@ class MarketHandicapOrientationTests(unittest.TestCase):
             home_team_id="home-id",away_team_id="away-id",tipoff_utc=2000)
         payload=dict(fixture=fixture,
             source=dict(provider_id="THE_ODDS_API",method="NATIVE_RETRIEVAL",
-                captured_at_utc=1200,published_at_utc=1190,
+                captured_at_utc=1194,published_at_utc=1190,
                 receipt_sha256="a"*64,document_sha256="b"*64),
             available_at_utc=1195,bookmaker=dict(id="book",name="Book"),
             quotes=[dict(market="HOME_HANDICAP",period="FULL",line=-3.5,
