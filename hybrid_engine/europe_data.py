@@ -226,9 +226,13 @@ class EuropeanDataReview:
         return DecisionDistribution(forecast,trace_for(ctx))
 
     def market(self,ctx,owner,p):
-        report=self.bridge.collect(ctx);parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            iddaa_future=pool.submit(collect_iddaa_market_quotes,self.iddaa_bulletin,ctx,int(self.clock()))
+            report=self.bridge.collect(ctx)
+            iddaa_quotes,iddaa_status=iddaa_future.result()
+        parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
         accepted=0;market_quotes=[]
-        iddaa_quotes,iddaa_status=collect_iddaa_market_quotes(self.iddaa_bulletin,ctx,int(self.clock()))
         market_quotes.extend(iddaa_quotes)
         if iddaa_quotes:parts.append(render_iddaa_market_quotes(iddaa_quotes))
         if observations:
