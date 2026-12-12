@@ -86,7 +86,8 @@ def observe_espn(receipt, *, now_utc):
     return dict(quotes=quotes,rejected=rejected,synthetic_lines_created=0)
 
 
-def evaluate_observation(quote,forecast,*,trusted_sha256,model_digest,prediction_utc,roster_verified=False,profiles=None):
+def evaluate_observation(quote,forecast,*,trusted_sha256,model_digest,prediction_utc,roster_verified=False,profiles=None,
+                          opening_quote=None,closing_quote=None):
     p=quote['payload']
     if quote['sha256']!=trusted_sha256 or digest(p)!=trusted_sha256:raise ValueError('OBSERVED_QUOTE_PIN')
     if not p['observed_at_utc']<=p['ingested_at_utc']<=prediction_utc<p['fixture_start_utc']:raise Abstain('QUOTE_NOT_AVAILABLE_AT_PREDICTION')
@@ -106,6 +107,24 @@ def evaluate_observation(quote,forecast,*,trusted_sha256,model_digest,prediction
         comparable_model_market_edge=None,
         comparison_status='NOT_COMPARABLE_WITHOUT_MATCHED_SETTLEMENT_AND_CALIBRATION',
         clv=None,clv_status='CLOSING_TIME_NOT_VERIFIED')
+    if result.get('status')=='CALIBRATED' and not result['reasons'] and result.get('calibrated_probabilities'):
+        calibrated=result['calibrated_probabilities']
+        mass=1.0-float(calibrated[1])
+        if p['settlement_scope']=='REGULATION_ONLY' and mass>0:
+            result['p_fair']=dict(over_or_home=prices['over_or_home'],under_or_away=prices['under_or_away'])
+            result['comparable_model_market_edge']=dict(
+                over=float(calibrated[2])/mass-prices['over_or_home'],
+                under=float(calibrated[0])/mass-prices['under_or_away'])
+            result['comparison_status']='CALIBRATED_EXACT_LINE_EDGE'
+    if opening_quote is not None or closing_quote is not None:
+        if opening_quote is None or closing_quote is None:
+            result['clv_status']='OPEN_CLOSE_PAIR_INCOMPLETE'
+        else:
+            clv_result=evaluate_clv_pair(opening_quote,closing_quote,
+                trusted_opening_sha256=opening_quote.get('sha256'),
+                trusted_closing_sha256=closing_quote.get('sha256'))
+            result['clv']=clv_result.get('clv')
+            result['clv_status']=clv_result['status']
     if result['reasons']:
         result.update(status='ABSTAIN',confidence_index=None,calibrated_probabilities=None)
     return result
