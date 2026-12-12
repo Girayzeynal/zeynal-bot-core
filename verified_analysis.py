@@ -75,6 +75,9 @@ def _collect_market_evidence(target):
                         quotes=[], rejected=0, source_pin=None,
                         prediction_generated_at_utc=generated or now)
         saved = bridge.read_receipt(pin)
+        if not isinstance(generated, int) or generated >= target["fixture_start_utc"] - 300:
+            return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=pin,
+                        prediction_generated_at_utc=generated or now)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
         provider = saved.get("providers", {}).get("THE_ODDS_API", {})
