@@ -659,6 +659,15 @@ def render_analysis(p):
         profile=layer['historical_profile'];adjust=layer['injury_rotation'];cov=layer['covariance_simulation']
         lines.append(f"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}")
         lines.append(f"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)")
+        lines.append('TARİHSEL EŞLEŞME: ham son 10 maç çeyrek ortalaması; dinlenme düzeltmesi uygulanmaz.')
+        tie=profile.get('clearest_period_tie_break','ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD')
+        candidates=', '.join(profile.get('clearest_period_candidates',[])) or profile['clearest_period']
+        lines.append(f"S/G eşitlik kuralı: {esc(tie)} | adaylar {esc(candidates)} | eşitlikte düşük varyans, sonra erken periyot.")
+        rest=layer.get('rest_adjustment',{})
+        if rest:
+            for side,label in (('home','Ev'),('away','Dep')):
+                item=rest.get(side,{})
+                lines.append(f"PERİYOT PROJEKSİYONU dinlenme düzeltmesi {label}: dinlenme {item.get('rest_days','VERİ YOK')} gün | B2B {item.get('b2b','VERİ YOK')} | skor Δ {float(item.get('score_delta',0.0)):+.2f} | {esc(item.get('status','REST_HISTORY_UNAVAILABLE'))} ({esc(item.get('timezone','America/New_York'))})")
         for q in range(4):
             row=profile['matchup'][q]
             lines.append(f"{row['period']} tarihsel eşleşme: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f}")
@@ -686,6 +695,7 @@ def render_analysis(p):
         consensus=roster_diag.get('source_consensus',{})
         roster_sources=roster_diag.get('source_inventory',{})
         lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | {esc(consensus.get('status','VERİ YOK'))} | aktif kaynak {roster_sources.get('source_count',0)}/16 ({esc(', '.join(roster_sources.get('sources',[])) or 'VERİ YOK')}) | uzlaşma {consensus.get('counts',{}).get('CONSENSUS',0)} | çelişki {consensus.get('counts',{}).get('CONFLICT',0)} | tek kaynak {consensus.get('counts',{}).get('SINGLE_SOURCE_UNCONFIRMED',0)} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
+        lines.append(f"NBA RESMÎ PDF: aşama {esc(roster_diag.get('official_stage') or 'NOT_REACHED')} | kod {esc(roster_diag.get('official_code') or 'NO_CODE')} | ayrıştırılan satır {roster_diag.get('official_parsed_rows',0)} | maç satırı {roster_diag.get('official_fixture_rows',0)} | saat doğrulandı {'EVET' if roster_diag.get('official_pdf_clock_verified') is True else 'HAYIR'} | en güncel rapor doğrulandı {'EVET' if roster_diag.get('latest_report_verified') is True else 'HAYIR'}")
         lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | kaynak {esc(rotation_diag.get('source_consensus_status','VERİ YOK'))} ({rotation_diag.get('independent_source_count',0)}) | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
         market_sources=market_diag.get('source_summary',{})
         lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | {esc(market_sources.get('status','VERİ YOK'))} | kaynak {market_sources.get('source_count',0)} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | IDDAA {esc(market_diag.get('iddaa_status','NOT_CONFIGURED'))} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")

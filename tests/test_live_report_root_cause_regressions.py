@@ -55,6 +55,7 @@ class OfficialPdfStageDiagnosticsTests(unittest.TestCase):
 class TargetBoundMarketWindowTests(unittest.TestCase):
     def test_single_event_request_is_bounded_to_target_time(self):
         from datetime import datetime, timedelta, timezone
+        from urllib.parse import urlencode
         from hybrid_engine.provider_bridge import ProviderBridge
         from tests.test_provider_bridge import SNAPSHOT, NOW, SECRET, event, iso, receipt
         calls=[]
@@ -66,7 +67,7 @@ class TargetBoundMarketWindowTests(unittest.TestCase):
                                    url="https://api.the-odds-api.com/v4/sports/")
                 e=event()
                 e["commence_time"]=iso(SNAPSHOT["fixture_start_utc"]+600)
-                return receipt([e],url="https://api.the-odds-api.com/v4/sports/basketball_nba/events")
+                return receipt([e],url="https://api.the-odds-api.com/v4/sports/basketball_nba/events?"+urlencode(params or {}))
         with TemporaryDirectory() as root, patch("time.time", return_value=NOW):
             result=ProviderBridge(Access(), root, clock=lambda:NOW,
                 diagnostic_only=True)._odds(SNAPSHOT, deadline=NOW+30)

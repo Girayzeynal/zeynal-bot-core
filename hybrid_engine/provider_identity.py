@@ -37,7 +37,7 @@ def bind(receipt,snapshot,*,asof_utc=None):
         'commenceTimeTo':[(target_start+timedelta(minutes=15)).isoformat(timespec='seconds').replace('+00:00','Z')]}
     valid_url=(parsed.scheme=='https' and parsed.netloc=='api.the-odds-api.com' and
         parsed.path==urlsplit(expected).path and not parsed.fragment and
-        (not query or query==expected_window))
+        (query==expected_window if snapshot.get('league')=='NBA' else True))
     if (receipt.get('provider')!='THE_ODDS_API' or not valid_url or
             receipt.get('status')!='DOCUMENT_RECEIVED' or receipt.get('http_status')!=200 or
             digest(receipt.get('document'))!=receipt.get('document_sha256') or
