@@ -61,11 +61,14 @@ def _periods(snapshot):
     )
     if matrix:
         for row in matrix:
-            lines.append(
-                f"{html.escape(str(row.get('period', 'Q?')))} tarihsel eşleşme: "
-                f"{float(row['home_expected']):.1f} – {float(row['away_expected']):.1f}"
-                f" | fark {float(row['expected_margin']):+.1f}"
-            )
+            line = (f"{html.escape(str(row.get('period', 'Q?')))} tarihsel eşleşme: "
+                    f"{float(row['home_expected']):.1f} – {float(row['away_expected']):.1f}"
+                    f" | fark {float(row['expected_margin']):+.1f}")
+            if type(row.get("margin_variance")) in (int, float):
+                line += f" | gözlenen fark varyansı {float(row['margin_variance']):.2f}"
+            if type(row.get("signal_to_noise")) in (int, float):
+                line += f" | sinyal/gürültü {float(row['signal_to_noise']):.3f}"
+            lines.append(line)
     else:
         lines.append("Tarihsel eşleşme matrisi: VERİ YOK.")
 
@@ -141,6 +144,13 @@ def _ranges(snapshot):
             found = True
     if not found:
         lines.append("Bu tahminde saklanmış dağılım nicelikleri yok: VERİ YOK.")
+    p05, p50, p95 = (quantiles.get("p05"), quantiles.get("p50"), quantiles.get("p95"))
+    if all(type(v) in (int, float) for v in (p05, p50, p95)) and p95 >= p05 and p50 > 0:
+        width = float(p95) - float(p05)
+        lines.append(f"Dağılım riski · P05–P95 genişliği: {width:.2f} sayı ({100*width/float(p50):.1f}% P50).")
+        lines.append("Bu, arşivlenmiş simülasyon yayılımıdır; kalibre hata olasılığı değildir.")
+    else:
+        lines.append("Dağılım riski: P05, P50 ve P95 birlikte bulunmadığından hesaplanmadı.")
     lines.extend(["P25–P75 veya P05–P95 çifti yoksa bant türetilmez.",
                   "NOT_CALIBRATED · Aralık kapsaması doğrulanmadı."])
     return "\n".join(lines)
@@ -187,6 +197,26 @@ def _sections(snapshot, timeline_info):
     else:
         market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
                   "piyasa teklifi yok: VERİ YOK.\nPiyasa: DOĞRULANMADI\nLEAN — PLAY DEĞİL")
+    market_diag = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
+    if market_diag:
+        market_sources = market_diag.get("source_summary") or {}
+        market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
+                   + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
+                   + " | durum: " + html.escape(str(market_diag.get("status", "VERİ YOK")))
+                   + " | hata: " + html.escape(str(market_diag.get("error_code") or "YOK"))
+                   + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
+                   + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
+                   + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
+        fixture_diag = market_diag.get("fixture_diagnostic") or {}
+        if market_diag.get("fixture_reason"):
+            market += "\nFixture eşleşme nedeni: " + html.escape(str(market_diag["fixture_reason"]))
+        if fixture_diag.get("target", {}).get("start_utc"):
+            market += "\nHedef başlangıç UTC: " + html.escape(str(fixture_diag["target"]["start_utc"]))
+        for candidate in (fixture_diag.get("candidates") or [])[:3]:
+            market += ("\nAday: " + html.escape(str(candidate.get("home", "?"))) + " – "
+                       + html.escape(str(candidate.get("away", "?"))) + " | "
+                       + html.escape(str(candidate.get("start_utc", "?"))) + " | Δ "
+                       + html.escape(str(candidate.get("delta_seconds", "?"))) + " sn")
     assessment = snapshot.get("player_input_assessment") or {}
     signals = assessment.get("signals") or {}
     eligible = assessment.get("eligible") is True
@@ -210,6 +240,10 @@ def _sections(snapshot, timeline_info):
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
                + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
                + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
+               + "\nResmî PDF: " + html.escape(str(roster_diag.get("official_extraction_status", "VERİ YOK")))
+               + " | eşleşen satır " + str(roster_diag.get("official_fixture_rows", 0))
+               + " | saat doğrulandı " + ("EVET" if roster_diag.get("official_pdf_clock_verified") is True else "HAYIR")
+               + " | aday engeli " + html.escape(str(roster_diag.get("candidate_block_reason") or "YOK"))
                + "\nRotasyon: " + html.escape(str(rotation_diag.get("outcome", "NOT_RECORDED")))
                + f" | aday {rotation_diag.get('candidates_before', 0)} → {rotation_diag.get('candidates_after', 0)}"
                + " | neden " + html.escape(str(rotation_diag.get("error_code") or "YOK"))
@@ -223,12 +257,22 @@ def _sections(snapshot, timeline_info):
                f"Kayıt SHA-256: {html.escape(str(record_sha or 'KALICI TAHMİN KAYDI YOK'))}\n"
                "Ayrı bir V1 arşiv kimliği bu raporda doğrulanmadı: VERİ YOK. "
                "Orijinal snapshot değiştirilmedi.")
+    diagnostics = snapshot.get("evidence_diagnostics") or {}
+    model_sources = diagnostics.get("model_sources") or {}
+    evidence_sources = diagnostics.get("sources") or {}
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
              f"Lig: {html.escape(league)}\nModel: {html.escape(model)}\n"
-             f"Model SHA: {html.escape(model_digest)}\nKaynak: {html.escape(source)}\n"
-             "Kalibrasyon: NOT_CALIBRATED · Güven endeksi yok.\n"
-             "V1/V3 adaylarının doğrulanmış lig kapsamı yoksa etkinleştirilmez.\n"
-             "V2 katmanı bu üretim sunum yoluna dahil değildir.\n"
+             f"Model SHA: {html.escape(model_digest)}\nFixture sağlayıcısı: {html.escape(source)}\n"
+             + "Model tarihsel girdileri: " + html.escape(str(model_sources.get("status", "VERİ YOK")))
+             + f" | {model_sources.get('source_count', 0)}/16 | "
+             + html.escape(", ".join(model_sources.get("sources") or []) or "VERİ YOK")
+             + "\nÇok kaynaklı kanıt havuzu: " + html.escape(str(evidence_sources.get("status", "VERİ YOK")))
+             + f" | {evidence_sources.get('source_count', 0)}/16 | "
+             + html.escape(", ".join(evidence_sources.get("sources") or []) or "VERİ YOK")
+             + "\nModel güveni: NOT_CALIBRATED · 100 fit + 100 ayrık audit tamamlanmadan güven endeksi üretilmez.\n"
+             + "Risk görünümü: periyot varyansı ve P05–P95 dağılım genişliği ham tanı metrikleridir; kalibre risk olasılığı değildir.\n"
+             + "V1/V3 adaylarının doğrulanmış lig kapsamı yoksa etkinleştirilmez.\n"
+             + "V2 katmanı bu üretim sunum yoluna dahil değildir.\n"
              + timeline_info)
     return {
         "period": _periods(snapshot),
