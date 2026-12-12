@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 
 from core.team_identity import digest
 from hybrid_engine.provider_access import ProviderAccess
@@ -19,9 +19,15 @@ CATALOG='https://api.the-odds-api.com/v4/sports/basketball_nba/events'
 DETAIL='https://api.the-odds-api.com/v4/sports/basketball_nba/events/synthetic-event/odds?regions=us&markets=totals&oddsFormat=decimal'
 
 
-def discovery(offset=600):
+def discovery(offset=600, *, include_window=True, window_delta_minutes=15):
     e=event();e['commence_time']=iso(SNAPSHOT['fixture_start_utc']+offset)
-    return receipt([e],url=CATALOG)
+    url=CATALOG
+    if include_window:
+        start=datetime.fromtimestamp(SNAPSHOT['fixture_start_utc'],timezone.utc)
+        params={'commenceTimeFrom':(start-timedelta(minutes=window_delta_minutes)).isoformat(timespec='seconds').replace('+00:00','Z'),
+                'commenceTimeTo':(start+timedelta(minutes=window_delta_minutes)).isoformat(timespec='seconds').replace('+00:00','Z')}
+        url += '?' + urlencode(params)
+    return receipt([e],url=url)
 
 
 def detail(offset=600):
@@ -71,6 +77,14 @@ class EventClockBindingTests(unittest.TestCase):
         with self.assertRaises(ValueError):bind(discovery(),snap)
         r=discovery();r['document'][0]['sport_key']='basketball_euroleague';r['document_sha256']=digest(r['document'])
         with self.assertRaises(ValueError):bind(r,SNAPSHOT)
+
+    def test_discovery_receipt_must_prove_exact_target_window(self):
+        with self.assertRaisesRegex(ValueError, 'NATIVE_EVENT_DISCOVERY_PROOF_REQUIRED'):
+            bind(discovery(include_window=False),SNAPSHOT)
+        with self.assertRaisesRegex(ValueError, 'NATIVE_EVENT_DISCOVERY_PROOF_REQUIRED'):
+            bind(discovery(window_delta_minutes=60),SNAPSHOT)
+        self.assertEqual(bind(discovery(),SNAPSHOT)[1]['payload']['mode'],
+                         'EXPLICIT_UNIQUE_NBA_PLUS600_ASSOCIATION')
 
     def test_forged_or_unbound_native_receipt_refused(self):
         for field,value in [('source_url','https://other.invalid/events'),('provider','OTHER'),('document_sha256','f'*64)]:
