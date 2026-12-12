@@ -90,7 +90,6 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
 
     def test_archive_hash_and_market_and_player_gate_are_dynamic(self):
         snapshot = self.snapshot("NBA")
-        snapshot["record_sha256"] = "b" * 64
         snapshot["market_snapshot"] = [{"sha256": "c" * 64}]
         snapshot["player_input_assessment"] = {
             "eligible": True, "status": "VERIFIED_PLAYER_INPUTS_ELIGIBLE",
@@ -99,7 +98,8 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         cache = {}
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
         sections = next(iter(cache.values()))["sections"]
-        self.assertIn("Kayıt SHA-256: " + "b" * 64, sections["archive"])
+        from core.team_identity import digest
+        self.assertIn("Kayıt SHA-256: " + digest(snapshot), sections["archive"])
         self.assertIn("1 maç ve zaman penceresi doğrulanmış teklif", sections["market"])
         self.assertIn("LEAN — PLAY DEĞİL", sections["market"])
         self.assertIn("S2 koşullu OUT: KANIT VAR", sections["roster"])
