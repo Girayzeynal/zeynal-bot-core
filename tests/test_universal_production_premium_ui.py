@@ -49,7 +49,7 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                         "home_1h": 42.0, "away_1h": 40.0, "home_2h": 46.0, "away_2h": 44.0,
                         "cumulative_margin": [1.0, 2.0, 3.0, 4.0],
                         "scenario_counts": {"TEMEL_KONTROL": 5000, "DIRENIS_SON_TOP": 3000, "KOPARMA": 2000},
-                        "covariance_assumption": "WITHIN_TEAM_QUARTER_COVARIANCE_CROSS_TEAM_ZERO",
+                        "covariance_assumption": "CROSS_TEAM_PACE_COVARIANCE",
                     },
                     "market_decision": {"market_status": "DOĞRULANMADI", "decision": "LEAN — PLAY DEĞİL"},
                 },
