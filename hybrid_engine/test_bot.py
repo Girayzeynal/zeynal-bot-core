@@ -385,7 +385,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.europe_injury_public_sources import PublicEuroInjuryNewsHub
         # Anonymous public indexes only; opt-in and robots-gated, no secret.
         public_news=PublicEuroInjuryNewsHub(
-            enabled=os.getenv('ZEYNAL_PUBLIC_EURO_NEWS_ENABLED','0')=='1')
+            enabled=os.getenv('ZEYNAL_PUBLIC_EURO_NEWS_ENABLED','1')=='1')
         app.bot_data['europe_public_injury_news_hub']=public_news
         app.bot_data['europe_data_review']=EuropeanDataReview(europe_services,european_bridge,root/'europe-data',
             roster_store=app.bot_data['verified_roster_packets'],native_roster_getter=fetch_native,
