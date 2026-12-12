@@ -120,7 +120,7 @@ class MarketHandicapOrientationTests(unittest.TestCase):
             quotes=[dict(market="HOME_HANDICAP",period="FULL",line=-3.5,
                          prices=dict(home=1.91,away=1.91))])
         observation=dict(payload=payload,sha256=digest(payload))
-        with patch("hybrid_engine.production_markets.validate"), \
+        with patch("hybrid_engine.market_observations.validate"), \
              patch("hybrid_engine.market_observations.fixture_identity",return_value=fixture):
             rows=odds_quotes(observation,target,1200)
         self.assertEqual(len(rows),1)
