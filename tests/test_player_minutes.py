@@ -10,7 +10,7 @@ from unittest.mock import patch
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import Abstain
-from hybrid_engine.player_minutes import projection,validate_minutes,MinutesArchive,historical_minutes,capped_rotation
+from hybrid_engine.player_minutes import projection,validate_minutes,MinutesArchive,historical_minutes,capped_rotation,verified_rotation_inputs
 from hybrid_engine.player_inputs import validate_witness
 
 NOW=int(datetime(2026,11,16,16,tzinfo=timezone.utc).timestamp())
@@ -50,6 +50,43 @@ def archive_inputs(root,data):
 class PlayerMinutesTests(TestCase):
     def setUp(self):
         self.timer=patch('time.time',return_value=NOW); self.timer.start(); self.addCleanup(self.timer.stop)
+
+    def test_verified_rotation_inputs_bind_six_past_espn_boxes_and_derive_minutes_rate(self):
+        games=[dict(canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
+            home_team_id="1",away_team_id="2",provider_fixture_ids=[str(i+1)],
+            periods={"home":[25]*4,"away":[24]*4},final_scores=[100,96],completed=True)
+            for i in range(6)]
+        candidate=dict(fixture_id="target",team_id="1",player_id="100",status="OUT",
+            model_input=True,source_verified=True,source_type="OFFICIAL",
+            published_at_utc=NOW-100,observed_at_utc=NOW-90,
+            status_source_sha256="a"*64,status_source_url="https://official.example/report")
+        def normalized(row, receipt):
+            i=int(row["fixture_id"][1:])
+            return dict(fixture_id=row["fixture_id"],players=[dict(team_id="1",player_id="100",
+                minutes_display="30",did_not_play=False,points=15,data_kind="POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP")],
+                source=dict(document_sha256="b"*64,observed_at_utc=NOW-80+i,
+                    ingested_at_utc=NOW-70+i))
+        with patch("hybrid_engine.boxes.normalize_box",side_effect=normalized):
+            rows=verified_rotation_inputs([candidate],games,Mock(return_value={"status":"DOCUMENT_RECEIVED"}),
+                season="2026/2027",prediction_generated_at_utc=NOW-10)
+        self.assertEqual(len(rows),1)
+        self.assertTrue(rows[0]["rotation_verified"])
+        self.assertEqual(rows[0]["minutes"],30)
+        self.assertEqual(rows[0]["points_per_minute"],0.5)
+        self.assertEqual(len(rows[0]["rotation_games"]),6)
+        self.assertEqual(len(rows[0]["rotation_source_sha256"]),64)
+
+    def test_rotation_inputs_fail_closed_when_any_past_box_lacks_player_identity(self):
+        games=[dict(canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
+            home_team_id="1",away_team_id="2",provider_fixture_ids=[str(i+1)],
+            periods={"home":[25]*4,"away":[24]*4},final_scores=[100,96],completed=True)
+            for i in range(6)]
+        candidate=dict(team_id="1",player_id="100",status="OUT")
+        with patch("hybrid_engine.boxes.normalize_box",return_value=dict(fixture_id="g0",players=[],
+            source=dict(document_sha256="b"*64,observed_at_utc=NOW-80,ingested_at_utc=NOW-70))):
+            rows=verified_rotation_inputs([candidate],games,Mock(return_value={"status":"DOCUMENT_RECEIVED"}),
+                season="2026/2027",prediction_generated_at_utc=NOW-10)
+        self.assertEqual(rows,[])
 
     def test_full_minutes_are_model_priors_and_do_not_mutate_sources(self):
         data=inputs(); before=deepcopy(data); p=projection(**data)['payload']
