@@ -492,6 +492,8 @@ class VerifiedAnalyzeService:
             rotation_before=len(roster_evidence.get('player_candidates',[]))
             rotation_diagnostics=dict(stage='ROTATION_HISTORY',outcome='NOT_RUN_NO_CANDIDATES',
                 candidates_before=rotation_before,candidates_after=rotation_before,required_games=6,
+                source_consensus_status=roster_evidence.get('diagnostics',{}).get('source_consensus',{}).get('status','VERİ YOK'),
+                independent_source_count=roster_evidence.get('diagnostics',{}).get('source_consensus',{}).get('source_count',0),
                 error_code=(roster_evidence.get('diagnostics',{}).get('candidate_block_reason')
                     if rotation_before==0 else None))
             if code=='NBA' and rotation_before:
@@ -631,8 +633,9 @@ def render_analysis(p):
         lines.append(f"MODEL / KAYNAK: {esc(model_src.get('status','VERİ YOK'))} | {model_src.get('source_count',0)}/16 | {esc(', '.join(model_src.get('sources',[])) or 'VERİ YOK')} (tarihsel model girdisi)")
         lines.append(f"ÇOK KAYNAKLI KANIT HAVUZU: {esc(src.get('status','VERİ YOK'))} | {src.get('source_count',0)}/16 | {esc(', '.join(src.get('sources',[])) or 'VERİ YOK')}")
         consensus=roster_diag.get('source_consensus',{})
-        lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | {esc(consensus.get('status','VERİ YOK'))} | kaynak {consensus.get('source_count',0)} | uzlaşma {consensus.get('counts',{}).get('CONSENSUS',0)} | çelişki {consensus.get('counts',{}).get('CONFLICT',0)} | tek kaynak {consensus.get('counts',{}).get('SINGLE_SOURCE_UNCONFIRMED',0)} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
-        lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
+        roster_sources=roster_diag.get('source_inventory',{})
+        lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | {esc(consensus.get('status','VERİ YOK'))} | aktif kaynak {roster_sources.get('source_count',0)}/16 ({esc(', '.join(roster_sources.get('sources',[])) or 'VERİ YOK')}) | uzlaşma {consensus.get('counts',{}).get('CONSENSUS',0)} | çelişki {consensus.get('counts',{}).get('CONFLICT',0)} | tek kaynak {consensus.get('counts',{}).get('SINGLE_SOURCE_UNCONFIRMED',0)} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
+        lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | kaynak {esc(rotation_diag.get('source_consensus_status','VERİ YOK'))} ({rotation_diag.get('independent_source_count',0)}) | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
         market_sources=market_diag.get('source_summary',{})
         lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | {esc(market_sources.get('status','VERİ YOK'))} | kaynak {market_sources.get('source_count',0)} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | IDDAA {esc(market_diag.get('iddaa_status','NOT_CONFIGURED'))} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
         if market_diag.get('fixture_reason'):
