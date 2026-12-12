@@ -60,6 +60,21 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
         store.assert_not_called()
 
 
+class ProductionMarketSingletonTests(unittest.TestCase):
+    def test_production_markets_receives_shared_access_instance(self):
+        from hybrid_engine.production_markets import ProductionMarkets
+        with tempfile.TemporaryDirectory() as folder:
+            shared = object()
+            with patch("hybrid_engine.provider_access.shared_provider_access", return_value=shared) as getter, \
+                 patch("hybrid_engine.iddaa_bulletin.Bulletin"), \
+                 patch("hybrid_engine.provider_bridge.ProviderBridge") as bridge:
+                ProductionMarkets(folder)
+            getter.assert_called_once_with()
+            bridge.assert_called_once()
+            self.assertIs(bridge.call_args.args[0], shared)
+            self.assertEqual(bridge.call_args.kwargs, {"extended": True})
+
+
 class ImmutableRecordHashTests(unittest.TestCase):
     def test_commit_and_read_expose_hash_of_unchanged_payload(self):
         now = 1800000000
