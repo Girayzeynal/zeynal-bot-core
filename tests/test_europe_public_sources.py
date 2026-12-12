@@ -178,13 +178,17 @@ class SourceHubUnitTests(unittest.TestCase):
             def review(self,league,ctx,**kwargs):
                 self.context=(league,ctx,kwargs)
                 return {"platform":"İddaa","fixture_id":CTX["fixture_id"]}
-        bulletin=Bulletin()
-        with patch("hybrid_engine.production_markets.iddaa_quotes",return_value=[quote]):
+        bulletin=Bulletin();captured={}
+        def parse_iddaa(record,ctx,target,now):
+            captured["target"]=target
+            return [quote]
+        with patch("hybrid_engine.production_markets.iddaa_quotes",side_effect=parse_iddaa):
             rows,status=collect_iddaa_market_quotes(bulletin,CTX,TIME+30)
         self.assertEqual(status,"IDDAA_QUOTES_VERIFIED")
         self.assertEqual(rows,[quote])
         self.assertEqual(bulletin.context[0],"EUROLEAGUE")
-        self.assertEqual(bulletin.context[1]["home_team_id"],"ZAL")
+        self.assertEqual(captured["target"]["home_team_id"],"ZAL")
+        self.assertEqual(captured["target"]["away_team_id"],"PAN")
         self.assertTrue(bulletin.context[2]["return_observation"])
 
     def test_europe_iddaa_fixture_conflict_is_reported_and_rejected(self):
