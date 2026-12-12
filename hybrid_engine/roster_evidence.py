@@ -4,6 +4,7 @@ No player status is inferred from missing data. This module never changes the
 frozen prediction or its prepared model/source pin.
 """
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 ALLOWED = frozenset({'OUT', 'DOUBTFUL', 'QUESTIONABLE', 'PROBABLE', 'AVAILABLE'})
 CONFIRMED = frozenset({'OUT', 'AVAILABLE'})
@@ -57,7 +58,7 @@ def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_t
         else:
             urls=set(prior.get('source_urls',[prior['source_url']]))
             urls.add(source)
-            hosts={__import__('urllib.parse',fromlist=['urlsplit']).urlsplit(u).hostname for u in urls}
+            hosts={urlsplit(u).hostname for u in urls}
             prior['source_urls']=sorted(urls)
             prior['source_count']=len(hosts)
             if published > prior['published_at_utc']:
