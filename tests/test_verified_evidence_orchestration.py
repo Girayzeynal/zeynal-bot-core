@@ -232,6 +232,37 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertIn("CONFLICT",rendered)
         self.assertIn("MULTI_SOURCE_QUOTES",rendered)
 
+    def test_report_separates_raw_historical_periods_from_rest_adjusted_projection(self):
+        from verified_analysis import render_analysis
+        rows=[dict(period=f'{q}Q',home_expected=27.0,away_expected=26.0,expected_margin=1.0,
+                   signal_to_noise=0.173,margin_variance=80.62 if q==1 else 54.12)
+              for q in range(1,5)]
+        payload=dict(league='NBA',home={'official_name':'Boston Celtics'},away={'official_name':'Brooklyn Nets'},
+            fixture_start_utc=2000,created_at_utc=1000,prediction_generated_at_utc=990,
+            prediction=dict(home=110.0,away=108.0,total=218.0,margin=2.0,home_handicap=-2.0,
+                halves={'home':[55.0,55.0],'away':[54.0,54.0]},
+                quarters={'home':[27.0,28.0,27.0,28.0],'away':[27.0,27.0,27.0,27.0]},
+                multilayer=dict(historical_profile=dict(clearest_period='2Q',riskiest_period='3Q',
+                    first_half_confidence='LOW',matchup=rows,clearest_period_candidates=['1Q','2Q'],
+                    clearest_period_tie_break='ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD'),
+                    injury_rotation={s:dict(raw_quarters=[27.0]*4,adjusted_quarters=[27.0]*4,
+                        status='UNVERIFIED_NO_PLAYER_INPUTS',reasons=['kanıt yok']) for s in ('home','away')},
+                    covariance_simulation=dict(simulations=10000,covariance_assumption='historical',
+                        home_quarters=[27.0]*4,away_quarters=[27.0]*4,home_1h=54.0,away_1h=54.0,
+                        home_2h=54.0,away_2h=54.0,cumulative_margin=[0.0]*4,scenario_counts={}),
+                    market_decision=dict(market_status='NO_DATA',decision='ABSTAIN'),
+                    rest_adjustment=dict(home=dict(rest_days=0,b2b=True,score_delta=-0.4,
+                        status='SHRUNK_HISTORICAL_ASSOCIATION_NOT_CAUSAL',timezone='America/New_York'),
+                        away=dict(rest_days=2,b2b=False,score_delta=0.2,
+                        status='SHRUNK_HISTORICAL_ASSOCIATION_NOT_CAUSAL',timezone='America/New_York')))),
+            history={'home':{'n_games':10},'away':{'n_games':10}},provider='ESPN',model_version='V1',
+            model_digest='a'*64,source_digest='b'*64)
+        rendered=render_analysis(payload)
+        self.assertIn('TARİHSEL EŞLEŞME: ham son 10 maç',rendered)
+        self.assertIn('PERİYOT PROJEKSİYONU dinlenme düzeltmesi Ev',rendered)
+        self.assertIn('skor Δ -0.40',rendered)
+        self.assertIn('ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD',rendered)
+
     def test_iddaa_fixture_conflict_is_visible_and_does_not_suppress_other_market_adapter(self):
         now=1000
         target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
