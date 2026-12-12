@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 from hybrid_engine.evidence_consensus import (
     MAX_EVIDENCE_SOURCES, source_inventory, summarize_observations, summarize_market_coverage,
@@ -69,6 +70,13 @@ class EvidenceConsensusTests(unittest.TestCase):
         self.assertEqual(exact["status"], "MULTI_SOURCE_QUOTES")
         other = next(x for x in result["entities"] if x["identity"]["line"] == 221.5)
         self.assertEqual(other["status"], "SINGLE_SOURCE_UNCONFIRMED")
+
+    def test_market_coverage_accepts_typed_quote_evidence(self):
+        quote=SimpleNamespace(payload=dict(fixture_id="f1",period="FULL",market="TOTAL",
+            line=220.5,source_provider="THE_ODDS_API"))
+        result=summarize_market_coverage([quote])
+        self.assertEqual(result["status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["sources"],["THE_ODDS_API"])
 
 
 if __name__ == "__main__":
