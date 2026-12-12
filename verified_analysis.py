@@ -554,13 +554,19 @@ class VerifiedAnalyzeService:
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             from hybrid_engine.evidence_consensus import source_inventory
-            source_rows=[]
+            source_rows=[];model_source_rows=[]
             for pin in pins:
                 source=pin.get('provider') or pin.get('source')
                 if not source and isinstance(pin.get('source_url'),str):
                     from urllib.parse import urlsplit
                     source=urlsplit(pin['source_url']).hostname
-                if source:source_rows.append(dict(source=str(source).upper()))
+                if source:
+                    row=dict(source=str(source).upper())
+                    source_rows.append(row);model_source_rows.append(row)
+            for source in series.get('agent_sources',[]) if isinstance(series,dict) else []:
+                if isinstance(source,str) and source.strip():
+                    row=dict(source=source.strip().upper())
+                    source_rows.append(row);model_source_rows.append(row)
             for source in roster_evidence.get('diagnostics',{}).get('source_inventory',{}).get('sources',[]):
                 source_rows.append(dict(source=source))
             for source in market_evidence.get('diagnostics',{}).get('provider_sources',[]):
@@ -569,7 +575,9 @@ class VerifiedAnalyzeService:
                 source=quote.get('payload',{}).get('source_provider')
                 if source:source_rows.append(dict(source=source))
             source_summary=source_inventory(source_rows)
+            model_source_summary=source_inventory(model_source_rows)
             payload['evidence_diagnostics']['sources']=source_summary
+            payload['evidence_diagnostics']['model_sources']=model_source_summary
             payload['evidence_diagnostics']['market']['source_summary']=market_evidence.get('diagnostics',{}).get('source_summary',{})
             payload['evidence_diagnostics']['market']['iddaa_status']=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
@@ -619,7 +627,9 @@ def render_analysis(p):
     if diagnostics:
         lines.append('<b>KANIT KABUL/RET TANISI</b>')
         src=diagnostics.get('sources',{})
-        lines.append(f"MODEL / KAYNAK: {esc(src.get('status','VERİ YOK'))} | {src.get('source_count',0)}/{src.get('source_limit',16)} kaynak | {esc(', '.join(src.get('sources',[])) or 'VERİ YOK')}")
+        model_src=diagnostics.get('model_sources',{})
+        lines.append(f"MODEL / KAYNAK: {esc(model_src.get('status','VERİ YOK'))} | {model_src.get('source_count',0)}/16 | {esc(', '.join(model_src.get('sources',[])) or 'VERİ YOK')} (tarihsel model girdisi)")
+        lines.append(f"ÇOK KAYNAKLI KANIT HAVUZU: {esc(src.get('status','VERİ YOK'))} | {src.get('source_count',0)}/16 | {esc(', '.join(src.get('sources',[])) or 'VERİ YOK')}")
         consensus=roster_diag.get('source_consensus',{})
         lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | {esc(consensus.get('status','VERİ YOK'))} | kaynak {consensus.get('source_count',0)} | uzlaşma {consensus.get('counts',{}).get('CONSENSUS',0)} | çelişki {consensus.get('counts',{}).get('CONFLICT',0)} | tek kaynak {consensus.get('counts',{}).get('SINGLE_SOURCE_UNCONFIRMED',0)} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
         lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
