@@ -53,7 +53,7 @@ class PlayerMinutesTests(TestCase):
         self.timer=patch('time.time',return_value=NOW); self.timer.start(); self.addCleanup(self.timer.stop)
 
     def test_verified_rotation_inputs_bind_six_past_espn_boxes_and_derive_minutes_rate(self):
-        games=[dict(canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
+        games=[dict(league="NBA",canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
             home_team_id="1",away_team_id="2",provider_fixture_ids=[str(i+1)],
             periods={"home":[25]*4,"away":[24]*4},final_scores=[100,96],completed=True)
             for i in range(6)]
