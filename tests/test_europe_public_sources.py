@@ -130,6 +130,8 @@ class SourceHubUnitTests(unittest.TestCase):
         hub=PublicEuroInjuryNewsHub(clock=lambda:TIME+60,requester=getter,enabled=True)
         before=hub.public_status()
         self.assertEqual(before["last_statuses"],[])
+        self.assertEqual(before["maximum_sources"],5)
+        self.assertEqual(before["official_club_index_slots"],2)
         self.assertFalse(before["model_input"])
         r=hub.review(CTX)
         self.assertEqual(r["status"],"PUBLIC_NEWS_SOURCES_REVIEWED_CANDIDATES_ONLY")
