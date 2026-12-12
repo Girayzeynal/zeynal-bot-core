@@ -320,11 +320,13 @@ class VerifiedAnalyzeService:
             if code=='NBA' and roster_evidence.get('player_candidates'):
                 try:
                     from hybrid_engine.player_minutes import verified_rotation_inputs
+                    rotation_capture_clock=int(time.time())
                     roster_evidence['player_candidates']=await asyncio.to_thread(
                         verified_rotation_inputs,roster_evidence['player_candidates'],games,self.fetch,
                         season=report['season_id'],
-                        prediction_generated_at_utc=prediction_generated_at_utc,
+                        prediction_generated_at_utc=rotation_capture_clock,
                         minimum_games=6)
+                    prediction_generated_at_utc=max(prediction_generated_at_utc,int(time.time()))
                 except (ValueError,KeyError,TypeError,OSError):
                     roster_evidence['player_candidates']=[]
             # Both official OUT/DOUBTFUL and complete pinned rotation history are
