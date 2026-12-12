@@ -34,7 +34,7 @@ MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
-def project_scores(history,home_id,away_id):
+def project_scores(history,home_id,away_id,player_inputs=None):
     series={}
     for side,tid in [('home',home_id),('away',away_id)]:
         games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
@@ -53,7 +53,7 @@ def project_scores(history,home_id,away_id):
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         for q in range(4)] for s in ('home','away')}
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
-    multilayer=build_period_layer(history,home_id,away_id,quarters)
+    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs)
     simulation=None
     if min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
@@ -143,8 +143,15 @@ class VerifiedAnalyzeService:
                     observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
-            prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],report['away']['provider_id'])
             prediction_generated_at_utc=int(time.time())
+            # No source record is admitted unless the fail-closed evidence gate
+            # explicitly proves fixture, official status, clock and rotation.
+            from hybrid_engine.player_inputs import assess_player_input_eligibility
+            player_assessment=assess_player_input_eligibility([],fixture_id=g['canonical_id'],
+                prediction_generated_at_utc=prediction_generated_at_utc,fixture_start_utc=g['start_ts_utc'],
+                home_team_id=report['home']['provider_id'],away_team_id=report['away']['provider_id'])
+            prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],
+                report['away']['provider_id'],player_assessment['players'])
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -162,7 +169,8 @@ class VerifiedAnalyzeService:
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
-                missing_data=['pace','injuries','lineups','rotation','market'],calibration_status='NOT_CALIBRATED')
+                missing_data=['pace','injuries','lineups','rotation','market'],
+                player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
         except (ValueError,KeyError,TypeError,OSError) as exc:
