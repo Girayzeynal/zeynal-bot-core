@@ -77,11 +77,15 @@ def _periods(snapshot):
     covariance = layer.get("covariance_simulation") or {}
     if covariance:
         lines.append(
+            f"Deterministik periyot toplamı: {sum(quarters.get('home', [])):.2f} – "
+            f"{sum(quarters.get('away', [])):.2f}"
+        )
+        lines.append(
             f"<b>Kovaryanslı simülasyon</b>: {int(covariance.get('simulations', 0)):,} senaryo"
             f" | {html.escape(str(covariance.get('covariance_assumption', 'varsayım belirtilmedi')))}"
         )
         lines.append(
-            f"Merkez skor: {float(covariance.get('home_total', 0)):.1f} – "
+            f"Simülasyon örneklem ortalaması: {float(covariance.get('home_total', 0)):.1f} – "
             f"{float(covariance.get('away_total', 0)):.1f}"
             f" | 1H {float(covariance.get('home_1h', 0)):.1f} – {float(covariance.get('away_1h', 0)):.1f}"
             f" | 2H {float(covariance.get('home_2h', 0)):.1f} – {float(covariance.get('away_2h', 0)):.1f}"
