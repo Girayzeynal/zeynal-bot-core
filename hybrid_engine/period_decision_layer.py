@@ -74,6 +74,13 @@ def injury_rotation_adjustment(raw_quarters, player_inputs=None):
     }
 
 
+def _select_clearest_period(signal_noise, risk_variance, riskiest):
+    eligible = [i for i in range(4) if i != riskiest]
+    best_display_snr = max(round(signal_noise[i], 3) for i in eligible)
+    tied = [i for i in eligible if round(signal_noise[i], 3) == best_display_snr]
+    return min(tied, key=lambda i: (risk_variance[i], i)), tied
+
+
 def historical_quarter_matrix(games, home_id, away_id, limit=10):
     """Return per-team last-N Q1..Q4 for/against and matchup deltas."""
     result = {}
@@ -127,8 +134,9 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
         for q in range(4)
     ]
     riskiest = max(range(4), key=lambda i: (risk_variance[i], i))
-    clearest = max((i for i in range(4) if i != riskiest),
-                   key=lambda i: (signal_noise[i], -i))
+    # Rank at the same 3-decimal precision shown in Telegram. Ties prefer
+    # lower observed variance, then the earlier period as a stable final key.
+    clearest, tied = _select_clearest_period(signal_noise, risk_variance, riskiest)
     for q, row in enumerate(matrix):
         row["margin_variance"] = risk_variance[q]
         row["signal_to_noise"] = signal_noise[q]
@@ -139,6 +147,8 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
     return {
         "teams": result, "matchup": matrix,
         "clearest_period": PERIODS[clearest], "riskiest_period": PERIODS[riskiest],
+        "clearest_period_candidates": [PERIODS[i] for i in tied],
+        "clearest_period_tie_break": "ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD",
         "first_half_margin": first_half_margin,
         "first_half_confidence": first_half_confidence,
     }
