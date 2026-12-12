@@ -179,11 +179,12 @@ def _collect_roster_evidence(target, reviewer):
                     status=status, published_at_utc=published, source_url=receipt["url"],
                     source=source, source_sha256=receipt["body_sha256"],
                     observed_at_utc=receipt.get("observed_at_utc"))
+        if source == "NBA_OFFICIAL_PDF" and review.get("official_pdf_clock_verified") is not True:
+            continue
         normalized.append(dict(fixture_id=target["fixture_id"],team_id=item["team_id"],
             player_id=item["player_id"],status=item["status"],published_at_utc=item["published_at_utc"],
             source_url=item["source_url"],source=source))
-        if item["player_id"] and (source != "NBA_OFFICIAL_PDF" or
-                review.get("official_pdf_clock_verified") is True):
+        if item["player_id"]:
             paired.setdefault((item["team_id"],item["player_id"]),[]).append(item)
     # Source collection completes after initial preflight. Its receipt clock
     # must be included in the actual forecast publication clock.
