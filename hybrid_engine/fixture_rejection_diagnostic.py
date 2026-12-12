@@ -80,7 +80,7 @@ def render_fixture_rejection(report):
         lines.append('İstenen ev/deplasman ve tarihle doğrulanmış maç bulunamadı. /nba YYYY-MM-DD ile fikstürü kontrol edin.')
     for c in d['nearby']:
         if c.get('reversed_teams'):
-            lines.append('Ev sahibi / deplasman sırası ters yazılmış.')
+            lines.append('FIXTURE_REVERSED_HOME_AWAY · Ev sahibi / deplasman sırası ters yazılmış.')
         lines.extend([html.escape(c['home']+' – '+c['away']),
             html.escape('Başlangıç: '+c['tipoff_tsi']+' TSİ | UTC: '+datetime.fromtimestamp(c['tipoff_utc'],ZoneInfo('UTC')).isoformat()),
             html.escape('ESPN kimliği: '+', '.join(c['provider_fixture_ids'])+' | '+str(c['source_status']))])
