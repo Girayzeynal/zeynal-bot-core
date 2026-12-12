@@ -102,12 +102,14 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
             summary=summarize_market_coverage(fallback_quotes)
+            provider_sources=[dict(source=k) for k in (report.get("providers") or {})]
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
                         report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
                         quotes=fallback_quotes, rejected=0, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
-                            source_summary=summary,error_code=report.get("status")))
+                            source_summary=summary,provider_sources=provider_sources,
+                            error_code=report.get("status")))
         saved = bridge.read_receipt(pin)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
@@ -124,7 +126,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             error_code=(provider.get("error_codes") or [None])[0],
             fixture_reason=(fixture_diag or {}).get("reason"),
             fixture_diagnostic=fixture_diag,iddaa_status=fallback_status,
-            source_summary=summary)
+            source_summary=summary,
+            provider_sources=[dict(source=k) for k in saved.get("providers",{})])
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
@@ -222,6 +225,14 @@ def _collect_roster_evidence(target, reviewer):
                 and 0.0 <= x["availability_probability"] <= 1.0),None),
             player=next((x.get("player_name") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id),player_id)))
+    roster_source_rows=[]
+    for receipt in receipts:
+        url=receipt.get("url","")
+        if isinstance(url,str) and url.startswith(PREFIX):
+            roster_source_rows.append(dict(source="ESPN"))
+        elif isinstance(url,str) and (url.startswith("https://official.nba.com/") or
+                                      url.startswith("https://ak-static.cms.nba.com/")):
+            roster_source_rows.append(dict(source="NBA_OFFICIAL_PDF"))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
         records=assessed["records"], rejected_count=assessed["rejected_count"],
         conflict_count=assessed["conflict_count"], player_candidates=candidates,
@@ -238,7 +249,7 @@ def _collect_roster_evidence(target, reviewer):
             candidate_count=len(candidates),
             player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),
             source_consensus=source_consensus,
-            source_inventory=source_inventory(normalized),
+            source_inventory=source_inventory(roster_source_rows),
             candidate_block_reason=(None if candidates else
                 "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
@@ -548,8 +559,10 @@ class VerifiedAnalyzeService:
                     from urllib.parse import urlsplit
                     source=urlsplit(pin['source_url']).hostname
                 if source:source_rows.append(dict(source=str(source).upper()))
-            for row in roster_evidence.get('records',[]):
-                if row.get('source'):source_rows.append(dict(source=row['source']))
+            for source in roster_evidence.get('diagnostics',{}).get('source_inventory',{}).get('sources',[]):
+                source_rows.append(dict(source=source))
+            for source in market_evidence.get('diagnostics',{}).get('provider_sources',[]):
+                source_rows.append(source)
             for quote in market_evidence.get('quotes',[]):
                 source=quote.get('payload',{}).get('source_provider')
                 if source:source_rows.append(dict(source=source))
