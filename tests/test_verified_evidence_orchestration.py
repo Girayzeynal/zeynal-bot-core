@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from verified_analysis import _admit_market_quotes, _collect_market_evidence
+from verified_analysis import _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence
+from hybrid_engine.player_inputs import assess_player_input_eligibility
 from live_analysis_ledger import LiveAnalysisLedger
 
 
@@ -58,6 +59,41 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
             result = _collect_market_evidence(target)
         self.assertEqual(result["quotes"], [])
         store.assert_not_called()
+
+
+class RosterEvidenceOrchestrationTests(unittest.TestCase):
+    def test_two_source_status_without_minutes_or_rotation_stays_out_of_model(self):
+        from hybrid_engine.current_roster import PREFIX
+        pdf_url = "https://official.nba.com/injury-report/test.pdf"
+        class FakeReviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",
+                    sources=[
+                        dict(url=PREFIX+"summary?event=fixture-provider", body_sha256="a"*64,
+                             observed_at_utc=115),
+                        dict(url=pdf_url, body_sha256="b"*64, observed_at_utc=116),
+                    ],
+                    official_report=dict(source_url=pdf_url, report_timestamp_utc=105),
+                    records=[
+                        dict(team_id="h1",player_id="p1",player_name="Player One",
+                             status="Out",source="ESPN",status_updated_at_utc=100),
+                        dict(team_id="h1",player_id="p1",player_name="Player One",
+                             status="Out",source="NBA_OFFICIAL_PDF"),
+                    ])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=300,
+            prediction_generated_at_utc=110,model_digest="d"*64,
+            home_team_id="h1",away_team_id="a1",
+            home={"provider_id":"h1"},away={"provider_id":"a1"})
+        packet=_collect_roster_evidence(target,FakeReviewer())
+        self.assertEqual(packet["source_count"],2)
+        self.assertEqual(len(packet["player_candidates"]),1)
+        assessment=assess_player_input_eligibility(packet["player_candidates"],
+            fixture_id="fixture-x",prediction_generated_at_utc=120,fixture_start_utc=300,
+            home_team_id="h1",away_team_id="a1")
+        self.assertFalse(assessment["eligible"])
+        self.assertEqual(assessment["status"],"UNVERIFIED_NO_PLAYER_INPUTS")
+        self.assertEqual(assessment["rejected"][0]["reason"],"EVIDENCE_CLOCK_MISSING")
 
 
 class ProductionMarketSingletonTests(unittest.TestCase):
