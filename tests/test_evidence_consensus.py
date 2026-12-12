@@ -73,7 +73,7 @@ class EvidenceConsensusTests(unittest.TestCase):
 
     def test_market_coverage_accepts_typed_quote_evidence(self):
         quote=SimpleNamespace(payload=dict(fixture_id="f1",period="FULL",market="TOTAL",
-            line=220.5,source_provider="THE_ODDS_API"))
+            line=220.5,source_url="https://api.the-odds-api.com/v4/sports"))
         result=summarize_market_coverage([quote])
         self.assertEqual(result["status"],"SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(result["sources"],["THE_ODDS_API"])
