@@ -31,7 +31,8 @@ from hybrid_engine.period_decision_layer import build_period_layer
 IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
 MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).hexdigest()
-    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','hybrid_engine/period_decision_layer.py')})
+    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py',
+        'hybrid_engine/period_decision_layer.py','hybrid_engine/player_inputs.py','hybrid_engine/player_minutes.py')})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
