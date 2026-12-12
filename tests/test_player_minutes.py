@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock,patch
 
+import pytest
+
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import Abstain
