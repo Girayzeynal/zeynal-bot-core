@@ -457,21 +457,22 @@ class CurrentRosterReview:
             stage='ESPN_FIXTURE_FETCH'
             try:
                 r = self._get(PREFIX+'summary?event='+fid, deadline)
+            except (ValueError,OSError) as exc:
+                # Only transport/cooldown failure triggers the alternate source.
+                # A returned but mismatched fixture/team/clock is a hard conflict.
+                if isinstance(exc,ValueError) and str(exc) not in (
+                        'ROSTER_SOURCE_UNAVAILABLE','ROSTER_SOURCE_COOLDOWN'):
+                    raise
+                teams=teams_from_verified_context(context)
+                base['espn_summary_status']='ESPN_UNAVAILABLE_CONTEXT_BOUND_FALLBACK'
+                base['espn_summary_error']=official_error_code(exc)
+                base['warnings'].append('ESPN_SUMMARY_UNAVAILABLE_OFFICIAL_REPORT_FALLBACK')
+            else:
                 document = json.loads(r['body']); teams = bind_summary(document, context, int(self.clock()))
                 rows, rejected = espn_rows(document, teams, int(self.clock()))
                 base['records'] = rows; base['rejected_rows'] = rejected
                 base['sources'].append({k: v for k, v in r.items() if k != 'body'})
                 base['espn_summary_status']='VERIFIED_EXACT_FIXTURE'
-            except (ValueError,KeyError,TypeError,OSError) as exc:
-                # The fixture/team IDs were already verified by the primary
-                # preflight. Keep the independent official NBA report path
-                # alive; do not invent ESPN player status or IDs.
-                teams=teams_from_verified_context(context)
-                base['espn_summary_status']='ESPN_UNAVAILABLE_CONTEXT_BOUND_FALLBACK'
-                base['espn_summary_error']=official_error_code(exc)
-                base['warnings'].append('ESPN_SUMMARY_UNAVAILABLE_OFFICIAL_REPORT_FALLBACK')
-                if isinstance(locals().get('r'),dict) and r.get('status')=='RECEIVED':
-                    base['sources'].append({k:v for k,v in r.items() if k!='body'})
             stage='INDEX_FETCH'
             try:
                 explicit=None
