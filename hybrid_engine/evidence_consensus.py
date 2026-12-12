@@ -87,3 +87,40 @@ def summarize_observations(observations, *, entity_fields, value_field,
                 rejected_observation_count=rejected,
                 rejected_source_count=inventory["rejected_source_count"],
                 entity_count=len(results), counts=counts, entities=results)
+
+
+def summarize_market_coverage(quotes, *, maximum=MAX_EVIDENCE_SOURCES):
+    """Count independent providers on exact fixture/period/market/line identities.
+
+    Prices from different bookmakers are not expected to be equal. This reports
+    multi-provider line coverage, not a probability consensus or betting edge.
+    """
+    rows = []
+    for wrapped in quotes or ():
+        payload = wrapped.get("payload", {}) if isinstance(wrapped, dict) else {}
+        source = payload.get("source_provider")
+        if not isinstance(source, str) or not source.strip():
+            continue
+        rows.append(dict(fixture_id=payload.get("fixture_id"),
+                         period=payload.get("period", "FULL"),
+                         market=payload.get("market"), line=payload.get("line"),
+                         source=source.strip().upper(),
+                         bookmaker=str(payload.get("bookmaker_id") or payload.get("bookmaker") or "")))
+    inventory = source_inventory(rows, maximum=maximum)
+    allowed = set(inventory["sources"])
+    grouped = defaultdict(set)
+    for row in rows:
+        if row["source"] not in allowed or any(row[k] is None for k in ("fixture_id", "market", "line")):
+            continue
+        key = (row["fixture_id"], row["period"], row["market"], row["line"])
+        grouped[key].add(row["source"])
+    entities = []
+    for key, sources in sorted(grouped.items(), key=lambda item: repr(item[0])):
+        entities.append(dict(identity=dict(zip(("fixture_id", "period", "market", "line"), key)),
+            status="MULTI_SOURCE_QUOTES" if len(sources) >= 2 else "SINGLE_SOURCE_UNCONFIRMED",
+            source_count=len(sources), sources=sorted(sources)))
+    return dict(status="MULTI_SOURCE_QUOTES" if any(x["source_count"] >= 2 for x in entities)
+                else "SINGLE_SOURCE_UNCONFIRMED" if entities else "VERI YOK",
+                source_count=inventory["source_count"], sources=inventory["sources"],
+                source_limit=maximum, entity_count=len(entities), entities=entities,
+                note="Provider coverage only; bookmaker prices are not averaged or treated as consensus probabilities.")
