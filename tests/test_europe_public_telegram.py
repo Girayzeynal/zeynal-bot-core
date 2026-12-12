@@ -6,6 +6,7 @@ payload is injected ONLY for delivery/layout testing, never source admission.
 """
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
+from os import environ
 from hybrid_engine.europe_injury_public_sources import PublicEuroInjuryNewsHub
 from tests.test_europe_premium_ui import EuropeanButtonTests
 from tests.test_europe_public_sources import fake_http
@@ -14,7 +15,16 @@ from tests.test_europe_roster_evidence_wiring import CTX,TIME
 
 class MultiSourceTelegramTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.public_news_env=patch.dict(environ,{"ZEYNAL_PUBLIC_EURO_NEWS_ENABLED":"1"})
+        self.public_news_env.start()
+        self.addCleanup(self.public_news_env.stop)
         await EuropeanButtonTests.asyncSetUp(self)
+
+    async def test_default_public_multi_source_hub_is_active_without_startup_network(self):
+        hub=self.app.bot_data["europe_public_injury_news_hub"]
+        self.assertTrue(hub.enabled)
+        self.assertEqual(hub.public_status()["last_statuses"],[])
+        self.assertFalse(hub.public_status()["model_input"])
     open=EuropeanButtonTests.open
     click=EuropeanButtonTests.click
     files=EuropeanButtonTests.files
