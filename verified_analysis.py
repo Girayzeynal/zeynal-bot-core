@@ -36,6 +36,14 @@ MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
+def _diagnostic_error_code(exc):
+    """Return a bounded, non-sensitive reason code without changing admission."""
+    value = str(exc)
+    if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z0-9_]{1,80}", value):
+        return value
+    return type(exc).__name__.upper()
+
+
 def _admit_market_quotes(observations, target, prediction_generated_at_utc):
     """Return only fixture-bound native quotes available before prediction time."""
     from hybrid_engine.production_markets import odds_quotes
@@ -302,9 +310,13 @@ class VerifiedAnalyzeService:
                 else:
                     roster_evidence=dict(status='ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE',records=[],
                         player_candidates=[],model_input=False,source_count=0)
-            except Exception:
+            except Exception as exc:
                 roster_evidence=dict(status='ROSTER_EVIDENCE_UNAVAILABLE',records=[],player_candidates=[],
-                    model_input=False,source_count=0)
+                    model_input=False,source_count=0,
+                    diagnostics=dict(stage='ROSTER_REVIEW',outcome='ERROR',
+                        error_code=_diagnostic_error_code(exc)))
+            else:
+                roster_evidence.setdefault('diagnostics',dict(stage='ROSTER_REVIEW',outcome='COMPLETED'))
             market_target=dict(league=code,season=report['season_id'],fixture_id=g['canonical_id'],
                 provider_fixture_ids=g['provider_fixture_ids'],
                 home_team_id=report['home']['provider_id'],away_team_id=report['away']['provider_id'],
@@ -313,12 +325,19 @@ class VerifiedAnalyzeService:
             try:
                 market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target)
                 prediction_generated_at_utc=market_evidence.get('prediction_generated_at_utc') or int(time.time())
-            except Exception:
+            except Exception as exc:
                 prediction_generated_at_utc=int(time.time())
-                market_evidence=dict(status='MARKET_EVIDENCE_UNAVAILABLE',quotes=[],rejected=0,source_pin=None)
+                market_evidence=dict(status='MARKET_EVIDENCE_UNAVAILABLE',quotes=[],rejected=0,source_pin=None,
+                    diagnostics=dict(stage='MARKET_REVIEW',outcome='ERROR',
+                        error_code=_diagnostic_error_code(exc)))
+            else:
+                market_evidence.setdefault('diagnostics',dict(stage='MARKET_REVIEW',outcome='COMPLETED'))
             # Join official status to six completed, fixture-bound ESPN player boxes.
             # The same service fetcher provides the central positive cache and source receipts.
-            if code=='NBA' and roster_evidence.get('player_candidates'):
+            rotation_before=len(roster_evidence.get('player_candidates',[]))
+            rotation_diagnostics=dict(stage='ROTATION_HISTORY',outcome='NOT_RUN_NO_CANDIDATES',
+                candidates_before=rotation_before,candidates_after=rotation_before,required_games=6)
+            if code=='NBA' and rotation_before:
                 try:
                     from hybrid_engine.player_minutes import verified_rotation_inputs
                     rotation_capture_clock=int(time.time())
@@ -328,8 +347,13 @@ class VerifiedAnalyzeService:
                         prediction_generated_at_utc=rotation_capture_clock,
                         minimum_games=6)
                     prediction_generated_at_utc=max(prediction_generated_at_utc,int(time.time()))
-                except (ValueError,KeyError,TypeError,OSError):
+                    rotation_diagnostics.update(outcome='COMPLETED',
+                        candidates_after=len(roster_evidence['player_candidates']))
+                except (ValueError,KeyError,TypeError,OSError) as exc:
                     roster_evidence['player_candidates']=[]
+                    rotation_diagnostics.update(outcome='ERROR',candidates_after=0,
+                        error_code=_diagnostic_error_code(exc))
+            roster_evidence['diagnostics']['rotation']=rotation_diagnostics
             # Both official OUT/DOUBTFUL and complete pinned rotation history are
             # required by the admission gate; missing either remains fail-closed.
             from hybrid_engine.player_inputs import assess_player_input_eligibility
@@ -358,6 +382,14 @@ class VerifiedAnalyzeService:
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
                 market_snapshot=market_evidence.get('quotes',[]),market_evidence_status=market_evidence.get('status','VERİ YOK'),
                 roster_evidence=roster_evidence,
+                evidence_diagnostics=dict(
+                    roster=roster_evidence.get('diagnostics',{}),
+                    rotation=roster_evidence.get('diagnostics',{}).get('rotation',{}),
+                    market=dict(stage='MARKET_QUOTES',outcome='VERIFIED' if market_evidence.get('quotes') else 'NO_VERIFIED_QUOTES',
+                        accepted=len(market_evidence.get('quotes',[])),
+                        rejected=market_evidence.get('rejected',0),
+                        status=market_evidence.get('status','VERİ YOK'),
+                        error_code=market_evidence.get('diagnostics',{}).get('error_code'))),
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
@@ -400,6 +432,15 @@ def render_analysis(p):
         lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f"{v:+.1f}" for v in cov['cumulative_margin']))
         lines.append('Senaryolar: '+' | '.join(f"{k} {v}" for k,v in sorted(cov['scenario_counts'].items())))
         lines.append(f"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}")
+    diagnostics=p.get('evidence_diagnostics',{})
+    roster_diag=diagnostics.get('roster',{})
+    rotation_diag=diagnostics.get('rotation',{})
+    market_diag=diagnostics.get('market',{})
+    if diagnostics:
+        lines.append('<b>KANIT KABUL/RET TANISI</b>')
+        lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
+        lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
+        lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
