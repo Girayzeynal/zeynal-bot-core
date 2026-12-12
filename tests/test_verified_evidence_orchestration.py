@@ -175,10 +175,12 @@ class ImmutableRecordHashTests(unittest.TestCase):
             def __init__(self,*args,**kwargs):pass
             def collect(self,*args,**kwargs):
                 return {"status":"PROVIDER_KEY_UNAVAILABLE","source_pin":None}
-        with patch("verified_analysis.time.time",return_value=now), \\
-             patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()), \\
-             patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge), \\
-             patch("hybrid_engine.production_markets.iddaa_quotes",return_value=[quote]):
+        with (
+            patch("verified_analysis.time.time",return_value=now),
+            patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()),
+            patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge),
+            patch("hybrid_engine.production_markets.iddaa_quotes",return_value=[quote]),
+        ):
             result=_collect_market_evidence(target,FakeBulletin())
         self.assertEqual(result["quotes"],[quote])
         self.assertEqual(result["status"],"VERIFIED_PREMATCH_QUOTES")
@@ -225,11 +227,13 @@ class ImmutableRecordHashTests(unittest.TestCase):
         class FailedBridge:
             def __init__(self,*args,**kwargs):pass
             def collect(self,*args,**kwargs):return {"status":"PROVIDER_KEY_UNAVAILABLE","source_pin":None}
-        with patch("verified_analysis.time.time",return_value=now), \\
-             patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()), \\
-             patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge), \\
-             patch("hybrid_engine.production_markets.iddaa_quotes",
-                   side_effect=ValueError("IDDAA_FIXTURE_BINDING")):
+        with (
+            patch("verified_analysis.time.time",return_value=now),
+            patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()),
+            patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge),
+            patch("hybrid_engine.production_markets.iddaa_quotes",
+                  side_effect=ValueError("IDDAA_FIXTURE_BINDING")),
+        ):
             result=_collect_market_evidence(target,FakeBulletin())
         self.assertEqual(result["quotes"],[])
         self.assertEqual(result["diagnostics"]["iddaa_status"],"CONFLICT")
