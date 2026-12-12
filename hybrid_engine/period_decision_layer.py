@@ -249,11 +249,20 @@ def decision_discipline(market_verified, model_market_edge=None):
 
 
 
-def build_period_layer(history, home_id, away_id, projected_quarters):
-    """Compose the read-only history, adjustment, simulation and decision layers."""
+def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None):
+    """Compose the read-only history, verified player adjustment, simulation and decision layers.
+
+    player_inputs is a side-keyed mapping (home/away) of verified player-impact
+    records. Missing sides remain neutral and explicitly unverified.
+    """
     profile = historical_quarter_matrix(history, home_id, away_id, limit=10)
-    home_adjustment = injury_rotation_adjustment(projected_quarters["home"])
-    away_adjustment = injury_rotation_adjustment(projected_quarters["away"])
+    player_inputs = player_inputs if isinstance(player_inputs, dict) else {}
+    home_adjustment = injury_rotation_adjustment(
+        projected_quarters["home"], player_inputs.get("home") or []
+    )
+    away_adjustment = injury_rotation_adjustment(
+        projected_quarters["away"], player_inputs.get("away") or []
+    )
     sim = covariance_simulation(
         home_adjustment["adjusted_quarters"], away_adjustment["adjusted_quarters"],
         profile["teams"]["home"]["game_vectors"], profile["teams"]["away"]["game_vectors"],
