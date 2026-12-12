@@ -106,7 +106,7 @@ def collect_iddaa_market_quotes(bulletin,ctx,now):
         if str(exc) in ('IDDAA_FIXTURE_BINDING','IDDAA_FIXTURE_OR_CLOCK'):
             return [],'CONFLICT'
         return [],'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
-    except (KeyError,TypeError,OSError):
+    except Exception:
         return [],'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
 
 
