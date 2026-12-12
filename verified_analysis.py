@@ -269,6 +269,37 @@ def _collect_roster_evidence(target, reviewer):
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
 
+
+def _source_inventory_summaries(model_input_pins, all_pins, series, roster_evidence, market_evidence):
+    """Keep model-history providers distinct from post-forecast evidence sources."""
+    from hybrid_engine.evidence_consensus import source_inventory
+
+    def rows(pins):
+        result=[]
+        for pin in pins or []:
+            source=pin.get('provider') or pin.get('source')
+            if not source and isinstance(pin.get('source_url'),str):
+                from urllib.parse import urlsplit
+                source=urlsplit(pin['source_url']).hostname
+            if source:
+                result.append(dict(source=str(source).upper()))
+        return result
+
+    model_rows=rows(model_input_pins)
+    evidence_rows=rows(all_pins)
+    for source in series.get('agent_sources',[]) if isinstance(series,dict) else []:
+        if isinstance(source,str) and source.strip():
+            row=dict(source=source.strip().upper())
+            model_rows.append(row);evidence_rows.append(row)
+    for source in roster_evidence.get('diagnostics',{}).get('source_inventory',{}).get('sources',[]):
+        evidence_rows.append(dict(source=source))
+    for source in market_evidence.get('diagnostics',{}).get('provider_sources',[]):
+        evidence_rows.append(source)
+    for quote in market_evidence.get('quotes',[]):
+        source=quote.get('payload',{}).get('source_provider')
+        if source:evidence_rows.append(dict(source=source))
+    return source_inventory(evidence_rows),source_inventory(model_rows)
+
 def _et_day(timestamp):
     return datetime.fromtimestamp(int(timestamp), ZoneInfo('America/New_York')).date()
 
@@ -458,6 +489,9 @@ class VerifiedAnalyzeService:
                     observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
+            # Freeze the exact source pins used by the score/history model before
+            # adding post-forecast roster and market observations to the receipt set.
+            model_input_pins=list(inputs)
             if g['start_ts_utc']-int(time.time())<=300:
                 raise ValueError('PREMATCH_PUBLICATION_CUTOFF_REACHED')
             prediction_generated_at_utc=int(time.time())
@@ -568,28 +602,8 @@ class VerifiedAnalyzeService:
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             from hybrid_engine.evidence_consensus import source_inventory
-            source_rows=[];model_source_rows=[]
-            for pin in pins:
-                source=pin.get('provider') or pin.get('source')
-                if not source and isinstance(pin.get('source_url'),str):
-                    from urllib.parse import urlsplit
-                    source=urlsplit(pin['source_url']).hostname
-                if source:
-                    row=dict(source=str(source).upper())
-                    source_rows.append(row);model_source_rows.append(row)
-            for source in series.get('agent_sources',[]) if isinstance(series,dict) else []:
-                if isinstance(source,str) and source.strip():
-                    row=dict(source=source.strip().upper())
-                    source_rows.append(row);model_source_rows.append(row)
-            for source in roster_evidence.get('diagnostics',{}).get('source_inventory',{}).get('sources',[]):
-                source_rows.append(dict(source=source))
-            for source in market_evidence.get('diagnostics',{}).get('provider_sources',[]):
-                source_rows.append(source)
-            for quote in market_evidence.get('quotes',[]):
-                source=quote.get('payload',{}).get('source_provider')
-                if source:source_rows.append(dict(source=source))
-            source_summary=source_inventory(source_rows)
-            model_source_summary=source_inventory(model_source_rows)
+            source_summary,model_source_summary=_source_inventory_summaries(
+                model_input_pins,pins,series,roster_evidence,market_evidence)
             payload['evidence_diagnostics']['sources']=source_summary
             payload['evidence_diagnostics']['model_sources']=model_source_summary
             payload['evidence_diagnostics']['market']['source_summary']=market_evidence.get('diagnostics',{}).get('source_summary',{})
