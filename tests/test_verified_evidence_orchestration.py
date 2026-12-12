@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from hybrid_engine.verified_analysis import _admit_market_quotes, _collect_market_evidence
+from verified_analysis import _admit_market_quotes, _collect_market_evidence
 from live_analysis_ledger import LiveAnalysisLedger
 
 
