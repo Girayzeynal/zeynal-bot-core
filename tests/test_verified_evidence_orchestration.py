@@ -214,6 +214,27 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertIn("CONFLICT",rendered)
         self.assertIn("MULTI_SOURCE_QUOTES",rendered)
 
+    def test_iddaa_fixture_conflict_is_visible_and_does_not_suppress_other_market_adapter(self):
+        now=1000
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            home_team_id="h1",away_team_id="a1",fixture_start_utc=5000,
+            home={"provider_id":"h1","official_name":"Boston Celtics"},
+            away={"provider_id":"a1","official_name":"Brooklyn Nets"})
+        class FakeBulletin:
+            def review(self,*args,**kwargs):return {"platform":"İddaa"}
+        class FailedBridge:
+            def __init__(self,*args,**kwargs):pass
+            def collect(self,*args,**kwargs):return {"status":"PROVIDER_KEY_UNAVAILABLE","source_pin":None}
+        with patch("verified_analysis.time.time",return_value=now), \\
+             patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()), \\
+             patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge), \\
+             patch("hybrid_engine.production_markets.iddaa_quotes",
+                   side_effect=ValueError("IDDAA_FIXTURE_BINDING")):
+            result=_collect_market_evidence(target,FakeBulletin())
+        self.assertEqual(result["quotes"],[])
+        self.assertEqual(result["diagnostics"]["iddaa_status"],"CONFLICT")
+        self.assertEqual(result["status"],"PROVIDER_KEY_UNAVAILABLE")
+
 
 if __name__ == "__main__":
     unittest.main()
