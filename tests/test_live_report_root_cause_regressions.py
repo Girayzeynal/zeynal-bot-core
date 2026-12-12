@@ -104,6 +104,69 @@ class TargetBoundMarketWindowTests(unittest.TestCase):
         self.assertEqual(result["status"], "NBA_PROVIDER_OFFSET_BOUND")
 
 
+class MarketHandicapOrientationTests(unittest.TestCase):
+    def test_native_home_spread_is_admitted_with_verified_home_orientation(self):
+        from core.team_identity import digest
+        from hybrid_engine.production_markets import odds_quotes
+        target=dict(league="NBA",season="2026/2027",fixture_id="fx",
+            home_team_id="home-id",away_team_id="away-id",fixture_start_utc=2000)
+        fixture=dict(league="NBA",season="2026/2027",fixture_id="fx",
+            home_team_id="home-id",away_team_id="away-id",tipoff_utc=2000)
+        payload=dict(fixture=fixture,
+            source=dict(provider_id="THE_ODDS_API",method="NATIVE_RETRIEVAL",
+                captured_at_utc=1200,published_at_utc=1190,
+                receipt_sha256="a"*64,document_sha256="b"*64),
+            available_at_utc=1195,bookmaker=dict(id="book",name="Book"),
+            quotes=[dict(market="HOME_HANDICAP",period="FULL",line=-3.5,
+                         prices=dict(home=1.91,away=1.91))])
+        observation=dict(payload=payload,sha256=digest(payload))
+        with patch("hybrid_engine.production_markets.validate"), \
+             patch("hybrid_engine.market_observations.fixture_identity",return_value=fixture):
+            rows=odds_quotes(observation,target,1200)
+        self.assertEqual(len(rows),1)
+        self.assertIs(rows[0]["payload"]["handicap_orientation_verified"],True)
+
+
+class OfficialIndexFallbackDiagnosticsTests(unittest.TestCase):
+    def test_http_403_without_fresh_explicit_pdf_is_reported_not_silenced(self):
+        import hashlib, json
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from hybrid_engine.current_roster import CurrentRosterReview
+        now=1800000000
+        start=now+7200
+        fid="12345"
+        home=dict(provider_id="20",official_name="Phoenix Suns")
+        away=dict(provider_id="11",official_name="Minnesota Timberwolves")
+        comp=dict(id=fid,date=datetime.fromtimestamp(start,timezone.utc).isoformat(),
+            status=dict(type=dict(name="STATUS_SCHEDULED",completed=False)),
+            competitors=[
+                dict(id="20",homeAway="home",team=dict(id="20",displayName="Phoenix Suns",abbreviation="PHX")),
+                dict(id="11",homeAway="away",team=dict(id="11",displayName="Minnesota Timberwolves",abbreviation="MIN"))])
+        document=dict(header=dict(id=fid,competitions=[comp],season=dict(year=2027)),injuries=[])
+        body=json.dumps(document).encode()
+        def getter(url,*,deadline):
+            if "summary?event=" in url:
+                return dict(url=url,status="RECEIVED",started_at_utc=now,
+                    observed_at_utc=now,body_sha256=hashlib.sha256(body).hexdigest(),body=body)
+            return dict(url=url,status="SOURCE_HTTP_ERROR",http_status=403,retry_after=300)
+        context=dict(league="NBA",season="2026/2027",fixture_id="ESPN:"+fid,
+            provider_fixture_ids=[fid],fixture_start_utc=start,
+            prediction_generated_at_utc=now-10,model_digest="d"*64,
+            original_snapshot_sha256="e"*64,home=home,away=away)
+        with TemporaryDirectory() as tmp, patch("time.time",return_value=now):
+            archive=Path(tmp)/"official-reports";archive.mkdir()
+            reviewer=CurrentRosterReview(Path(tmp)/"review",getter=getter,
+                clock=lambda:now,report_archive=archive)
+            result=reviewer.review(context)
+        self.assertEqual(result["official_stage"],"INDEX_FETCH")
+        self.assertEqual(result["official_code"],"ROSTER_INDEX_HTTP_403_ACCESS_DENIED")
+        self.assertEqual(result["official_http_status"],403)
+        self.assertEqual(result["index_failure"]["fallback"],
+                         "NO_FRESH_HASH_PINNED_EXPLICIT_OFFICIAL_PDF")
+
+
 class PeriodDisplayTieBreakTests(unittest.TestCase):
     def test_equal_rounded_signal_uses_lower_variance_then_earlier_period(self):
         selected,tied=_select_clearest_period(
