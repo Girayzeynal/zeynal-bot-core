@@ -164,7 +164,7 @@ def _sections(snapshot, timeline_info):
                "Gösterilen kayıt, analiz servisinin döndürdüğü aynı snapshot'tır.\n"
                f"Lig: {html.escape(league)}\n"
                f"Fixture: {html.escape(str(snapshot.get('fixture_id', 'BİLİNMİYOR')))}\n"
-               f"Kayıt SHA-256: {html.escape(str(snapshot.get('record_sha256') or 'Kayıt hash alanı yok'))}\n"
+               f"Kayıt SHA-256: {html.escape(str(record_sha or 'KALICI TAHMİN KAYDI YOK'))}\n"
                "Ayrı bir V1 arşiv kimliği bu raporda doğrulanmadı: VERİ YOK. "
                "Orijinal snapshot değiştirilmedi.")
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
