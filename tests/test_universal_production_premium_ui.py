@@ -88,6 +88,23 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertIn("S0_CAL", entry["sections"]["roster"])
                 self.assertIn("VERİ YOK", entry["sections"]["archive"])
 
+    def test_archive_hash_and_market_and_player_gate_are_dynamic(self):
+        snapshot = self.snapshot("NBA")
+        snapshot["record_sha256"] = "b" * 64
+        snapshot["market_snapshot"] = [{"sha256": "c" * 64}]
+        snapshot["player_input_assessment"] = {
+            "eligible": True, "status": "VERIFIED_PLAYER_INPUTS_ELIGIBLE",
+            "signals": {"S1": False, "S2": True, "S0_CAL": False},
+        }
+        cache = {}
+        present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
+        sections = next(iter(cache.values()))["sections"]
+        self.assertIn("Kayıt SHA-256: " + "b" * 64, sections["archive"])
+        self.assertIn("1 maç ve zaman penceresi doğrulanmış teklif", sections["market"])
+        self.assertIn("LEAN — PLAY DEĞİL", sections["market"])
+        self.assertIn("S2 koşullu OUT: KANIT VAR", sections["roster"])
+        self.assertIn("S1 tarihsel rotasyon: ADAY HAZIR DEĞİL", sections["roster"])
+
     def test_missing_multilayer_is_explicit_and_not_recomputed(self):
         snapshot = self.snapshot("NBA")
         snapshot["prediction"].pop("multilayer")
