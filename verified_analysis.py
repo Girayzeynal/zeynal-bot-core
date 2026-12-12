@@ -315,8 +315,20 @@ class VerifiedAnalyzeService:
             except Exception:
                 prediction_generated_at_utc=int(time.time())
                 market_evidence=dict(status='MARKET_EVIDENCE_UNAVAILABLE',quotes=[],rejected=0,source_pin=None)
-            # The roster evidence packet is status-only. The gate also requires
-            # independently pinned minutes/rotation evidence before any effect.
+            # Join official status to six completed, fixture-bound ESPN player boxes.
+            # The same service fetcher provides the central positive cache and source receipts.
+            if code=='NBA' and roster_evidence.get('player_candidates'):
+                try:
+                    from hybrid_engine.player_minutes import verified_rotation_inputs
+                    roster_evidence['player_candidates']=await asyncio.to_thread(
+                        verified_rotation_inputs,roster_evidence['player_candidates'],games,self.fetch,
+                        season=report['season_id'],
+                        prediction_generated_at_utc=prediction_generated_at_utc,
+                        minimum_games=6)
+                except (ValueError,KeyError,TypeError,OSError):
+                    roster_evidence['player_candidates']=[]
+            # Both official OUT/DOUBTFUL and complete pinned rotation history are
+            # required by the admission gate; missing either remains fail-closed.
             from hybrid_engine.player_inputs import assess_player_input_eligibility
             player_assessment=assess_player_input_eligibility(roster_evidence.get('player_candidates',[]),
                 fixture_id=g['canonical_id'],prediction_generated_at_utc=prediction_generated_at_utc,
