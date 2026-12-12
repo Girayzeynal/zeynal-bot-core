@@ -65,6 +65,24 @@ def _admit_market_quotes(observations, target, prediction_generated_at_utc):
     return admitted, rejected
 
 
+def _iddaa_status_code(message):
+    """Separate missing fixture from source transport, cooldown and cutoff."""
+    value = str(message or '').casefold()
+    if any(x in value for x in ('tekil maç eşleşmedi', 'maç kimliği doğrulanamadı',
+                                'eşleşmiş maç öncesi toplam baremi bulunamadı')):
+        return 'IDDAA_NO_EXACT_FIXTURE'
+    if 'kaynak beklemede' in value:
+        return 'IDDAA_COOLDOWN_OR_BUSY'
+    if 'maç başladı' in value:
+        return 'IDDAA_PREMATCH_CUTOFF'
+    if 'lig kimliği bültende doğrulanamadı' in value:
+        return 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
+    if any(x in value for x in ('kaynak doğrulanamadı', 'bülten alınamadı',
+                                'beklenmeyen belge türü', 'kaynak erişim')):
+        return 'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
+    return 'IDDAA_NO_VERIFIED_EXACT_QUOTE'
+
+
 def _collect_market_evidence(target, iddaa_bulletin=None):
     """Collect existing IDDAA + native API adapters under their existing budgets."""
     from hybrid_engine.provider_access import shared_provider_access
@@ -95,7 +113,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                         0<q["payload"]["observed_at_utc"]<=q["payload"]["ingested_at_utc"]<=int(time.time())]
                     fallback_status="IDDAA_QUOTES_VERIFIED" if fallback_quotes else "NO_EXACT_IDDAA_QUOTES"
                 else:
-                    fallback_status="IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE"
+                    fallback_status=_iddaa_status_code(record)
             except ValueError as exc:
                 fallback_status=("CONFLICT" if str(exc) in
                     ("IDDAA_FIXTURE_BINDING","IDDAA_FIXTURE_OR_CLOCK")
@@ -258,6 +276,13 @@ def _collect_roster_evidence(target, reviewer):
             official_fixture_rows=review.get("official_fixture_rows", 0),
             official_pdf_clock_verified=review.get("official_pdf_clock_verified") is True,
             official_report_timestamp_utc=official.get("report_timestamp_utc"),
+            official_report_discovered=bool(official.get("source_url")),
+            official_stage=review.get("official_stage"),
+            official_code=review.get("official_code"),
+            official_http_status=review.get("official_http_status"),
+            official_discovery_mode=review.get("official_discovery_mode"),
+            latest_report_verified=review.get("latest_report_verified"),
+            index_failure=review.get("index_failure"),
             review_observed_at_utc=review.get("observed_at_utc"),
             candidate_count=len(candidates),
             player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),

@@ -16,7 +16,8 @@ from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 def _periods(snapshot):
     prediction = snapshot["prediction"]
     lines = ["📊 <b>PERİYOTLAR | KAYITLI PROJEKSİYON</b>",
-             "Skor sırası: Ev sahibi – Deplasman. Yeni hesaplama yapılmadı."]
+             "Skor sırası: Ev sahibi – Deplasman. Yeni hesaplama yapılmadı.",
+             "Projeksiyon: kayıtlı dinlenme düzeltmeleri uygulanmış değerler; tarihsel eşleşme matrisi ham temel karşılaştırmadır."]
     quarters = prediction.get("quarters") or {}
     halves = prediction.get("halves") or {}
     for key, label in (("1H", "İlk yarı"), ("2H", "İkinci yarı")):
@@ -44,6 +45,12 @@ def _periods(snapshot):
         f"Son 10 maç çeyrek matrisi | En net: {html.escape(str(profile.get('clearest_period', 'VERİ YOK')))}"
         f" | En riskli: {html.escape(str(profile.get('riskiest_period', 'VERİ YOK')))}"
     )
+    tied_periods = profile.get("clearest_period_candidates") or []
+    if len(tied_periods) > 1:
+        lines.append("Gösterilen S/G eşitliği (3 basamak): " + ", ".join(
+            html.escape(str(x)) for x in tied_periods) +
+            " | eşitlik bozma: düşük gözlenen varyans, ardından erken periyot.")
+    lines.append("Tarihsel eşleşme satırları: ham tarihsel temel; dinlenme etkisi bu satırlara geri dağıtılmaz.")
     market_state = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     lines.append("Ortak piyasa durumu: " + html.escape(str(market_state.get("market_status", "DOĞRULANMADI")))
                  + " | " + html.escape(str(market_state.get("decision", "LEAN — PLAY DEĞİL"))))
@@ -240,10 +247,15 @@ def _sections(snapshot, timeline_info):
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
                + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
                + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
-               + "\nResmî PDF: " + html.escape(str(roster_diag.get("official_extraction_status", "VERİ YOK")))
+               + "\nResmî PDF: " + html.escape(str(roster_diag.get("official_extraction_status") or
+                    ("PDF_NOT_REACHED" if not roster_diag.get("official_report_discovered") else "EXTRACTION_STATUS_NOT_RECORDED")))
                + " | eşleşen satır " + str(roster_diag.get("official_fixture_rows", 0))
                + " | saat doğrulandı " + ("EVET" if roster_diag.get("official_pdf_clock_verified") is True else "HAYIR")
                + " | aday engeli " + html.escape(str(roster_diag.get("candidate_block_reason") or "YOK"))
+               + "\nResmî kaynak aşaması: " + html.escape(str(roster_diag.get("official_stage") or "NOT_RECORDED"))
+               + " | kod: " + html.escape(str(roster_diag.get("official_code") or "YOK"))
+               + " | HTTP: " + html.escape(str(roster_diag.get("official_http_status") or "YOK"))
+               + " | keşif: " + html.escape(str(roster_diag.get("official_discovery_mode") or "YOK"))
                + "\nRotasyon: " + html.escape(str(rotation_diag.get("outcome", "NOT_RECORDED")))
                + f" | aday {rotation_diag.get('candidates_before', 0)} → {rotation_diag.get('candidates_after', 0)}"
                + " | neden " + html.escape(str(rotation_diag.get("error_code") or "YOK"))
@@ -271,8 +283,7 @@ def _sections(snapshot, timeline_info):
              + html.escape(", ".join(evidence_sources.get("sources") or []) or "VERİ YOK")
              + "\nModel güveni: NOT_CALIBRATED · 100 fit + 100 ayrık audit tamamlanmadan güven endeksi üretilmez.\n"
              + "Risk görünümü: periyot varyansı ve P05–P95 dağılım genişliği ham tanı metrikleridir; kalibre risk olasılığı değildir.\n"
-             + "V1/V3 adaylarının doğrulanmış lig kapsamı yoksa etkinleştirilmez.\n"
-             + "V2 katmanı bu üretim sunum yoluna dahil değildir.\n"
+             + "Yalnızca doğrulanmış V1/V3 kapsamı etkinleştirilir.\n"
              + timeline_info)
     return {
         "period": _periods(snapshot),

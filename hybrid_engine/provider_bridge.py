@@ -4,7 +4,7 @@ No refit, probability calibration, player adjustment, settlement-rule invention
 or forecast write is performed. A current source never becomes historical PIT
 evidence merely because the requested forecast is old.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import json
 import math
@@ -232,7 +232,14 @@ class ProviderBridge:
                         re.fullmatch(r'basketball_[a-z0-9_]{1,60}',x['key']) and x.get('active') is True] if isinstance(sports.get('document'),list) else []
             return dict(status='LEAGUE_NOT_AVAILABLE_FROM_PROVIDER', observations=[],expected_sport_key=sport,
                         active_basketball_sports=candidates[:12],catalog_source_pin=self._save(sports))
-        events = access.get('THE_ODDS_API', f'/v4/sports/{sport}/events', deadline=deadline)
+        # One target-bound discovery call replaces the unfiltered upcoming slate.
+        # +/-15m contains exact start and the explicitly permitted NBA +600s clock.
+        target_start = datetime.fromtimestamp(snapshot['fixture_start_utc'], timezone.utc)
+        discovery_window = dict(
+            commenceTimeFrom=(target_start-timedelta(minutes=15)).isoformat(timespec='seconds').replace('+00:00','Z'),
+            commenceTimeTo=(target_start+timedelta(minutes=15)).isoformat(timespec='seconds').replace('+00:00','Z'))
+        events = access.get('THE_ODDS_API', f'/v4/sports/{sport}/events',
+                            discovery_window, deadline=deadline)
         if events['status'] != 'DOCUMENT_RECEIVED':
             return dict(status=events['status'], observations=[])
         if not isinstance(events['document'], list):
@@ -252,7 +259,7 @@ class ProviderBridge:
                         matching_events=sum(matches(e,snapshot) for e in events['document']),
                         error_codes=[code if code in codes else 'NATIVE_EVENT_BINDING_REFUSED'],
                         operation='EVENT_DISCOVERY',fixture_diagnostic=fixture_diagnostic(events['document'],snapshot),
-                        source_pin=self._save(events))
+                        discovery_window=discovery_window,source_pin=self._save(events))
         event_id = event.get('id')
         if not isinstance(event_id, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,80}', event_id):
             return dict(status='PROVIDER_EVENT_ID_INVALID', observations=[])
@@ -260,7 +267,7 @@ class ProviderBridge:
         if self.diagnostic_only:
             return dict(status='EXACT_FIXTURE_MATCH_CONFIRMED' if binding['payload']['delta_seconds']==0 else 'NBA_PROVIDER_OFFSET_BOUND',
                         observations=[],provider_fixture_id=event_id,event_clock_binding=binding,
-                        odds_requests_made=0,source_pin=discovery_pin)
+                        odds_requests_made=0,discovery_window=discovery_window,source_pin=discovery_pin)
         markets = (*CORE_MARKETS, *EXTRA_MARKETS) if self.extended else CORE_MARKETS
         r = access.get('THE_ODDS_API', f'/v4/sports/{sport}/events/{event_id}/odds',
                        dict(regions='us', markets=','.join(markets), oddsFormat='decimal'), deadline=deadline)
@@ -280,7 +287,8 @@ class ProviderBridge:
                     observations=observations, rejected_markets=rejected, requested_markets=list(markets),
                     quota=r.get('quota', {}), source_pin=self._save(r),
                     provider_fixture_id=event_id, event_clock_binding=binding,
-                    discovery_source_pin=discovery_pin,forecast_inputs_changed=False)
+                    discovery_source_pin=discovery_pin,discovery_window=discovery_window,
+                    forecast_inputs_changed=False)
 
     def _basketball(self, snapshot, deadline):
         access = self.access
