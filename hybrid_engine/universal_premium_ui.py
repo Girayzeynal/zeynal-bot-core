@@ -137,13 +137,29 @@ def _sections(snapshot, timeline_info):
     source = str(snapshot.get("provider") or "BİLİNMİYOR")
     record_sha = digest(snapshot) if snapshot.get("created_at_utc") and snapshot.get("model_digest") else None
     market_quotes = snapshot.get("market_snapshot") or []
+    market_decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
+    market_verified = market_decision.get("market_verified") is True
+    model_total = prediction.get("total")
+    model_spread = prediction.get("home_handicap")
+    market_total = market_decision.get("market_total")
+    market_spread = market_decision.get("market_spread")
     if market_quotes:
-        market = ("📈 <b>PİYASA</b>\n"
-                  + f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.\n"
-                  + "Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.\nLEAN — PLAY DEĞİL")
+        market_lines = [
+            "📈 <b>PİYASA</b>",
+            f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.",
+            "Piyasa: " + ("DOĞRULANDI" if market_verified else "DOĞRULANMADI"),
+        ]
+        if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
+            market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
+            market_lines.append(f"Ev handikapı · Model {model_spread:+.2f} | Piyasa medyanı {market_spread:+.2f}")
+        else:
+            market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
+        market_lines.extend(["Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.",
+                             "NOT_CALIBRATED · Kalibrasyon yok.", "LEAN — PLAY DEĞİL"])
+        market = "\n".join(market_lines)
     else:
         market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
-                  "piyasa teklifi yok: VERİ YOK.\nLEAN — PLAY DEĞİL")
+                  "piyasa teklifi yok: VERİ YOK.\nPiyasa: DOĞRULANMADI\nLEAN — PLAY DEĞİL")
     assessment = snapshot.get("player_input_assessment") or {}
     signals = assessment.get("signals") or {}
     eligible = assessment.get("eligible") is True
