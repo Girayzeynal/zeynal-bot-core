@@ -146,7 +146,7 @@ def _sections(snapshot, timeline_info):
     market_decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     market_verified = market_decision.get("market_verified") is True
     model_total = prediction.get("total")
-    model_spread = prediction.get("home_handicap")
+    model_spread = prediction.get("margin")
     market_total = market_decision.get("market_total")
     market_spread = market_decision.get("market_spread")
     if market_quotes:
@@ -157,7 +157,7 @@ def _sections(snapshot, timeline_info):
         ]
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
             market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
-            market_lines.append(f"Ev handikapı · Model {model_spread:+.2f} | Piyasa medyanı {market_spread:+.2f}")
+            market_lines.append(f"Ev farkı / handikap karşılaştırması · Model {model_spread:+.2f} | Piyasa medyanı {market_spread:+.2f}")
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
         market_lines.extend(["Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.",
