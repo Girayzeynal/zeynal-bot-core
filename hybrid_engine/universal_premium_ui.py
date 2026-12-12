@@ -146,6 +146,11 @@ def _sections(snapshot, timeline_info):
     signals = assessment.get("signals") or {}
     eligible = assessment.get("eligible") is True
     gate = "UYGUNLUK KAPISI: VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UYGUNLUK KAPISI: UNVERIFIED_NO_PLAYER_INPUTS"
+    roster_packet = snapshot.get("roster_evidence") or {}
+    roster_observations = roster_packet.get("records") or []
+    roster_source_line = ("Resmî kadro gözlemi: " + str(len(roster_observations))
+                          + " kayıt · Kaynak durumu: " + str(roster_packet.get("status", "VERİ YOK"))
+                          + " · Kaynak sayısı: " + str(roster_packet.get("source_count", 0)))
     roster = ("🏥 <b>KADRO / SAKATLIK / ROTASYON</b>\n"
               + html.escape(gate) + "\n"
               + "S1 tarihsel rotasyon: " + ("KANIT VAR" if signals.get("S1") is True else "ADAY HAZIR DEĞİL") + "\n"
