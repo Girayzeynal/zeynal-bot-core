@@ -44,6 +44,7 @@ def admit_odds(observation,snapshot,discovery,detail):
             source_document_sha256=p['source']['document_sha256'],
             native_quote_sha256=p['source']['native_quote_sha256'],observation_sha256=observation['sha256'],
             event_clock_binding=deepcopy(p['source']['event_clock_binding']),
+            source_provider=p['source']['provider_id'],
             settlement_scope='UNKNOWN',closing_time_verified=False)
         QuoteEvidence.validate(q);quotes.append(QuoteEvidence(q,digest(q)))
     return quotes
