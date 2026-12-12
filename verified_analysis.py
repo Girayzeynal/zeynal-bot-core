@@ -236,7 +236,16 @@ class VerifiedAnalyzeService:
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
-            if not ready:return dict(status='ABSTAIN',html=html.escape(render_preflight(report)),preflight=report)
+            if not ready:
+                if code == 'NBA' and report.get('reason') == 'FIXTURE_NOT_UNIQUELY_VERIFIED':
+                    from hybrid_engine.fixture_rejection_diagnostic import enrich_fixture_rejection, render_fixture_rejection
+                    diagnostic_report = await enrich_fixture_rejection(report, day, self.fetch)
+                    diagnostic_text = render_fixture_rejection(diagnostic_report)
+                    if diagnostic_text:
+                        report = diagnostic_report
+                        return dict(status='ABSTAIN', html=html.escape(render_preflight(report)) + diagnostic_text,
+                                    preflight=report, requested_league=code)
+                return dict(status='ABSTAIN',html=html.escape(render_preflight(report)),preflight=report,requested_league=code)
             if self.ledger is None and self.ledger_factory is not None:self.ledger=await asyncio.to_thread(self.ledger_factory)
             if self.ledger is None:return dict(status='ABSTAIN',html='Kalıcı tahmin arşivi kullanılamıyor; tahmin kaydedilmedi. ARCHIVE_UNAVAILABLE')
             g=report['fixture'];code=report['league'];year=int(report['season_id'].split('/')[0])
