@@ -253,7 +253,8 @@ def _collect_roster_evidence(target, reviewer):
             source_consensus=source_consensus,
             source_inventory=source_inventory(roster_source_rows),
             candidate_block_reason=(None if candidates else
-                "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
+                "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
+                else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
 
