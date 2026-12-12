@@ -164,7 +164,8 @@ def verified_rotation_inputs(candidates, history, fetcher, *, season, prediction
         player_id=str(candidate.get("player_id", ""))
         games=[g for g in history or () if team_id in (str(g.get("home_team_id")),str(g.get("away_team_id")))
                and type(g.get("start_ts_utc")) is int and g["start_ts_utc"] < now
-               and g.get("completed") is True and g.get("periods")]
+               and g.get("completed") is True and isinstance(g.get("periods"),dict)
+               and len(g["periods"].get("home",[]))==len(g["periods"].get("away",[]))==4]
         games=sorted(games,key=lambda g:(g["start_ts_utc"],g["canonical_id"]))[-minimum_games:]
         if len(games) != minimum_games or not player_id:
             continue
