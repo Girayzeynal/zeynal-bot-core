@@ -87,7 +87,7 @@ class PlayerMinutesTests(TestCase):
         self.assertLess(sum(revised["adjusted_quarters"]),sum(revised["raw_quarters"]))
 
     def test_rotation_inputs_fail_closed_when_any_past_box_lacks_player_identity(self):
-        games=[dict(canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
+        games=[dict(league="NBA",canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
             home_team_id="1",away_team_id="2",provider_fixture_ids=[str(i+1)],
             periods={"home":[25]*4,"away":[24]*4},final_scores=[100,96],completed=True)
             for i in range(6)]
