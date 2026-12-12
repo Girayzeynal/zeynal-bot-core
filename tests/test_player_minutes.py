@@ -7,7 +7,6 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock,patch
 
-import pytest
 
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
@@ -79,7 +78,7 @@ class PlayerMinutesTests(TestCase):
         self.assertTrue(rows[0]["rotation_verified"])
         self.assertEqual(rows[0]["minutes"],30)
         self.assertEqual(rows[0]["points_per_minute"],0.5)
-        self.assertEqual(rows[0]["replacement_rate"],pytest.approx(0.8))
+        self.assertAlmostEqual(rows[0]["replacement_rate"],0.8)
         self.assertEqual(rows[0]["replacement_rate_method"],
             "SIX_GAME_NONSTARTER_POINTS_PER_MINUTE_RATIO_PROXY")
         self.assertEqual(len(rows[0]["rotation_games"]),6)
