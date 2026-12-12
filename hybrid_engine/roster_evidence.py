@@ -10,6 +10,12 @@ ALLOWED = frozenset({'OUT', 'DOUBTFUL', 'QUESTIONABLE', 'PROBABLE', 'AVAILABLE'}
 CONFIRMED = frozenset({'OUT', 'AVAILABLE'})
 
 
+def publisher_id(url):
+    host=(urlsplit(url).hostname or '').lower()
+    parts=host.split('.')
+    return '.'.join(parts[-2:]) if len(parts)>=2 else host
+
+
 def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_team_id=None, away_team_id=None):
     """Accept only pre-prediction, pre-tipoff, source-attributed status records.
 
@@ -58,7 +64,7 @@ def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_t
         else:
             urls=set(prior.get('source_urls',[prior['source_url']]))
             urls.add(source)
-            hosts={urlsplit(u).hostname for u in urls}
+            hosts={publisher_id(u) for u in urls}
             prior['source_urls']=sorted(urls)
             prior['source_count']=len(hosts)
             if published > prior['published_at_utc']:
