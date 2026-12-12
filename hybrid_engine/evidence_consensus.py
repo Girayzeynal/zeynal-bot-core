@@ -97,8 +97,9 @@ def summarize_market_coverage(quotes, *, maximum=MAX_EVIDENCE_SOURCES):
     """
     rows = []
     for wrapped in quotes or ():
-        payload = wrapped.get("payload", {}) if isinstance(wrapped, dict) else {}
-        source = payload.get("source_provider")
+        payload = (wrapped.get("payload", {}) if isinstance(wrapped, dict)
+                   else getattr(wrapped, "payload", {}))
+        source = payload.get("source_provider") if isinstance(payload,dict) else None
         if not isinstance(source, str) or not source.strip():
             continue
         rows.append(dict(fixture_id=payload.get("fixture_id"),
