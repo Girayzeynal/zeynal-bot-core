@@ -123,7 +123,7 @@ class PlayerInputEligibilityTests(TestCase):
             status='OUT', model_input=True, source_verified=True, source_type='OFFICIAL',
             published_at_utc=100, observed_at_utc=110, rotation_observed_at_utc=120,
             rotation_verified=True, minutes=30.0, points_per_minute=0.5,
-            rotation_source_sha256='a'*64, usage_share=0.25, assist_load_share=0.2)
+            rotation_source_sha256='a'*64, status_source_sha256='b'*64,\n            status_source_url='https://official.example/injury-report', usage_share=0.25, assist_load_share=0.2)
         row.update(changes)
         return row
 
