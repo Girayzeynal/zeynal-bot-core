@@ -11,7 +11,8 @@ from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import Abstain
 from hybrid_engine.player_minutes import projection,validate_minutes,MinutesArchive,historical_minutes,capped_rotation,verified_rotation_inputs
-from hybrid_engine.player_inputs import validate_witness
+from hybrid_engine.player_inputs import validate_witness,assess_player_input_eligibility
+from hybrid_engine.period_decision_layer import injury_rotation_adjustment
 
 NOW=int(datetime(2026,11,16,16,tzinfo=timezone.utc).timestamp())
 
@@ -75,6 +76,15 @@ class PlayerMinutesTests(TestCase):
         self.assertEqual(rows[0]["points_per_minute"],0.5)
         self.assertEqual(len(rows[0]["rotation_games"]),6)
         self.assertEqual(len(rows[0]["rotation_source_sha256"]),64)
+        assessment=assess_player_input_eligibility(rows,fixture_id="target",
+            prediction_generated_at_utc=NOW-10,fixture_start_utc=NOW+600,
+            home_team_id="1",away_team_id="2")
+        self.assertTrue(assessment["eligible"])
+        self.assertTrue(assessment["signals"]["S1"])
+        self.assertTrue(assessment["signals"]["S2"])
+        revised=injury_rotation_adjustment([25,24,26,23],assessment["players"]["home"])
+        self.assertEqual(revised["status"],"APPLIED_VERIFIED_INPUTS")
+        self.assertLess(sum(revised["adjusted_quarters"]),sum(revised["raw_quarters"]))
 
     def test_rotation_inputs_fail_closed_when_any_past_box_lacks_player_identity(self):
         games=[dict(canonical_id=f"g{i}",fixture_id=f"g{i}",start_ts_utc=NOW-(i+1)*3600,
