@@ -8,6 +8,7 @@ import html
 import secrets
 import time
 
+from core.team_identity import digest
 from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
@@ -134,6 +135,7 @@ def _sections(snapshot, timeline_info):
     model = str(snapshot.get("model_version") or "BİLİNMİYOR")
     digest = str(snapshot.get("model_digest") or "BİLİNMİYOR")
     source = str(snapshot.get("provider") or "BİLİNMİYOR")
+    record_sha = digest(snapshot) if snapshot.get("created_at_utc") and snapshot.get("model_digest") else None
     market_quotes = snapshot.get("market_snapshot") or []
     if market_quotes:
         market = ("📈 <b>PİYASA</b>\\n"
