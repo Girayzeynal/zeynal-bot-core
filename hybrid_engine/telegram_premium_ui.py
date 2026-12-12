@@ -179,6 +179,7 @@ def roster_section(evidence=None):
             names=sorted({'.'.join(urlsplit(url).hostname.lower().split('.')[-2:]) for url in urls
                           if isinstance(url,str) and url.startswith('https://') and urlsplit(url).hostname})
             lines.append('  Kaynaklar: '+html.escape(', '.join(names)))
+            lines.append('  Kaynak URL: '+html.escape(str(record.get('source_url',''))))
             lines.append('  Yayın (UTC): '+datetime.fromtimestamp(record['published_at_utc'], timezone.utc).strftime('%Y-%m-%d %H:%M'))
         lines.append('Bu durumlar ilk beş veya dakika tahmini değildir.')
     lines.append('⚠️ İlk beş, rotasyon ve oyuncu etkisi doğrulanmadı; modele uygulanmadı.')
