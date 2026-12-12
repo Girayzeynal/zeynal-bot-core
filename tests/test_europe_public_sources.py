@@ -5,6 +5,7 @@ Telegram HTTP Bot API double. This is NOT delivery to a real Telegram account.
 """
 import hashlib
 import unittest
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from hybrid_engine.europe_injury_public_sources import (
@@ -107,10 +108,11 @@ class SourceHubUnitTests(unittest.TestCase):
     def test_single_editorial_source_failure_keeps_other_registered_sources_active(self):
         specs=sources_for(CTX)
         failed_url=specs[0]["url"]
+        parsed=urlsplit(failed_url);failed_robots=f"{parsed.scheme}://{parsed.netloc}/robots.txt"
         calls=[]
         def partial(url,**kwargs):
             calls.append(url)
-            if url==failed_url+"/robots.txt":
+            if url==failed_robots:
                 return dict(status="SOURCE_RATE_LIMITED",http_status=429)
             return fake_http(url,**kwargs)
         hub=PublicEuroInjuryNewsHub(clock=lambda:TIME+60,requester=partial,enabled=True)
