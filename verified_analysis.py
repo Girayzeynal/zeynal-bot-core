@@ -154,7 +154,7 @@ def _collect_roster_evidence(target, reviewer):
         review_sha256=digest(review), official_report=official.get("source_url"))
 
 
-def project_scores(history,home_id,away_id,player_inputs=None):
+def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None):
     series={}
     for side,tid in [('home',home_id),('away',away_id)]:
         games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
@@ -173,7 +173,7 @@ def project_scores(history,home_id,away_id,player_inputs=None):
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         for q in range(4)] for s in ('home','away')}
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
-    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs)
+    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,market_quotes=market_quotes)
     simulation=None
     if min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
@@ -304,7 +304,7 @@ class VerifiedAnalyzeService:
                 fixture_start_utc=g['start_ts_utc'],home_team_id=report['home']['provider_id'],
                 away_team_id=report['away']['provider_id'])
             prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],player_assessment['players'])
+                report['away']['provider_id'],player_assessment['players'],market_evidence.get('quotes',[]))
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
