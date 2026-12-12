@@ -94,7 +94,11 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                     fallback_status="IDDAA_QUOTES_VERIFIED" if fallback_quotes else "NO_EXACT_IDDAA_QUOTES"
                 else:
                     fallback_status="IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE"
-            except (ValueError,KeyError,TypeError,OSError):
+            except ValueError as exc:
+                fallback_status=("CONFLICT" if str(exc) in
+                    ("IDDAA_FIXTURE_BINDING","IDDAA_FIXTURE_OR_CLOCK")
+                    else "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE")
+            except (KeyError,TypeError,OSError):
                 fallback_status="IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE"
         bridge = ProviderBridge(shared_provider_access(), root, extended=False)
         report = bridge.collect(context, finalize_prediction_clock=True)
