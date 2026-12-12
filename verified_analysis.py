@@ -659,6 +659,15 @@ def render_analysis(p):
         profile=layer['historical_profile'];adjust=layer['injury_rotation'];cov=layer['covariance_simulation']
         lines.append(f"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}")
         lines.append(f"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)")
+        lines.append('TARİHSEL EŞLEŞME: ham son 10 maç çeyrek ortalaması; dinlenme düzeltmesi uygulanmaz.')
+        tie=profile.get('clearest_period_tie_break','ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD')
+        candidates=', '.join(profile.get('clearest_period_candidates',[])) or profile['clearest_period']
+        lines.append(f"S/G eşitlik kuralı: {esc(tie)} | adaylar {esc(candidates)} | eşitlikte düşük varyans, sonra erken periyot.")
+        rest=layer.get('rest_adjustment',{})
+        if rest:
+            for side,label in (('home','Ev'),('away','Dep')):
+                item=rest.get(side,{})
+                lines.append(f"PERİYOT PROJEKSİYONU dinlenme düzeltmesi {label}: dinlenme {item.get('rest_days','VERİ YOK')} gün | B2B {item.get('b2b','VERİ YOK')} | skor Δ {float(item.get('score_delta',0.0)):+.2f} | {esc(item.get('status','REST_HISTORY_UNAVAILABLE'))} ({esc(item.get('timezone','America/New_York'))})")
         for q in range(4):
             row=profile['matchup'][q]
             lines.append(f"{row['period']} tarihsel eşleşme: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f}")
