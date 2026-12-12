@@ -237,6 +237,27 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
     }
 
 
+def market_consensus(quotes):
+    """Median of fixture-bound full-game total and home-handicap quote lines."""
+    totals, spreads = [], []
+    for row in quotes or ():
+        payload = row.get("payload", {}) if isinstance(row, dict) else {}
+        if payload.get("period") != "FULL":
+            continue
+        kind, line = payload.get("market"), payload.get("line")
+        if type(line) not in (int, float):
+            continue
+        if kind == "TOTAL":
+            totals.append(float(line))
+        elif kind == "HOME_HANDICAP":
+            spreads.append(float(line))
+    from statistics import median
+    return dict(market_total=median(totals) if totals else None,
+                market_spread=median(spreads) if spreads else None,
+                market_verified=bool(totals and spreads),
+                total_quote_count=len(totals), spread_quote_count=len(spreads))
+
+
 def decision_discipline(market_verified, model_market_edge=None):
     if not market_verified:
         return {"market_status": "DOĞRULANMADI", "decision": "LEAN — PLAY DEĞİL",
@@ -249,7 +270,7 @@ def decision_discipline(market_verified, model_market_edge=None):
 
 
 
-def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None):
+def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None, market_quotes=None):
     """Compose the read-only history, verified player adjustment, simulation and decision layers.
 
     player_inputs is a side-keyed mapping (home/away) of verified player-impact
@@ -268,9 +289,12 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
         profile["teams"]["home"]["game_vectors"], profile["teams"]["away"]["game_vectors"],
         simulations=10000, seed=20261211,
     )
+    market = market_consensus(market_quotes or [])
+    market_decision = decision_discipline(market["market_verified"])
+    market_decision.update(market)
     return {
         "historical_profile": profile,
         "injury_rotation": {"home": home_adjustment, "away": away_adjustment},
         "covariance_simulation": sim,
-        "market_decision": decision_discipline(False),
+        "market_decision": market_decision,
     }
