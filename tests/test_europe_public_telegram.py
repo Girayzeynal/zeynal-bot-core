@@ -25,6 +25,11 @@ class MultiSourceTelegramTests(IsolatedAsyncioTestCase):
         self.assertTrue(hub.enabled)
         self.assertEqual(hub.public_status()["last_statuses"],[])
         self.assertFalse(hub.public_status()["model_input"])
+        report=await self.open("EUROLEAGUE")
+        token=report["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
+        audit=self.app.bot_data["premium_reports"][token]["sections"]["audit"]
+        self.assertIn("MULTI_SOURCE_HUB_ACTIVE",audit)
+        self.assertIn("SINGLE_SOURCE_UNCONFIRMED",audit)
     open=EuropeanButtonTests.open
     click=EuropeanButtonTests.click
     files=EuropeanButtonTests.files
