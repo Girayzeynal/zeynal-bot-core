@@ -4,7 +4,7 @@ The measured +600s provider offset is a local research association, not an
 assertion that two publishers use identical scheduled start times. Every bound
 quote retains both clocks, the event ID, the discovery pin and earliest cutoff.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 import time
 from urllib.parse import urlsplit
@@ -27,7 +27,18 @@ def bind(receipt,snapshot,*,asof_utc=None):
     now=int(time.time()) if asof_utc is None else asof_utc
     sport=SPORTS.get(snapshot['league'])
     expected='https://api.the-odds-api.com/v4/sports/'+str(sport)+'/events'
-    if (receipt.get('provider')!='THE_ODDS_API' or receipt.get('source_url')!=expected or
+    source_url=receipt.get('source_url')
+    from urllib.parse import parse_qs, urlsplit
+    parsed=urlsplit(source_url or '')
+    query=parse_qs(parsed.query,keep_blank_values=True)
+    target_start=datetime.fromtimestamp(snapshot['fixture_start_utc'],timezone.utc)
+    expected_window={
+        'commenceTimeFrom':[(target_start-timedelta(minutes=15)).isoformat(timespec='seconds').replace('+00:00','Z')],
+        'commenceTimeTo':[(target_start+timedelta(minutes=15)).isoformat(timespec='seconds').replace('+00:00','Z')]}
+    valid_url=(parsed.scheme=='https' and parsed.netloc=='api.the-odds-api.com' and
+        parsed.path==urlsplit(expected).path and not parsed.fragment and
+        (not query or query==expected_window))
+    if (receipt.get('provider')!='THE_ODDS_API' or not valid_url or
             receipt.get('status')!='DOCUMENT_RECEIVED' or receipt.get('http_status')!=200 or
             digest(receipt.get('document'))!=receipt.get('document_sha256') or
             not isinstance(receipt.get('document'),list) or len(receipt['document'])>1000):
