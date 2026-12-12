@@ -117,6 +117,20 @@ class ProductionMarketSingletonTests(unittest.TestCase):
             self.assertEqual(bridge.call_args.kwargs, {"extended": True})
 
 
+class SourceInventorySeparationTests(unittest.TestCase):
+    def test_post_forecast_roster_and_market_receipts_do_not_claim_model_input_status(self):
+        from verified_analysis import _source_inventory_summaries
+        model_pins=[{"provider":"ESPN"}]
+        all_pins=[{"provider":"ESPN"},{"provider":"THE_ODDS_API"},{"provider":"NBA_OFFICIAL_PDF"}]
+        roster={"diagnostics":{"source_inventory":{"sources":["ESPN","NBA_OFFICIAL_PDF"]}}}
+        market={"diagnostics":{"provider_sources":[{"source":"THE_ODDS_API"}]},"quotes":[]}
+        evidence,model=_source_inventory_summaries(model_pins,all_pins,{},roster,market)
+        self.assertEqual(model["sources"],["ESPN"])
+        self.assertEqual(model["status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(evidence["sources"],["ESPN","THE_ODDS_API","NBA_OFFICIAL_PDF"])
+        self.assertEqual(evidence["status"],"MULTI_SOURCE")
+
+
 class ImmutableRecordHashTests(unittest.TestCase):
     def test_commit_and_read_expose_hash_of_unchanged_payload(self):
         now = 1800000000
