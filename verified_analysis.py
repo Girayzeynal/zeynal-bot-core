@@ -170,6 +170,19 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
 
 
+def _configured_official_report_archive():
+    """Resolve only an existing isolated read-only archive; never traverse /data."""
+    configured=os.getenv('NBA_OFFICIAL_REPORT_ARCHIVE')
+    if not configured:
+        return None
+    try:
+        from hybrid_engine.data import local_path
+        path=local_path(configured)
+    except (ValueError,OSError):
+        return None
+    return path if path.is_dir() else None
+
+
 def _collect_roster_evidence(target, reviewer):
     """Read-only NBA roster evidence; status-only records cannot become model inputs."""
     from hybrid_engine.current_roster import PREFIX
@@ -538,8 +551,7 @@ class VerifiedAnalyzeService:
                         from hybrid_engine.current_roster import CurrentRosterReview
                         # Read-only fallback: consume only already archived, hash-pinned
                         # official CDN links. /analyze never creates or mutates this archive.
-                        archive_path=Path(os.getenv('NBA_OFFICIAL_REPORT_ARCHIVE','/data/official-reports'))
-                        report_archive=archive_path if archive_path.is_dir() else None
+                        report_archive=_configured_official_report_archive()
                         self._nba_roster_reviewer=CurrentRosterReview(
                             Path(self._roster_evidence_tmp.name)/'nba', report_archive=report_archive)
                     roster_evidence=await asyncio.to_thread(_collect_roster_evidence,roster_target,self._nba_roster_reviewer)

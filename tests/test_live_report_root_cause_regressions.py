@@ -128,6 +128,16 @@ class MarketHandicapOrientationTests(unittest.TestCase):
 
 
 class OfficialIndexFallbackDiagnosticsTests(unittest.TestCase):
+    def test_production_archive_path_never_bypasses_isolated_path_guard(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from verified_analysis import _configured_official_report_archive
+        with patch.dict(os.environ,{"NBA_OFFICIAL_REPORT_ARCHIVE":"/data/official-reports"}):
+            self.assertIsNone(_configured_official_report_archive())
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"NBA_OFFICIAL_REPORT_ARCHIVE":tmp}):
+            self.assertEqual(_configured_official_report_archive(),Path(tmp))
+
     def test_http_403_without_fresh_explicit_pdf_is_reported_not_silenced(self):
         import hashlib, json
         from datetime import datetime, timezone
