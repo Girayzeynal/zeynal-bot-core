@@ -60,7 +60,7 @@ class FixtureDiagnostics(IsolatedAsyncioTestCase):
             result=await enrich_fixture_rejection(r,'2026-11-15',lambda p,u:receipt({'events':[e]},u,clock=now))
         d=result['fixture_diagnostic'];self.assertFalse(d['prediction_allowed']);self.assertEqual(d['matched_count'],0)
         text=render_fixture_rejection(result)
-        self.assertIn('sırası ters',text);self.assertIn('/analyze NBA 2026-11-15 Philadelphia 76ers vs Indiana Pacers',text)
+        self.assertIn('FIXTURE_REVERSED_HOME_AWAY',text);self.assertIn('sırası ters',text);self.assertIn('/analyze NBA 2026-11-15 Philadelphia 76ers vs Indiana Pacers',text)
         self.assertIn('21:00',text);self.assertIn('18:00',text)
 
     async def test_started_fixture_never_suggests_prematch(self):
