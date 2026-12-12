@@ -53,6 +53,27 @@ class OfficialPdfStageDiagnosticsTests(unittest.TestCase):
 
 
 class TargetBoundMarketWindowTests(unittest.TestCase):
+    def test_empty_provider_event_list_has_distinct_fail_closed_diagnostic(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from hybrid_engine.provider_bridge import ProviderBridge
+        from tests.test_provider_bridge import SNAPSHOT, NOW, receipt
+        calls=[]
+        class Access:
+            def get(self, provider, path, params=None, **kwargs):
+                calls.append((provider,path,params))
+                if path == "/v4/sports/":
+                    return receipt([dict(key="basketball_nba", active=True)],
+                                   url="https://api.the-odds-api.com/v4/sports/")
+                return receipt([],url="https://api.the-odds-api.com/v4/sports/basketball_nba/events")
+        with TemporaryDirectory() as root, patch("time.time", return_value=NOW):
+            result=ProviderBridge(Access(),root,clock=lambda:NOW,
+                diagnostic_only=True)._odds(SNAPSHOT,deadline=NOW+30)
+        self.assertEqual(result["status"],"EMPTY_PROVIDER_EVENT_LIST")
+        self.assertEqual(result["error_codes"],["EMPTY_PROVIDER_EVENT_LIST"])
+        self.assertEqual(result["fixture_diagnostic"]["reason"],"EMPTY_PROVIDER_EVENT_LIST")
+        self.assertEqual(len([x for x in calls if x[1].endswith("/events")]),1)
+
     def test_single_event_request_is_bounded_to_target_time(self):
         from datetime import datetime, timedelta, timezone
         from urllib.parse import urlencode
@@ -81,6 +102,15 @@ class TargetBoundMarketWindowTests(unittest.TestCase):
             (target+timedelta(minutes=15)).isoformat(timespec="seconds").replace("+00:00","Z"))
         self.assertEqual(result["discovery_window"], params)
         self.assertEqual(result["status"], "NBA_PROVIDER_OFFSET_BOUND")
+
+
+class PeriodDisplayTieBreakTests(unittest.TestCase):
+    def test_equal_rounded_signal_uses_lower_variance_then_earlier_period(self):
+        selected,tied=_select_clearest_period(
+            [0.1732,0.1730,0.1731,0.0100],
+            [80.62,54.12,60.00,31.04],3)
+        self.assertEqual(tied,[0,1,2])
+        self.assertEqual(selected,1)
 
 
 if __name__ == "__main__":

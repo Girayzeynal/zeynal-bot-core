@@ -55,7 +55,9 @@ def odds_quotes(observation,target,now):
     if type(published) is not int or not 0<published<=observed<=available<=now or now-published>300:
         raise ValueError('ODDS_PUBLISHER_CLOCK')
     return [wrap(target,'THE_ODDS_API',p['bookmaker']['name'],q['market'],q['period'],q['line'],q['prices'],observed,available,observation['sha256'],
-                 publisher_price_time_verified=True,published_at_utc=published,bookmaker_id=p['bookmaker']['id'],
+                 publisher_price_time_verified=True,
+                 handicap_orientation_verified=(q['market'] == 'HOME_HANDICAP'),
+                 published_at_utc=published,bookmaker_id=p['bookmaker']['id'],
                  source_receipt_sha256=s['receipt_sha256'],source_document_sha256=s['document_sha256']) for q in p['quotes']]
 
 
