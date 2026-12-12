@@ -169,7 +169,7 @@ def _sections(snapshot, timeline_info):
                "Orijinal snapshot değiştirilmedi.")
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
              f"Lig: {html.escape(league)}\nModel: {html.escape(model)}\n"
-             f"Model SHA: {html.escape(digest)}\nKaynak: {html.escape(source)}\n"
+             f"Model SHA: {html.escape(model_digest)}\nKaynak: {html.escape(source)}\n"
              "Kalibrasyon: NOT_CALIBRATED · Güven endeksi yok.\n"
              "V1/V3 adaylarının doğrulanmış lig kapsamı yoksa etkinleştirilmez.\n"
              "V2 katmanı bu üretim sunum yoluna dahil değildir.\n"
