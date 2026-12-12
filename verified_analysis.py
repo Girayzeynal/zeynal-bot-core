@@ -65,37 +65,66 @@ def _admit_market_quotes(observations, target, prediction_generated_at_utc):
     return admitted, rejected
 
 
-def _collect_market_evidence(target):
-    """Collect into a temporary receipt directory; never opens MarketSnapshotStore/SQLite."""
+def _collect_market_evidence(target, iddaa_bulletin=None):
+    """Collect existing IDDAA + native API adapters under their existing budgets."""
     from hybrid_engine.provider_access import shared_provider_access
     from hybrid_engine.provider_bridge import ProviderBridge
+    from hybrid_engine.evidence_consensus import summarize_market_coverage
     now = int(time.time())
     if target["fixture_start_utc"] - now <= 300:
         return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=None,
-                    prediction_generated_at_utc=now)
+                    prediction_generated_at_utc=now, diagnostics=dict(stage="MARKET_REVIEW",
+                    source_summary=summarize_market_coverage([])))
     with TemporaryDirectory(prefix="zeynal-market-memory-") as root:
-        bridge = ProviderBridge(shared_provider_access(), root, extended=False)
         context = dict(target, prediction_generated_at_utc=now)
+        fallback_quotes=[];fallback_status="NOT_CONFIGURED"
+        if iddaa_bulletin is not None:
+            try:
+                record=iddaa_bulletin.review(target["league"],context,return_observation=True)
+                if isinstance(record,dict):
+                    from hybrid_engine.production_markets import iddaa_quotes as parse_iddaa
+                    fallback_quotes=parse_iddaa(record,context,target,int(time.time()))
+                    fallback_quotes=[q for q in fallback_quotes if
+                        q["payload"].get("fixture_id")==target["fixture_id"] and
+                        q["payload"].get("fixture_start_utc")==target["fixture_start_utc"] and
+                        q["payload"].get("source_provider")=="IDDAA" and
+                        type(q["payload"].get("observed_at_utc")) is int and
+                        type(q["payload"].get("ingested_at_utc")) is int and
+                        0<q["payload"]["observed_at_utc"]<=q["payload"]["ingested_at_utc"]<=int(time.time())]
+                    fallback_status="IDDAA_QUOTES_VERIFIED" if fallback_quotes else "NO_EXACT_IDDAA_QUOTES"
+                else:
+                    fallback_status="IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE"
+            except (ValueError,KeyError,TypeError,OSError):
+                fallback_status="IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE"
+        bridge = ProviderBridge(shared_provider_access(), root, extended=False)
         report = bridge.collect(context, finalize_prediction_clock=True)
         generated = report.get("prediction_utc")
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
-            return dict(status=report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
-                        quotes=[], rejected=0, source_pin=None,
-                        prediction_generated_at_utc=generated or now)
+            summary=summarize_market_coverage(fallback_quotes)
+            return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
+                        report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
+                        quotes=fallback_quotes, rejected=0, source_pin=None,
+                        prediction_generated_at_utc=generated or now,
+                        diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
+                            source_summary=summary,error_code=report.get("status")))
         saved = bridge.read_receipt(pin)
-        if not isinstance(generated, int) or generated >= target["fixture_start_utc"] - 300:
-            return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=pin,
-                        prediction_generated_at_utc=generated or now)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
+        if not isinstance(generated, int) or generated >= target["fixture_start_utc"] - 300:
+            return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=pin,
+                        prediction_generated_at_utc=generated or now,
+                        diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status))
         provider = saved.get("providers", {}).get("THE_ODDS_API", {})
         quotes, rejected = _admit_market_quotes(provider.get("observations", []), target, generated)
+        quotes.extend(fallback_quotes)
         fixture_diag = provider.get("fixture_diagnostic")
+        summary=summarize_market_coverage(quotes)
         diagnostic = dict(stage="EVENT_DISCOVERY",
             error_code=(provider.get("error_codes") or [None])[0],
             fixture_reason=(fixture_diag or {}).get("reason"),
-            fixture_diagnostic=fixture_diag)
+            fixture_diagnostic=fixture_diag,iddaa_status=fallback_status,
+            source_summary=summary)
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
@@ -318,6 +347,9 @@ class VerifiedAnalyzeService:
         self.cache_sizes={}
         self.identity=UniversalAnalyzeService(fetcher=self.fetch)
         self._roster_evidence_tmp=TemporaryDirectory(prefix='zeynal-roster-evidence-')
+        self._market_evidence_tmp=TemporaryDirectory(prefix='zeynal-market-evidence-')
+        from hybrid_engine.iddaa_bulletin import Bulletin
+        self._iddaa_bulletin=Bulletin(Path(self._market_evidence_tmp.name)/'iddaa')
         self._nba_roster_reviewer=None
 
     def fetch(self,provider,url):
@@ -433,7 +465,7 @@ class VerifiedAnalyzeService:
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,input_clocks=inputs)
             try:
-                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target)
+                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target,self._iddaa_bulletin)
                 prediction_generated_at_utc=market_evidence.get('prediction_generated_at_utc') or int(time.time())
             except Exception as exc:
                 prediction_generated_at_utc=int(time.time())
