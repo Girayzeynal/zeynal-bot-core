@@ -52,6 +52,7 @@ def assess_player_input_eligibility(records, *, fixture_id, prediction_generated
                 and type(row.get("observed_at_utc")) is int
                 and 0 < row["published_at_utc"] <= row["observed_at_utc"] <= prediction_generated_at_utc
                 and isinstance(status_hash, str) and len(status_hash) == 64
+                and all(c in "0123456789abcdef" for c in status_hash.lower())
                 and isinstance(row.get("status_source_url"), str)
                 and row["status_source_url"].startswith("https://")
             )
