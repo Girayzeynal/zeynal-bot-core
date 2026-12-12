@@ -145,7 +145,7 @@ def _sections(snapshot, timeline_info):
                f"Lig: {html.escape(league)}\n"
                f"Fixture: {html.escape(str(snapshot.get('fixture_id', 'BİLİNMİYOR')))}\n"
                f"Kayıt SHA-256: {digest(snapshot)}\n"
-               f"V1 arşiv anahtarı: {html.escape(str(snapshot.get('league')))}:"
+               f"Kalıcı arşiv anahtarı: {html.escape(str(snapshot.get('league')))}:"
                f"{html.escape(str(snapshot.get('fixture_id')))}:"
                f"{html.escape(str(snapshot.get('model_digest')))}\n"
                "Özet, değiştirilemez snapshot ve kalıcı commit makbuzuyla eşleştirilir.")
