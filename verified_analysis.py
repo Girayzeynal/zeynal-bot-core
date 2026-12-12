@@ -324,7 +324,7 @@ class VerifiedAnalyzeService:
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
                 market_snapshot=market_evidence.get('quotes',[]),market_evidence_status=market_evidence.get('status','VERİ YOK'),
                 roster_evidence=roster_evidence,
-                missing_data=['pace','injuries','lineups','rotation'] + ([] if market_evidence.get('quotes') else ['market']),
+                missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
