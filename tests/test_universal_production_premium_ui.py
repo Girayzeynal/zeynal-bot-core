@@ -139,7 +139,7 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         cache = {}
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
         sections = next(iter(cache.values()))["sections"]
-        self.assertIn("Fixture sağlayıcısı: ESPN", sections["audit"])
+        self.assertIn("Fixture sağlayıcısı: VERIFIED_PROVIDER", sections["audit"])
         self.assertIn("Çok kaynaklı kanıt havuzu: MULTI_SOURCE | 3/16", sections["audit"])
         self.assertIn("Model güveni: NOT_CALIBRATED", sections["audit"])
         self.assertIn("gözlenen fark varyansı 18.25", sections["period"])
