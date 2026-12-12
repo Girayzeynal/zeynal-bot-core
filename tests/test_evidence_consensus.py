@@ -1,7 +1,7 @@
 import unittest
 
 from hybrid_engine.evidence_consensus import (
-    MAX_EVIDENCE_SOURCES, source_inventory, summarize_observations,
+    MAX_EVIDENCE_SOURCES, source_inventory, summarize_observations, summarize_market_coverage,
 )
 
 
@@ -52,6 +52,23 @@ class EvidenceConsensusTests(unittest.TestCase):
         self.assertEqual(result["source_count"], 16)
         self.assertEqual(result["rejected_source_count"], 3)
         self.assertEqual(len(result["sources"]), 16)
+
+    def test_market_coverage_counts_sources_only_on_exact_line_identity(self):
+        rows = [
+            dict(payload=dict(fixture_id="f1", period="FULL", market="TOTAL", line=220.5,
+                              source_provider="IDDAA", bookmaker="İddaa")),
+            dict(payload=dict(fixture_id="f1", period="FULL", market="TOTAL", line=220.5,
+                              source_provider="THE_ODDS_API", bookmaker_id="book-a")),
+            dict(payload=dict(fixture_id="f1", period="FULL", market="TOTAL", line=221.5,
+                              source_provider="API_BASKETBALL", bookmaker_id="book-b")),
+        ]
+        result = summarize_market_coverage(rows)
+        self.assertEqual(result["status"], "MULTI_SOURCE_QUOTES")
+        exact = next(x for x in result["entities"] if x["identity"]["line"] == 220.5)
+        self.assertEqual(exact["source_count"], 2)
+        self.assertEqual(exact["status"], "MULTI_SOURCE_QUOTES")
+        other = next(x for x in result["entities"] if x["identity"]["line"] == 221.5)
+        self.assertEqual(other["status"], "SINGLE_SOURCE_UNCONFIRMED")
 
 
 if __name__ == "__main__":
