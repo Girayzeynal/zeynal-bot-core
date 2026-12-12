@@ -136,17 +136,22 @@ def _sections(snapshot, timeline_info):
     source = str(snapshot.get("provider") or "BİLİNMİYOR")
     market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
               "piyasa teklifi yok: VERİ YOK.\nEdge veya bahis yönü üretilmedi.")
-    roster = ("🏥 <b>KADRO / SAKATLIK / ROTASYON</b>\n"
-              "Maç ve tahmin zamanına bağlanmış doğrulanmış oyuncu verisi yok: VERİ YOK.\n"
-              "S1 tarihsel rotasyon: ADAY HAZIR DEĞİL.\n"
-              "S2 koşullu OUT: ADAY HAZIR DEĞİL.\n"
-              "S0_CAL sapma düzeltmesi: ADAY HAZIR DEĞİL.\n"
-              "Oyuncu etkisi mevcut tahmine uygulanmadı.")
+    assessment = snapshot.get("player_input_assessment") or {}
+    signals = assessment.get("signals") or {}
+    eligible = assessment.get("eligible") is True
+    gate = "UYGUNLUK KAPISI: VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UYGUNLUK KAPISI: UNVERIFIED_NO_PLAYER_INPUTS"
+    roster = ("🏥 <b>KADRO / SAKATLIK / ROTASYON</b>\\n"
+              + html.escape(gate) + "\\n"
+              + "S1 tarihsel rotasyon: " + ("KANIT VAR" if signals.get("S1") is True else "ADAY HAZIR DEĞİL") + "\\n"
+              + "S2 koşullu OUT: " + ("KANIT VAR" if signals.get("S2") is True else "ADAY HAZIR DEĞİL") + "\\n"
+              + "S0_CAL sapma düzeltmesi: " + ("KANIT VAR" if signals.get("S0_CAL") is True else "ADAY HAZIR DEĞİL") + "\\n"
+              + ("Doğrulanmış oyuncu girdisi uygunluk kapısından geçti." if eligible else
+                 "Oyuncu etkisi mevcut tahmine uygulanmadı; veri yok veya kanıt yetersiz."))
     archive = ("🗃 <b>İLK TAHMİN — ARŞİV</b>\n"
                "Gösterilen kayıt, analiz servisinin döndürdüğü aynı snapshot'tır.\n"
                f"Lig: {html.escape(league)}\n"
                f"Fixture: {html.escape(str(snapshot.get('fixture_id', 'BİLİNMİYOR')))}\n"
-               f"Kayıt SHA-256: {html.escape(str(snapshot.get('snapshot_sha256') or 'ayrı kaydedilmemiş'))}\n"
+               f"Kayıt SHA-256: {html.escape(str(snapshot.get('record_sha256') or 'Kayıt hash alanı yok'))}\n"
                "Ayrı bir V1 arşiv kimliği bu raporda doğrulanmadı: VERİ YOK. "
                "Orijinal snapshot değiştirilmedi.")
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
