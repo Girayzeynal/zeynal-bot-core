@@ -240,6 +240,7 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertEqual(result["status"],"PROVIDER_KEY_UNAVAILABLE")
 
     def test_unverified_official_pdf_does_not_vote_in_cross_source_consensus(self):
+        from hybrid_engine.current_roster import PREFIX
         pdf_url="https://official.nba.com/injury-report/test.pdf"
         class FakeReviewer:
             def review(self,context):
