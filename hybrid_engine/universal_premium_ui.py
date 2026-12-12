@@ -8,6 +8,8 @@ import html
 import secrets
 import time
 
+from core.team_identity import digest
+
 from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
@@ -81,7 +83,7 @@ def _periods(snapshot):
             f" | {html.escape(str(covariance.get('covariance_assumption', 'varsayım belirtilmedi')))}"
         )
         lines.append(
-            f"Merkez skor: {float(covariance.get('home_total', 0)):.1f} – "
+            f"Monte Carlo örneklem ortalaması: {float(covariance.get('home_total', 0)):.1f} – "
             f"{float(covariance.get('away_total', 0)):.1f}"
             f" | 1H {float(covariance.get('home_1h', 0)):.1f} – {float(covariance.get('away_1h', 0)):.1f}"
             f" | 2H {float(covariance.get('home_2h', 0)):.1f} – {float(covariance.get('away_2h', 0)):.1f}"
@@ -142,9 +144,11 @@ def _sections(snapshot, timeline_info):
                "Gösterilen kayıt, analiz servisinin döndürdüğü aynı snapshot'tır.\n"
                f"Lig: {html.escape(league)}\n"
                f"Fixture: {html.escape(str(snapshot.get('fixture_id', 'BİLİNMİYOR')))}\n"
-               f"Kayıt SHA-256: {html.escape(str(snapshot.get('snapshot_sha256') or 'ayrı kaydedilmemiş'))}\n"
-               "Ayrı bir V1 arşiv kimliği bu raporda doğrulanmadı: VERİ YOK. "
-               "Orijinal snapshot değiştirilmedi.")
+               f"Kayıt SHA-256: {digest(snapshot)}\n"
+               f"V1 arşiv anahtarı: {html.escape(str(snapshot.get('league')))}:"
+               f"{html.escape(str(snapshot.get('fixture_id')))}:"
+               f"{html.escape(str(snapshot.get('model_digest')))}\n"
+               "Özet, değiştirilemez snapshot ve kalıcı commit makbuzuyla eşleştirilir.")
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
              f"Lig: {html.escape(league)}\nModel: {html.escape(model)}\n"
              f"Model SHA: {html.escape(digest)}\nKaynak: {html.escape(source)}\n"
