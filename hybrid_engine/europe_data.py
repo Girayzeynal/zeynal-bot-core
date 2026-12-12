@@ -124,11 +124,13 @@ def render_iddaa_market_quotes(quotes):
 
 
 class EuropeanDataReview:
-    def __init__(self,services,bridge,directory,*,getter=fetch,clock=time.time,roster_store=None,native_roster_getter=None,injury_advisory_getter=None,public_news_hub=None):
+    def __init__(self,services,bridge,directory,*,getter=fetch,clock=time.time,roster_store=None,native_roster_getter=None,injury_advisory_getter=None,public_news_hub=None,iddaa_bulletin=None):
         self.services=services;self.bridge=bridge;self.root=local_path(directory)
         self.getter=getter;self.clock=clock;self.cache={};self.catalogs={};self.lock=threading.Lock()
-        from hybrid_engine.iddaa_bulletin import Bulletin
-        self.iddaa_bulletin=Bulletin(self.root/'iddaa')
+        if iddaa_bulletin is None:
+            from hybrid_engine.iddaa_bulletin import Bulletin
+            iddaa_bulletin=Bulletin(self.root/'iddaa')
+        self.iddaa_bulletin=iddaa_bulletin
         # A shared, explicitly verified packet store. Empty is NOT a live feed.
         # The roster view only reads evidence; numerical model inputs are unchanged.
         self.roster_store=roster_store
