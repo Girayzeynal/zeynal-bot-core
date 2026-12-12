@@ -113,7 +113,9 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                         0<q["payload"]["observed_at_utc"]<=q["payload"]["ingested_at_utc"]<=int(time.time())]
                     fallback_status="IDDAA_QUOTES_VERIFIED" if fallback_quotes else "NO_EXACT_IDDAA_QUOTES"
                 else:
-                    fallback_status=_iddaa_status_code(record)
+                    failure=getattr(iddaa_bulletin,'last_failure',None)
+                    fallback_status=(failure.get('code') if isinstance(failure,dict) and failure.get('code')
+                                     else _iddaa_status_code(record))
             except ValueError as exc:
                 fallback_status=("CONFLICT" if str(exc) in
                     ("IDDAA_FIXTURE_BINDING","IDDAA_FIXTURE_OR_CLOCK")
@@ -137,6 +139,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                         quotes=fallback_quotes, rejected=0, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
+                            iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
                             source_summary=summary,provider_sources=provider_sources,
                             error_code=report.get("status")))
         saved = bridge.read_receipt(pin)
@@ -152,9 +155,13 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         fixture_diag = provider.get("fixture_diagnostic")
         summary=summarize_market_coverage(quotes)
         diagnostic = dict(stage="EVENT_DISCOVERY",
+            provider_status=provider.get("status"),
             error_code=(provider.get("error_codes") or [None])[0],
             fixture_reason=(fixture_diag or {}).get("reason"),
-            fixture_diagnostic=fixture_diag,iddaa_status=fallback_status,
+            fixture_diagnostic=fixture_diag,
+            discovery_window=provider.get("discovery_window"),
+            iddaa_status=fallback_status,
+            iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
             source_summary=summary,
             provider_sources=[dict(source=k) for k,v in saved.get("providers",{}).items()
                 if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")])
@@ -529,7 +536,12 @@ class VerifiedAnalyzeService:
                 if code=='NBA':
                     if self._nba_roster_reviewer is None:
                         from hybrid_engine.current_roster import CurrentRosterReview
-                        self._nba_roster_reviewer=CurrentRosterReview(Path(self._roster_evidence_tmp.name)/'nba')
+                        # Read-only fallback: consume only already archived, hash-pinned
+                        # official CDN links. /analyze never creates or mutates this archive.
+                        archive_path=Path(os.getenv('NBA_OFFICIAL_REPORT_ARCHIVE','/data/official-reports'))
+                        report_archive=archive_path if archive_path.is_dir() else None
+                        self._nba_roster_reviewer=CurrentRosterReview(
+                            Path(self._roster_evidence_tmp.name)/'nba', report_archive=report_archive)
                     roster_evidence=await asyncio.to_thread(_collect_roster_evidence,roster_target,self._nba_roster_reviewer)
                     prediction_generated_at_utc=max(prediction_generated_at_utc,
                         roster_evidence.get("evidence_available_at_utc", prediction_generated_at_utc))
@@ -622,6 +634,9 @@ class VerifiedAnalyzeService:
                         error_code=market_evidence.get('diagnostics',{}).get('error_code'),
                         fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
                         fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
+                        provider_status=market_evidence.get('diagnostics',{}).get('provider_status'),
+                        discovery_window=market_evidence.get('diagnostics',{}).get('discovery_window'),
+                        iddaa_failure=market_evidence.get('diagnostics',{}).get('iddaa_failure'),
                         source_summary=market_evidence.get('diagnostics',{}).get('source_summary',{}),
                         iddaa_status=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED'))),
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
@@ -659,7 +674,8 @@ def render_analysis(p):
         profile=layer['historical_profile'];adjust=layer['injury_rotation'];cov=layer['covariance_simulation']
         lines.append(f"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}")
         lines.append(f"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)")
-        lines.append('TARİHSEL EŞLEŞME: ham son 10 maç çeyrek ortalaması; dinlenme düzeltmesi uygulanmaz.')
+        lines.append('HAM TARİHSEL EŞLEŞME: son 10 maçın eşleşme matrisi; dinlenme ve oyuncu düzeltmesi uygulanmaz.')
+        lines.append('MODEL PERİYOT PROJEKSİYONU: üstteki çeyrek skorları; dinlenme düzeltmesi ve doğrulanmış oyuncu girdisi varsa onun etkisi uygulanır.')
         tie=profile.get('clearest_period_tie_break','ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD')
         candidates=', '.join(profile.get('clearest_period_candidates',[])) or profile['clearest_period']
         lines.append(f"S/G eşitlik kuralı: {esc(tie)} | adaylar {esc(candidates)} | eşitlikte düşük varyans, sonra erken periyot.")
@@ -670,7 +686,10 @@ def render_analysis(p):
                 lines.append(f"PERİYOT PROJEKSİYONU dinlenme düzeltmesi {label}: dinlenme {item.get('rest_days','VERİ YOK')} gün | B2B {item.get('b2b','VERİ YOK')} | skor Δ {float(item.get('score_delta',0.0)):+.2f} | {esc(item.get('status','REST_HISTORY_UNAVAILABLE'))} ({esc(item.get('timezone','America/New_York'))})")
         for q in range(4):
             row=profile['matchup'][q]
-            lines.append(f"{row['period']} tarihsel eşleşme: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f}")
+            lines.append(f"{row['period']} HAM TARİHSEL: {row['home_expected']:.1f}-{row['away_expected']:.1f} | fark {row['expected_margin']:+.1f} | varyans {row.get('margin_variance',0.0):.2f} | S/G {row.get('signal_to_noise',0.0):.3f}")
+            projected_home=adjust['home']['adjusted_quarters'][q]
+            projected_away=adjust['away']['adjusted_quarters'][q]
+            lines.append(f"{row['period']} MODEL PROJEKSİYONU: {projected_home:.2f}-{projected_away:.2f} | ham tarihsel satırdan ayrı; dinlenme/oyuncu düzeltmesi uygulanmış değer")
         lines.append('<b>Sakatlık/rotasyon düzeltmesi</b>')
         for side,label in (('home','Ev'),('away','Dep')):
             raw=adjust[side]['raw_quarters'];rev=adjust[side]['adjusted_quarters']
@@ -701,6 +720,12 @@ def render_analysis(p):
         lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | {esc(market_sources.get('status','VERİ YOK'))} | kaynak {market_sources.get('source_count',0)} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | IDDAA {esc(market_diag.get('iddaa_status','NOT_CONFIGURED'))} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
         if market_diag.get('fixture_reason'):
             lines.append('Piyasa alt nedeni: '+esc(market_diag['fixture_reason']))
+        window=market_diag.get('discovery_window')
+        if isinstance(window,dict) and window.get('commenceTimeFrom') and window.get('commenceTimeTo'):
+            lines.append('Sağlayıcı olay sorgu penceresi UTC: '+esc(window['commenceTimeFrom'])+' → '+esc(window['commenceTimeTo']))
+        iddaa_failure=market_diag.get('iddaa_failure')
+        if isinstance(iddaa_failure,dict) and iddaa_failure.get('http_status') is not None:
+            lines.append('İddaa erişim tanısı: '+esc(str(iddaa_failure.get('code')))+' | HTTP '+str(iddaa_failure['http_status']))
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",

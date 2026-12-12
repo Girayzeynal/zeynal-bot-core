@@ -243,7 +243,14 @@ class ProviderBridge:
         if events['status'] != 'DOCUMENT_RECEIVED':
             return dict(status=events['status'], observations=[])
         if not isinstance(events['document'], list):
-            return dict(status='INVALID_PROVIDER_SCHEMA', observations=[])
+            return dict(status='INVALID_PROVIDER_SCHEMA', observations=[],
+                        operation='EVENT_DISCOVERY', discovery_window=discovery_window)
+        if not events['document']:
+            from hybrid_engine.provider_diagnostics import fixture_diagnostic
+            return dict(status='EMPTY_PROVIDER_EVENT_LIST', observations=[],
+                        error_codes=['EMPTY_PROVIDER_EVENT_LIST'], operation='EVENT_DISCOVERY',
+                        fixture_diagnostic=fixture_diagnostic([], snapshot),
+                        discovery_window=discovery_window, source_pin=self._save(events))
         from hybrid_engine.provider_identity import bind
         try:
             event,binding=bind(events,snapshot,asof_utc=int(self.clock()))

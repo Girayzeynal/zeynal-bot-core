@@ -482,11 +482,18 @@ class CurrentRosterReview:
                     # Optional research fallback, ONLY for a real index 403.
                     # Never enumerate timestamps, retry denied HTML or assert
                     # that a user-supplied CDN link is the globally latest PDF.
-                    if self.report_archive is None or not self.last_source_failure or self.last_source_failure['http_status']!=403:
+                    if not self.last_source_failure or self.last_source_failure['http_status']!=403:
+                        raise
+                    if self.report_archive is None or not self.report_archive.is_dir():
+                        base['index_failure']=dict(stage='INDEX_FETCH',http_status=403,
+                            fallback='NO_READ_ONLY_OFFICIAL_REPORT_ARCHIVE_CONFIGURED')
                         raise
                     from hybrid_engine.official_report_link import select_link,reference,MAX_AGE
                     selected=select_link(self.report_archive,context['season'],int(self.clock()))
-                    if selected is None: raise
+                    if selected is None:
+                        base['index_failure']=dict(stage='INDEX_FETCH',http_status=403,
+                            fallback='NO_FRESH_HASH_PINNED_EXPLICIT_OFFICIAL_PDF')
+                        raise
                     explicit,entry_pin=selected
                     ref=reference(explicit['url'],int(self.clock()))
                     base.update(official_discovery_mode='EXPLICIT_OFFICIAL_CDN_LINK',latest_report_verified=False,
@@ -554,6 +561,10 @@ class CurrentRosterReview:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
                     base['official_http_status']=self.last_source_failure['http_status']
+                    if stage=='INDEX_FETCH' and self.last_source_failure['http_status']==403:
+                        base['official_code']='ROSTER_INDEX_HTTP_403_ACCESS_DENIED'
+                        base.setdefault('index_failure',dict(stage='INDEX_FETCH',http_status=403,
+                            fallback='NO_VERIFIED_FALLBACK_USED'))
                 base['warnings'].append('OFFICIAL_REPORT_UNAVAILABLE_OR_UNVERIFIED')
             now = int(self.clock()); base['observed_at_utc'] = now
             base['valid_until_utc'] = min([context['fixture_start_utc'], now+TTL]+
