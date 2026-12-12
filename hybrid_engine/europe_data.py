@@ -289,7 +289,16 @@ class EuropeanDataReview:
             except (ValueError,KeyError,TypeError,TimeoutError,OSError):
                 public_news=dict(status='PUBLIC_NEWS_SOURCE_UNAVAILABLE',sources=[],
                                  player_status_verified=False,model_input=False)
-            lines.extend(['',html.escape(render_public_news(public_news))])
+            from hybrid_engine.evidence_consensus import source_inventory
+            public_inventory=source_inventory(public_news.get('sources',[]),source_field='source')
+            public_news['source_inventory']=public_inventory
+            lines.extend(['','Çok kaynaklı Avrupa haber taraması: '+public_inventory['status']+
+                ' | '+str(public_inventory['source_count'])+'/16 kaynak | '+
+                (', '.join(public_inventory['sources']) if public_inventory['sources'] else 'VERİ YOK')+
+                ' | yalnızca kaynak/haber adayı; maç kadrosu kanıtı değildir.',
+                html.escape(render_public_news(public_news))])
+        else:
+            public_inventory=dict(status='NOT_CONFIGURED',source_count=0,sources=[],source_limit=16)
         if verified_records:
             lines.extend(['',evidence_view,
                           'Bu paket ilk tahmin kesitinden önce yayımlanmış kanıtı gösterir; dakika/rotasyon/model etkisi değildir.'])
@@ -304,6 +313,7 @@ class EuropeanDataReview:
             native_season_player_directory=native_report,
             secondary_current_injury_advisory=advisory,
             public_news_candidate_review=public_news,
+            public_news_source_inventory=public_inventory,
             public_news_model_input=False,
             secondary_injury_adapter_attached=(league=='EUROLEAGUE' and self.injury_advisory_getter is not None),
             secondary_injury_last_status=advisory['status'] if advisory else 'NOT_QUERIED',
