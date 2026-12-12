@@ -91,6 +91,8 @@ class RosterEvidenceOrchestrationTests(unittest.TestCase):
         self.assertEqual(packet["source_count"],2)
         self.assertEqual(packet["evidence_available_at_utc"],116)
         self.assertEqual(packet["diagnostics"]["candidate_count"],1)
+        self.assertEqual(packet["diagnostics"]["outcome"], "COMPLETED")
+        self.assertEqual(packet["diagnostics"]["official_fixture_rows"], 1)
         self.assertEqual(len(packet["player_candidates"]),1)
         assessment=assess_player_input_eligibility(packet["player_candidates"],
             fixture_id="fixture-x",prediction_generated_at_utc=120,fixture_start_utc=300,
