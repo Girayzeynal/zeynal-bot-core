@@ -76,9 +76,11 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                     prediction_generated_at_utc=now, diagnostics=dict(stage="MARKET_REVIEW",
                     source_summary=summarize_market_coverage([])))
     with TemporaryDirectory(prefix="zeynal-market-memory-") as root:
+        from concurrent.futures import ThreadPoolExecutor
         context = dict(target, prediction_generated_at_utc=now)
-        fallback_quotes=[];fallback_status="NOT_CONFIGURED"
-        if iddaa_bulletin is not None:
+        def collect_iddaa():
+            fallback_quotes=[];fallback_status="NOT_CONFIGURED"
+            if iddaa_bulletin is None:return fallback_quotes,fallback_status
             try:
                 record=iddaa_bulletin.review(target["league"],context,return_observation=True)
                 if isinstance(record,dict):
@@ -100,8 +102,12 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                     else "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE")
             except (KeyError,TypeError,OSError):
                 fallback_status="IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE"
+            return fallback_quotes,fallback_status
         bridge = ProviderBridge(shared_provider_access(), root, extended=False)
-        report = bridge.collect(context, finalize_prediction_clock=True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            iddaa_future=pool.submit(collect_iddaa)
+            report = bridge.collect(context, finalize_prediction_clock=True)
+            fallback_quotes,fallback_status=iddaa_future.result()
         generated = report.get("prediction_utc")
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
