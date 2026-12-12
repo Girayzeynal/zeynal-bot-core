@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock,patch
 
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
@@ -13,9 +13,6 @@ from hybrid_engine.data import Abstain
 from hybrid_engine.player_minutes import projection,validate_minutes,MinutesArchive,historical_minutes,capped_rotation,verified_rotation_inputs
 from hybrid_engine.player_inputs import validate_witness,assess_player_input_eligibility
 from hybrid_engine.period_decision_layer import injury_rotation_adjustment
-
-NOW=int(datetime(2026,11,16,16,tzinfo=timezone.utc).timestamp())
-
 
 def inputs(fixture='future',start=None,now=NOW):
     start=now+3600 if start is None else start
