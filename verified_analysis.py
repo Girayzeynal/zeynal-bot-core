@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 from statistics import mean,pstdev
 import time
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from core.team_identity import digest
@@ -32,6 +33,55 @@ MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
 MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','hybrid_engine/period_decision_layer.py')})
 _receipts=ContextVar('analysis_receipts',default=None)
+
+
+def _admit_market_quotes(observations, target, prediction_generated_at_utc):
+    """Return only fixture-bound native quotes available before prediction time."""
+    from hybrid_engine.production_markets import odds_quotes
+    admitted = []
+    rejected = 0
+    for observation in observations or []:
+        try:
+            rows = odds_quotes(observation, target, prediction_generated_at_utc)
+            for row in rows:
+                payload = row["payload"]
+                if (payload.get("fixture_id") != target["fixture_id"] or
+                        payload.get("fixture_start_utc") != target["fixture_start_utc"] or
+                        payload.get("observed_at_utc", 0) > prediction_generated_at_utc or
+                        payload.get("ingested_at_utc", 0) > prediction_generated_at_utc):
+                    raise ValueError("MARKET_FIXTURE_OR_GENERATION_CLOCK_MISMATCH")
+                admitted.append(row)
+        except (ValueError, KeyError, TypeError):
+            rejected += 1
+    return admitted, rejected
+
+
+def _collect_market_evidence(target):
+    """Collect into a temporary receipt directory; never opens MarketSnapshotStore/SQLite."""
+    from hybrid_engine.provider_access import shared_provider_access
+    from hybrid_engine.provider_bridge import ProviderBridge
+    now = int(time.time())
+    if target["fixture_start_utc"] - now <= 300:
+        return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=None,
+                    prediction_generated_at_utc=now)
+    with TemporaryDirectory(prefix="zeynal-market-memory-") as root:
+        bridge = ProviderBridge(shared_provider_access(), root, extended=False)
+        context = dict(target, prediction_generated_at_utc=now)
+        report = bridge.collect(context, finalize_prediction_clock=True)
+        generated = report.get("prediction_utc")
+        pin = report.get("source_pin")
+        if not isinstance(pin, str) or len(pin) != 64:
+            return dict(status=report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
+                        quotes=[], rejected=0, source_pin=None,
+                        prediction_generated_at_utc=generated or now)
+        saved = bridge.read_receipt(pin)
+        if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
+            raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
+        provider = saved.get("providers", {}).get("THE_ODDS_API", {})
+        quotes, rejected = _admit_market_quotes(provider.get("observations", []), target, generated)
+        return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
+                    quotes=quotes, rejected=rejected, source_pin=pin,
+                    prediction_generated_at_utc=generated)
 
 
 def project_scores(history,home_id,away_id,player_inputs=None):
@@ -144,6 +194,15 @@ class VerifiedAnalyzeService:
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
             prediction_generated_at_utc=int(time.time())
+            market_target=dict(league=code,season=report['season_id'],fixture_id=g['canonical_id'],
+                home_team_id=report['home']['provider_id'],away_team_id=report['away']['provider_id'],
+                fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],
+                model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,input_clocks=inputs)
+            try:
+                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target)
+                prediction_generated_at_utc=market_evidence.get('prediction_generated_at_utc') or prediction_generated_at_utc
+            except Exception:
+                market_evidence=dict(status='MARKET_EVIDENCE_UNAVAILABLE',quotes=[],rejected=0,source_pin=None)
             # No source record is admitted unless the fail-closed evidence gate
             # explicitly proves fixture, official status, clock and rotation.
             from hybrid_engine.player_inputs import assess_player_input_eligibility
@@ -169,7 +228,8 @@ class VerifiedAnalyzeService:
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
-                missing_data=['pace','injuries','lineups','rotation','market'],
+                market_snapshot=market_evidence.get('quotes',[]),market_evidence_status=market_evidence.get('status','VERİ YOK'),
+                missing_data=['pace','injuries','lineups','rotation'] + ([] if market_evidence.get('quotes') else ['market']),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
