@@ -12,7 +12,8 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from core.team_identity import digest
-from hybrid_engine.provider_access import (credentials, ProviderAccess, get_document, NoRedirect, MAX_BYTES,\n    shared_provider_access, _reset_shared_provider_access_for_tests)
+from hybrid_engine.provider_access import (credentials, ProviderAccess, get_document, NoRedirect, MAX_BYTES,
+    shared_provider_access, _reset_shared_provider_access_for_tests)
 from hybrid_engine.provider_bridge import ProviderBridge, odds_observations, matches, render
 from hybrid_engine.market_views import assess
 from tests.test_market_observations import setup_native
