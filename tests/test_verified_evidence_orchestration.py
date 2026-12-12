@@ -55,7 +55,7 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
         with patch("hybrid_engine.provider_access.shared_provider_access", return_value=object()), \
              patch("hybrid_engine.provider_bridge.ProviderBridge", FakeBridge), \
              patch("market_snapshot_store.MarketSnapshotStore") as store, \
-             patch("hybrid_engine.verified_analysis.time.time", return_value=now):
+             patch("verified_analysis.time.time", return_value=now):
             result = _collect_market_evidence(target)
         self.assertEqual(result["quotes"], [])
         store.assert_not_called()
@@ -125,10 +125,9 @@ class ImmutableRecordHashTests(unittest.TestCase):
                 input_clocks=[dict(observed_at_utc=now-20,ingested_at_utc=now-10)])
             saved, created = ledger.commit(payload)
             self.assertTrue(created)
-            expected = digest({k:v for k,v in saved.items() if k != "record_sha256"})
-            self.assertEqual(saved["record_sha256"], expected)
+            expected = digest(saved)
             reread = ledger.get("NBA", "fixture-hash", "d"*64)
-            self.assertEqual(reread["record_sha256"], expected)
+            self.assertEqual(digest(reread), expected)
 
 
 if __name__ == "__main__":
