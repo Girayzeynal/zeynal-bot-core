@@ -100,6 +100,12 @@ def summarize_market_coverage(quotes, *, maximum=MAX_EVIDENCE_SOURCES):
         payload = (wrapped.get("payload", {}) if isinstance(wrapped, dict)
                    else getattr(wrapped, "payload", {}))
         source = payload.get("source_provider") if isinstance(payload,dict) else None
+        if not isinstance(source,str) or not source.strip():
+            from urllib.parse import urlsplit
+            host=urlsplit(str(payload.get("source_url") or "")).hostname or ""
+            source=({"api.the-odds-api.com":"THE_ODDS_API",
+                     "v1.basketball.api-sports.io":"API_BASKETBALL",
+                     "www.iddaa.com":"IDDAA","iddaa.com":"IDDAA"}.get(host,host.upper()))
         if not isinstance(source, str) or not source.strip():
             continue
         rows.append(dict(fixture_id=payload.get("fixture_id"),
