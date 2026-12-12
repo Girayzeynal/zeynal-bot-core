@@ -91,9 +91,14 @@ def _collect_market_evidence(target):
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
         provider = saved.get("providers", {}).get("THE_ODDS_API", {})
         quotes, rejected = _admit_market_quotes(provider.get("observations", []), target, generated)
+        fixture_diag = provider.get("fixture_diagnostic")
+        diagnostic = dict(stage="EVENT_DISCOVERY",
+            error_code=(provider.get("error_codes") or [None])[0],
+            fixture_reason=(fixture_diag or {}).get("reason"),
+            fixture_diagnostic=fixture_diag)
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
-                    prediction_generated_at_utc=generated)
+                    prediction_generated_at_utc=generated, diagnostics=diagnostic)
 
 
 def _collect_roster_evidence(target, reviewer):
@@ -133,8 +138,12 @@ def _collect_roster_evidence(target, reviewer):
         normalized.append({k:item[k] for k in ("team_id","player_id","status","published_at_utc","source_url")})
         if item["player_id"]:
             paired.setdefault((item["team_id"],item["player_id"]),[]).append(item)
+    # Source collection completes after initial preflight. Its receipt clock
+    # must be included in the actual forecast publication clock.
+    evidence_available_at_utc = max(target["prediction_generated_at_utc"],
+        review.get("observed_at_utc", target["prediction_generated_at_utc"]))
     assessed = assess_roster_evidence(normalized,
-        prediction_utc=target["prediction_generated_at_utc"],
+        prediction_utc=evidence_available_at_utc,
         fixture_start_utc=target["fixture_start_utc"],
         home_team_id=str(target["home_team_id"]), away_team_id=str(target["away_team_id"]))
     candidates = []
@@ -173,7 +182,20 @@ def _collect_roster_evidence(target, reviewer):
         records=assessed["records"], rejected_count=assessed["rejected_count"],
         conflict_count=assessed["conflict_count"], player_candidates=candidates,
         model_input=False, source_count=len(receipts),
-        review_sha256=digest(review), official_report=official.get("source_url"))
+        review_sha256=digest(review), official_report=official.get("source_url"),
+        evidence_available_at_utc=evidence_available_at_utc,
+        diagnostics=dict(stage="ROSTER_EVIDENCE_JOIN",
+            official_extraction_status=review.get("official_extraction_status"),
+            official_parsed_rows=review.get("official_parsed_rows", 0),
+            official_fixture_rows=review.get("official_fixture_rows", 0),
+            official_pdf_clock_verified=review.get("official_pdf_clock_verified") is True,
+            official_report_timestamp_utc=official.get("report_timestamp_utc"),
+            review_observed_at_utc=review.get("observed_at_utc"),
+            candidate_count=len(candidates),
+            player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),
+            candidate_block_reason=(None if candidates else
+                "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
+                else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
 
 def _et_day(timestamp):
@@ -376,6 +398,8 @@ class VerifiedAnalyzeService:
                         from hybrid_engine.current_roster import CurrentRosterReview
                         self._nba_roster_reviewer=CurrentRosterReview(Path(self._roster_evidence_tmp.name)/'nba')
                     roster_evidence=await asyncio.to_thread(_collect_roster_evidence,roster_target,self._nba_roster_reviewer)
+                    prediction_generated_at_utc=max(prediction_generated_at_utc,
+                        roster_evidence.get("evidence_available_at_utc", prediction_generated_at_utc))
                 else:
                     roster_evidence=dict(status='ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE',records=[],
                         player_candidates=[],model_input=False,source_count=0)
@@ -405,7 +429,9 @@ class VerifiedAnalyzeService:
             # The same service fetcher provides the central positive cache and source receipts.
             rotation_before=len(roster_evidence.get('player_candidates',[]))
             rotation_diagnostics=dict(stage='ROTATION_HISTORY',outcome='NOT_RUN_NO_CANDIDATES',
-                candidates_before=rotation_before,candidates_after=rotation_before,required_games=6)
+                candidates_before=rotation_before,candidates_after=rotation_before,required_games=6,
+                error_code=(roster_evidence.get('diagnostics',{}).get('candidate_block_reason')
+                    if rotation_before==0 else None))
             if code=='NBA' and rotation_before:
                 try:
                     from hybrid_engine.player_minutes import verified_rotation_inputs
@@ -458,7 +484,9 @@ class VerifiedAnalyzeService:
                         accepted=len(market_evidence.get('quotes',[])),
                         rejected=market_evidence.get('rejected',0),
                         status=market_evidence.get('status','VERİ YOK'),
-                        error_code=market_evidence.get('diagnostics',{}).get('error_code'))),
+                        error_code=market_evidence.get('diagnostics',{}).get('error_code'),
+                        fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
+                        fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'))),
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
@@ -510,6 +538,8 @@ def render_analysis(p):
         lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
         lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
         lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
+        if market_diag.get('fixture_reason'):
+            lines.append('Piyasa alt nedeni: '+esc(market_diag['fixture_reason']))
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
