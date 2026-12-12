@@ -241,7 +241,8 @@ class VerifiedAnalyzeService:
         token=_receipts.set([])
         try:
             if self.configuration_error:return dict(status='ABSTAIN',html=html.escape(self.configuration_error))
-            if resolve_league(league).code not in ('NBA','EUROLEAGUE'):
+            code = resolve_league(league).code
+            if code not in ('NBA','EUROLEAGUE'):
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
