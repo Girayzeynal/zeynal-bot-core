@@ -182,6 +182,16 @@ def score_cards(snapshot,created):
         lines.append(f"Ajan: {c['agent_nba_archived_summary_count']} geçmiş maç belgesi model girdisinde kullanıldı.")
     if 'agent_europe_box_sources' in c:
         lines.append(f"Ajan: {len(c['agent_europe_box_sources'])} Avrupa geçmiş box belgesi aday girdi; kabul edilen box: {c.get('box_rows_accepted',0)}.")
+    agent_sources=[]
+    for item in c.get('agent_europe_box_sources') or []:
+        source=(item.get('source') or item.get('provider') or item.get('publisher')) if isinstance(item,dict) else item
+        if isinstance(source,str) and source.strip():agent_sources.append(source.strip().upper())
+    if c.get('agent_nba_archived_summary_count',0)>0:agent_sources.append('ESPN_ARCHIVE_AGENT')
+    base_source=snapshot.get('provider') or x.get('provider') or x.get('source_provider')
+    if isinstance(base_source,str) and base_source.strip():agent_sources.append(base_source.strip().upper())
+    agent_sources=sorted(set(agent_sources))[:16]
+    source_state='MULTI_SOURCE' if len(agent_sources)>1 else 'SINGLE_SOURCE_UNCONFIRMED' if agent_sources else 'VERİ YOK'
+    lines.append('MODEL / KAYNAK: '+source_state+' | '+str(len(agent_sources))+'/16 | '+(', '.join(agent_sources) if agent_sources else 'kaynak izi yok'))
     player=c.get('player') or {};pace=c.get('possession') or {}
     if player.get('active_for_primary_score'):
         d=player['player_delta']
