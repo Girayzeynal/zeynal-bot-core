@@ -102,7 +102,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
             summary=summarize_market_coverage(fallback_quotes)
-            provider_sources=[dict(source=k) for k in (report.get("providers") or {})]
+            provider_sources=[dict(source=k) for k,v in (report.get("providers") or {}).items()
+                if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")]
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
                         report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
                         quotes=fallback_quotes, rejected=0, source_pin=None,
@@ -127,7 +128,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             fixture_reason=(fixture_diag or {}).get("reason"),
             fixture_diagnostic=fixture_diag,iddaa_status=fallback_status,
             source_summary=summary,
-            provider_sources=[dict(source=k) for k in saved.get("providers",{})])
+            provider_sources=[dict(source=k) for k,v in saved.get("providers",{}).items()
+                if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")])
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
