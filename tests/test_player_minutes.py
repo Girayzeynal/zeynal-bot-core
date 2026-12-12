@@ -14,6 +14,9 @@ from hybrid_engine.player_minutes import projection,validate_minutes,MinutesArch
 from hybrid_engine.player_inputs import validate_witness,assess_player_input_eligibility
 from hybrid_engine.period_decision_layer import injury_rotation_adjustment
 
+NOW=int(datetime(2026,11,16,16,tzinfo=timezone.utc).timestamp())
+
+
 def inputs(fixture='future',start=None,now=NOW):
     start=now+3600 if start is None else start
     context=dict(league='NBA',season='2026/2027',fixture_id=fixture,fixture_start_utc=start,
