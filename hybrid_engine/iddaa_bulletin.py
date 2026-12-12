@@ -80,9 +80,11 @@ NBA_CITIES = dict(pair.split('|') for pair in (
 
 
 class SourceError(ValueError):
-    def __init__(self, message, wait=60):
+    def __init__(self, message, wait=60, *, http_status=None, failure_code=None):
         super().__init__(message)
         self.wait = wait
+        self.http_status = http_status
+        self.failure_code = failure_code
 
 
 def read(url, deadline, *, robots=False):
@@ -97,7 +99,13 @@ def read(url, deadline, *, robots=False):
                 wait = int(raw) if raw.isdigit() else int(parsedate_to_datetime(raw).timestamp() - time.time())
             except (ValueError, TypeError, OverflowError):
                 wait = 300
-            raise SourceError('HTTP ' + str(response.status_code), max(60, wait))
+            status = response.status_code
+            code = ('IDDAA_HTTP_403_ACCESS_DENIED' if status == 403 else
+                    'IDDAA_HTTP_429_RATE_LIMITED' if status == 429 else
+                    'IDDAA_HTTP_401_AUTHENTICATION_FAILED' if status == 401 else
+                    'IDDAA_HTTP_ERROR')
+            raise SourceError('HTTP ' + str(status), max(60, wait),
+                               http_status=status, failure_code=code)
         mime = response.headers.get('Content-Type', '').split(';')[0].lower().strip()
         if mime != ('text/plain' if robots else 'application/json'):
             raise SourceError('Beklenmeyen belge türü')
@@ -316,6 +324,7 @@ class Bulletin:
         self.cache = {}
         self.lock = threading.Lock()
         self.retry_at = 0
+        self.last_failure = None
 
     def document(self, url, lifetime, deadline):
         now = int(self.clock())
@@ -347,6 +356,7 @@ class Bulletin:
         return entry
 
     def review(self, league, ctx=None, *, first_only=False, return_observation=False):
+        self.last_failure = None
         now = int(self.clock())
         if league not in LEAGUES or (ctx is not None and (
                 ctx.get('league') != league or type(ctx.get('fixture_start_utc')) is not int
@@ -439,6 +449,13 @@ class Bulletin:
             return '\n'.join(out)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self.retry_at = int(self.clock()) + getattr(exc, 'wait', 60)
+            if isinstance(exc, SourceError):
+                self.last_failure = dict(
+                    code=exc.failure_code or 'IDDAA_SOURCE_RESPONSE_INVALID',
+                    http_status=exc.http_status, retry_after_seconds=exc.wait)
+            else:
+                self.last_failure = dict(code='IDDAA_SCHEMA_OR_TRANSPORT_ERROR',
+                                         http_status=None, retry_after_seconds=60)
             return 'İddaa · '+(str(exc) if isinstance(exc, SourceError) else 'Kaynak doğrulanamadı.')
         finally:
             self.lock.release()

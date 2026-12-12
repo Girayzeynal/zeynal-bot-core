@@ -264,7 +264,7 @@ class ImmutableRecordHashTests(unittest.TestCase):
             history={'home':{'n_games':10},'away':{'n_games':10}},provider='ESPN',model_version='V1',
             model_digest='a'*64,source_digest='b'*64)
         rendered=render_analysis(payload)
-        self.assertIn('TARİHSEL EŞLEŞME: ham son 10 maç',rendered)
+        self.assertIn('HAM TARİHSEL EŞLEŞME: son 10 maçın eşleşme matrisi',rendered)
         self.assertIn('PERİYOT PROJEKSİYONU dinlenme düzeltmesi Ev',rendered)
         self.assertIn('skor Δ -0.40',rendered)
         self.assertIn('ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD',rendered)
