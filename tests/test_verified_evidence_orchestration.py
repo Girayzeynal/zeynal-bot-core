@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from verified_analysis import _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence
+from verified_analysis import _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence, render_analysis
 from hybrid_engine.player_inputs import assess_player_input_eligibility
 from live_analysis_ledger import LiveAnalysisLedger
 
@@ -184,6 +184,35 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertEqual(result["status"],"VERIFIED_PREMATCH_QUOTES")
         self.assertEqual(result["diagnostics"]["source_summary"]["sources"],["IDDAA"])
         self.assertEqual(result["diagnostics"]["iddaa_status"],"IDDAA_QUOTES_VERIFIED")
+
+    def test_telegram_analysis_exposes_model_vs_evidence_source_counts(self):
+        payload=dict(league="NBA",home={"official_name":"Boston Celtics"},
+            away={"official_name":"Brooklyn Nets"},fixture_start_utc=2000,
+            created_at_utc=1000,prediction_generated_at_utc=990,
+            prediction=dict(home=110.0,away=108.0,total=218.0,margin=2.0,home_handicap=-2.0,
+                halves={"home":[55.0,55.0],"away":[54.0,54.0]},
+                quarters={"home":[27.0,28.0,27.0,28.0],"away":[27.0,27.0,27.0,27.0]}),
+            history={"home":{"n_games":10},"away":{"n_games":10}},
+            provider="ESPN",model_version="V1",model_digest="a"*64,source_digest="b"*64,
+            evidence_diagnostics=dict(
+                model_sources=dict(status="SINGLE_SOURCE_UNCONFIRMED",source_count=1,
+                    source_limit=16,sources=["ESPN"]),
+                sources=dict(status="MULTI_SOURCE",source_count=4,source_limit=16,
+                    sources=["ESPN","NBA_OFFICIAL_PDF","IDDAA","THE_ODDS_API"]),
+                roster=dict(outcome="COMPLETED",
+                    source_inventory=dict(source_count=2,sources=["ESPN","NBA_OFFICIAL_PDF"]),
+                    source_consensus=dict(status="CONFLICT",source_count=2,
+                        counts={"CONSENSUS":0,"CONFLICT":1,"SINGLE_SOURCE_UNCONFIRMED":0})),
+                rotation=dict(outcome="NOT_RUN_NO_CANDIDATES",source_consensus_status="CONFLICT",
+                    independent_source_count=2,candidates_before=0,candidates_after=0,required_games=6),
+                market=dict(outcome="VERIFIED",accepted=2,rejected=0,status="VERIFIED_PREMATCH_QUOTES",
+                    iddaa_status="IDDAA_QUOTES_VERIFIED",
+                    source_summary=dict(status="MULTI_SOURCE_QUOTES",source_count=2,sources=["IDDAA","THE_ODDS_API"]))))
+        rendered=render_analysis(payload)
+        self.assertIn("MODEL / KAYNAK: SINGLE_SOURCE_UNCONFIRMED",rendered)
+        self.assertIn("ÇOK KAYNAKLI KANIT HAVUZU: MULTI_SOURCE",rendered)
+        self.assertIn("CONFLICT",rendered)
+        self.assertIn("MULTI_SOURCE_QUOTES",rendered)
 
 
 if __name__ == "__main__":
