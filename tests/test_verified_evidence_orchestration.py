@@ -67,7 +67,9 @@ class RosterEvidenceOrchestrationTests(unittest.TestCase):
         pdf_url = "https://official.nba.com/injury-report/test.pdf"
         class FakeReviewer:
             def review(self, context):
-                return dict(status="CURRENT_SOURCE_OBSERVATIONS",
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=116,
+                    official_pdf_clock_verified=True, official_extraction_status="PARSED_TABLE_ROWS",
+                    official_parsed_rows=1, official_fixture_rows=1,
                     sources=[
                         dict(url=PREFIX+"summary?event=fixture-provider", body_sha256="a"*64,
                              observed_at_utc=115),
@@ -87,6 +89,8 @@ class RosterEvidenceOrchestrationTests(unittest.TestCase):
             home={"provider_id":"h1"},away={"provider_id":"a1"})
         packet=_collect_roster_evidence(target,FakeReviewer())
         self.assertEqual(packet["source_count"],2)
+        self.assertEqual(packet["evidence_available_at_utc"],116)
+        self.assertEqual(packet["diagnostics"]["candidate_count"],1)
         self.assertEqual(len(packet["player_candidates"]),1)
         assessment=assess_player_input_eligibility(packet["player_candidates"],
             fixture_id="fixture-x",prediction_generated_at_utc=120,fixture_start_utc=300,
