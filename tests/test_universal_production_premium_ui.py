@@ -77,13 +77,16 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertIn("10,000 senaryo", entry["sections"]["period"])
                 self.assertIn("Kümülatif fark", entry["sections"]["period"])
                 self.assertIn("LEAN — PLAY DEĞİL", entry["sections"]["period"])
+                self.assertIn("Monte Carlo örneklem ortalaması", entry["sections"]["period"])
                 self.assertIn("Çok katmanlı periyot: AKTİF", result["html"])
                 self.assertIn("P05", entry["sections"]["ranges"])
                 self.assertIn("VERİ YOK", entry["sections"]["market"])
                 self.assertIn("S1", entry["sections"]["roster"])
                 self.assertIn("S2", entry["sections"]["roster"])
                 self.assertIn("S0_CAL", entry["sections"]["roster"])
-                self.assertIn("VERİ YOK", entry["sections"]["archive"])
+                self.assertIn("Kayıt SHA-256:", entry["sections"]["archive"])
+                self.assertIn("Kalıcı arşiv anahtarı:", entry["sections"]["archive"])
+                self.assertNotIn("ayrı kaydedilmemiş", entry["sections"]["archive"])
 
     def test_missing_multilayer_is_explicit_and_not_recomputed(self):
         snapshot = self.snapshot("NBA")
