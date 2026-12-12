@@ -60,16 +60,16 @@ def odds_quotes(observation,target,now):
 
 
 class ProductionMarkets:
-    def __init__(self,root=None):
+    def __init__(self,root=None,*,provider_access=None):
         from hybrid_engine.iddaa_bulletin import Bulletin
-        from hybrid_engine.provider_access import ProviderAccess,credentials
+        from hybrid_engine.provider_access import shared_provider_access
         from hybrid_engine.provider_bridge import ProviderBridge
         import os
         root=Path(root or mkdtemp(prefix='zeynal-production-market-'))
         self.bulletin=Bulletin(root/'iddaa')
         self.bridge=None
         try:
-            self.bridge=ProviderBridge(ProviderAccess(credentials()),root/'providers',extended=True,
+            self.bridge=ProviderBridge(provider_access or shared_provider_access(),root/'providers',extended=True,
                 extended_profile=os.getenv('ZEYNAL_PRODUCTION_ODDS_PROFILE','standard'),
                 compare_secondary=True,regions=os.getenv('ZEYNAL_ODDS_REGIONS','us'))
         except (ValueError,OSError,TypeError):pass
