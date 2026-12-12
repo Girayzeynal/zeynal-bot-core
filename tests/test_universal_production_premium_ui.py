@@ -114,6 +114,41 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         self.assertIn("S2 koşullu OUT: KANIT VAR", sections["roster"])
         self.assertIn("S1 tarihsel rotasyon: ADAY HAZIR DEĞİL", sections["roster"])
 
+    def test_live_evidence_diagnostics_and_uncalibrated_risk_are_visible(self):
+        snapshot = self.snapshot("NBA")
+        snapshot["prediction"]["simulation"]["total_quantiles"].update({"p50": 172.0})
+        snapshot["prediction"]["multilayer"]["historical_profile"]["matchup"][0].update(
+            {"margin_variance": 18.25, "signal_to_noise": 0.42})
+        snapshot["evidence_diagnostics"] = {
+            "model_sources": {"status": "SINGLE_SOURCE_UNCONFIRMED", "source_count": 1,
+                              "sources": ["ESPN"]},
+            "sources": {"status": "MULTI_SOURCE", "source_count": 3,
+                        "sources": ["ESPN", "NBA_OFFICIAL_PDF", "THE_ODDS_API"]},
+            "market": {"stage": "EVENT_DISCOVERY", "status": "EXACT_FIXTURE_MATCH_REQUIRED",
+                       "error_code": "REVERSED_NATIVE_EVENT_CONFLICT", "accepted": 0, "rejected": 0,
+                       "iddaa_status": "NO_EXACT_IDDAA_QUOTES",
+                       "source_summary": {"status": "VERİ YOK", "source_count": 0, "sources": []},
+                       "fixture_reason": "REVERSED_NATIVE_EVENT_CONFLICT",
+                       "fixture_diagnostic": {"target": {"start_utc": "2026-12-14T00:00:00Z"},
+                           "candidates": [{"home": "Boston Celtics", "away": "Brooklyn Nets",
+                                           "start_utc": "2026-12-14T00:00:00Z", "delta_seconds": 0}]}},
+            "roster": {"outcome": "COMPLETED", "official_extraction_status": "PARSED_TABLE_ROWS",
+                       "official_fixture_rows": 2, "official_pdf_clock_verified": True,
+                       "candidate_block_reason": "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS"},
+        }
+        cache = {}
+        present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
+        sections = next(iter(cache.values()))["sections"]
+        self.assertIn("Fixture sağlayıcısı: ESPN", sections["audit"])
+        self.assertIn("Çok kaynaklı kanıt havuzu: MULTI_SOURCE | 3/16", sections["audit"])
+        self.assertIn("Model güveni: NOT_CALIBRATED", sections["audit"])
+        self.assertIn("gözlenen fark varyansı 18.25", sections["period"])
+        self.assertIn("Dağılım riski · P05–P95 genişliği", sections["ranges"])
+        self.assertIn("REVERSED_NATIVE_EVENT_CONFLICT", sections["market"])
+        self.assertIn("Boston Celtics – Brooklyn Nets", sections["market"])
+        self.assertIn("Kadrolar: COMPLETED", sections["roster"])
+        self.assertIn("aday engeli NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS", sections["roster"])
+
     def test_missing_multilayer_is_explicit_and_not_recomputed(self):
         snapshot = self.snapshot("NBA")
         snapshot["prediction"].pop("multilayer")
