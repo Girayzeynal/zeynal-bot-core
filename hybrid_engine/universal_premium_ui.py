@@ -29,8 +29,80 @@ def _periods(snapshot):
         away = quarters.get("away", [])
         if len(home) > index and len(away) > index:
             lines.append(f"<b>{index + 1}. çeyrek</b>: {home[index]:.2f} – {away[index]:.2f}")
-    if len(lines) == 2:
-        lines.append("Periyot kırılımı bu kayıtta bulunmuyor: VERİ YOK.")
+
+    layer = prediction.get("multilayer")
+    lines.extend(["", "🧩 <b>V1/V3 | ÇOK KATMANLI PERİYOT DENETİMİ</b>"])
+    if not isinstance(layer, dict):
+        lines.append("Bu arşiv kaydında çok katmanlı periyot çıktısı bulunmuyor: VERİ YOK.")
+        lines.append("Eski kayıt geriye dönük değiştirilmedi veya yeniden hesaplanmadı.")
+        return "\n".join(lines)
+
+    profile = layer.get("historical_profile") or {}
+    matrix = profile.get("matchup") or []
+    lines.append(
+        f"Son 10 maç çeyrek matrisi | En net: {html.escape(str(profile.get('clearest_period', 'VERİ YOK')))}"
+        f" | En riskli: {html.escape(str(profile.get('riskiest_period', 'VERİ YOK')))}"
+    )
+    lines.append(
+        "1H veri sınıfı: " + html.escape(str(profile.get("first_half_confidence", "VERİ YOK")))
+        + " (kalibre edilmiş olasılık değildir)."
+    )
+    if matrix:
+        for row in matrix:
+            lines.append(
+                f"{html.escape(str(row.get('period', 'Q?')))} tarihsel eşleşme: "
+                f"{float(row['home_expected']):.1f} – {float(row['away_expected']):.1f}"
+                f" | fark {float(row['expected_margin']):+.1f}"
+            )
+    else:
+        lines.append("Tarihsel eşleşme matrisi: VERİ YOK.")
+
+    adjustment = layer.get("injury_rotation") or {}
+    lines.append("<b>Sakatlık / rotasyon etkisi</b>")
+    for side, label in (("home", "Ev"), ("away", "Dep")):
+        item = adjustment.get(side) or {}
+        raw = item.get("raw_quarters") or []
+        adjusted = item.get("adjusted_quarters") or []
+        if len(raw) == 4 and len(adjusted) == 4:
+            lines.append(
+                f"{label}: ham {sum(raw):.1f} → revize {sum(adjusted):.1f}"
+                f" | {html.escape(str(item.get('status', 'VERİ YOK')))}"
+            )
+        else:
+            lines.append(f"{label}: oyuncu etkisi {html.escape(str(item.get('status', 'VERİ YOK')))}")
+        for reason in item.get("reasons") or []:
+            lines.append(html.escape(str(reason)))
+    lines.append("Oyuncu bazlı doğrulanmış girdi yoksa skor etkisi uygulanmaz.")
+
+    covariance = layer.get("covariance_simulation") or {}
+    if covariance:
+        lines.append(
+            f"<b>Kovaryanslı simülasyon</b>: {int(covariance.get('simulations', 0)):,} senaryo"
+            f" | {html.escape(str(covariance.get('covariance_assumption', 'varsayım belirtilmedi')))}"
+        )
+        lines.append(
+            f"Merkez skor: {float(covariance.get('home_total', 0)):.1f} – "
+            f"{float(covariance.get('away_total', 0)):.1f}"
+            f" | 1H {float(covariance.get('home_1h', 0)):.1f} – {float(covariance.get('away_1h', 0)):.1f}"
+            f" | 2H {float(covariance.get('home_2h', 0)):.1f} – {float(covariance.get('away_2h', 0)):.1f}"
+        )
+        cumulative = covariance.get("cumulative_margin") or []
+        if len(cumulative) == 4:
+            lines.append("Kümülatif fark Δ1→Δ2→Δ3→Δ4: " + " → ".join(f"{float(v):+.1f}" for v in cumulative))
+        scenarios = covariance.get("scenario_counts") or {}
+        if scenarios:
+            lines.append("Senaryolar: " + " | ".join(
+                f"{html.escape(str(key))} {int(value)}" for key, value in sorted(scenarios.items())
+            ))
+    else:
+        lines.append("Kovaryanslı simülasyon: VERİ YOK.")
+
+    market = layer.get("market_decision") or {}
+    lines.append(
+        "Piyasa: " + html.escape(str(market.get("market_status", "DOĞRULANMADI")))
+        + " | " + html.escape(str(market.get("decision", "LEAN — PLAY DEĞİL")))
+    )
+    lines.append("NOT_CALIBRATED · Simülasyon sonucu doğrulanmış bahis olasılığı değildir.")
     return "\n".join(lines)
 
 
@@ -114,18 +186,28 @@ def present(report, cache, chat_id, timeline_info=""):
     prediction = snapshot["prediction"]
     if unavailable:
         summary = (
-            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\\n"
-            "<b>TAHMİN ÜRETİLMEDİ</b> · Bu lig için doğrulanmış üretim analiz motoru hazır değil.\\n"
+            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
+            "<b>TAHMİN ÜRETİLMEDİ</b> · Bu lig için doğrulanmış üretim analiz motoru hazır değil.\n"
             + html.escape(str(report.get("html") or "VERİ YOK / ADAY HAZIR DEĞİL"))
-            + "\\nDetay düğmeleri yalnızca eksik veri ve kapsam durumunu gösterir."
+            + "\nDetay düğmeleri yalnızca eksik veri ve kapsam durumunu gösterir."
         )
     else:
+        layer = prediction.get("multilayer") or {}
+        profile = layer.get("historical_profile") or {}
+        layer_line = (
+            "🧩 Çok katmanlı periyot: AKTİF · En net "
+            + html.escape(str(profile.get("clearest_period", "VERİ YOK")))
+            + " · En riskli " + html.escape(str(profile.get("riskiest_period", "VERİ YOK")))
+            + " (ayrıntı: Periyotlar).\n"
+            if layer else "🧩 Çok katmanlı periyot: bu kayıtta VERİ YOK.\n"
+        )
         summary = (
-            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\\n"
-            f"<b>{home}</b> 🆚 <b>{away}</b>\\n"
-            f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\\n"
-            f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\\n"
-            "NOT_CALIBRATED · Güven endeksi yok.\\n"
+            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
+            f"<b>{home}</b> 🆚 <b>{away}</b>\n"
+            f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\n"
+            f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\n"
+            + layer_line
+            + "NOT_CALIBRATED · Güven endeksi yok.\n"
             "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
         )
     sections = _sections(snapshot, timeline_info)
