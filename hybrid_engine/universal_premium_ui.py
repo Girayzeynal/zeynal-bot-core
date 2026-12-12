@@ -134,8 +134,14 @@ def _sections(snapshot, timeline_info):
     model = str(snapshot.get("model_version") or "BİLİNMİYOR")
     digest = str(snapshot.get("model_digest") or "BİLİNMİYOR")
     source = str(snapshot.get("provider") or "BİLİNMİYOR")
-    market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
-              "piyasa teklifi yok: VERİ YOK.\nEdge veya bahis yönü üretilmedi.")
+    market_quotes = snapshot.get("market_snapshot") or []
+    if market_quotes:
+        market = ("📈 <b>PİYASA</b>\\n"
+                  + f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.\\n"
+                  + "Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.\\nLEAN — PLAY DEĞİL")
+    else:
+        market = ("📈 <b>PİYASA</b>\\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
+                  "piyasa teklifi yok: VERİ YOK.\\nLEAN — PLAY DEĞİL")
     assessment = snapshot.get("player_input_assessment") or {}
     signals = assessment.get("signals") or {}
     eligible = assessment.get("eligible") is True
