@@ -103,6 +103,25 @@ class SourceHubUnitTests(unittest.TestCase):
         self.assertEqual(active.review(CTX)["status"],"POST_TIPOFF_NO_NEW_NEWS")
         self.assertEqual(calls,[])
 
+    def test_single_editorial_source_failure_keeps_other_registered_sources_active(self):
+        specs=sources_for(CTX)
+        failed_url=specs[0]["url"]
+        calls=[]
+        def partial(url,**kwargs):
+            calls.append(url)
+            if url==failed_url+"/robots.txt":
+                return dict(status="SOURCE_RATE_LIMITED",http_status=429)
+            return fake_http(url,**kwargs)
+        hub=PublicEuroInjuryNewsHub(clock=lambda:TIME+60,requester=partial,enabled=True)
+        result=hub.review(CTX)
+        self.assertEqual(result["status"],"PUBLIC_NEWS_SOURCES_REVIEWED_CANDIDATES_ONLY")
+        self.assertEqual(len(result["sources"]),len(specs))
+        self.assertEqual(result["sources"][0]["status"],"SOURCE_ROBOTS_UNAVAILABLE")
+        self.assertTrue(any(row["status"]=="SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY"
+                            for row in result["sources"][1:]))
+        self.assertFalse(result["player_status_verified"])
+        self.assertFalse(result["model_input"])
+
     def test_live_optin_hub_uses_robots_and_cache_without_player_promotion(self):
         calls=[]
         def getter(url,**kwargs):
