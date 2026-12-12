@@ -140,7 +140,7 @@ def present(report,league,cache,chat_id,*,service=None,forward_service=None,rost
            'Maç: '+tsi(g['start_ts_utc']),'Resmî maç kimliği: '+esc(', '.join(g['provider_fixture_ids'])),
            'Kaynak: '+esc(v['source']),'Tahmin SHA-256: '+v['forecast_sha256'],
            'KADRO / SAKATLIK: '+('MULTI_SOURCE_HUB_ACTIVE' if hub_status.get('enabled') else 'MULTI_SOURCE_HUB_DISABLED')+
-             ' | '+str(len(hub_status.get('source_names',[])))+'/16 kayıtlı haber kaynağı; yalnız Kadro düğmesinde sorgulanır.',
+             ' | en çok '+str(hub_status.get('maximum_sources',0))+'/16 kaynak (3 editoryal + en çok 2 resmî kulüp); yalnız Kadro düğmesinde sorgulanır.',
            'Haber indeksi oyuncu katılımını doğrulamaz; maç/oyuncu kanıtı ayrı kapılardan geçer.',
            'Düğmeler yalnız kaydedilmiş raporu gösterir; model eğitimi veya yeni tahmin yok.',
            'Liglere ait kadro, tempo ve piyasa verisi ayrıca doğrulanmalıdır.']
