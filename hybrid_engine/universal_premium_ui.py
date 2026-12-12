@@ -86,6 +86,12 @@ def _periods(snapshot):
             f" | {html.escape(str(covariance.get('covariance_assumption', 'varsayım belirtilmedi')))}"
         )
         lines.append(
+            "Cross-team pace correlation: "
+            + f"{float(covariance.get('cross_team_pace_correlation', 0.0)):+.3f}"
+            + " | gözlem " + str(int(covariance.get("cross_team_pace_observations", 0)))
+            + " | " + html.escape(str(covariance.get("cross_team_pace_method", "VERİ YOK")))
+        )
+        lines.append(
             f"Simülasyon örneklem ortalaması: {float(covariance.get('home_total', 0)):.1f} – "
             f"{float(covariance.get('away_total', 0)):.1f}"
             f" | 1H {float(covariance.get('home_1h', 0)):.1f} – {float(covariance.get('away_1h', 0)):.1f}"
