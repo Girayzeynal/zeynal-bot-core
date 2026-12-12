@@ -239,6 +239,29 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertEqual(result["diagnostics"]["iddaa_status"],"CONFLICT")
         self.assertEqual(result["status"],"PROVIDER_KEY_UNAVAILABLE")
 
+    def test_unverified_official_pdf_does_not_vote_in_cross_source_consensus(self):
+        pdf_url="https://official.nba.com/injury-report/test.pdf"
+        class FakeReviewer:
+            def review(self,context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",observed_at_utc=116,
+                    official_pdf_clock_verified=False,official_extraction_status="CLOCK_UNVERIFIED",
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",body_sha256="a"*64,observed_at_utc=115),
+                             dict(url=pdf_url,body_sha256="b"*64,observed_at_utc=116)],
+                    official_report=dict(source_url=pdf_url,report_timestamp_utc=105),
+                    records=[dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Out",source="ESPN",status_updated_at_utc=100),
+                             dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Available",source="NBA_OFFICIAL_PDF")])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=300,
+            prediction_generated_at_utc=110,model_digest="d"*64,
+            home_team_id="h1",away_team_id="a1",
+            home={"provider_id":"h1"},away={"provider_id":"a1"})
+        packet=_collect_roster_evidence(target,FakeReviewer())
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertEqual(packet["diagnostics"]["source_consensus"]["status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(packet["diagnostics"]["source_consensus"]["counts"]["CONFLICT"],0)
+
 
 if __name__ == "__main__":
     unittest.main()
