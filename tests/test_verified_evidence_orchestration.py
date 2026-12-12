@@ -219,6 +219,9 @@ class ImmutableRecordHashTests(unittest.TestCase):
                     sources=["ESPN","NBA_OFFICIAL_PDF","IDDAA","THE_ODDS_API"]),
                 roster=dict(outcome="COMPLETED",
                     source_inventory=dict(source_count=2,sources=["ESPN","NBA_OFFICIAL_PDF"]),
+                    official_stage="INDEX_DISCOVERY",official_code="NO_RECENT_PUBLISHED_REPORT",
+                    official_parsed_rows=0,official_fixture_rows=0,official_pdf_clock_verified=False,
+                    latest_report_verified=False,
                     source_consensus=dict(status="CONFLICT",source_count=2,
                         counts={"CONSENSUS":0,"CONFLICT":1,"SINGLE_SOURCE_UNCONFIRMED":0})),
                 rotation=dict(outcome="NOT_RUN_NO_CANDIDATES",source_consensus_status="CONFLICT",
@@ -231,6 +234,9 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertIn("ÇOK KAYNAKLI KANIT HAVUZU: MULTI_SOURCE",rendered)
         self.assertIn("CONFLICT",rendered)
         self.assertIn("MULTI_SOURCE_QUOTES",rendered)
+        self.assertIn("NBA RESMÎ PDF: aşama INDEX_DISCOVERY",rendered)
+        self.assertIn("NO_RECENT_PUBLISHED_REPORT",rendered)
+        self.assertIn("saat doğrulandı HAYIR",rendered)
 
     def test_report_separates_raw_historical_periods_from_rest_adjusted_projection(self):
         from verified_analysis import render_analysis
