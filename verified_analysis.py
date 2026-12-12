@@ -135,7 +135,9 @@ def _collect_roster_evidence(target, reviewer):
                     status=status, published_at_utc=published, source_url=receipt["url"],
                     source=source, source_sha256=receipt["body_sha256"],
                     observed_at_utc=receipt.get("observed_at_utc"))
-        normalized.append({k:item[k] for k in ("team_id","player_id","status","published_at_utc","source_url")})
+        normalized.append(dict(fixture_id=target["fixture_id"],team_id=item["team_id"],
+            player_id=item["player_id"],status=item["status"],published_at_utc=item["published_at_utc"],
+            source_url=item["source_url"],source=source))
         if item["player_id"] and (source != "NBA_OFFICIAL_PDF" or
                 review.get("official_pdf_clock_verified") is True):
             paired.setdefault((item["team_id"],item["player_id"]),[]).append(item)
@@ -147,8 +149,18 @@ def _collect_roster_evidence(target, reviewer):
         prediction_utc=evidence_available_at_utc,
         fixture_start_utc=target["fixture_start_utc"],
         home_team_id=str(target["home_team_id"]), away_team_id=str(target["away_team_id"]))
+    from hybrid_engine.evidence_consensus import summarize_observations, source_inventory
+    source_consensus = summarize_observations(normalized,
+        entity_fields=("fixture_id","team_id","player_id"),value_field="status")
+    consensus_by_player = {(x["entity"]["team_id"],x["entity"]["player_id"]):x
+        for x in source_consensus["entities"]}
     candidates = []
     for (team_id, player_id), rows in paired.items():
+        consensus = consensus_by_player.get((target["fixture_id"],team_id,player_id),{})
+        # Conflicting publishers are never resolved by picking the official row
+        # or by majority vote; retain the conflict in diagnostics only.
+        if consensus.get("status") == "CONFLICT":
+            continue
         by_source = {x["source"]:x for x in rows}
         pdf = by_source.get("NBA_OFFICIAL_PDF")
         espn = by_source.get("ESPN")
@@ -173,6 +185,8 @@ def _collect_roster_evidence(target, reviewer):
             status_source_sha256=digest(sorted(source_hashes)),
             status_source_url=pdf["source_url"],
             source_corroborated=corroborated,
+            source_consensus_status=consensus.get("status","SINGLE_SOURCE_UNCONFIRMED"),
+            independent_source_count=consensus.get("source_count",1),
             availability_probability=next((x.get("availability_probability") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id
                 and type(x.get("availability_probability")) in (int,float)
@@ -194,6 +208,8 @@ def _collect_roster_evidence(target, reviewer):
             review_observed_at_utc=review.get("observed_at_utc"),
             candidate_count=len(candidates),
             player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),
+            source_consensus=source_consensus,
+            source_inventory=source_inventory(normalized),
             candidate_block_reason=(None if candidates else
                 "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
