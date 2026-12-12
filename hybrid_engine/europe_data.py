@@ -82,9 +82,9 @@ def collect_iddaa_market_quotes(bulletin,ctx,now):
     """Read the existing IDDAA adapter as an independent raw market source."""
     if now>=ctx['fixture_start_utc']:
         return [],'POST_TIPOFF_NO_IDDAA_QUERY'
-    target=dict(ctx,home_team_id=str(ctx['home']['provider_id']),
-        away_team_id=str(ctx['away']['provider_id']))
     try:
+        target=dict(ctx,home_team_id=str(ctx['home']['provider_id']),
+            away_team_id=str(ctx['away']['provider_id']))
         record=bulletin.review(ctx['league'],ctx,return_observation=True)
         if not isinstance(record,dict):
             return [],'IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE'
