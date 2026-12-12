@@ -57,7 +57,7 @@ def bind(receipt,snapshot,*,asof_utc=None):
                     reversed_candidates.append(other)
             except (KeyError,TypeError,ValueError):
                 continue
-        if not same and reversed_candidates:
+        if reversed_candidates:
             raise ValueError('REVERSED_NATIVE_EVENT_CONFLICT')
         if snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
             raise ValueError('OFFICIAL_TEAM_ALIAS_OR_EXACT_START_REQUIRED')
