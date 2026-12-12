@@ -51,9 +51,17 @@ def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_t
             conflicts.add(key)
             accepted.pop(key, None)
             continue
-        if prior is None or published > prior['published_at_utc']:
+        if prior is None:
             accepted[key] = dict(team_id=team, player_id=player, status=status,
-                                 published_at_utc=published, source_url=source)
+                published_at_utc=published, source_url=source,source_urls=[source],source_count=1)
+        else:
+            urls=set(prior.get('source_urls',[prior['source_url']]))
+            urls.add(source)
+            hosts={__import__('urllib.parse',fromlist=['urlsplit']).urlsplit(u).hostname for u in urls}
+            prior['source_urls']=sorted(urls)
+            prior['source_count']=len(hosts)
+            if published > prior['published_at_utc']:
+                prior['published_at_utc']=published;prior['source_url']=source
     return dict(status='PARTIAL_EVIDENCE_NOT_LINEUP_VERIFIED',
                 records=sorted(accepted.values(), key=lambda x:(x['team_id'], x['player_id'])),
                 rejected_count=rejected, conflict_count=len(conflicts),
