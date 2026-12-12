@@ -104,7 +104,7 @@ async def reply_analysis(update,context,report,service):
     if (context.application.bot_data.get('production_premium_ui_enabled') is True
             and report.get('status') in ('ANALYSIS_OK', 'ABSTAIN')):
         from hybrid_engine.universal_premium_ui import present
-        timeline_info = '\\n'.join([
+        timeline_info = '\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
             'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
