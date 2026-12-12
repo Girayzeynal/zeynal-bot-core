@@ -131,21 +131,30 @@ def _collect_roster_evidence(target, reviewer):
     candidates = []
     for (team_id, player_id), rows in paired.items():
         by_source = {x["source"]:x for x in rows}
-        if not {"ESPN","NBA_OFFICIAL_PDF"} <= set(by_source):
+        pdf = by_source.get("NBA_OFFICIAL_PDF")
+        espn = by_source.get("ESPN")
+        # Official NBA OUT/DOUBTFUL is exposed to the S2 evidence gate even
+        # when ESPN corroboration or rotation minutes are absent. The player
+        # input gate still refuses score adjustment until all rotation proofs
+        # are independently present.
+        if not pdf or pdf["status"] not in ("OUT","DOUBTFUL"):
             continue
-        espn, pdf = by_source["ESPN"], by_source["NBA_OFFICIAL_PDF"]
-        if espn["status"] != pdf["status"] or espn["status"] not in ("OUT","DOUBTFUL"):
+        if type(pdf["observed_at_utc"]) is not int:
             continue
-        if (type(espn["observed_at_utc"]) is not int or
-                type(pdf["observed_at_utc"]) is not int):
-            continue
+        corroborated = bool(espn and espn["status"] == pdf["status"] and
+                            type(espn["observed_at_utc"]) is int)
+        source_hashes = [pdf["source_sha256"]]
+        if corroborated:
+            source_hashes.append(espn["source_sha256"])
         candidates.append(dict(fixture_id=target["fixture_id"], team_id=team_id,
-            player_id=player_id, status=espn["status"], model_input=True,
+            player_id=player_id, status=pdf["status"], model_input=True,
             source_verified=True, source_type="OFFICIAL",
-            published_at_utc=max(espn["published_at_utc"],pdf["published_at_utc"]),
-            observed_at_utc=max(espn["observed_at_utc"],pdf["observed_at_utc"]),
-            status_source_sha256=digest(sorted((espn["source_sha256"],pdf["source_sha256"]))),
-            status_source_url=pdf["source_url"], player=next((x.get("player_name") for x in review.get("records",[])
+            published_at_utc=max(pdf["published_at_utc"], espn["published_at_utc"]) if corroborated else pdf["published_at_utc"],
+            observed_at_utc=max(pdf["observed_at_utc"], espn["observed_at_utc"]) if corroborated else pdf["observed_at_utc"],
+            status_source_sha256=digest(sorted(source_hashes)),
+            status_source_url=pdf["source_url"],
+            source_corroborated=corroborated,
+            player=next((x.get("player_name") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id),player_id)))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
         records=assessed["records"], rejected_count=assessed["rejected_count"],
