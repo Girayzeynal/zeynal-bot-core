@@ -466,6 +466,9 @@ if __name__ == '__main__':
 
 
 class SharedProviderAccessTests(unittest.TestCase):
+    def setUp(self):
+        _reset_shared_provider_access_for_tests()
+
     def tearDown(self):
         _reset_shared_provider_access_for_tests()
 
