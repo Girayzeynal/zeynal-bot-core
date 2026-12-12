@@ -590,12 +590,21 @@ def render_review(review):
     elif review['status'] == 'SOURCE_OBSERVATIONS_STALE':
         lines.append('Kaynak gözlemi inceleme sırasında eskidi; güncel kadro onayı değildir.')
     rows = review['records']; groups = {}
+    source_names=sorted({str(r.get('source')) for r in rows if r.get('source')})[:16]
+    lines.append('Kaynak doğrulama: '+('MULTI_SOURCE' if len(source_names)>1 else
+        'SINGLE_SOURCE_UNCONFIRMED' if source_names else 'VERİ YOK')+
+        ' | '+str(len(source_names))+'/16 | '+(', '.join(source_names) if source_names else 'kaynak kaydı yok'))
     for row in rows:
         key = (row['team_id'], row.get('player_id') or player_key(row['player_name']))
         groups.setdefault(key, []).append(row)
     for entries in groups.values():
-        if len({r['status'] for r in entries}) > 1:
-            lines.append('⚠️ Kaynak durumları uyuşmuyor; taraf seçilmedi.')
+        statuses={r['status'] for r in entries}; independent={r.get('source') for r in entries if r.get('source')}
+        if len(statuses) > 1:
+            lines.append('⚠️ CONFLICT: Kaynak durumları uyuşmuyor; taraf seçilmedi.')
+        elif len(independent)>=2:
+            lines.append('Kaynak uzlaşması: CONSENSUS | '+str(len(independent))+' bağımsız kaynak.')
+        else:
+            lines.append('Kaynak durumu: SINGLE_SOURCE_UNCONFIRMED.')
         for row in entries:
             lines.extend(['', '<b>'+esc(row['team_name'])+' · '+esc(row['player_name'])+'</b>',
                 esc(STATUS[row['status']])+' · '+('NBA resmî rapor metni' if row['source'] == 'NBA_OFFICIAL_PDF' else 'ESPN maç kaydı'),
