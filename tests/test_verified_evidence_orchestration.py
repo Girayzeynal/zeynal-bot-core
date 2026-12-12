@@ -280,5 +280,34 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertEqual(packet["diagnostics"]["source_consensus"]["counts"]["CONFLICT"],0)
 
 
+class ImmutableEvidenceSnapshotTests(unittest.TestCase):
+    def test_market_and_roster_evidence_are_frozen_with_first_forecast(self):
+        import sqlite3
+        from unittest.mock import patch
+        from tests.test_release_integration import live_payload
+        from tests.test_season_archive_audit import NOW
+        payload=live_payload()
+        payload.update(
+            market_snapshot=[{"payload":{"fixture_id":"CANONICAL","observed_at_utc":NOW-1,
+                "settlement_scope":"UNKNOWN","closing_time_verified":False},"sha256":"market-pin"}],
+            roster_evidence={"status":"CURRENT_SOURCE_OBSERVATIONS","records":[{"player_id":"p1","status":"OUT"}],
+                "diagnostics":{"outcome":"COMPLETED","candidate_block_reason":"NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS"}},
+            evidence_diagnostics={"model_sources":{"status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"]},
+                "sources":{"status":"MULTI_SOURCE","sources":["ESPN","NBA_OFFICIAL_PDF"]}})
+        with tempfile.TemporaryDirectory() as root:
+            path=f"{root}/ledger.sqlite";ledger=LiveAnalysisLedger(path)
+            with patch("time.time",return_value=NOW):
+                saved,created=ledger.commit(payload)
+                self.assertTrue(created)
+                payload["market_snapshot"].clear();payload["roster_evidence"]["records"].clear()
+                replay=ledger.get("NBA","CANONICAL",saved["model_digest"])
+            self.assertEqual(replay["market_snapshot"][0]["payload"]["settlement_scope"],"UNKNOWN")
+            self.assertEqual(replay["roster_evidence"]["records"][0]["player_id"],"p1")
+            self.assertEqual(replay["evidence_diagnostics"]["model_sources"]["status"],"SINGLE_SOURCE_UNCONFIRMED")
+            with sqlite3.connect(path) as db:
+                with self.assertRaisesRegex(sqlite3.IntegrityError,"IMMUTABLE_LIVE_SNAPSHOT"):
+                    db.execute("UPDATE live_analysis_snapshots SET payload='{}'")
+
+
 if __name__ == "__main__":
     unittest.main()
