@@ -69,9 +69,7 @@ class ProductionMarkets:
         self.bulletin=Bulletin(root/'iddaa')
         self.bridge=None
         try:
-            self.bridge=ProviderBridge(provider_access or shared_provider_access(),root/'providers',extended=True,
-                extended_profile=os.getenv('ZEYNAL_PRODUCTION_ODDS_PROFILE','standard'),
-                compare_secondary=True,regions=os.getenv('ZEYNAL_ODDS_REGIONS','us'))
+            self.bridge=ProviderBridge(provider_access or shared_provider_access(),root/'providers',extended=True)
         except (ValueError,OSError,TypeError):pass
 
     def collect(self,ctx,target):
