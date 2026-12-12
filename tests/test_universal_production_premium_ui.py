@@ -46,6 +46,20 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
                 self.assertIn("S0_CAL", entry["sections"]["roster"])
                 self.assertIn("VERİ YOK", entry["sections"]["archive"])
 
+    def test_half_rows_are_rebuilt_from_quarters_not_stale_half_fields(self):
+        snapshot = self.snapshot("NBA")
+        snapshot["prediction"]["halves"] = {
+            "home": [999, 1], "away": [999, 1],
+        }
+        cache = {}
+        result = present({"status": "ANALYSIS_OK", "snapshot": snapshot},
+                         cache, 123)
+        entry = next(iter(cache.values()))
+        period = entry["sections"]["period"]
+        self.assertIn("İlk yarı: 42.00 – 40.00", period)
+        self.assertIn("İkinci yarı: 46.00 – 44.00", period)
+        self.assertNotIn("999.00", period)
+
     def test_abstained_league_gets_status_card_without_fabricated_forecast(self):
         report = {"status": "ABSTAIN", "requested_league": "EUROCUP",
                   "html": "LEAGUE_MODEL_NOT_CONFIGURED"}
