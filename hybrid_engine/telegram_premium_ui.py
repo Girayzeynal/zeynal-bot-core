@@ -155,7 +155,7 @@ def roster_section(evidence=None):
         for url in record.get('source_urls',[record.get('source_url')]):
             if isinstance(url,str) and url.startswith('https://'):
                 host=urlsplit(url).hostname
-                if host:hosts.add(host.upper())
+                if host:hosts.add('.'.join(host.lower().split('.')[-2:]).upper())
     source_names=sorted(hosts)[:16]
     if (evidence or {}).get('conflict_count',0):
         source_status='CONFLICT'
@@ -176,8 +176,8 @@ def roster_section(evidence=None):
                          html.escape(str(record['player_id']))+': <b>'+
                          html.escape(str(record['status']))+'</b>')
             urls=record.get('source_urls',[record.get('source_url')])
-            names=sorted({urlsplit(url).hostname for url in urls
-                          if isinstance(url,str) and url.startswith('https://')})
+            names=sorted({'.'.join(urlsplit(url).hostname.lower().split('.')[-2:]) for url in urls
+                          if isinstance(url,str) and url.startswith('https://') and urlsplit(url).hostname})
             lines.append('  Kaynaklar: '+html.escape(', '.join(names)))
             lines.append('  Yayın (UTC): '+datetime.fromtimestamp(record['published_at_utc'], timezone.utc).strftime('%Y-%m-%d %H:%M'))
         lines.append('Bu durumlar ilk beş veya dakika tahmini değildir.')
