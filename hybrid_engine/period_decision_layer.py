@@ -109,16 +109,29 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
             "away_expected": (a_for + h_against) / 2,
             "expected_margin": ((h_for + a_against) - (a_for + h_against)) / 2,
         })
-    clarity = [abs(x["expected_margin"]) for x in matrix]
-    # Most decisive means largest absolute projected margin; risk means least
-    # stable observed team margin, not a betting edge.
-    stability = [
+    # Risk is the highest pooled observed quarter-margin variance. Clarity is
+    # signal/noise and is selected from the remaining quarters.
+    home_var = [
         pstdev([result["home"]["game_vectors"][i][q] - result["home"]["opponent_vectors"][i][q]
-                for i in range(result["home"]["n_games"])])
+                for i in range(result["home"]["n_games"])]) ** 2
         for q in range(4)
     ]
-    clearest = max(range(4), key=lambda i: (clarity[i], -i))
-    riskiest = max(range(4), key=lambda i: (stability[i], i))
+    away_var = [
+        pstdev([result["away"]["game_vectors"][i][q] - result["away"]["opponent_vectors"][i][q]
+                for i in range(result["away"]["n_games"])]) ** 2
+        for q in range(4)
+    ]
+    risk_variance = [(home_var[q] + away_var[q]) / 2.0 for q in range(4)]
+    signal_noise = [
+        abs(matrix[q]["expected_margin"]) / sqrt(max(home_var[q] + away_var[q], 1e-9))
+        for q in range(4)
+    ]
+    riskiest = max(range(4), key=lambda i: (risk_variance[i], i))
+    clearest = max((i for i in range(4) if i != riskiest),
+                   key=lambda i: (signal_noise[i], -i))
+    for q, row in enumerate(matrix):
+        row["margin_variance"] = risk_variance[q]
+        row["signal_to_noise"] = signal_noise[q]
     first_half_margin = sum(x["expected_margin"] for x in matrix[:2])
     first_half_confidence = "LOW" if min(result[s]["n_games"] for s in result) < 8 else (
         "MEDIUM" if abs(first_half_margin) < 5 else "DATA_SUPPORTED_NOT_CALIBRATED"
@@ -274,9 +287,24 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
     }
 
 
-def market_consensus(quotes):
-    """Median of fixture-bound full-game total and home-handicap quote lines."""
-    totals, spreads = [], []
+def _no_vig_pair(prices, first_keys, second_keys):
+    if not isinstance(prices, dict):
+        return None
+    first = next((prices[k] for k in first_keys if type(prices.get(k)) in (int, float)), None)
+    second = next((prices[k] for k in second_keys if type(prices.get(k)) in (int, float)), None)
+    if first is None or second is None or not 1.0 < float(first) <= 1001.0 or not 1.0 < float(second) <= 1001.0:
+        return None
+    a, b = 1.0 / float(first), 1.0 / float(second)
+    total = a + b
+    if not 0 < total < 2:
+        return None
+    return a / total, b / total
+
+
+def market_consensus(quotes, *, model_total=None, model_margin=None):
+    """Median fixture-bound lines and paired no-vig prices; read-only."""
+    from statistics import median
+    totals, spreads, total_fair, home_fair = [], [], [], []
     for row in quotes or ():
         payload = row.get("payload", {}) if isinstance(row, dict) else {}
         if payload.get("period") != "FULL":
@@ -284,15 +312,37 @@ def market_consensus(quotes):
         kind, line = payload.get("market"), payload.get("line")
         if type(line) not in (int, float):
             continue
+        prices = payload.get("prices") or {}
         if kind == "TOTAL":
             totals.append(float(line))
+            fair = _no_vig_pair(prices, ("over", "OVER"), ("under", "UNDER"))
+            if fair:
+                total_fair.append((float(line), fair[0]))
         elif kind == "HOME_HANDICAP":
-            spreads.append(float(line))
-    from statistics import median
-    return dict(market_total=median(totals) if totals else None,
-                market_spread=median(spreads) if spreads else None,
+            if payload.get("handicap_orientation_verified") is True:
+                spreads.append(float(line))
+                fair = _no_vig_pair(prices, ("home", "home_cover", "over", "HOME"),
+                                    ("away", "away_cover", "under", "AWAY"))
+                if fair:
+                    home_fair.append((float(line), fair[0]))
+    market_total = median(totals) if totals else None
+    market_spread = median(spreads) if spreads else None
+    # Probabilities are comparable only at the selected consensus line.
+    total_fair = [prob for line, prob in total_fair
+                  if market_total is not None and abs(line-market_total) < 1e-8]
+    home_fair = [prob for line, prob in home_fair
+                 if market_spread is not None and abs(line-market_spread) < 1e-8]
+    edge_total = (float(model_total) - market_total
+                  if market_total is not None and type(model_total) in (int, float) else None)
+    edge_spread = (float(model_margin) + market_spread
+                   if market_spread is not None and type(model_margin) in (int, float) else None)
+    return dict(market_total=market_total, market_spread=market_spread,
                 market_verified=bool(totals and spreads),
-                total_quote_count=len(totals), spread_quote_count=len(spreads))
+                total_quote_count=len(totals), spread_quote_count=len(spreads),
+                p_fair_total_over=median(total_fair) if total_fair else None,
+                p_fair_home_cover=median(home_fair) if home_fair else None,
+                no_vig_total_books=len(total_fair), no_vig_spread_books=len(home_fair),
+                edge_total_points=edge_total, edge_home_cover_points=edge_spread)
 
 
 def decision_discipline(market_verified, model_market_edge=None):
@@ -307,7 +357,7 @@ def decision_discipline(market_verified, model_market_edge=None):
 
 
 
-def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None, market_quotes=None):
+def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None, market_quotes=None, model_scores=None):
     """Compose the read-only history, verified player adjustment, simulation and decision layers.
 
     player_inputs is a side-keyed mapping (home/away) of verified player-impact
@@ -330,7 +380,11 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
     )
     sim["cross_team_pace_observations"] = pace_observations
     sim["cross_team_pace_method"] = pace_method
-    market = market_consensus(market_quotes or [])
+    home_delta = sum(home_adjustment["adjusted_quarters"]) - sum(projected_quarters["home"])
+    away_delta = sum(away_adjustment["adjusted_quarters"]) - sum(projected_quarters["away"])
+    model_total = None if model_scores is None else sum(model_scores) + home_delta + away_delta
+    model_margin = None if model_scores is None else model_scores[0] - model_scores[1] + home_delta - away_delta
+    market = market_consensus(market_quotes or [], model_total=model_total, model_margin=model_margin)
     market_decision = decision_discipline(market["market_verified"])
     market_decision.update(market)
     return {

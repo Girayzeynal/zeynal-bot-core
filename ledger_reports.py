@@ -111,9 +111,17 @@ class LedgerReports:
             totals=[sum(r['prediction'])-sum(r['actual']) for r in rows]
             from hybrid_engine.live_metrics import metrics as live_metrics
             detail=live_metrics(rows)
+            direction_rows=[r for r in rows
+                if (r['prediction'][0]-r['prediction'][1]) != 0
+                and (r['actual'][0]-r['actual'][1]) != 0]
+            direction_correct=sum(
+                (r['prediction'][0]-r['prediction'][1])*(r['actual'][0]-r['actual'][1]) > 0
+                for r in direction_rows)
             metrics.append(dict(league=league,season=season,model_digest=model,model_version=version,n=len(rows),details=detail,
                 team_mae=sum(map(abs,errors))/len(errors),team_rmse=math.sqrt(sum(e*e for e in errors)/len(errors)),
-                total_mae=sum(map(abs,totals))/len(totals),claim='DESCRIPTIVE_ONLY_NOT_MODEL_SUPERIORITY'))
+                total_mae=sum(map(abs,totals))/len(totals),direction_correct=direction_correct,
+                direction_n=len(direction_rows),direction_accuracy=(direction_correct/len(direction_rows) if direction_rows else None),
+                claim='DESCRIPTIVE_ONLY_NOT_MODEL_SUPERIORITY'))
         return dict(status='VERIFIED_LIVE_REPORT',scope='REGULATION_ONLY',groups=metrics,forecasts=forecasts,
             unique_fixtures=len(identities),pending=sum(r['actual'] is None for r in forecasts),
             research_backtests_included=False,query_read_only=True)
@@ -121,11 +129,13 @@ class LedgerReports:
 
 def render_accuracy(report):
     if report['status']!='VERIFIED_LIVE_REPORT':return 'Doğrulanmış canlı tahmin arşivi kullanılamıyor. Başarı oranı hesaplanmadı.'
-    lines=['ZEYNAL | DOĞRULANMIŞ CANLI PERFORMANS | Normal süre',
+    lines=['ZEYNAL | SALT-OKUNUR MAÇ SONU MUTABAKATI | Normal süre',
         f"Kayıtlı maç: {report['unique_fixtures']} | Sonucu beklenen tahmin: {report['pending']}"]
     if not report['groups']:lines.append('Doğrulanmış sonuç: 0. Başarı oranı ve kalibrasyon hesaplanamadı.')
     for g in report['groups'][:12]:
-        lines.append(f"{g['league']} {g.get('season','')} | {g['model_version'][:100]} | n={g['n']} | MAE {g['team_mae']:.2f} | RMSE {g['team_rmse']:.2f} | Toplam MAE {g['total_mae']:.2f}")
+        direction=(f" | Yön {g['direction_correct']}/{g['direction_n']} (%{100*g['direction_accuracy']:.1f})"
+                   if g.get('direction_accuracy') is not None else " | Yön: hesaplanamadı (eşit/eksik yön)")
+        lines.append(f"{g['league']} {g.get('season','')} | {g['model_version'][:100]} | n={g['n']} | MAE {g['team_mae']:.2f} | RMSE {g['team_rmse']:.2f} | Toplam MAE {g['total_mae']:.2f}" + direction)
         d=g['details']
         if len(report['groups'])>1 and 'winner' in d:
             w=d['winner'];lines.append(f"Ham olasılıklar: n={w['n']} | Brier {w['brier']:.4f} | Log loss {w['log_loss']:.4f}")

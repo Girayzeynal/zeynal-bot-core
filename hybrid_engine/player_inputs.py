@@ -84,6 +84,10 @@ def assess_player_input_eligibility(records, *, fixture_id, prediction_generated
             reason = "EXPECTED_MINUTES_MISSING_OR_INVALID"
         elif type(row.get("points_per_minute")) not in (int, float) or not math.isfinite(row["points_per_minute"]) or row["points_per_minute"] < 0:
             reason = "POINTS_PER_MINUTE_MISSING_OR_INVALID"
+        elif type(row.get("replacement_rate")) not in (int, float) or not math.isfinite(row["replacement_rate"]) or not 0 <= row["replacement_rate"] <= 1:
+            reason = "REPLACEMENT_RATE_MISSING_OR_INVALID"
+        elif row.get("replacement_rate_method") != "SIX_GAME_NONSTARTER_POINTS_PER_MINUTE_RATIO_PROXY":
+            reason = "REPLACEMENT_RATE_METHOD_UNVERIFIED"
         elif not isinstance(row.get("rotation_source_sha256"), str) or len(row["rotation_source_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in row["rotation_source_sha256"].lower()):
             reason = "ROTATION_SOURCE_PIN_MISSING"
         elif row.get("status", "").upper() == "DOUBTFUL" and (
