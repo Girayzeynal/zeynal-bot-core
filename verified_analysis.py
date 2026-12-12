@@ -155,6 +155,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         fixture_diag = provider.get("fixture_diagnostic")
         summary=summarize_market_coverage(quotes)
         diagnostic = dict(stage="EVENT_DISCOVERY",
+            provider_status=provider.get("status"),
             error_code=(provider.get("error_codes") or [None])[0],
             fixture_reason=(fixture_diag or {}).get("reason"),
             fixture_diagnostic=fixture_diag,
@@ -633,6 +634,9 @@ class VerifiedAnalyzeService:
                         error_code=market_evidence.get('diagnostics',{}).get('error_code'),
                         fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
                         fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
+                        provider_status=market_evidence.get('diagnostics',{}).get('provider_status'),
+                        discovery_window=market_evidence.get('diagnostics',{}).get('discovery_window'),
+                        iddaa_failure=market_evidence.get('diagnostics',{}).get('iddaa_failure'),
                         source_summary=market_evidence.get('diagnostics',{}).get('source_summary',{}),
                         iddaa_status=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED'))),
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
