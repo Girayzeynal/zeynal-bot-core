@@ -91,6 +91,8 @@ class RosterEvidenceOrchestrationTests(unittest.TestCase):
         self.assertEqual(packet["source_count"],2)
         self.assertEqual(packet["evidence_available_at_utc"],116)
         self.assertEqual(packet["diagnostics"]["candidate_count"],1)
+        self.assertEqual(packet["diagnostics"]["outcome"], "COMPLETED")
+        self.assertEqual(packet["diagnostics"]["official_fixture_rows"], 1)
         self.assertEqual(len(packet["player_candidates"]),1)
         assessment=assess_player_input_eligibility(packet["player_candidates"],
             fixture_id="fixture-x",prediction_generated_at_utc=120,fixture_start_utc=300,
@@ -113,6 +115,20 @@ class ProductionMarketSingletonTests(unittest.TestCase):
             bridge.assert_called_once()
             self.assertIs(bridge.call_args.args[0], shared)
             self.assertEqual(bridge.call_args.kwargs, {"extended": True})
+
+
+class SourceInventorySeparationTests(unittest.TestCase):
+    def test_post_forecast_roster_and_market_receipts_do_not_claim_model_input_status(self):
+        from verified_analysis import _source_inventory_summaries
+        model_pins=[{"provider":"ESPN"}]
+        all_pins=[{"provider":"ESPN"},{"provider":"THE_ODDS_API"},{"provider":"NBA_OFFICIAL_PDF"}]
+        roster={"diagnostics":{"source_inventory":{"sources":["ESPN","NBA_OFFICIAL_PDF"]}}}
+        market={"diagnostics":{"provider_sources":[{"source":"THE_ODDS_API"}]},"quotes":[]}
+        evidence,model=_source_inventory_summaries(model_pins,all_pins,{},roster,market)
+        self.assertEqual(model["sources"],["ESPN"])
+        self.assertEqual(model["status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(evidence["sources"],["ESPN","THE_ODDS_API","NBA_OFFICIAL_PDF"])
+        self.assertEqual(evidence["status"],"MULTI_SOURCE")
 
 
 class ImmutableRecordHashTests(unittest.TestCase):
@@ -262,6 +278,35 @@ class ImmutableRecordHashTests(unittest.TestCase):
         self.assertEqual(packet["player_candidates"],[])
         self.assertEqual(packet["diagnostics"]["source_consensus"]["status"],"SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(packet["diagnostics"]["source_consensus"]["counts"]["CONFLICT"],0)
+
+
+class ImmutableEvidenceSnapshotTests(unittest.TestCase):
+    def test_market_and_roster_evidence_are_frozen_with_first_forecast(self):
+        import sqlite3
+        from unittest.mock import patch
+        from tests.test_release_integration import live_payload
+        from tests.test_season_archive_audit import NOW
+        payload=live_payload()
+        payload.update(
+            market_snapshot=[{"payload":{"fixture_id":"CANONICAL","observed_at_utc":NOW-1,
+                "settlement_scope":"UNKNOWN","closing_time_verified":False},"sha256":"market-pin"}],
+            roster_evidence={"status":"CURRENT_SOURCE_OBSERVATIONS","records":[{"player_id":"p1","status":"OUT"}],
+                "diagnostics":{"outcome":"COMPLETED","candidate_block_reason":"NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS"}},
+            evidence_diagnostics={"model_sources":{"status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"]},
+                "sources":{"status":"MULTI_SOURCE","sources":["ESPN","NBA_OFFICIAL_PDF"]}})
+        with tempfile.TemporaryDirectory() as root:
+            path=f"{root}/ledger.sqlite";ledger=LiveAnalysisLedger(path)
+            with patch("time.time",return_value=NOW):
+                saved,created=ledger.commit(payload)
+                self.assertTrue(created)
+                payload["market_snapshot"].clear();payload["roster_evidence"]["records"].clear()
+                replay=ledger.get("NBA","CANONICAL",saved["model_digest"])
+            self.assertEqual(replay["market_snapshot"][0]["payload"]["settlement_scope"],"UNKNOWN")
+            self.assertEqual(replay["roster_evidence"]["records"][0]["player_id"],"p1")
+            self.assertEqual(replay["evidence_diagnostics"]["model_sources"]["status"],"SINGLE_SOURCE_UNCONFIRMED")
+            with sqlite3.connect(path) as db:
+                with self.assertRaisesRegex(sqlite3.IntegrityError,"IMMUTABLE_LIVE_SNAPSHOT"):
+                    db.execute("UPDATE live_analysis_snapshots SET payload='{}'")
 
 
 if __name__ == "__main__":

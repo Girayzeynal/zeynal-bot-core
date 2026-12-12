@@ -44,6 +44,21 @@ def bind(receipt,snapshot,*,asof_utc=None):
         event=exact[0]
     else:
         same=[e for e in events if pair(e,snapshot)]
+        # Detect the reversed pair before the generic zero-match refusal. The
+        # prior order made this diagnostic unreachable when the only candidate
+        # had provider home/away reversed, hiding a distinct identity conflict.
+        from hybrid_engine.provider_bridge import name
+        reversed_candidates=[]
+        for other in events:
+            try:
+                reversed_pair=(name(other['home_team'])==name(snapshot['away']['official_name']) and
+                               name(other['away_team'])==name(snapshot['home']['official_name']))
+                if reversed_pair and abs(utc(other['commence_time'])-snapshot['fixture_start_utc'])<=86400:
+                    reversed_candidates.append(other)
+            except (KeyError,TypeError,ValueError):
+                continue
+        if reversed_candidates:
+            raise ValueError('REVERSED_NATIVE_EVENT_CONFLICT')
         if snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
             raise ValueError('OFFICIAL_TEAM_ALIAS_OR_EXACT_START_REQUIRED')
         if snapshot['league']!='NBA' or len(same)!=1:
@@ -51,15 +66,6 @@ def bind(receipt,snapshot,*,asof_utc=None):
         event=same[0]
         if event.get('sport_key')!='basketball_nba' or utc(event['commence_time'])-snapshot['fixture_start_utc']!=600:
             raise ValueError('EXPLICIT_NBA_PLUS600_ONLY')
-        # A reversed pairing nearby signals an ambiguous event slate.
-        from hybrid_engine.provider_bridge import name
-        for other in events:
-            try:
-                reversed_pair=(name(other['home_team'])==name(snapshot['away']['official_name']) and
-                               name(other['away_team'])==name(snapshot['home']['official_name']))
-                if reversed_pair and abs(utc(other['commence_time'])-snapshot['fixture_start_utc'])<=86400:
-                    raise ValueError('REVERSED_NATIVE_EVENT_CONFLICT')
-            except (KeyError,TypeError):continue
         mode='EXPLICIT_UNIQUE_NBA_PLUS600_ASSOCIATION'
     eid=event.get('id');provider_start=utc(event['commence_time']);official_start=snapshot['fixture_start_utc']
     if (not isinstance(eid,str) or not re.fullmatch('[a-zA-Z0-9_-]{1,80}',eid) or

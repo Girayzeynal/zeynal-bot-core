@@ -59,6 +59,13 @@ class EventClockBindingTests(unittest.TestCase):
         r['document_sha256']=digest(r['document'])
         with self.assertRaisesRegex(ValueError,'REVERSED'):bind(r,SNAPSHOT)
 
+    def test_reversed_only_candidate_has_specific_refusal_reason(self):
+        r=discovery();e=r["document"][0]
+        e["home_team"],e["away_team"]=e["away_team"],e["home_team"]
+        r["document_sha256"]=digest(r["document"])
+        with self.assertRaisesRegex(ValueError, "REVERSED_NATIVE_EVENT_CONFLICT"):
+            bind(r,SNAPSHOT)
+
     def test_wrong_competition_cannot_use_nba_clock_rule(self):
         snap=deepcopy(SNAPSHOT);snap['league']='EUROLEAGUE'
         with self.assertRaises(ValueError):bind(discovery(),snap)
