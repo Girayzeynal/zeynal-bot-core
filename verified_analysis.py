@@ -252,7 +252,7 @@ def _collect_roster_evidence(target, reviewer):
         model_input=False, source_count=len(receipts),
         review_sha256=digest(review), official_report=official.get("source_url"),
         evidence_available_at_utc=evidence_available_at_utc,
-        diagnostics=dict(stage="ROSTER_EVIDENCE_JOIN",
+        diagnostics=dict(stage="ROSTER_EVIDENCE_JOIN", outcome="COMPLETED",
             official_extraction_status=review.get("official_extraction_status"),
             official_parsed_rows=review.get("official_parsed_rows", 0),
             official_fixture_rows=review.get("official_fixture_rows", 0),
