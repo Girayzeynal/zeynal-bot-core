@@ -86,9 +86,7 @@ class CredentialsTests(unittest.TestCase):
     def test_aliases_work_and_private_file_is_literal_not_shell(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)/'private.env'
-            path.write_text('THE_ODDS_API_KEY="'+SECRET+'"
-API_SPORTS_KEY=literal$(not-executed)
-')
+            path.write_text('THE_ODDS_API_KEY="'+SECRET+'"\nAPI_SPORTS_KEY=literal$(not-executed)\n')
             path.chmod(0o600)
             result = credentials({}, path)
             self.assertEqual(result['THE_ODDS_API'], SECRET)
@@ -96,8 +94,7 @@ API_SPORTS_KEY=literal$(not-executed)
 
     def test_private_file_permissions_and_unknown_keys_refused(self):
         with TemporaryDirectory() as tmp:
-            path = Path(tmp)/'private.env'; path.write_text('TELEGRAM_BOT_TOKEN=not-allowed
-')
+            path = Path(tmp)/'private.env'; path.write_text('TELEGRAM_BOT_TOKEN=not-allowed\n')
             path.chmod(0o644)
             with self.assertRaisesRegex(ValueError, 'OWNER_MODE'): credentials({}, path)
             path.chmod(0o600)
@@ -449,8 +446,7 @@ class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(sent),1)
                 self.assertIn('Yönün güvenilirliği',edits[0])
                 self.assertIn('Henüz yeterince doğrulanmadı',edits[0])
-                body = '
-'.join(sent+edits)
+                body = '\n'.join(sent+edits)
                 self.assertIn('The Odds API: Gerçek fiyatlar alındı; ödeme kuralı ve kalibrasyon bekleniyor', body)
                 self.assertIn('API-Basketball: Başlamamış maç ikinci kaynaktan doğrulandı', body)
                 self.assertIn('GÜNCEL PİYASA DEĞERLENDİRMESİ',body)
