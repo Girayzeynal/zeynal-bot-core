@@ -54,7 +54,7 @@ def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_t
             continue
         if prior is None:
             accepted[key] = dict(team_id=team, player_id=player, status=status,
-                published_at_utc=published, source_url=source,source_urls=[source],source_count=1)
+                                 published_at_utc=published, source_url=source)
         else:
             urls=set(prior.get('source_urls',[prior['source_url']]))
             urls.add(source)
