@@ -154,9 +154,34 @@ def _cholesky(matrix):
     return lower
 
 
+def _cross_team_pace(history):
+    """Estimate shared game-tempo correlation from paired historical score totals."""
+    pairs = {}
+    for game in history or ():
+        try:
+            home = _require_periods(game["periods"]["home"][:4])
+            away = _require_periods(game["periods"]["away"][:4])
+            pairs[str(game["canonical_id"])] = (sum(home), sum(away))
+        except (KeyError, TypeError, ValueError):
+            continue
+    rows = list(pairs.values())
+    if len(rows) < 6:
+        return 0.0, len(rows), "INSUFFICIENT_PAIRED_GAME_HISTORY"
+    hx = [row[0] for row in rows]
+    ax = [row[1] for row in rows]
+    hm, am = mean(hx), mean(ax)
+    hvar = sum((v-hm)**2 for v in hx)
+    avar = sum((v-am)**2 for v in ax)
+    if hvar <= 1e-9 or avar <= 1e-9:
+        return 0.0, len(rows), "ZERO_VARIANCE_PAIRED_GAME_HISTORY"
+    corr = sum((x-hm)*(y-am) for x,y in rows) / sqrt(hvar*avar)
+    return max(-0.35, min(0.35, corr)), len(rows), "PAIRED_GAME_SCORE_TOTAL_PROXY"
+
+
+
 def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vectors,
                           simulations=10000, seed=20261211, q4_foul_points=0.0,
-                          garbage_time_points=0.0):
+                          garbage_time_points=0.0, cross_team_pace_correlation=0.0):
     """Within-team quarter covariance; cross-team covariance is explicitly zero."""
     h, a = _require_periods(home_quarters), _require_periods(away_quarters)
     if simulations < 100 or simulations > 100000:
@@ -173,6 +198,17 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
         for j in range(4):
             cov[i][j] = hc[i][j]
             cov[i+4][j+4] = ac[i][j]
+    # A shared latent game-tempo factor couples both teams without inserting
+    # an arbitrary cross block. The rank-one addition is positive semidefinite.
+    rho = max(-0.35, min(0.35, float(cross_team_pace_correlation)))
+    if rho:
+        scale = sqrt(abs(rho))
+        load = [sqrt(max(hc[i][i], 1e-6))*0.25*scale for i in range(4)]
+        sign = 1.0 if rho >= 0 else -1.0
+        load.extend(sign*sqrt(max(ac[i][i], 1e-6))*0.25*scale for i in range(4))
+        for i in range(8):
+            for j in range(8):
+                cov[i][j] += load[i]*load[j]
     # Small diagonal regularizer makes constant-period histories simulatable.
     for i in range(8):
         cov[i][i] += 1e-6
@@ -231,10 +267,32 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
         "cumulative_margin": cumulative,
         "scenario_counts": dict(scenario_counts),
         "simulations": simulations, "seed": seed,
-        "covariance_assumption": "WITHIN_TEAM_QUARTER_COVARIANCE_CROSS_TEAM_ZERO",
+        "covariance_assumption": "CROSS_TEAM_PACE_COVARIANCE",
+        "cross_team_pace_correlation": rho,
         "late_game_adjustments": {"q4_foul_points_per_team": q4_foul_points,
                                   "garbage_time_points": garbage_time_points},
     }
+
+
+def market_consensus(quotes):
+    """Median of fixture-bound full-game total and home-handicap quote lines."""
+    totals, spreads = [], []
+    for row in quotes or ():
+        payload = row.get("payload", {}) if isinstance(row, dict) else {}
+        if payload.get("period") != "FULL":
+            continue
+        kind, line = payload.get("market"), payload.get("line")
+        if type(line) not in (int, float):
+            continue
+        if kind == "TOTAL":
+            totals.append(float(line))
+        elif kind == "HOME_HANDICAP":
+            spreads.append(float(line))
+    from statistics import median
+    return dict(market_total=median(totals) if totals else None,
+                market_spread=median(spreads) if spreads else None,
+                market_verified=bool(totals and spreads),
+                total_quote_count=len(totals), spread_quote_count=len(spreads))
 
 
 def decision_discipline(market_verified, model_market_edge=None):
@@ -249,7 +307,7 @@ def decision_discipline(market_verified, model_market_edge=None):
 
 
 
-def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None):
+def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None, market_quotes=None):
     """Compose the read-only history, verified player adjustment, simulation and decision layers.
 
     player_inputs is a side-keyed mapping (home/away) of verified player-impact
@@ -263,14 +321,21 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
     away_adjustment = injury_rotation_adjustment(
         projected_quarters["away"], player_inputs.get("away") or []
     )
+    pace_correlation, pace_observations, pace_method = _cross_team_pace(history)
     sim = covariance_simulation(
         home_adjustment["adjusted_quarters"], away_adjustment["adjusted_quarters"],
         profile["teams"]["home"]["game_vectors"], profile["teams"]["away"]["game_vectors"],
         simulations=10000, seed=20261211,
+        cross_team_pace_correlation=pace_correlation,
     )
+    sim["cross_team_pace_observations"] = pace_observations
+    sim["cross_team_pace_method"] = pace_method
+    market = market_consensus(market_quotes or [])
+    market_decision = decision_discipline(market["market_verified"])
+    market_decision.update(market)
     return {
         "historical_profile": profile,
         "injury_rotation": {"home": home_adjustment, "away": away_adjustment},
         "covariance_simulation": sim,
-        "market_decision": decision_discipline(False),
+        "market_decision": market_decision,
     }

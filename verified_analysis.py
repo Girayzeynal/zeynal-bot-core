@@ -31,7 +31,8 @@ from hybrid_engine.period_decision_layer import build_period_layer
 IST=ZoneInfo('Europe/Istanbul')
 MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
 MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).hexdigest()
-    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py','hybrid_engine/period_decision_layer.py')})
+    for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py',
+        'hybrid_engine/period_decision_layer.py','hybrid_engine/player_inputs.py','hybrid_engine/player_minutes.py')})
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -131,21 +132,30 @@ def _collect_roster_evidence(target, reviewer):
     candidates = []
     for (team_id, player_id), rows in paired.items():
         by_source = {x["source"]:x for x in rows}
-        if not {"ESPN","NBA_OFFICIAL_PDF"} <= set(by_source):
+        pdf = by_source.get("NBA_OFFICIAL_PDF")
+        espn = by_source.get("ESPN")
+        # Official NBA OUT/DOUBTFUL is exposed to the S2 evidence gate even
+        # when ESPN corroboration or rotation minutes are absent. The player
+        # input gate still refuses score adjustment until all rotation proofs
+        # are independently present.
+        if not pdf or pdf["status"] not in ("OUT","DOUBTFUL"):
             continue
-        espn, pdf = by_source["ESPN"], by_source["NBA_OFFICIAL_PDF"]
-        if espn["status"] != pdf["status"] or espn["status"] not in ("OUT","DOUBTFUL"):
+        if type(pdf["observed_at_utc"]) is not int:
             continue
-        if (type(espn["observed_at_utc"]) is not int or
-                type(pdf["observed_at_utc"]) is not int):
-            continue
+        corroborated = bool(espn and espn["status"] == pdf["status"] and
+                            type(espn["observed_at_utc"]) is int)
+        source_hashes = [pdf["source_sha256"]]
+        if corroborated:
+            source_hashes.append(espn["source_sha256"])
         candidates.append(dict(fixture_id=target["fixture_id"], team_id=team_id,
-            player_id=player_id, status=espn["status"], model_input=True,
+            player_id=player_id, status=pdf["status"], model_input=True,
             source_verified=True, source_type="OFFICIAL",
-            published_at_utc=max(espn["published_at_utc"],pdf["published_at_utc"]),
-            observed_at_utc=max(espn["observed_at_utc"],pdf["observed_at_utc"]),
-            status_source_sha256=digest(sorted((espn["source_sha256"],pdf["source_sha256"]))),
-            status_source_url=pdf["source_url"], player=next((x.get("player_name") for x in review.get("records",[])
+            published_at_utc=max(pdf["published_at_utc"], espn["published_at_utc"]) if corroborated else pdf["published_at_utc"],
+            observed_at_utc=max(pdf["observed_at_utc"], espn["observed_at_utc"]) if corroborated else pdf["observed_at_utc"],
+            status_source_sha256=digest(sorted(source_hashes)),
+            status_source_url=pdf["source_url"],
+            source_corroborated=corroborated,
+            player=next((x.get("player_name") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id),player_id)))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
         records=assessed["records"], rejected_count=assessed["rejected_count"],
@@ -154,7 +164,7 @@ def _collect_roster_evidence(target, reviewer):
         review_sha256=digest(review), official_report=official.get("source_url"))
 
 
-def project_scores(history,home_id,away_id,player_inputs=None):
+def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None):
     series={}
     for side,tid in [('home',home_id),('away',away_id)]:
         games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
@@ -173,7 +183,7 @@ def project_scores(history,home_id,away_id,player_inputs=None):
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         for q in range(4)] for s in ('home','away')}
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
-    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs)
+    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,market_quotes=market_quotes)
     simulation=None
     if min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
@@ -232,11 +242,21 @@ class VerifiedAnalyzeService:
         token=_receipts.set([])
         try:
             if self.configuration_error:return dict(status='ABSTAIN',html=html.escape(self.configuration_error))
-            if resolve_league(league).code not in ('NBA','EUROLEAGUE'):
+            code = resolve_league(league).code
+            if code not in ('NBA','EUROLEAGUE'):
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
-            if not ready:return dict(status='ABSTAIN',html=html.escape(render_preflight(report)),preflight=report)
+            if not ready:
+                if code == 'NBA' and report.get('reason') == 'FIXTURE_NOT_UNIQUELY_VERIFIED':
+                    from hybrid_engine.fixture_rejection_diagnostic import enrich_fixture_rejection, render_fixture_rejection
+                    diagnostic_report = await enrich_fixture_rejection(report, day, self.fetch)
+                    diagnostic_text = render_fixture_rejection(diagnostic_report)
+                    if diagnostic_text:
+                        report = diagnostic_report
+                        return dict(status='ABSTAIN', html=html.escape(render_preflight(report)) + diagnostic_text,
+                                    preflight=report, requested_league=code)
+                return dict(status='ABSTAIN',html=html.escape(render_preflight(report)),preflight=report,requested_league=code)
             if self.ledger is None and self.ledger_factory is not None:self.ledger=await asyncio.to_thread(self.ledger_factory)
             if self.ledger is None:return dict(status='ABSTAIN',html='Kalıcı tahmin arşivi kullanılamıyor; tahmin kaydedilmedi. ARCHIVE_UNAVAILABLE')
             g=report['fixture'];code=report['league'];year=int(report['season_id'].split('/')[0])
@@ -296,15 +316,29 @@ class VerifiedAnalyzeService:
             except Exception:
                 prediction_generated_at_utc=int(time.time())
                 market_evidence=dict(status='MARKET_EVIDENCE_UNAVAILABLE',quotes=[],rejected=0,source_pin=None)
-            # The roster evidence packet is status-only. The gate also requires
-            # independently pinned minutes/rotation evidence before any effect.
+            # Join official status to six completed, fixture-bound ESPN player boxes.
+            # The same service fetcher provides the central positive cache and source receipts.
+            if code=='NBA' and roster_evidence.get('player_candidates'):
+                try:
+                    from hybrid_engine.player_minutes import verified_rotation_inputs
+                    rotation_capture_clock=int(time.time())
+                    roster_evidence['player_candidates']=await asyncio.to_thread(
+                        verified_rotation_inputs,roster_evidence['player_candidates'],games,self.fetch,
+                        season=report['season_id'],
+                        prediction_generated_at_utc=rotation_capture_clock,
+                        minimum_games=6)
+                    prediction_generated_at_utc=max(prediction_generated_at_utc,int(time.time()))
+                except (ValueError,KeyError,TypeError,OSError):
+                    roster_evidence['player_candidates']=[]
+            # Both official OUT/DOUBTFUL and complete pinned rotation history are
+            # required by the admission gate; missing either remains fail-closed.
             from hybrid_engine.player_inputs import assess_player_input_eligibility
             player_assessment=assess_player_input_eligibility(roster_evidence.get('player_candidates',[]),
                 fixture_id=g['canonical_id'],prediction_generated_at_utc=prediction_generated_at_utc,
                 fixture_start_utc=g['start_ts_utc'],home_team_id=report['home']['provider_id'],
                 away_team_id=report['away']['provider_id'])
             prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],player_assessment['players'])
+                report['away']['provider_id'],player_assessment['players'],market_evidence.get('quotes',[]))
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):

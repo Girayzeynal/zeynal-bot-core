@@ -2,7 +2,7 @@ import pytest
 
 from hybrid_engine.period_decision_layer import (
     build_period_layer, covariance_simulation, decision_discipline, historical_quarter_matrix,
-    injury_rotation_adjustment,
+    injury_rotation_adjustment, market_consensus, _cross_team_pace,
 )
 
 
@@ -63,6 +63,33 @@ def test_unverified_market_never_authorizes_play():
     result = decision_discipline(False)
     assert result["market_status"] == "DOĞRULANMADI"
     assert result["decision"] == "LEAN — PLAY DEĞİL"
+
+
+
+def test_market_consensus_requires_both_comparable_full_game_lines():
+    quotes = [
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 220.5}},
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 218.5}},
+        {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -2.5}},
+        {"payload": {"period": "1H", "market": "TOTAL", "line": 110.5}},
+    ]
+    result = market_consensus(quotes)
+    assert result["market_verified"] is True
+    assert result["market_total"] == pytest.approx(219.5)
+    assert result["market_spread"] == pytest.approx(-2.5)
+    assert market_consensus(quotes[:2])["market_verified"] is False
+
+
+def test_cross_team_pace_uses_paired_historical_game_totals_and_fails_closed():
+    rows = _games(1) + _games(2)
+    rho, n, method = _cross_team_pace(rows)
+    assert n >= 6
+    assert -0.35 <= rho <= 0.35
+    assert method == "PAIRED_GAME_SCORE_TOTAL_PROXY"
+    rho, n, method = _cross_team_pace(rows[:3])
+    assert rho == 0.0
+    assert method == "INSUFFICIENT_PAIRED_GAME_HISTORY"
+
 
 
 def test_insufficient_history_fails_closed():

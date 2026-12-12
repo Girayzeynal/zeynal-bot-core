@@ -163,6 +163,26 @@ class RosterPureTests(TestCase):
         self.assertIsNone(rows[0]['player_id']); self.assertEqual(rows[0]['identity_status'],'PLAYER_ID_NOT_VERIFIED')
 
 
+    def test_nba_pdf_city_alias_and_us_eastern_calendar_day_match_turkey_next_day_fixture(self):
+        start = int(datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc).timestamp())
+        context = dict(self.context, fixture_start_utc=start,
+            home=dict(provider_id='1610612764', official_name='Washington Wizards'),
+            away=dict(provider_id='1610612766', official_name='Charlotte Hornets'))
+        teams = {
+            'home': dict(id='1610612764', name='Washington Wizards', abbreviation='WAS'),
+            'away': dict(id='1610612766', name='Charlotte Hornets', abbreviation='CHA'),
+        }
+        row = dict(game_date='12/12/2026', game_time='08:00 PM (ET)', matchup='CHA@WAS',
+                   team='Washington', player_name='Player, Test', status='Out', reason='Injury/Illness')
+        parsed = dict(status='PARSED_TABLE_ROWS_REQUIRE_ID_VERIFICATION', rows=[row])
+        rows, rejected = nba_rows(parsed, teams, {'1610612764': {'testplayer': '9001'}},
+                                  context, NOW-60)
+        assert rejected == 0
+        assert len(rows) == 1
+        assert rows[0]['team_id'] == '1610612764'
+        assert rows[0]['player_id'] == '9001'
+
+
 class RosterReviewTests(TestCase):
     def setUp(self):
         self.tmp=TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)

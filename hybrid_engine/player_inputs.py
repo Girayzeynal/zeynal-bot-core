@@ -29,6 +29,7 @@ def assess_player_input_eligibility(records, *, fixture_id, prediction_generated
     """
     rejected = []
     accepted = {"home": [], "away": []}
+    s2_evidence = False
     valid_clock = (type(prediction_generated_at_utc) is int and
                    type(fixture_start_utc) is int and
                    0 < prediction_generated_at_utc < fixture_start_utc)
@@ -39,6 +40,22 @@ def assess_player_input_eligibility(records, *, fixture_id, prediction_generated
     team_sides = {str(home_team_id): "home", str(away_team_id): "away"}
     for index, row in enumerate(records or []):
         reason = None
+        if isinstance(row, dict):
+            status_hash = row.get("status_source_sha256")
+            s2_evidence = s2_evidence or (
+                row.get("model_input") is True and row.get("source_verified") is True
+                and row.get("source_type") == "OFFICIAL"
+                and row.get("fixture_id") == fixture_id
+                and str(row.get("team_id")) in team_sides
+                and str(row.get("status", "")).upper() in ("OUT", "DOUBTFUL")
+                and type(row.get("published_at_utc")) is int
+                and type(row.get("observed_at_utc")) is int
+                and 0 < row["published_at_utc"] <= row["observed_at_utc"] <= prediction_generated_at_utc
+                and isinstance(status_hash, str) and len(status_hash) == 64
+                and all(c in "0123456789abcdef" for c in status_hash.lower())
+                and isinstance(row.get("status_source_url"), str)
+                and row["status_source_url"].startswith("https://")
+            )
         if not isinstance(row, dict):
             reason = "RECORD_NOT_OBJECT"
         elif row.get("model_input") is not True:
@@ -92,7 +109,7 @@ def assess_player_input_eligibility(records, *, fixture_id, prediction_generated
                 status="VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UNVERIFIED_NO_PLAYER_INPUTS",
                 reason=None if eligible else (rejected[0]["reason"] if rejected else "NO_PLAYER_RECORDS"),
                 players=accepted, rejected=rejected,
-                signals={"S1": False, "S2": eligible, "S0_CAL": False})
+                signals={"S1": eligible, "S2": s2_evidence, "S0_CAL": False})
 
 
 

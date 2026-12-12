@@ -154,6 +154,19 @@ class PlayerInputEligibilityTests(TestCase):
                          {'EVIDENCE_AFTER_PREDICTION_OR_CLOCK_ORDER_INVALID',
                           'ROTATION_NOT_VERIFIED'})
 
+    def test_official_absence_evidence_updates_s2_but_never_bypasses_rotation_gate(self):
+        row = self._record()
+        row.pop("rotation_observed_at_utc")
+        row.pop("rotation_verified")
+        row.pop("minutes")
+        row.pop("points_per_minute")
+        row.pop("rotation_source_sha256")
+        result = self._assess([row])
+        self.assertFalse(result["eligible"])
+        self.assertEqual(result["status"], "UNVERIFIED_NO_PLAYER_INPUTS")
+        self.assertTrue(result["signals"]["S2"])
+        self.assertFalse(result["signals"]["S1"])
+
     def test_doubtful_requires_availability_probability(self):
         result = self._assess([self._record(status='DOUBTFUL')])
         self.assertFalse(result['eligible'])

@@ -146,6 +146,76 @@ def projection(context,review,rosters,boxes,*,generated_at_utc):
     return dict(payload=payload,sha256=digest(payload))
 
 
+
+def verified_rotation_inputs(candidates, history, fetcher, *, season, prediction_generated_at_utc,
+                             minimum_games=6):
+    """Attach a pinned six-game ESPN box witness to official OUT/DOUBTFUL rows.
+
+    Uses the caller's shared fetch/cache transport. It never writes the minutes
+    archive, fetches target-game data, or changes an existing forecast.
+    """
+    from hybrid_engine.boxes import normalize_box, url_for
+    now=stamp(prediction_generated_at_utc)
+    if type(minimum_games) is not int or not 6 <= minimum_games <= 10:
+        raise ValueError("ROTATION_HISTORY_WINDOW_OUT_OF_RANGE")
+    output=[]
+    for candidate in candidates or ():
+        team_id=str(candidate.get("team_id", ""))
+        player_id=str(candidate.get("player_id", ""))
+        games=[g for g in history or () if team_id in (str(g.get("home_team_id")),str(g.get("away_team_id")))
+               and type(g.get("start_ts_utc")) is int and g["start_ts_utc"] < now
+               and g.get("completed") is True and isinstance(g.get("periods"),dict)
+               and len(g["periods"].get("home",[]))==len(g["periods"].get("away",[]))==4]
+        games=sorted(games,key=lambda g:(g["start_ts_utc"],g["canonical_id"]))[-minimum_games:]
+        if len(games) != minimum_games or not player_id:
+            continue
+        minutes_total=0.0
+        points_total=0
+        receipts=[]
+        complete=True
+        for game in games:
+            row=dict(game,provider="ESPN",season=season)
+            try:
+                receipt=fetcher("ESPN",url_for(row))
+                box=normalize_box(row,receipt)
+                matching=[p for p in box["players"] if str(p["team_id"])==team_id and
+                          str(p["player_id"])==player_id]
+                if len(matching)!=1:
+                    complete=False
+                    break
+                player=matching[0]
+                minutes=historical_minutes(player)
+                points=player.get("points")
+                if type(points) is not int or points < 0:
+                    complete=False
+                    break
+                minutes_total += minutes
+                points_total += points
+                source=box["source"]
+                if (type(source.get("observed_at_utc")) is not int or
+                        type(source.get("ingested_at_utc")) is not int or
+                        not 0 < source["observed_at_utc"] <= source["ingested_at_utc"] <= now):
+                    complete=False
+                    break
+                receipts.append(dict(fixture_id=box["fixture_id"],
+                    source_sha256=box["source"]["document_sha256"],
+                    observed_at_utc=source["observed_at_utc"],
+                    ingested_at_utc=source["ingested_at_utc"]))
+            except (ValueError,KeyError,TypeError,OSError):
+                complete=False
+                break
+        if not complete or minutes_total <= 0:
+            continue
+        rotation_observed=max(max(x["observed_at_utc"],x["ingested_at_utc"]) for x in receipts)
+        enriched=dict(candidate)
+        enriched.update(rotation_observed_at_utc=rotation_observed,rotation_verified=True,
+            minutes=minutes_total/minimum_games,points_per_minute=points_total/minutes_total,
+            rotation_source_sha256=digest(receipts),
+            rotation_games=[x["fixture_id"] for x in receipts])
+        output.append(enriched)
+    return output
+
+
 def validate_minutes(wrapped,*,asof_utc,fixture=None):
     p=wrapped['payload']; pin=wrapped['sha256']; now=stamp(asof_utc)
     if digest(p)!=pin or p['format']!='PROSPECTIVE_PLAYER_MINUTES_V1' or p['league']!='NBA' or p['version']!=VERSION:
