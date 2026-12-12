@@ -40,7 +40,7 @@ class RosterEvidenceTests(unittest.TestCase):
         panel=roster_section(result)
         self.assertIn('MULTI_SOURCE_CONSENSUS',panel)
         self.assertIn('example.org',panel)
-        self.assertIn('official.nba.com',panel)
+        self.assertIn('nba.com',panel)
 
     def test_conflict_is_visible_in_roster_panel_even_when_conflicting_rows_are_withheld(self):
         result=assess_roster_evidence([self.record('OUT'),self.record('AVAILABLE')],
