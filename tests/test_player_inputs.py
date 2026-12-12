@@ -123,6 +123,8 @@ class PlayerInputEligibilityTests(TestCase):
             status='OUT', model_input=True, source_verified=True, source_type='OFFICIAL',
             published_at_utc=100, observed_at_utc=110, rotation_observed_at_utc=120,
             rotation_verified=True, minutes=30.0, points_per_minute=0.5,
+            replacement_rate=0.25,
+            replacement_rate_method='SIX_GAME_NONSTARTER_POINTS_PER_MINUTE_RATIO_PROXY',
             rotation_source_sha256='a'*64, status_source_sha256='b'*64,
             status_source_url='https://official.example/injury-report', usage_share=0.25, assist_load_share=0.2)
         row.update(changes)
@@ -167,7 +169,17 @@ class PlayerInputEligibilityTests(TestCase):
         self.assertTrue(result["signals"]["S2"])
         self.assertFalse(result["signals"]["S1"])
 
+    def test_missing_replacement_evidence_blocks_s1_score_adjustment(self):
+        result = self._assess([self._record(replacement_rate=None)])
+        self.assertFalse(result["eligible"])
+        self.assertEqual(result["rejected"][0]["reason"], "REPLACEMENT_RATE_MISSING_OR_INVALID")
+
     def test_doubtful_requires_availability_probability(self):
         result = self._assess([self._record(status='DOUBTFUL')])
         self.assertFalse(result['eligible'])
         self.assertEqual(result['rejected'][0]['reason'], 'DOUBTFUL_PROBABILITY_MISSING')
+
+    def test_doubtful_with_explicit_probability_and_replacement_evidence_is_eligible(self):
+        result = self._assess([self._record(status='DOUBTFUL', availability_probability=0.4)])
+        self.assertTrue(result['eligible'])
+        self.assertEqual(result['players']['home'][0]['availability_probability'], 0.4)

@@ -47,6 +47,8 @@ def test_history_matrix_uses_last_ten_and_identifies_periods():
     assert len(result["matchup"]) == 4
     assert result["clearest_period"] in {"1Q", "2Q", "3Q", "4Q"}
     assert result["riskiest_period"] in {"1Q", "2Q", "3Q", "4Q"}
+    assert result["clearest_period"] != result["riskiest_period"]
+    assert all(row["signal_to_noise"] >= 0 for row in result["matchup"])
 
 
 def test_covariance_simulation_protects_half_and_cumulative_arithmetic():
@@ -70,7 +72,8 @@ def test_market_consensus_requires_both_comparable_full_game_lines():
     quotes = [
         {"payload": {"period": "FULL", "market": "TOTAL", "line": 220.5}},
         {"payload": {"period": "FULL", "market": "TOTAL", "line": 218.5}},
-        {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -2.5}},
+        {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -2.5,
+                     "handicap_orientation_verified": True}},
         {"payload": {"period": "1H", "market": "TOTAL", "line": 110.5}},
     ]
     result = market_consensus(quotes)
@@ -78,6 +81,21 @@ def test_market_consensus_requires_both_comparable_full_game_lines():
     assert result["market_total"] == pytest.approx(219.5)
     assert result["market_spread"] == pytest.approx(-2.5)
     assert market_consensus(quotes[:2])["market_verified"] is False
+
+
+def test_market_consensus_strips_vig_and_reports_model_point_edge():
+    quotes = [
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 220.5,
+                     "prices": {"over": 1.91, "under": 1.91}}},
+        {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -2.5,
+                     "handicap_orientation_verified": True,
+                     "prices": {"home": 1.80, "away": 2.00}}},
+    ]
+    result = market_consensus(quotes, model_total=223.0, model_margin=4.0)
+    assert result["p_fair_total_over"] == pytest.approx(0.5)
+    assert result["p_fair_home_cover"] == pytest.approx(2.0 / 3.8)
+    assert result["edge_total_points"] == pytest.approx(2.5)
+    assert result["edge_home_cover_points"] == pytest.approx(1.5)
 
 
 def test_cross_team_pace_uses_paired_historical_game_totals_and_fails_closed():

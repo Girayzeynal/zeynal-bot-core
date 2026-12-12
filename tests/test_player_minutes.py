@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock,patch
 
+
 from core.team_identity import digest
 from hybrid_engine.boxes import publish_json
 from hybrid_engine.data import Abstain
@@ -63,8 +64,11 @@ class PlayerMinutesTests(TestCase):
             status_source_sha256="a"*64,status_source_url="https://official.example/report")
         def normalized(row, receipt):
             i=int(row["fixture_id"][1:])
-            return dict(fixture_id=row["fixture_id"],players=[dict(team_id="1",player_id="100",
-                minutes_display="30",did_not_play=False,points=15,data_kind="POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP")],
+            return dict(fixture_id=row["fixture_id"],players=[
+                dict(team_id="1",player_id="100",minutes_display="30",did_not_play=False,points=15,
+                     historical_starter=True,data_kind="POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP"),
+                dict(team_id="1",player_id="101",minutes_display="15",did_not_play=False,points=6,
+                     historical_starter=False,data_kind="POSTGAME_ACTUAL_NOT_PREMATCH_LINEUP")],
                 source=dict(document_sha256="b"*64,observed_at_utc=NOW-80+i,
                     ingested_at_utc=NOW-70+i))
         with patch("hybrid_engine.boxes.normalize_box",side_effect=normalized):
@@ -74,6 +78,9 @@ class PlayerMinutesTests(TestCase):
         self.assertTrue(rows[0]["rotation_verified"])
         self.assertEqual(rows[0]["minutes"],30)
         self.assertEqual(rows[0]["points_per_minute"],0.5)
+        self.assertAlmostEqual(rows[0]["replacement_rate"],0.8)
+        self.assertEqual(rows[0]["replacement_rate_method"],
+            "SIX_GAME_NONSTARTER_POINTS_PER_MINUTE_RATIO_PROXY")
         self.assertEqual(len(rows[0]["rotation_games"]),6)
         self.assertEqual(len(rows[0]["rotation_source_sha256"]),64)
         assessment=assess_player_input_eligibility(rows,fixture_id="target",

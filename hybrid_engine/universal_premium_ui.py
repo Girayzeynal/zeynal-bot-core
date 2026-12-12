@@ -44,6 +44,17 @@ def _periods(snapshot):
         f"Son 10 maç çeyrek matrisi | En net: {html.escape(str(profile.get('clearest_period', 'VERİ YOK')))}"
         f" | En riskli: {html.escape(str(profile.get('riskiest_period', 'VERİ YOK')))}"
     )
+    market_state = ((prediction.get("multilayer") or {}).get("market_decision") or {})
+    lines.append("Ortak piyasa durumu: " + html.escape(str(market_state.get("market_status", "DOĞRULANMADI")))
+                 + " | " + html.escape(str(market_state.get("decision", "LEAN — PLAY DEĞİL"))))
+    rest = (prediction.get("multilayer") or {}).get("rest_adjustment") or {}
+    if rest:
+        for side, label in (("home", "Ev"), ("away", "Dep")):
+            item = rest.get(side) or {}
+            lines.append(f"{label} dinlenme: {item.get('rest_days', 'VERİ YOK')} gün"
+                         + (" | B2B" if item.get("b2b") is True else "")
+                         + f" | etki {float(item.get('score_delta', 0.0)):+.2f}"
+                         + " | " + html.escape(str(item.get("status", "VERİ YOK"))))
     lines.append(
         "1H veri sınıfı: " + html.escape(str(profile.get("first_half_confidence", "VERİ YOK")))
         + " (kalibre edilmiş olasılık değildir)."
@@ -160,7 +171,17 @@ def _sections(snapshot, timeline_info):
             market_lines.append(f"Ev farkı / handikap karşılaştırması · Model {model_spread:+.2f} | Piyasa medyanı {market_spread:+.2f}")
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
-        market_lines.extend(["Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.",
+        if market_decision.get("p_fair_total_over") is not None:
+            market_lines.append(f"No-vig toplam ÜST p_fair: %{100*market_decision['p_fair_total_over']:.1f} "
+                                f"({market_decision.get('no_vig_total_books', 0)} eşleşmiş fiyat çifti)")
+        if market_decision.get("p_fair_home_cover") is not None:
+            market_lines.append(f"No-vig ev handikap p_fair: %{100*market_decision['p_fair_home_cover']:.1f} "
+                                f"({market_decision.get('no_vig_spread_books', 0)} eşleşmiş fiyat çifti)")
+        if market_decision.get("edge_total_points") is not None:
+            market_lines.append(f"Model − piyasa toplam farkı: {market_decision['edge_total_points']:+.2f} sayı")
+        if market_decision.get("edge_home_cover_points") is not None:
+            market_lines.append(f"Model ev handikap farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
+        market_lines.extend(["Bu farklar kalibre bahis olasılığı veya PLAY sinyali değildir.",
                              "NOT_CALIBRATED · Kalibrasyon yok.", "LEAN — PLAY DEĞİL"])
         market = "\n".join(market_lines)
     else:
@@ -182,6 +203,19 @@ def _sections(snapshot, timeline_info):
               + "S0_CAL sapma düzeltmesi: " + ("KANIT VAR" if signals.get("S0_CAL") is True else "ADAY HAZIR DEĞİL") + "\n"
               + ("Doğrulanmış oyuncu girdisi uygunluk kapısından geçti." if eligible else
                  "Oyuncu etkisi mevcut tahmine uygulanmadı; veri yok veya kanıt yetersiz."))
+    diagnostics = snapshot.get("evidence_diagnostics") or {}
+    roster_diag = diagnostics.get("roster") or {}
+    rotation_diag = diagnostics.get("rotation") or {}
+    market_diag = diagnostics.get("market") or {}
+    roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
+               + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
+               + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
+               + "\nRotasyon: " + html.escape(str(rotation_diag.get("outcome", "NOT_RECORDED")))
+               + f" | aday {rotation_diag.get('candidates_before', 0)} → {rotation_diag.get('candidates_after', 0)}"
+               + " | neden " + html.escape(str(rotation_diag.get("error_code") or "YOK"))
+               + "\nPiyasa: " + html.escape(str(market_diag.get("outcome", "NOT_RECORDED")))
+               + f" | kabul {market_diag.get('accepted', 0)} | ret {market_diag.get('rejected', 0)}"
+               + " | " + html.escape(str(market_diag.get("error_code") or market_diag.get("status", "UNKNOWN"))))
     archive = ("🗃 <b>İLK TAHMİN — ARŞİV</b>\n"
                "Gösterilen kayıt, analiz servisinin döndürdüğü aynı snapshot'tır.\n"
                f"Lig: {html.escape(league)}\n"

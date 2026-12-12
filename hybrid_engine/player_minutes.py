@@ -171,6 +171,9 @@ def verified_rotation_inputs(candidates, history, fetcher, *, season, prediction
             continue
         minutes_total=0.0
         points_total=0
+        replacement_minutes_total=0.0
+        replacement_points_total=0
+        replacement_games=0
         receipts=[]
         complete=True
         for game in games:
@@ -189,8 +192,22 @@ def verified_rotation_inputs(candidates, history, fetcher, *, season, prediction
                 if type(points) is not int or points < 0:
                     complete=False
                     break
+                bench=[p for p in box["players"] if str(p["team_id"])==team_id
+                       and str(p["player_id"])!=player_id and p.get("historical_starter") is False]
+                bench_rows=[]
+                for item in bench:
+                    bench_minutes=historical_minutes(item)
+                    bench_points=item.get("points")
+                    if type(bench_points) is int and bench_points>=0 and bench_minutes>0:
+                        bench_rows.append((bench_minutes,bench_points))
+                if not bench_rows:
+                    complete=False
+                    break
                 minutes_total += minutes
                 points_total += points
+                replacement_minutes_total += sum(x[0] for x in bench_rows)
+                replacement_points_total += sum(x[1] for x in bench_rows)
+                replacement_games += 1
                 source=box["source"]
                 if (type(source.get("observed_at_utc")) is not int or
                         type(source.get("ingested_at_utc")) is not int or
@@ -204,12 +221,18 @@ def verified_rotation_inputs(candidates, history, fetcher, *, season, prediction
             except (ValueError,KeyError,TypeError,OSError):
                 complete=False
                 break
-        if not complete or minutes_total <= 0:
+        if (not complete or minutes_total <= 0 or replacement_games != minimum_games
+                or replacement_minutes_total <= 0):
             continue
         rotation_observed=max(max(x["observed_at_utc"],x["ingested_at_utc"]) for x in receipts)
+        player_ppm=points_total/minutes_total
+        replacement_ppm=replacement_points_total/replacement_minutes_total
+        replacement_rate=(min(1.0,max(0.0,replacement_ppm/player_ppm)) if player_ppm>0 else 0.0)
         enriched=dict(candidate)
         enriched.update(rotation_observed_at_utc=rotation_observed,rotation_verified=True,
-            minutes=minutes_total/minimum_games,points_per_minute=points_total/minutes_total,
+            minutes=minutes_total/minimum_games,points_per_minute=player_ppm,
+            replacement_rate=replacement_rate,
+            replacement_rate_method="SIX_GAME_NONSTARTER_POINTS_PER_MINUTE_RATIO_PROXY",
             rotation_source_sha256=digest(receipts),
             rotation_games=[x["fixture_id"] for x in receipts])
         output.append(enriched)

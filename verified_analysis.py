@@ -163,6 +163,10 @@ def _collect_roster_evidence(target, reviewer):
             status_source_sha256=digest(sorted(source_hashes)),
             status_source_url=pdf["source_url"],
             source_corroborated=corroborated,
+            availability_probability=next((x.get("availability_probability") for x in review.get("records",[])
+                if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id
+                and type(x.get("availability_probability")) in (int,float)
+                and 0.0 <= x["availability_probability"] <= 1.0),None),
             player=next((x.get("player_name") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id),player_id)))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
@@ -172,7 +176,56 @@ def _collect_roster_evidence(target, reviewer):
         review_sha256=digest(review), official_report=official.get("source_url"))
 
 
-def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None):
+def _et_day(timestamp):
+    return datetime.fromtimestamp(int(timestamp), ZoneInfo('America/New_York')).date()
+
+
+def _rest_adjustment(history, team_id, fixture_start_utc):
+    """ET-calendar rest features; estimate only a shrunk, explicitly non-causal effect."""
+    rows=sorted([g for g in history if team_id in (g['home_team_id'],g['away_team_id'])
+                 and type(g.get('start_ts_utc')) is int and g['start_ts_utc'] < fixture_start_utc],
+                key=lambda g:(g['start_ts_utc'],g['canonical_id']))
+    if not rows:
+        return dict(rest_days=None,b2b=None,score_delta=0.0,coefficient=0.0,
+                    status='REST_HISTORY_UNAVAILABLE',timezone='America/New_York')
+    target_rest=max(0,(_et_day(fixture_start_utc)-_et_day(rows[-1]['start_ts_utc'])).days-1)
+    samples=[]; previous_day=None
+    for game in rows:
+        day=_et_day(game['start_ts_utc'])
+        rest=0 if previous_day is None else max(0,(day-previous_day).days-1)
+        if previous_day is not None:
+            side='home' if game['home_team_id']==team_id else 'away'
+            samples.append((rest,float(sum(game['periods'][side][:4]))))
+        previous_day=day
+    b2b=[score for rest,score in samples if rest==0]
+    rested=[score for rest,score in samples if rest>=1]
+    if len(b2b)>=3 and len(rested)>=3:
+        coefficient=max(-2.0,min(2.0,(mean(b2b)-mean(rested))*0.25))
+    else:
+        coefficient=0.0
+    rest_coefficient=0.0
+    if len(samples)>=8 and len({rest for rest,_ in samples})>=2:
+        xs=[float(rest) for rest,_ in samples];ys=[score for _,score in samples]
+        xbar=mean(xs);ybar=mean(ys)
+        variance=sum((x-xbar)**2 for x in xs)
+        if variance>1e-9:
+            raw=sum((x-xbar)*(y-ybar) for x,y in zip(xs,ys))/variance
+            rest_coefficient=max(-0.75,min(0.75,raw*0.25))
+    if target_rest==0:
+        delta=coefficient
+    else:
+        delta=rest_coefficient*(min(target_rest,3)-1)
+    status=('SHRUNK_HISTORICAL_ASSOCIATION_NOT_CAUSAL'
+            if coefficient or rest_coefficient else 'REST_EFFECT_NOT_ESTIMABLE')
+    return dict(rest_days=target_rest,b2b=target_rest==0,score_delta=delta,
+                coefficient=coefficient,rest_day_coefficient=rest_coefficient,
+                observations=len(samples),b2b_samples=len(b2b),rested_samples=len(rested),
+                status=status,timezone='America/New_York',
+                local_target_date=str(_et_day(fixture_start_utc)),
+                turkey_target_date=str(datetime.fromtimestamp(fixture_start_utc,IST).date()))
+
+
+def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None,fixture_start_utc=None):
     series={}
     for side,tid in [('home',home_id),('away',away_id)]:
         games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
@@ -188,10 +241,26 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
             quarters_against=[mean(p[q] for p in pa) for q in range(4)])
     h=(series['home']['points_for']+series['away']['points_against'])/2
     a=(series['away']['points_for']+series['home']['points_against'])/2
+    rest={}
+    if type(fixture_start_utc) is int:
+        rest={'home':_rest_adjustment(history,home_id,fixture_start_utc),
+              'away':_rest_adjustment(history,away_id,fixture_start_utc)}
+        h+=rest['home']['score_delta'];a+=rest['away']['score_delta']
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
-        for q in range(4)] for s in ('home','away')}
+        + (rest.get(s,{}).get('score_delta',0.0)/4.0) for q in range(4)] for s in ('home','away')}
+    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,
+                                  market_quotes=market_quotes,model_scores=(h,a))
+    for side in ('home','away'):
+        adjusted=multilayer['injury_rotation'][side]['adjusted_quarters']
+        delta=sum(adjusted)-sum(quarters[side])
+        if side=='home':h+=delta
+        else:a+=delta
+        quarters[side]=list(adjusted)
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
-    multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,market_quotes=market_quotes)
+    multilayer['rest_adjustment']=rest or {'status':'REST_FIXTURE_CLOCK_UNAVAILABLE'}
+    from hybrid_engine.period_decision_layer import market_consensus
+    multilayer['market_decision'].update(market_consensus(
+        market_quotes or [],model_total=h+a,model_margin=h-a))
     simulation=None
     if min(series[s]['points_for_std'] for s in series)>0:
         simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
@@ -362,7 +431,7 @@ class VerifiedAnalyzeService:
                 fixture_start_utc=g['start_ts_utc'],home_team_id=report['home']['provider_id'],
                 away_team_id=report['away']['provider_id'])
             prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],
-                report['away']['provider_id'],player_assessment['players'],market_evidence.get('quotes',[]))
+                report['away']['provider_id'],player_assessment['players'],market_evidence.get('quotes',[]),g['start_ts_utc'])
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
