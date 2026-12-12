@@ -265,6 +265,8 @@ class VerifiedAnalyzeService:
                     observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
+            if g['start_ts_utc']-int(time.time())<=300:
+                raise ValueError('PREMATCH_PUBLICATION_CUTOFF_REACHED')
             prediction_generated_at_utc=int(time.time())
             roster_target=dict(league=code,season=report['season_id'],fixture_id=g['canonical_id'],
                 provider_fixture_ids=g['provider_fixture_ids'],home=report['home'],away=report['away'],
@@ -316,7 +318,7 @@ class VerifiedAnalyzeService:
             payload=dict(record_type='LIVE_PREMATCH_PREDICTION',evaluation_class='LIVE_RECORDED',actual=None,
                 league=code,season=report['season_id'],fixture_id=g['canonical_id'],provider_fixture_ids=g['provider_fixture_ids'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],scope='REGULATION_ONLY',
-                record_deadline_utc=g['start_ts_utc'],prediction_generated_at_utc=prediction_generated_at_utc,
+                record_deadline_utc=g['start_ts_utc']-300,prediction_generated_at_utc=prediction_generated_at_utc,
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
