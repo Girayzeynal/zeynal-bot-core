@@ -69,16 +69,30 @@ def timeline(report,service,now):
     if ledger is not None:
         path=ledger.path
         with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
-            row=db.execute('SELECT snapshot_sha256,completed_utc FROM live_analysis_commit_receipts WHERE league=? AND fixture_id=? AND model_digest=?',
+            row=db.execute(
+                'SELECT s.payload,s.sha256,r.snapshot_sha256,r.completed_utc '
+                'FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r '
+                'USING(league,fixture_id,model_digest) '
+                'WHERE s.league=? AND s.fixture_id=? AND s.model_digest=?',
                 (p['league'],p['fixture_id'],p['model_digest'])).fetchone()
         if row:
-            if row[0]!=digest(p):raise ValueError('TIMELINE_COMMIT_PROOF_CONFLICT')
-            archived=row[1]
+            archived_payload=json.loads(row[0])
+            if digest(archived_payload)!=row[1] or row[1]!=row[2]:
+                raise ValueError('TIMELINE_COMMIT_PROOF_CONFLICT')
+            if any(archived_payload.get(k)!=p.get(k) for k in
+                   ('league','fixture_id','model_digest','created_at_utc','fixture_start_utc')):
+                raise ValueError('TIMELINE_FIXTURE_OR_ARCHIVE_IDENTITY_CONFLICT')
+            archived=row[3]
+            snapshot_sha=row[1]
+        else:
+            snapshot_sha=digest(p)
+    else:
+        snapshot_sha=digest(p)
     return dict(prediction_generated_at_utc=p.get('prediction_generated_at_utc'),
         snapshot_created_at_utc=p['created_at_utc'],first_archived_at_utc=archived,
         archive_published_at_utc=archived,tipoff_utc=p.get('fixture_start_utc'),telegram_reply_at_utc=None,
         response_prepared_at_utc=now,telegram_sent_at_utc=None,
-        snapshot_sha256=digest(p),reused_forecast=report.get('new_record') is False)
+        snapshot_sha256=snapshot_sha,reused_forecast=report.get('new_record') is False)
 
 
 def render_timeline(text,times):
