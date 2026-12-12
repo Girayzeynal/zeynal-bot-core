@@ -10,6 +10,7 @@ from unittest.mock import patch
 from hybrid_engine.europe_injury_public_sources import (
     PublicEuroInjuryNewsHub, probe,render,sources_for,request,VERSION)
 from tests.test_europe_roster_evidence_wiring import CTX,EuropeanRosterAdapterTests,TIME
+from hybrid_engine.europe_data import collect_iddaa_market_quotes
 
 HTML=b"<html><head><title>EuroLeague Injury &amp; Roster</title></head><body>Report</body></html>"
 ROBOTS=b"User-agent: *\nAllow: /\n"
@@ -164,6 +165,34 @@ class SourceHubUnitTests(unittest.TestCase):
             self.assertFalse(details["forecast_changed"])
         finally:
             helper.doCleanups()
+
+    def test_europe_iddaa_market_source_is_fixture_bound_and_clock_checked(self):
+        quote=dict(payload=dict(fixture_id=CTX["fixture_id"],
+            fixture_start_utc=CTX["fixture_start_utc"],source_provider="IDDAA",
+            period="FULL",market="TOTAL",line=160.5,observed_at_utc=TIME+10,
+            ingested_at_utc=TIME+20),sha256="f"*64)
+        class Bulletin:
+            def __init__(self):self.context=None
+            def review(self,league,ctx,**kwargs):
+                self.context=(league,ctx,kwargs)
+                return {"platform":"İddaa","fixture_id":CTX["fixture_id"]}
+        bulletin=Bulletin()
+        with patch("hybrid_engine.production_markets.iddaa_quotes",return_value=[quote]):
+            rows,status=collect_iddaa_market_quotes(bulletin,CTX,TIME+30)
+        self.assertEqual(status,"IDDAA_QUOTES_VERIFIED")
+        self.assertEqual(rows,[quote])
+        self.assertEqual(bulletin.context[0],"EUROLEAGUE")
+        self.assertEqual(bulletin.context[1]["home_team_id"],"ZAL")
+        self.assertTrue(bulletin.context[2]["return_observation"])
+
+    def test_europe_iddaa_fixture_conflict_is_reported_and_rejected(self):
+        class Bulletin:
+            def review(self,*args,**kwargs):return {"platform":"İddaa"}
+        with patch("hybrid_engine.production_markets.iddaa_quotes",
+                   side_effect=ValueError("IDDAA_FIXTURE_BINDING")):
+            rows,status=collect_iddaa_market_quotes(Bulletin(),CTX,TIME+30)
+        self.assertEqual(rows,[])
+        self.assertEqual(status,"CONFLICT")
 
 
 if __name__=="__main__":
