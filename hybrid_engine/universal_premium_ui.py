@@ -133,17 +133,17 @@ def _sections(snapshot, timeline_info):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
     model = str(snapshot.get("model_version") or "BİLİNMİYOR")
-    digest = str(snapshot.get("model_digest") or "BİLİNMİYOR")
+    model_digest = str(snapshot.get("model_digest") or "BİLİNMİYOR")
     source = str(snapshot.get("provider") or "BİLİNMİYOR")
     record_sha = digest(snapshot) if snapshot.get("created_at_utc") and snapshot.get("model_digest") else None
     market_quotes = snapshot.get("market_snapshot") or []
     if market_quotes:
-        market = ("📈 <b>PİYASA</b>\\n"
-                  + f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.\\n"
-                  + "Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.\\nLEAN — PLAY DEĞİL")
+        market = ("📈 <b>PİYASA</b>\n"
+                  + f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.\n"
+                  + "Bu gözlem tek başına edge, settlement veya kalibre olasılık değildir.\nLEAN — PLAY DEĞİL")
     else:
-        market = ("📈 <b>PİYASA</b>\\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
-                  "piyasa teklifi yok: VERİ YOK.\\nLEAN — PLAY DEĞİL")
+        market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
+                  "piyasa teklifi yok: VERİ YOK.\nLEAN — PLAY DEĞİL")
     assessment = snapshot.get("player_input_assessment") or {}
     signals = assessment.get("signals") or {}
     eligible = assessment.get("eligible") is True
