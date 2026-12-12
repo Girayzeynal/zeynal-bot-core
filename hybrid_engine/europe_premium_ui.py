@@ -104,7 +104,7 @@ def market_view(report):
             'NOT_CALIBRATED · Güven endeksi yok.')
 
 
-def present(report,league,cache,chat_id,*,service=None,forward_service=None,roster_store=None):
+def present(report,league,cache,chat_id,*,service=None,forward_service=None,roster_store=None,public_news_hub=None):
     if league not in ('EUROLEAGUE','EUROCUP') or report.get('status') not in SUPPORTED:return report
     v=projection(report,league,service=service,forward_service=forward_service)
     g=v['fixture'];q=v['prediction'];esc=html.escape
@@ -129,13 +129,19 @@ def present(report,league,cache,chat_id,*,service=None,forward_service=None,rost
             'Doğrulanmış ilk tahmin kanıtı varsa yukarıda gösterilir.\n'
             'Veri yokluğu, sakat veya cezalı oyuncu olmadığı anlamına gelmez.\n'
             'Oyuncu etkisi ve mevcut skor değiştirilmedi.')
+    hub_status=(public_news_hub.public_status() if public_news_hub is not None else
+        dict(enabled=False,source_names=[],last_statuses=[],model_input=False))
     audit=['🛡 <b>MODEL / KAYNAK</b>','NOT_CALIBRATED · Güven endeksi yok.',
+           'MODEL / KAYNAK: SINGLE_SOURCE_UNCONFIRMED | EUROLEAGUE_LIVE (QMC fikstür/sezon geçmişi).',
            'Lig: '+league,'Model: '+esc(q['model']),'Sürüm SHA: '+esc(v['version']),
            'Yöntem: '+esc(str(q.get('metadata',{}).get('method','Arşivde ayrı kaydedilmemiş'))),
            'Gerçek örnek sayısı: '+str(v['bands'].get('scenarios','ayrı kaydedilmemiş')),
            'Üretim: '+tsi(v['generated']),'İlk kalıcı arşiv: '+tsi(v['archived']),
            'Maç: '+tsi(g['start_ts_utc']),'Resmî maç kimliği: '+esc(', '.join(g['provider_fixture_ids'])),
            'Kaynak: '+esc(v['source']),'Tahmin SHA-256: '+v['forecast_sha256'],
+           'KADRO / SAKATLIK: '+('MULTI_SOURCE_HUB_ACTIVE' if hub_status.get('enabled') else 'MULTI_SOURCE_HUB_DISABLED')+
+             ' | en çok '+str(hub_status.get('maximum_sources',0))+'/16 kaynak (3 editoryal + en çok 2 resmî kulüp); yalnız Kadro düğmesinde sorgulanır.',
+           'Haber indeksi oyuncu katılımını doğrulamaz; maç/oyuncu kanıtı ayrı kapılardan geçer.',
            'Düğmeler yalnız kaydedilmiş raporu gösterir; model eğitimi veya yeni tahmin yok.',
            'Liglere ait kadro, tempo ve piyasa verisi ayrıca doğrulanmalıdır.']
     if q.get('winner') is not None:

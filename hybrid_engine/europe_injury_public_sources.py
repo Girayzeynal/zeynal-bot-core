@@ -369,6 +369,7 @@ class PublicEuroInjuryNewsHub:
         # No network, and no provider secrets.
         with self._lock:
             return dict(enabled=self.enabled,source_names=[x[0] for x in SITE_URLS],
+                        maximum_sources=5,official_club_index_slots=2,
                         last_statuses=[dict(source=x.get("source"),status=x.get("status"),
                                             http_status=x.get("http_status"))
                                        for x in self._last],cached_until_utc=self._valid_until,

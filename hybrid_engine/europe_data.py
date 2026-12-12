@@ -78,10 +78,59 @@ def article_rows(receipt,ctx,now):
     return results[:4]
 
 
+def collect_iddaa_market_quotes(bulletin,ctx,now):
+    """Read the existing IDDAA adapter as an independent raw market source."""
+    if now>=ctx['fixture_start_utc']:
+        return [],'POST_TIPOFF_NO_IDDAA_QUERY'
+    try:
+        target=dict(ctx,home_team_id=str(ctx['home']['provider_id']),
+            away_team_id=str(ctx['away']['provider_id']))
+        record=bulletin.review(ctx['league'],ctx,return_observation=True)
+        if not isinstance(record,dict):
+            return [],'IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE'
+        from hybrid_engine.production_markets import iddaa_quotes
+        rows=iddaa_quotes(record,ctx,target,now)
+        accepted=[]
+        for row in rows:
+            p=row.get('payload',{})
+            if (p.get('fixture_id')!=ctx['fixture_id'] or
+                    p.get('fixture_start_utc')!=ctx['fixture_start_utc'] or
+                    p.get('source_provider')!='IDDAA' or
+                    type(p.get('observed_at_utc')) is not int or
+                    type(p.get('ingested_at_utc')) is not int or
+                    not 0<p['observed_at_utc']<=p['ingested_at_utc']<=now):
+                continue
+            accepted.append(row)
+        return accepted,'IDDAA_QUOTES_VERIFIED' if accepted else 'NO_EXACT_IDDAA_QUOTES'
+    except ValueError as exc:
+        if str(exc) in ('IDDAA_FIXTURE_BINDING','IDDAA_FIXTURE_OR_CLOCK'):
+            return [],'CONFLICT'
+        return [],'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
+    except Exception:
+        return [],'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
+
+
+def render_iddaa_market_quotes(quotes):
+    if not quotes:
+        return ''
+    lines=['<b>IDDAA | HAM PİYASA GÖZLEMİ</b>']
+    for row in quotes[:12]:
+        p=row['payload'];prices=p.get('prices') or {}
+        price_text=' / '.join(str(k).upper()+' '+str(v) for k,v in sorted(prices.items()))
+        lines.append(html.escape(str(p.get('period','FULL'))+' '+str(p.get('market'))+
+            ' '+str(p.get('line'))+' | '+price_text))
+    lines.append('Bülten gözlemidir; fiyat yayın saati ve ödeme kapsamı doğrulanmadı. Edge/PLAY kanıtı değildir.')
+    return '\n'.join(lines)
+
+
 class EuropeanDataReview:
-    def __init__(self,services,bridge,directory,*,getter=fetch,clock=time.time,roster_store=None,native_roster_getter=None,injury_advisory_getter=None,public_news_hub=None):
+    def __init__(self,services,bridge,directory,*,getter=fetch,clock=time.time,roster_store=None,native_roster_getter=None,injury_advisory_getter=None,public_news_hub=None,iddaa_bulletin=None):
         self.services=services;self.bridge=bridge;self.root=local_path(directory)
         self.getter=getter;self.clock=clock;self.cache={};self.catalogs={};self.lock=threading.Lock()
+        if iddaa_bulletin is None:
+            from hybrid_engine.iddaa_bulletin import Bulletin
+            iddaa_bulletin=Bulletin(self.root/'iddaa')
+        self.iddaa_bulletin=iddaa_bulletin
         # A shared, explicitly verified packet store. Empty is NOT a live feed.
         # The roster view only reads evidence; numerical model inputs are unchanged.
         self.roster_store=roster_store
@@ -177,8 +226,15 @@ class EuropeanDataReview:
         return DecisionDistribution(forecast,trace_for(ctx))
 
     def market(self,ctx,owner,p):
-        report=self.bridge.collect(ctx);parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
-        accepted=0
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            iddaa_future=pool.submit(collect_iddaa_market_quotes,self.iddaa_bulletin,ctx,int(self.clock()))
+            report=self.bridge.collect(ctx)
+            iddaa_quotes,iddaa_status=iddaa_future.result()
+        parts=[render_provider(report)];observations=report['providers'].get('THE_ODDS_API',{}).get('observations',[])
+        accepted=0;market_quotes=[]
+        market_quotes.extend(iddaa_quotes)
+        if iddaa_quotes:parts.append(render_iddaa_market_quotes(iddaa_quotes))
         if observations:
             from hybrid_engine.current_market_review import admit_odds,evaluate,CurrentReviewJournal
             from hybrid_engine.current_market_render import render_batch
@@ -191,15 +247,27 @@ class EuropeanDataReview:
                 evaluation_context,distribution=assessment if assessment else (ctx,self.distribution(owner,p,ctx))
                 now=int(self.clock())
                 from hybrid_engine.settlement_rules import evaluate_bound
-                reviews=[evaluate_bound(self.bridge,o,distribution,evaluation_context,asof_utc=now,
-                    native_quotes=admit_odds(o,ctx,discovery,detail)) for o in observations]
+                reviews=[]
+                for observation in observations:
+                    native_quotes=admit_odds(observation,ctx,discovery,detail)
+                    market_quotes.extend(native_quotes)
+                    reviews.append(evaluate_bound(self.bridge,observation,distribution,evaluation_context,
+                        asof_utc=now,native_quotes=native_quotes))
                 if int(self.clock())>=ctx['fixture_start_utc']:raise ValueError('TIPOFF_DURING_PROVIDER_REVIEW')
                 batch=CurrentReviewJournal(self.root/'market').record(evaluation_context,distribution,reviews,decision_utc=now)
                 parts.append(render_batch(batch));accepted=len(observations)
             except (ValueError,KeyError,TypeError,OSError):
                 parts.append('Kaynak fiyatı veya arşiv dağılımı doğrulanamadı; yüzde/edge üretilmedi. Kod: EUROPE_MARKET_REPLAY_OR_ADMISSION_BLOCKED')
-        if not accepted:parts.append('Doğrulanmış ve eşleşmiş piyasa değerlendirmesi yok; barem veya olasılık uydurulmadı.')
-        return '\n\n'.join(parts),dict(provider_report=report,admitted_observations=accepted)
+        from hybrid_engine.evidence_consensus import summarize_market_coverage
+        source_summary=summarize_market_coverage(market_quotes)
+        parts.append('Çok kaynaklı piyasa kapsamı: '+source_summary['status']+
+            ' | '+str(source_summary['source_count'])+'/16 | '+
+            (', '.join(source_summary['sources']) if source_summary['sources'] else 'VERİ YOK'))
+        if iddaa_status=='CONFLICT':parts.append('IDDAA: CONFLICT — maç/başlangıç kimliği uyuşmadı; fiyatlar reddedildi.')
+        if not accepted and not iddaa_quotes:parts.append('Doğrulanmış ve eşleşmiş piyasa değerlendirmesi yok; barem veya olasılık uydurulmadı.')
+        return '\n\n'.join(parts),dict(provider_report=report,admitted_observations=accepted,
+            iddaa_status=iddaa_status,iddaa_quote_count=len(iddaa_quotes),
+            source_summary=source_summary,market_source_count=source_summary['source_count'])
 
     def roster(self,ctx):
         # Telegram's European roster callback has a 20s ceiling. Reserve
@@ -289,7 +357,16 @@ class EuropeanDataReview:
             except (ValueError,KeyError,TypeError,TimeoutError,OSError):
                 public_news=dict(status='PUBLIC_NEWS_SOURCE_UNAVAILABLE',sources=[],
                                  player_status_verified=False,model_input=False)
-            lines.extend(['',html.escape(render_public_news(public_news))])
+            from hybrid_engine.evidence_consensus import source_inventory
+            public_inventory=source_inventory(public_news.get('sources',[]),source_field='source')
+            public_news['source_inventory']=public_inventory
+            lines.extend(['','Çok kaynaklı Avrupa haber taraması: '+public_inventory['status']+
+                ' | '+str(public_inventory['source_count'])+'/16 kaynak | '+
+                (', '.join(public_inventory['sources']) if public_inventory['sources'] else 'VERİ YOK')+
+                ' | yalnızca kaynak/haber adayı; maç kadrosu kanıtı değildir.',
+                html.escape(render_public_news(public_news))])
+        else:
+            public_inventory=dict(status='NOT_CONFIGURED',source_count=0,sources=[],source_limit=16)
         if verified_records:
             lines.extend(['',evidence_view,
                           'Bu paket ilk tahmin kesitinden önce yayımlanmış kanıtı gösterir; dakika/rotasyon/model etkisi değildir.'])
@@ -304,6 +381,7 @@ class EuropeanDataReview:
             native_season_player_directory=native_report,
             secondary_current_injury_advisory=advisory,
             public_news_candidate_review=public_news,
+            public_news_source_inventory=public_inventory,
             public_news_model_input=False,
             secondary_injury_adapter_attached=(league=='EUROLEAGUE' and self.injury_advisory_getter is not None),
             secondary_injury_last_status=advisory['status'] if advisory else 'NOT_QUERIED',

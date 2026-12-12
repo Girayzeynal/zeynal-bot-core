@@ -14,7 +14,7 @@ from unittest.mock import patch
 from core.team_identity import digest
 from hybrid_engine.current_roster import (CurrentRosterReview, context_for, PREFIX, season_index,
     bind_summary, espn_rows, roster_ids, nba_rows, latest_report, render_review, allowed_url, native_get,
-    pdf_extract, TTL)
+    pdf_extract, TTL, teams_from_verified_context)
 from hybrid_engine.telegram_premium_ui import page_view
 
 NOW = int(datetime(2026, 11, 16, 16, tzinfo=timezone.utc).timestamp())
@@ -70,6 +70,16 @@ class FixtureSources:
 class RosterPureTests(TestCase):
     def setUp(self):
         self.context=context_for(snapshot()); self.teams=bind_summary(summary(), self.context, NOW)
+
+    def test_verified_context_fallback_requires_known_team_identity_and_ids(self):
+        ctx=dict(self.context,home=dict(provider_id='1610612738',official_name='Boston Celtics'),
+                 away=dict(provider_id='1610612751',official_name='Brooklyn Nets'))
+        teams=teams_from_verified_context(ctx)
+        self.assertEqual(teams['home']['abbreviation'],'BOS')
+        self.assertEqual(teams['away']['abbreviation'],'BKN')
+        bad=dict(ctx,home=dict(provider_id='unknown',official_name='Boston Celtics'))
+        with self.assertRaisesRegex(ValueError,'ROSTER_CONTEXT_TEAM_IDENTITY_UNAVAILABLE'):
+            teams_from_verified_context(bad)
 
     def test_context_has_original_snapshot_pin_but_never_copies_or_mutates_score(self):
         s=snapshot(); before=deepcopy(s); c=context_for(s)
@@ -221,6 +231,20 @@ class RosterReviewTests(TestCase):
         r=self.service.review(self.context)
         self.assertEqual(r['status'],'TIPOFF_DURING_REVIEW'); self.assertEqual(r['records'],[])
 
+    def test_espn_summary_outage_falls_back_to_exact_preflight_context_and_official_pdf(self):
+        ctx=dict(self.context,home=dict(provider_id='1610612738',official_name='Boston Celtics'),
+                 away=dict(provider_id='1610612751',official_name='Brooklyn Nets'))
+        self.fake.fail.add(PREFIX+'summary?event=401000001')
+        service=CurrentRosterReview(Path(self.tmp.name)/'fallback',getter=self.fake,
+            extractor=lambda path,deadline:extraction(),clock=lambda:self.fake.now)
+        r=service.review(ctx)
+        self.assertEqual(r['espn_summary_status'],'ESPN_UNAVAILABLE_CONTEXT_BOUND_FALLBACK')
+        self.assertIn('ESPN_SUMMARY_UNAVAILABLE_OFFICIAL_REPORT_FALLBACK',r['warnings'])
+        self.assertEqual(r['official_extraction_status'],'PARSED_TABLE_ROWS_REQUIRE_ID_VERIFICATION')
+        self.assertNotEqual(r['status'],'SOURCE_OR_FIXTURE_REVIEW_FAILED')
+        self.assertFalse(r['forecast_changed'])
+        self.assertEqual(self.fake.calls.count(PREFIX+'summary?event=401000001'),1)
+
     def test_primary_unavailable_keeps_labelled_espn_observation_and_cooldown(self):
         self.fake.fail.add(season_index('2026/2027')); r=self.service.review(self.context)
         self.assertEqual(len(r['records']),1); self.assertEqual(r['records'][0]['source'],'ESPN')
@@ -253,7 +277,7 @@ class RosterReviewTests(TestCase):
 
     def test_source_conflict_is_visible_and_never_adjudicated_as_high_confidence(self):
         r=self.service.review(self.context); text=render_review(r)
-        self.assertIn('Kaynak durumları uyuşmuyor',text); self.assertIn('Oynamayacak',text)
+        self.assertIn('CONFLICT',text); self.assertIn('MULTI_SOURCE',text); self.assertIn('Oynamayacak',text)
         self.assertIn('Oynaması belirsiz',text); self.assertIn('modele uygulanmadı',text)
         self.assertIn('NOT_CALIBRATED',text); self.assertNotIn('%',text)
 

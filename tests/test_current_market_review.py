@@ -61,6 +61,7 @@ class CurrentReviewTests(unittest.TestCase):
         self.assertEqual(p['event_clock_binding']['payload']['delta_seconds'],600)
         self.assertEqual(p['event_clock_binding']['payload']['prematch_deadline_utc'],self.snap['fixture_start_utc'])
         self.assertEqual(p['native_quote_sha256'],self.obs['payload']['source']['native_quote_sha256'])
+        self.assertEqual(p['source_provider'],'THE_ODDS_API')
 
     def test_changed_line_rehashed_observation_not_accepted_as_native(self):
         o=deepcopy(self.obs);o['payload']['quotes'][0]['line']+=1;o['sha256']=digest(o['payload'])

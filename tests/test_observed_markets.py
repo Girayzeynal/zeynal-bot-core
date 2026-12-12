@@ -86,3 +86,29 @@ class ObservedMarketTests(TestCase):
         self.assertAlmostEqual(decimal_price('-200'),1.5)
         for bad in ['-90','1.9','',None]:
             with self.assertRaises(ValueError):decimal_price(bad)
+
+
+    def test_clv_pair_requires_exact_identity_and_verified_closing_clock(self):
+        from hybrid_engine.observed_markets import evaluate_clv_pair
+        base=dict(fixture_id='fixture',market='TOTAL',line=210.5,bookmaker_id='book',
+            settlement_scope='REGULATION_ONLY',decimal_over_or_home_cover=1.91,
+            decimal_under_or_away_cover=1.91,closing_time_verified=True)
+        op=dict(payload=dict(base,observed_at_utc=100,closing_observed_at_utc=110))
+        cl=dict(payload=dict(base,decimal_over_or_home_cover=2.0,decimal_under_or_away_cover=1.8,
+            observed_at_utc=120,closing_observed_at_utc=130))
+        op['sha256']=digest(op['payload']);cl['sha256']=digest(cl['payload'])
+        r=evaluate_clv_pair(op,cl,trusted_opening_sha256=op['sha256'],trusted_closing_sha256=cl['sha256'])
+        self.assertEqual(r['status'],'VERIFIED_CLV_PAIR')
+        cl['payload']['line']=211.5;cl['sha256']=digest(cl['payload'])
+        with self.assertRaisesRegex(ValueError,'CLV_MARKET_IDENTITY_MISMATCH'):
+            evaluate_clv_pair(op,cl,trusted_opening_sha256=op['sha256'],trusted_closing_sha256=cl['sha256'])
+
+    def test_clv_fails_closed_when_close_clock_is_unverified(self):
+        from hybrid_engine.observed_markets import evaluate_clv_pair
+        p=dict(fixture_id='fixture',market='TOTAL',line=210.5,bookmaker_id='book',
+            settlement_scope='UNKNOWN',decimal_over_or_home_cover=1.91,
+            decimal_under_or_away_cover=1.91,closing_time_verified=False,
+            observed_at_utc=100,closing_observed_at_utc=110)
+        q=dict(payload=p,sha256=digest(p))
+        r=evaluate_clv_pair(q,q,trusted_opening_sha256=q['sha256'],trusted_closing_sha256=q['sha256'])
+        self.assertEqual(r['reason'],'CLOSING_TIME_NOT_VERIFIED')

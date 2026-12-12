@@ -1,6 +1,7 @@
 """Safety and cutoff contracts for independent roster evidence."""
 import unittest
 from hybrid_engine.roster_evidence import assess_roster_evidence
+from hybrid_engine.telegram_premium_ui import roster_section
 
 class RosterEvidenceTests(unittest.TestCase):
     def setUp(self):
@@ -28,6 +29,23 @@ class RosterEvidenceTests(unittest.TestCase):
                                         fixture_start_utc=self.tipoff)
         self.assertEqual(result['records'], [])
         self.assertEqual(result['rejected_count'], 2)
+
+    def test_same_status_from_independent_hosts_retains_multi_source_provenance(self):
+        second=self.record('QUESTIONABLE')
+        second['source_url']='https://official.nba.com/injury.pdf'
+        result=assess_roster_evidence([self.record(),second],prediction_utc=self.prediction,
+            fixture_start_utc=self.tipoff)
+        self.assertEqual(result['records'][0]['source_count'],2)
+        self.assertEqual(len(result['records'][0]['source_urls']),2)
+        panel=roster_section(result)
+        self.assertIn('MULTI_SOURCE_CONSENSUS',panel)
+        self.assertIn('example.org',panel)
+        self.assertIn('nba.com',panel)
+
+    def test_conflict_is_visible_in_roster_panel_even_when_conflicting_rows_are_withheld(self):
+        result=assess_roster_evidence([self.record('OUT'),self.record('AVAILABLE')],
+            prediction_utc=self.prediction,fixture_start_utc=self.tipoff)
+        self.assertIn('CONFLICT',roster_section(result))
 
     def test_conflicting_statuses_are_withheld(self):
         result = assess_roster_evidence([self.record('OUT'), self.record('AVAILABLE')],

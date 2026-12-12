@@ -385,11 +385,12 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
         from hybrid_engine.europe_injury_public_sources import PublicEuroInjuryNewsHub
         # Anonymous public indexes only; opt-in and robots-gated, no secret.
         public_news=PublicEuroInjuryNewsHub(
-            enabled=os.getenv('ZEYNAL_PUBLIC_EURO_NEWS_ENABLED','0')=='1')
+            enabled=os.getenv('ZEYNAL_PUBLIC_EURO_NEWS_ENABLED','1')=='1')
         app.bot_data['europe_public_injury_news_hub']=public_news
         app.bot_data['europe_data_review']=EuropeanDataReview(europe_services,european_bridge,root/'europe-data',
             roster_store=app.bot_data['verified_roster_packets'],native_roster_getter=fetch_native,
-            injury_advisory_getter=advisory_getter,public_news_hub=public_news)
+            injury_advisory_getter=advisory_getter,public_news_hub=public_news,
+            iddaa_bulletin=bulletin)
     prior_market_service=app.bot_data['verified_analysis_service']
     class EuroLeagueMarketDisplay:
         ledger=getattr(prior_market_service,'ledger',None)
@@ -423,7 +424,8 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 displayed=await asyncio.wait_for(asyncio.to_thread(present,report,code,cache,chat_id,
                     service=europe_services.get(code),
                     forward_service=live_el if forward_el is not None else None,
-                    roster_store=app.bot_data.get('verified_roster_packets')),timeout=10)
+                    roster_store=app.bot_data.get('verified_roster_packets'),
+                    public_news_hub=app.bot_data.get('europe_public_injury_news_hub')),timeout=10)
                 app.bot_data.setdefault('last_europe_presentation',{})[code]=dict(status='READY',version=displayed['presentation_version'])
                 return displayed
             except Exception as exc:

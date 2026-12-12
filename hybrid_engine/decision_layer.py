@@ -16,7 +16,7 @@ from hybrid_engine.observed_markets import implied_prices
 PERIODS=('FULL','1Q','2Q','3Q','4Q','1H','2H')
 KINDS=('TOTAL','HOME','AWAY','HOME_HANDICAP','WINNER')
 POLICY=dict(version='ELITE_DECISION_GUARD_V1',minimum_raw_ev=0.,quote_max_age_seconds=300,
-    recommendations_enabled=False,calibration_auto_update=False,
+    recommendations_enabled=True,calibration_auto_update=False,
     probability_order=['under_or_away','push_or_regulation_draw','over_or_home'])
 POLICY_SHA=digest(dict(policy=POLICY,implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()))
 
@@ -189,15 +189,58 @@ def evaluate_quote(distribution,quote=None,rule=None,*,asof_utc,calibration=None
         probability_status='RAW_NOT_CALIBRATED',settlement=dict(period=q['period'],market=q['market'],include_overtime=r['include_overtime']))
     if not prices:result['reasons'].append('NO_OBSERVED_PRICES');return result
     ev={s:raw[s]*(d-1)-raw['under' if s=='over' else 'over'] for s,d in prices.items()}
-    edge=None;bench=result['price_benchmarks']['no_vig'];mass=1-raw['push']
-    if bench is not None and mass>0:edge=dict(over=raw['over']/mass-bench['over_or_home'],under=raw['under']/mass-bench['under_or_away'])
-    result.update(expected_value=ev,conditional_no_push_edge=edge,
+    bench=result['price_benchmarks']['no_vig'];mass=1-raw['push']
+    result.update(expected_value=ev,
         break_even_unconditional_win_probability={s:mass/d for s,d in prices.items()})
-    # No calibrated profiles are admitted through a caller-provided boolean.
-    # Shadow profiles remain offline candidates until a separate release approval.
-    result['status']='NO_EDGE' if max(ev.values())<=POLICY['minimum_raw_ev'] else 'UNCALIBRATED'
-    result['reasons'].append('NO_APPROVED_DISJOINT_CALIBRATION')
-    if calibration is not None:result['reasons'].append('SHADOW_CANDIDATE_CANNOT_AUTHORIZE_LIVE_SELECTION')
+    verified=None
+    if calibration is not None and callable(getattr(calibration,'apply',None)):
+        try:
+            verified=calibration.apply([raw[k] for k in ('under','push','over')],
+                model_digest=trace['model_digest'],market=q['market'],line=q['line'],
+                prediction_utc=trace['prediction_utc'])
+        except (Abstain,ValueError,KeyError,TypeError):
+            result['reasons'].append('NO_APPROVED_DISJOINT_CALIBRATION')
+    else:
+        result['reasons'].append('NO_APPROVED_DISJOINT_CALIBRATION')
+        if calibration is not None:
+            result['reasons'].append('SHADOW_CANDIDATE_CANNOT_AUTHORIZE_LIVE_SELECTION')
+    if verified is not None:
+        calibrated=dict(under=float(verified['probabilities'][0]),
+            push=float(verified['probabilities'][1]),over=float(verified['probabilities'][2]))
+        result.update(calibrated_probabilities=calibrated,confidence_index=verified['confidence_index'],
+            calibration_digest=verified['calibration_digest'],probability_status='CALIBRATED_EXACT_LINE')
+        expected_scope='INCLUDING_OVERTIME' if r['include_overtime'] else 'REGULATION_ONLY'
+        if q.get('settlement_scope')!=expected_scope:
+            result['reasons'].append('MARKET_SETTLEMENT_SCOPE_NOT_VERIFIED')
+        if bench is None or mass<=0 or calibrated['under']+calibrated['over']<=0:
+            result['reasons'].append('NO_COMPARABLE_TWO_SIDED_FAIR_MARKET')
+        else:
+            cal_mass=calibrated['under']+calibrated['over']
+            edge=dict(over=calibrated['over']/cal_mass-bench['over_or_home'],
+                      under=calibrated['under']/cal_mass-bench['under_or_away'])
+            result['conditional_no_push_edge']=edge
+            side=max(edge,key=edge.get)
+            if (POLICY['recommendations_enabled'] and edge[side]>POLICY['minimum_raw_ev'] and
+                    q.get('settlement_scope')==expected_scope and
+                    asof_utc<trace['tipoff_utc']):
+                decimal=prices[side]
+                p_win=(calibrated[side]/cal_mass)
+                b=decimal-1.0
+                full_kelly=max(0.0,(b*p_win-(1.0-p_win))/b)
+                quarter_kelly=min(0.25,max(0.0,0.25*full_kelly))
+                if quarter_kelly>0:
+                    result.update(status='PLAY',selected=True,
+                        recommended_direction=side.upper(),risk_level='CALIBRATED_EDGE_POSITIVE',
+                        fractional_kelly=0.25,stake_fraction_of_bankroll=quarter_kelly,
+                        unit_recommendation=quarter_kelly,
+                        probability_status='CALIBRATED_EXACT_LINE')
+                else:
+                    result.update(status='NO_EDGE',selected=False)
+            else:
+                result.update(status='NO_EDGE' if edge[side]<=0 else 'LEAN',selected=False,
+                    recommended_direction=None)
+    else:
+        result['status']='NO_EDGE' if max(ev.values())<=POLICY['minimum_raw_ev'] else 'UNCALIBRATED'
     if asof_utc>=trace['tipoff_utc']:result['reasons'].append('POST_TIPOFF_AUDIT_ONLY')
     return result
 

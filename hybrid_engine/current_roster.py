@@ -77,6 +77,36 @@ def player_key(text):
     return normalize_name(text)
 
 
+_NBA_ABBREVIATIONS = {
+    team_key(name): code for name,code in (
+        ('Atlanta Hawks','ATL'),('Boston Celtics','BOS'),('Brooklyn Nets','BKN'),
+        ('Charlotte Hornets','CHA'),('Chicago Bulls','CHI'),('Cleveland Cavaliers','CLE'),
+        ('Dallas Mavericks','DAL'),('Denver Nuggets','DEN'),('Detroit Pistons','DET'),
+        ('Golden State Warriors','GSW'),('Houston Rockets','HOU'),('Indiana Pacers','IND'),
+        ('Los Angeles Clippers','LAC'),('Los Angeles Lakers','LAL'),('Memphis Grizzlies','MEM'),
+        ('Miami Heat','MIA'),('Milwaukee Bucks','MIL'),('Minnesota Timberwolves','MIN'),
+        ('New Orleans Pelicans','NOP'),('New York Knicks','NYK'),('Oklahoma City Thunder','OKC'),
+        ('Orlando Magic','ORL'),('Philadelphia 76ers','PHI'),('Phoenix Suns','PHX'),
+        ('Portland Trail Blazers','POR'),('Sacramento Kings','SAC'),('San Antonio Spurs','SAS'),
+        ('Toronto Raptors','TOR'),('Utah Jazz','UTA'),('Washington Wizards','WAS'))}
+
+
+def teams_from_verified_context(context):
+    """Use only the already preflight-verified fixture/team IDs when ESPN summary is down."""
+    teams={}
+    for side in ('home','away'):
+        item=context[side];pid=str(item.get('provider_id',''))
+        name=item.get('official_name')
+        abbreviation=_NBA_ABBREVIATIONS.get(team_key(name)) if isinstance(name,str) else None
+        if (not re.fullmatch(r'[0-9]{1,15}',pid) or not abbreviation or
+                not isinstance(name,str) or not name.strip()):
+            raise ValueError('ROSTER_CONTEXT_TEAM_IDENTITY_UNAVAILABLE')
+        teams[side]=dict(id=pid,name=name,abbreviation=abbreviation)
+    if teams['home']['id']==teams['away']['id']:
+        raise ValueError('ROSTER_CONTEXT_DUPLICATE_TEAM')
+    return teams
+
+
 def context_for(snapshot):
     result = {key: deepcopy(snapshot[key]) for key in ('league', 'season', 'fixture_id',
         'provider_fixture_ids', 'fixture_start_utc', 'prediction_generated_at_utc', 'model_digest', 'home', 'away')}
@@ -424,11 +454,25 @@ class CurrentRosterReview:
         deadline = time.monotonic()+18
         try:
             fid = context['provider_fixture_ids'][0]
-            r = self._get(PREFIX+'summary?event='+fid, deadline)
-            document = json.loads(r['body']); teams = bind_summary(document, context, int(self.clock()))
-            rows, rejected = espn_rows(document, teams, int(self.clock()))
-            base['records'] = rows; base['rejected_rows'] = rejected
-            base['sources'].append({k: v for k, v in r.items() if k != 'body'})
+            stage='ESPN_FIXTURE_FETCH'
+            try:
+                r = self._get(PREFIX+'summary?event='+fid, deadline)
+            except (ValueError,OSError) as exc:
+                # Only transport/cooldown failure triggers the alternate source.
+                # A returned but mismatched fixture/team/clock is a hard conflict.
+                if isinstance(exc,ValueError) and str(exc) not in (
+                        'ROSTER_SOURCE_UNAVAILABLE','ROSTER_SOURCE_COOLDOWN'):
+                    raise
+                teams=teams_from_verified_context(context)
+                base['espn_summary_status']='ESPN_UNAVAILABLE_CONTEXT_BOUND_FALLBACK'
+                base['espn_summary_error']=official_error_code(exc)
+                base['warnings'].append('ESPN_SUMMARY_UNAVAILABLE_OFFICIAL_REPORT_FALLBACK')
+            else:
+                document = json.loads(r['body']); teams = bind_summary(document, context, int(self.clock()))
+                rows, rejected = espn_rows(document, teams, int(self.clock()))
+                base['records'] = rows; base['rejected_rows'] = rejected
+                base['sources'].append({k: v for k, v in r.items() if k != 'body'})
+                base['espn_summary_status']='VERIFIED_EXACT_FIXTURE'
             stage='INDEX_FETCH'
             try:
                 explicit=None
@@ -547,12 +591,21 @@ def render_review(review):
     elif review['status'] == 'SOURCE_OBSERVATIONS_STALE':
         lines.append('Kaynak gözlemi inceleme sırasında eskidi; güncel kadro onayı değildir.')
     rows = review['records']; groups = {}
+    source_names=sorted({str(r.get('source')) for r in rows if r.get('source')})[:16]
+    lines.append('Kaynak doğrulama: '+('MULTI_SOURCE' if len(source_names)>1 else
+        'SINGLE_SOURCE_UNCONFIRMED' if source_names else 'VERİ YOK')+
+        ' | '+str(len(source_names))+'/16 | '+(', '.join(source_names) if source_names else 'kaynak kaydı yok'))
     for row in rows:
         key = (row['team_id'], row.get('player_id') or player_key(row['player_name']))
         groups.setdefault(key, []).append(row)
     for entries in groups.values():
-        if len({r['status'] for r in entries}) > 1:
-            lines.append('⚠️ Kaynak durumları uyuşmuyor; taraf seçilmedi.')
+        statuses={r['status'] for r in entries}; independent={r.get('source') for r in entries if r.get('source')}
+        if len(statuses) > 1:
+            lines.append('⚠️ CONFLICT: Kaynak durumları uyuşmuyor; taraf seçilmedi.')
+        elif len(independent)>=2:
+            lines.append('Kaynak uzlaşması: CONSENSUS | '+str(len(independent))+' bağımsız kaynak.')
+        else:
+            lines.append('Kaynak durumu: SINGLE_SOURCE_UNCONFIRMED.')
         for row in entries:
             lines.extend(['', '<b>'+esc(row['team_name'])+' · '+esc(row['player_name'])+'</b>',
                 esc(STATUS[row['status']])+' · '+('NBA resmî rapor metni' if row['source'] == 'NBA_OFFICIAL_PDF' else 'ESPN maç kaydı'),

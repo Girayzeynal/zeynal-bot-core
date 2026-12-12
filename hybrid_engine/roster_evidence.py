@@ -4,9 +4,16 @@ No player status is inferred from missing data. This module never changes the
 frozen prediction or its prepared model/source pin.
 """
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 ALLOWED = frozenset({'OUT', 'DOUBTFUL', 'QUESTIONABLE', 'PROBABLE', 'AVAILABLE'})
 CONFIRMED = frozenset({'OUT', 'AVAILABLE'})
+
+
+def publisher_id(url):
+    host=(urlsplit(url).hostname or '').lower()
+    parts=host.split('.')
+    return '.'.join(parts[-2:]) if len(parts)>=2 else host
 
 
 def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_team_id=None, away_team_id=None):
@@ -51,9 +58,17 @@ def assess_roster_evidence(records, *, prediction_utc, fixture_start_utc, home_t
             conflicts.add(key)
             accepted.pop(key, None)
             continue
-        if prior is None or published > prior['published_at_utc']:
+        if prior is None:
             accepted[key] = dict(team_id=team, player_id=player, status=status,
                                  published_at_utc=published, source_url=source)
+        else:
+            urls=set(prior.get('source_urls',[prior['source_url']]))
+            urls.add(source)
+            hosts={publisher_id(u) for u in urls}
+            prior['source_urls']=sorted(urls)
+            prior['source_count']=len(hosts)
+            if published > prior['published_at_utc']:
+                prior['published_at_utc']=published;prior['source_url']=source
     return dict(status='PARTIAL_EVIDENCE_NOT_LINEUP_VERIFIED',
                 records=sorted(accepted.values(), key=lambda x:(x['team_id'], x['player_id'])),
                 rejected_count=rejected, conflict_count=len(conflicts),

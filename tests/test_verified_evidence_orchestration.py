@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from verified_analysis import _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence
+from verified_analysis import _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence, render_analysis
 from hybrid_engine.player_inputs import assess_player_input_eligibility
 from live_analysis_ledger import LiveAnalysisLedger
 
@@ -67,7 +67,9 @@ class RosterEvidenceOrchestrationTests(unittest.TestCase):
         pdf_url = "https://official.nba.com/injury-report/test.pdf"
         class FakeReviewer:
             def review(self, context):
-                return dict(status="CURRENT_SOURCE_OBSERVATIONS",
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=116,
+                    official_pdf_clock_verified=True, official_extraction_status="PARSED_TABLE_ROWS",
+                    official_parsed_rows=1, official_fixture_rows=1,
                     sources=[
                         dict(url=PREFIX+"summary?event=fixture-provider", body_sha256="a"*64,
                              observed_at_utc=115),
@@ -87,6 +89,8 @@ class RosterEvidenceOrchestrationTests(unittest.TestCase):
             home={"provider_id":"h1"},away={"provider_id":"a1"})
         packet=_collect_roster_evidence(target,FakeReviewer())
         self.assertEqual(packet["source_count"],2)
+        self.assertEqual(packet["evidence_available_at_utc"],116)
+        self.assertEqual(packet["diagnostics"]["candidate_count"],1)
         self.assertEqual(len(packet["player_candidates"]),1)
         assessment=assess_player_input_eligibility(packet["player_candidates"],
             fixture_id="fixture-x",prediction_generated_at_utc=120,fixture_start_utc=300,
@@ -128,6 +132,136 @@ class ImmutableRecordHashTests(unittest.TestCase):
             expected = digest(saved)
             reread = ledger.get("NBA", "fixture-hash", "d"*64)
             self.assertEqual(digest(reread), expected)
+
+
+    def test_conflicting_independent_roster_sources_block_player_candidate(self):
+        from hybrid_engine.current_roster import PREFIX
+        pdf_url="https://official.nba.com/injury-report/test.pdf"
+        class FakeReviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",observed_at_utc=116,
+                    official_pdf_clock_verified=True,official_extraction_status="PARSED_TABLE_ROWS",
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",body_sha256="a"*64,observed_at_utc=115),
+                             dict(url=pdf_url,body_sha256="b"*64,observed_at_utc=116)],
+                    official_report=dict(source_url=pdf_url,report_timestamp_utc=105),
+                    records=[dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Out",source="ESPN",status_updated_at_utc=100),
+                             dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Available",source="NBA_OFFICIAL_PDF")])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=300,
+            prediction_generated_at_utc=110,model_digest="d"*64,
+            home_team_id="h1",away_team_id="a1",
+            home={"provider_id":"h1"},away={"provider_id":"a1"})
+        packet=_collect_roster_evidence(target,FakeReviewer())
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertEqual(packet["diagnostics"]["source_consensus"]["status"],"CONFLICT")
+        self.assertEqual(packet["diagnostics"]["source_consensus"]["counts"]["CONFLICT"],1)
+
+    def test_iddaa_is_used_as_market_fallback_when_provider_bridge_is_unavailable(self):
+        now=1000
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            home_team_id="h1",away_team_id="a1",fixture_start_utc=5000,
+            home={"provider_id":"h1","official_name":"Boston Celtics"},
+            away={"provider_id":"a1","official_name":"Brooklyn Nets"})
+        quote=dict(payload=dict(fixture_id="fixture-x",fixture_start_utc=5000,
+            source_provider="IDDAA",period="FULL",market="TOTAL",line=220.5,
+            bookmaker="İddaa",observed_at_utc=990,ingested_at_utc=995),
+            sha256="e"*64)
+        class FakeBulletin:
+            def review(self,*args,**kwargs):
+                return {"platform":"İddaa","fixture_id":"fixture-x"}
+        class FailedBridge:
+            def __init__(self,*args,**kwargs):pass
+            def collect(self,*args,**kwargs):
+                return {"status":"PROVIDER_KEY_UNAVAILABLE","source_pin":None}
+        with (
+            patch("verified_analysis.time.time",return_value=now),
+            patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()),
+            patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge),
+            patch("hybrid_engine.production_markets.iddaa_quotes",return_value=[quote]),
+        ):
+            result=_collect_market_evidence(target,FakeBulletin())
+        self.assertEqual(result["quotes"],[quote])
+        self.assertEqual(result["status"],"VERIFIED_PREMATCH_QUOTES")
+        self.assertEqual(result["diagnostics"]["source_summary"]["sources"],["IDDAA"])
+        self.assertEqual(result["diagnostics"]["iddaa_status"],"IDDAA_QUOTES_VERIFIED")
+
+    def test_telegram_analysis_exposes_model_vs_evidence_source_counts(self):
+        payload=dict(league="NBA",home={"official_name":"Boston Celtics"},
+            away={"official_name":"Brooklyn Nets"},fixture_start_utc=2000,
+            created_at_utc=1000,prediction_generated_at_utc=990,
+            prediction=dict(home=110.0,away=108.0,total=218.0,margin=2.0,home_handicap=-2.0,
+                halves={"home":[55.0,55.0],"away":[54.0,54.0]},
+                quarters={"home":[27.0,28.0,27.0,28.0],"away":[27.0,27.0,27.0,27.0]}),
+            history={"home":{"n_games":10},"away":{"n_games":10}},
+            provider="ESPN",model_version="V1",model_digest="a"*64,source_digest="b"*64,
+            evidence_diagnostics=dict(
+                model_sources=dict(status="SINGLE_SOURCE_UNCONFIRMED",source_count=1,
+                    source_limit=16,sources=["ESPN"]),
+                sources=dict(status="MULTI_SOURCE",source_count=4,source_limit=16,
+                    sources=["ESPN","NBA_OFFICIAL_PDF","IDDAA","THE_ODDS_API"]),
+                roster=dict(outcome="COMPLETED",
+                    source_inventory=dict(source_count=2,sources=["ESPN","NBA_OFFICIAL_PDF"]),
+                    source_consensus=dict(status="CONFLICT",source_count=2,
+                        counts={"CONSENSUS":0,"CONFLICT":1,"SINGLE_SOURCE_UNCONFIRMED":0})),
+                rotation=dict(outcome="NOT_RUN_NO_CANDIDATES",source_consensus_status="CONFLICT",
+                    independent_source_count=2,candidates_before=0,candidates_after=0,required_games=6),
+                market=dict(outcome="VERIFIED",accepted=2,rejected=0,status="VERIFIED_PREMATCH_QUOTES",
+                    iddaa_status="IDDAA_QUOTES_VERIFIED",
+                    source_summary=dict(status="MULTI_SOURCE_QUOTES",source_count=2,sources=["IDDAA","THE_ODDS_API"]))))
+        rendered=render_analysis(payload)
+        self.assertIn("MODEL / KAYNAK: SINGLE_SOURCE_UNCONFIRMED",rendered)
+        self.assertIn("ÇOK KAYNAKLI KANIT HAVUZU: MULTI_SOURCE",rendered)
+        self.assertIn("CONFLICT",rendered)
+        self.assertIn("MULTI_SOURCE_QUOTES",rendered)
+
+    def test_iddaa_fixture_conflict_is_visible_and_does_not_suppress_other_market_adapter(self):
+        now=1000
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            home_team_id="h1",away_team_id="a1",fixture_start_utc=5000,
+            home={"provider_id":"h1","official_name":"Boston Celtics"},
+            away={"provider_id":"a1","official_name":"Brooklyn Nets"})
+        class FakeBulletin:
+            def review(self,*args,**kwargs):return {"platform":"İddaa"}
+        class FailedBridge:
+            def __init__(self,*args,**kwargs):pass
+            def collect(self,*args,**kwargs):return {"status":"PROVIDER_KEY_UNAVAILABLE","source_pin":None}
+        with (
+            patch("verified_analysis.time.time",return_value=now),
+            patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()),
+            patch("hybrid_engine.provider_bridge.ProviderBridge",FailedBridge),
+            patch("hybrid_engine.production_markets.iddaa_quotes",
+                  side_effect=ValueError("IDDAA_FIXTURE_BINDING")),
+        ):
+            result=_collect_market_evidence(target,FakeBulletin())
+        self.assertEqual(result["quotes"],[])
+        self.assertEqual(result["diagnostics"]["iddaa_status"],"CONFLICT")
+        self.assertEqual(result["status"],"PROVIDER_KEY_UNAVAILABLE")
+
+    def test_unverified_official_pdf_does_not_vote_in_cross_source_consensus(self):
+        from hybrid_engine.current_roster import PREFIX
+        pdf_url="https://official.nba.com/injury-report/test.pdf"
+        class FakeReviewer:
+            def review(self,context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",observed_at_utc=116,
+                    official_pdf_clock_verified=False,official_extraction_status="CLOCK_UNVERIFIED",
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",body_sha256="a"*64,observed_at_utc=115),
+                             dict(url=pdf_url,body_sha256="b"*64,observed_at_utc=116)],
+                    official_report=dict(source_url=pdf_url,report_timestamp_utc=105),
+                    records=[dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Out",source="ESPN",status_updated_at_utc=100),
+                             dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Available",source="NBA_OFFICIAL_PDF")])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=300,
+            prediction_generated_at_utc=110,model_digest="d"*64,
+            home_team_id="h1",away_team_id="a1",
+            home={"provider_id":"h1"},away={"provider_id":"a1"})
+        packet=_collect_roster_evidence(target,FakeReviewer())
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertEqual(packet["diagnostics"]["source_consensus"]["status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(packet["diagnostics"]["source_consensus"]["counts"]["CONFLICT"],0)
 
 
 if __name__ == "__main__":

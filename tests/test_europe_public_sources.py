@@ -5,11 +5,13 @@ Telegram HTTP Bot API double. This is NOT delivery to a real Telegram account.
 """
 import hashlib
 import unittest
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from hybrid_engine.europe_injury_public_sources import (
     PublicEuroInjuryNewsHub, probe,render,sources_for,request,VERSION)
 from tests.test_europe_roster_evidence_wiring import CTX,EuropeanRosterAdapterTests,TIME
+from hybrid_engine.europe_data import collect_iddaa_market_quotes
 
 HTML=b"<html><head><title>EuroLeague Injury &amp; Roster</title></head><body>Report</body></html>"
 ROBOTS=b"User-agent: *\nAllow: /\n"
@@ -103,6 +105,26 @@ class SourceHubUnitTests(unittest.TestCase):
         self.assertEqual(active.review(CTX)["status"],"POST_TIPOFF_NO_NEW_NEWS")
         self.assertEqual(calls,[])
 
+    def test_single_editorial_source_failure_keeps_other_registered_sources_active(self):
+        specs=sources_for(CTX)
+        failed_url=specs[0]["url"]
+        parsed=urlsplit(failed_url);failed_robots=f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        calls=[]
+        def partial(url,**kwargs):
+            calls.append(url)
+            if url==failed_robots:
+                return dict(status="SOURCE_RATE_LIMITED",http_status=429)
+            return fake_http(url,**kwargs)
+        hub=PublicEuroInjuryNewsHub(clock=lambda:TIME+60,requester=partial,enabled=True)
+        result=hub.review(CTX)
+        self.assertEqual(result["status"],"PUBLIC_NEWS_SOURCES_REVIEWED_CANDIDATES_ONLY")
+        self.assertEqual(len(result["sources"]),len(specs))
+        self.assertEqual(result["sources"][0]["status"],"SOURCE_ROBOTS_UNAVAILABLE")
+        self.assertTrue(any(row["status"]=="SOURCE_INDEX_OBSERVED_CANDIDATES_ONLY"
+                            for row in result["sources"][1:]))
+        self.assertFalse(result["player_status_verified"])
+        self.assertFalse(result["model_input"])
+
     def test_live_optin_hub_uses_robots_and_cache_without_player_promotion(self):
         calls=[]
         def getter(url,**kwargs):
@@ -111,6 +133,8 @@ class SourceHubUnitTests(unittest.TestCase):
         hub=PublicEuroInjuryNewsHub(clock=lambda:TIME+60,requester=getter,enabled=True)
         before=hub.public_status()
         self.assertEqual(before["last_statuses"],[])
+        self.assertEqual(before["maximum_sources"],5)
+        self.assertEqual(before["official_club_index_slots"],2)
         self.assertFalse(before["model_input"])
         r=hub.review(CTX)
         self.assertEqual(r["status"],"PUBLIC_NEWS_SOURCES_REVIEWED_CANDIDATES_ONLY")
@@ -138,9 +162,43 @@ class SourceHubUnitTests(unittest.TestCase):
             self.assertIn("BASKETLOGY",body)
             self.assertEqual(details["verified_player_records"],[])
             self.assertFalse(details["public_news_model_input"])
+            self.assertEqual(details["public_news_source_inventory"]["source_count"],5)
+            self.assertEqual(details["public_news_source_inventory"]["status"],"MULTI_SOURCE")
             self.assertFalse(details["forecast_changed"])
         finally:
             helper.doCleanups()
+
+    def test_europe_iddaa_market_source_is_fixture_bound_and_clock_checked(self):
+        quote=dict(payload=dict(fixture_id=CTX["fixture_id"],
+            fixture_start_utc=CTX["fixture_start_utc"],source_provider="IDDAA",
+            period="FULL",market="TOTAL",line=160.5,observed_at_utc=TIME+10,
+            ingested_at_utc=TIME+20),sha256="f"*64)
+        class Bulletin:
+            def __init__(self):self.context=None
+            def review(self,league,ctx,**kwargs):
+                self.context=(league,ctx,kwargs)
+                return {"platform":"İddaa","fixture_id":CTX["fixture_id"]}
+        bulletin=Bulletin();captured={}
+        def parse_iddaa(record,ctx,target,now):
+            captured["target"]=target
+            return [quote]
+        with patch("hybrid_engine.production_markets.iddaa_quotes",side_effect=parse_iddaa):
+            rows,status=collect_iddaa_market_quotes(bulletin,CTX,TIME+30)
+        self.assertEqual(status,"IDDAA_QUOTES_VERIFIED")
+        self.assertEqual(rows,[quote])
+        self.assertEqual(bulletin.context[0],"EUROLEAGUE")
+        self.assertEqual(captured["target"]["home_team_id"],"ZAL")
+        self.assertEqual(captured["target"]["away_team_id"],"PAN")
+        self.assertTrue(bulletin.context[2]["return_observation"])
+
+    def test_europe_iddaa_fixture_conflict_is_reported_and_rejected(self):
+        class Bulletin:
+            def review(self,*args,**kwargs):return {"platform":"İddaa"}
+        with patch("hybrid_engine.production_markets.iddaa_quotes",
+                   side_effect=ValueError("IDDAA_FIXTURE_BINDING")):
+            rows,status=collect_iddaa_market_quotes(Bulletin(),CTX,TIME+30)
+        self.assertEqual(rows,[])
+        self.assertEqual(status,"CONFLICT")
 
 
 if __name__=="__main__":

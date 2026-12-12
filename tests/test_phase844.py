@@ -369,3 +369,31 @@ class NativeAuditRegressionTests(TestCase):
             self.assertIn('SYNTHETIC_EL_REPORT_PRESERVED',reports.render_accuracy(reports.read('EUROLEAGUE')))
             report['automatic_calibration']=True;path.write_text(json.dumps(dict(payload=report,sha256=digest(report))))
             with self.assertRaisesRegex(ValueError,'OBSERVATION_ONLY'):read_audit_report(path,digest(report))
+
+
+    def test_play_requires_real_calibration_object_positive_edge_and_verified_scope(self):
+        q,r=quote_and_rule(prices={'over':2.0,'under':2.0})
+        payload=dict(q.payload,settlement_scope='REGULATION_ONLY')
+        q=QuoteEvidence(payload,digest(payload))
+        class ApprovedProfile:
+            def apply(self, probabilities, **scope):
+                self.scope=scope
+                return dict(probabilities=[0.3,0.0,0.7],confidence_index=68.0,calibration_digest='c'*64)
+        profile=ApprovedProfile()
+        result=evaluate_quote(distribution(),q,r,asof_utc=NOW,calibration=profile)
+        self.assertEqual(result['status'],'PLAY')
+        self.assertTrue(result['selected'])
+        self.assertEqual(result['recommended_direction'],'OVER')
+        self.assertAlmostEqual(result['stake_fraction_of_bankroll'],0.1)
+        self.assertEqual(result['fractional_kelly'],0.25)
+        self.assertEqual(profile.scope['market'],'TOTAL')
+
+    def test_calibrated_edge_without_verified_settlement_scope_never_plays(self):
+        q,r=quote_and_rule(prices={'over':2.0,'under':2.0})
+        class ApprovedProfile:
+            def apply(self, probabilities, **scope):
+                return dict(probabilities=[0.3,0.0,0.7],confidence_index=68.0,calibration_digest='c'*64)
+        result=evaluate_quote(distribution(),q,r,asof_utc=NOW,calibration=ApprovedProfile())
+        self.assertNotEqual(result['status'],'PLAY')
+        self.assertFalse(result['selected'])
+        self.assertIn('MARKET_SETTLEMENT_SCOPE_NOT_VERIFIED',result['reasons'])

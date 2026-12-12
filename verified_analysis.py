@@ -65,35 +65,84 @@ def _admit_market_quotes(observations, target, prediction_generated_at_utc):
     return admitted, rejected
 
 
-def _collect_market_evidence(target):
-    """Collect into a temporary receipt directory; never opens MarketSnapshotStore/SQLite."""
+def _collect_market_evidence(target, iddaa_bulletin=None):
+    """Collect existing IDDAA + native API adapters under their existing budgets."""
     from hybrid_engine.provider_access import shared_provider_access
     from hybrid_engine.provider_bridge import ProviderBridge
+    from hybrid_engine.evidence_consensus import summarize_market_coverage
     now = int(time.time())
     if target["fixture_start_utc"] - now <= 300:
         return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=None,
-                    prediction_generated_at_utc=now)
+                    prediction_generated_at_utc=now, diagnostics=dict(stage="MARKET_REVIEW",
+                    source_summary=summarize_market_coverage([])))
     with TemporaryDirectory(prefix="zeynal-market-memory-") as root:
-        bridge = ProviderBridge(shared_provider_access(), root, extended=False)
+        from concurrent.futures import ThreadPoolExecutor
         context = dict(target, prediction_generated_at_utc=now)
-        report = bridge.collect(context, finalize_prediction_clock=True)
+        def collect_iddaa():
+            fallback_quotes=[];fallback_status="NOT_CONFIGURED"
+            if iddaa_bulletin is None:return fallback_quotes,fallback_status
+            try:
+                record=iddaa_bulletin.review(target["league"],context,return_observation=True)
+                if isinstance(record,dict):
+                    from hybrid_engine.production_markets import iddaa_quotes as parse_iddaa
+                    fallback_quotes=parse_iddaa(record,context,target,int(time.time()))
+                    fallback_quotes=[q for q in fallback_quotes if
+                        q["payload"].get("fixture_id")==target["fixture_id"] and
+                        q["payload"].get("fixture_start_utc")==target["fixture_start_utc"] and
+                        q["payload"].get("source_provider")=="IDDAA" and
+                        type(q["payload"].get("observed_at_utc")) is int and
+                        type(q["payload"].get("ingested_at_utc")) is int and
+                        0<q["payload"]["observed_at_utc"]<=q["payload"]["ingested_at_utc"]<=int(time.time())]
+                    fallback_status="IDDAA_QUOTES_VERIFIED" if fallback_quotes else "NO_EXACT_IDDAA_QUOTES"
+                else:
+                    fallback_status="IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE"
+            except ValueError as exc:
+                fallback_status=("CONFLICT" if str(exc) in
+                    ("IDDAA_FIXTURE_BINDING","IDDAA_FIXTURE_OR_CLOCK")
+                    else "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE")
+            except Exception:
+                fallback_status="IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE"
+            return fallback_quotes,fallback_status
+        bridge = ProviderBridge(shared_provider_access(), root, extended=False)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            iddaa_future=pool.submit(collect_iddaa)
+            report = bridge.collect(context, finalize_prediction_clock=True)
+            fallback_quotes,fallback_status=iddaa_future.result()
         generated = report.get("prediction_utc")
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
-            return dict(status=report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
-                        quotes=[], rejected=0, source_pin=None,
-                        prediction_generated_at_utc=generated or now)
+            summary=summarize_market_coverage(fallback_quotes)
+            provider_sources=[dict(source=k) for k,v in (report.get("providers") or {}).items()
+                if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")]
+            return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
+                        report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
+                        quotes=fallback_quotes, rejected=0, source_pin=None,
+                        prediction_generated_at_utc=generated or now,
+                        diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
+                            source_summary=summary,provider_sources=provider_sources,
+                            error_code=report.get("status")))
         saved = bridge.read_receipt(pin)
-        if not isinstance(generated, int) or generated >= target["fixture_start_utc"] - 300:
-            return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=pin,
-                        prediction_generated_at_utc=generated or now)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
+        if not isinstance(generated, int) or generated >= target["fixture_start_utc"] - 300:
+            return dict(status="PREMATCH_CUTOFF_REACHED", quotes=[], rejected=0, source_pin=pin,
+                        prediction_generated_at_utc=generated or now,
+                        diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status))
         provider = saved.get("providers", {}).get("THE_ODDS_API", {})
         quotes, rejected = _admit_market_quotes(provider.get("observations", []), target, generated)
+        quotes.extend(fallback_quotes)
+        fixture_diag = provider.get("fixture_diagnostic")
+        summary=summarize_market_coverage(quotes)
+        diagnostic = dict(stage="EVENT_DISCOVERY",
+            error_code=(provider.get("error_codes") or [None])[0],
+            fixture_reason=(fixture_diag or {}).get("reason"),
+            fixture_diagnostic=fixture_diag,iddaa_status=fallback_status,
+            source_summary=summary,
+            provider_sources=[dict(source=k) for k,v in saved.get("providers",{}).items()
+                if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")])
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
-                    prediction_generated_at_utc=generated)
+                    prediction_generated_at_utc=generated, diagnostics=diagnostic)
 
 
 def _collect_roster_evidence(target, reviewer):
@@ -130,15 +179,33 @@ def _collect_roster_evidence(target, reviewer):
                     status=status, published_at_utc=published, source_url=receipt["url"],
                     source=source, source_sha256=receipt["body_sha256"],
                     observed_at_utc=receipt.get("observed_at_utc"))
-        normalized.append({k:item[k] for k in ("team_id","player_id","status","published_at_utc","source_url")})
+        if source == "NBA_OFFICIAL_PDF" and review.get("official_pdf_clock_verified") is not True:
+            continue
+        normalized.append(dict(fixture_id=target["fixture_id"],team_id=item["team_id"],
+            player_id=item["player_id"],status=item["status"],published_at_utc=item["published_at_utc"],
+            source_url=item["source_url"],source=source))
         if item["player_id"]:
             paired.setdefault((item["team_id"],item["player_id"]),[]).append(item)
+    # Source collection completes after initial preflight. Its receipt clock
+    # must be included in the actual forecast publication clock.
+    evidence_available_at_utc = max(target["prediction_generated_at_utc"],
+        review.get("observed_at_utc", target["prediction_generated_at_utc"]))
     assessed = assess_roster_evidence(normalized,
-        prediction_utc=target["prediction_generated_at_utc"],
+        prediction_utc=evidence_available_at_utc,
         fixture_start_utc=target["fixture_start_utc"],
         home_team_id=str(target["home_team_id"]), away_team_id=str(target["away_team_id"]))
+    from hybrid_engine.evidence_consensus import summarize_observations, source_inventory
+    source_consensus = summarize_observations(normalized,
+        entity_fields=("fixture_id","team_id","player_id"),value_field="status")
+    consensus_by_player = {(x["entity"]["team_id"],x["entity"]["player_id"]):x
+        for x in source_consensus["entities"]}
     candidates = []
     for (team_id, player_id), rows in paired.items():
+        consensus = consensus_by_player.get((target["fixture_id"],team_id,player_id),{})
+        # Conflicting publishers are never resolved by picking the official row
+        # or by majority vote; retain the conflict in diagnostics only.
+        if consensus.get("status") == "CONFLICT":
+            continue
         by_source = {x["source"]:x for x in rows}
         pdf = by_source.get("NBA_OFFICIAL_PDF")
         espn = by_source.get("ESPN")
@@ -163,17 +230,43 @@ def _collect_roster_evidence(target, reviewer):
             status_source_sha256=digest(sorted(source_hashes)),
             status_source_url=pdf["source_url"],
             source_corroborated=corroborated,
+            source_consensus_status=consensus.get("status","SINGLE_SOURCE_UNCONFIRMED"),
+            independent_source_count=consensus.get("source_count",1),
             availability_probability=next((x.get("availability_probability") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id
                 and type(x.get("availability_probability")) in (int,float)
                 and 0.0 <= x["availability_probability"] <= 1.0),None),
             player=next((x.get("player_name") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id),player_id)))
+    roster_source_rows=[]
+    for receipt in receipts:
+        url=receipt.get("url","")
+        if isinstance(url,str) and url.startswith(PREFIX):
+            roster_source_rows.append(dict(source="ESPN"))
+        elif isinstance(url,str) and (url.startswith("https://official.nba.com/") or
+                                      url.startswith("https://ak-static.cms.nba.com/")):
+            roster_source_rows.append(dict(source="NBA_OFFICIAL_PDF"))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
         records=assessed["records"], rejected_count=assessed["rejected_count"],
         conflict_count=assessed["conflict_count"], player_candidates=candidates,
         model_input=False, source_count=len(receipts),
-        review_sha256=digest(review), official_report=official.get("source_url"))
+        review_sha256=digest(review), official_report=official.get("source_url"),
+        evidence_available_at_utc=evidence_available_at_utc,
+        diagnostics=dict(stage="ROSTER_EVIDENCE_JOIN",
+            official_extraction_status=review.get("official_extraction_status"),
+            official_parsed_rows=review.get("official_parsed_rows", 0),
+            official_fixture_rows=review.get("official_fixture_rows", 0),
+            official_pdf_clock_verified=review.get("official_pdf_clock_verified") is True,
+            official_report_timestamp_utc=official.get("report_timestamp_utc"),
+            review_observed_at_utc=review.get("observed_at_utc"),
+            candidate_count=len(candidates),
+            player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),
+            source_consensus=source_consensus,
+            source_inventory=source_inventory(roster_source_rows),
+            candidate_block_reason=(None if candidates else
+                "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
+                else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
+                else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
 
 def _et_day(timestamp):
@@ -279,6 +372,9 @@ class VerifiedAnalyzeService:
         self.cache_sizes={}
         self.identity=UniversalAnalyzeService(fetcher=self.fetch)
         self._roster_evidence_tmp=TemporaryDirectory(prefix='zeynal-roster-evidence-')
+        self._market_evidence_tmp=TemporaryDirectory(prefix='zeynal-market-evidence-')
+        from hybrid_engine.iddaa_bulletin import Bulletin
+        self._iddaa_bulletin=Bulletin(Path(self._market_evidence_tmp.name)/'iddaa')
         self._nba_roster_reviewer=None
 
     def fetch(self,provider,url):
@@ -376,6 +472,8 @@ class VerifiedAnalyzeService:
                         from hybrid_engine.current_roster import CurrentRosterReview
                         self._nba_roster_reviewer=CurrentRosterReview(Path(self._roster_evidence_tmp.name)/'nba')
                     roster_evidence=await asyncio.to_thread(_collect_roster_evidence,roster_target,self._nba_roster_reviewer)
+                    prediction_generated_at_utc=max(prediction_generated_at_utc,
+                        roster_evidence.get("evidence_available_at_utc", prediction_generated_at_utc))
                 else:
                     roster_evidence=dict(status='ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE',records=[],
                         player_candidates=[],model_input=False,source_count=0)
@@ -392,7 +490,7 @@ class VerifiedAnalyzeService:
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,input_clocks=inputs)
             try:
-                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target)
+                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target,self._iddaa_bulletin)
                 prediction_generated_at_utc=market_evidence.get('prediction_generated_at_utc') or int(time.time())
             except Exception as exc:
                 prediction_generated_at_utc=int(time.time())
@@ -405,7 +503,11 @@ class VerifiedAnalyzeService:
             # The same service fetcher provides the central positive cache and source receipts.
             rotation_before=len(roster_evidence.get('player_candidates',[]))
             rotation_diagnostics=dict(stage='ROTATION_HISTORY',outcome='NOT_RUN_NO_CANDIDATES',
-                candidates_before=rotation_before,candidates_after=rotation_before,required_games=6)
+                candidates_before=rotation_before,candidates_after=rotation_before,required_games=6,
+                source_consensus_status=roster_evidence.get('diagnostics',{}).get('source_consensus',{}).get('status','VERİ YOK'),
+                independent_source_count=roster_evidence.get('diagnostics',{}).get('source_consensus',{}).get('source_count',0),
+                error_code=(roster_evidence.get('diagnostics',{}).get('candidate_block_reason')
+                    if rotation_before==0 else None))
             if code=='NBA' and rotation_before:
                 try:
                     from hybrid_engine.player_minutes import verified_rotation_inputs
@@ -458,9 +560,40 @@ class VerifiedAnalyzeService:
                         accepted=len(market_evidence.get('quotes',[])),
                         rejected=market_evidence.get('rejected',0),
                         status=market_evidence.get('status','VERİ YOK'),
-                        error_code=market_evidence.get('diagnostics',{}).get('error_code'))),
+                        error_code=market_evidence.get('diagnostics',{}).get('error_code'),
+                        fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
+                        fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
+                        source_summary=market_evidence.get('diagnostics',{}).get('source_summary',{}),
+                        iddaa_status=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED'))),
                 missing_data=(['pace'] + ([] if player_assessment.get('eligible') is True else ['injuries','lineups','rotation']) + ([] if market_evidence.get('quotes') else ['market'])),
                 player_input_assessment=player_assessment,calibration_status='NOT_CALIBRATED')
+            from hybrid_engine.evidence_consensus import source_inventory
+            source_rows=[];model_source_rows=[]
+            for pin in pins:
+                source=pin.get('provider') or pin.get('source')
+                if not source and isinstance(pin.get('source_url'),str):
+                    from urllib.parse import urlsplit
+                    source=urlsplit(pin['source_url']).hostname
+                if source:
+                    row=dict(source=str(source).upper())
+                    source_rows.append(row);model_source_rows.append(row)
+            for source in series.get('agent_sources',[]) if isinstance(series,dict) else []:
+                if isinstance(source,str) and source.strip():
+                    row=dict(source=source.strip().upper())
+                    source_rows.append(row);model_source_rows.append(row)
+            for source in roster_evidence.get('diagnostics',{}).get('source_inventory',{}).get('sources',[]):
+                source_rows.append(dict(source=source))
+            for source in market_evidence.get('diagnostics',{}).get('provider_sources',[]):
+                source_rows.append(source)
+            for quote in market_evidence.get('quotes',[]):
+                source=quote.get('payload',{}).get('source_provider')
+                if source:source_rows.append(dict(source=source))
+            source_summary=source_inventory(source_rows)
+            model_source_summary=source_inventory(model_source_rows)
+            payload['evidence_diagnostics']['sources']=source_summary
+            payload['evidence_diagnostics']['model_sources']=model_source_summary
+            payload['evidence_diagnostics']['market']['source_summary']=market_evidence.get('diagnostics',{}).get('source_summary',{})
+            payload['evidence_diagnostics']['market']['iddaa_status']=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
         except (ValueError,KeyError,TypeError,OSError) as exc:
@@ -507,9 +640,18 @@ def render_analysis(p):
     market_diag=diagnostics.get('market',{})
     if diagnostics:
         lines.append('<b>KANIT KABUL/RET TANISI</b>')
-        lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
-        lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
-        lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
+        src=diagnostics.get('sources',{})
+        model_src=diagnostics.get('model_sources',{})
+        lines.append(f"MODEL / KAYNAK: {esc(model_src.get('status','VERİ YOK'))} | {model_src.get('source_count',0)}/16 | {esc(', '.join(model_src.get('sources',[])) or 'VERİ YOK')} (tarihsel model girdisi)")
+        lines.append(f"ÇOK KAYNAKLI KANIT HAVUZU: {esc(src.get('status','VERİ YOK'))} | {src.get('source_count',0)}/16 | {esc(', '.join(src.get('sources',[])) or 'VERİ YOK')}")
+        consensus=roster_diag.get('source_consensus',{})
+        roster_sources=roster_diag.get('source_inventory',{})
+        lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | {esc(consensus.get('status','VERİ YOK'))} | aktif kaynak {roster_sources.get('source_count',0)}/16 ({esc(', '.join(roster_sources.get('sources',[])) or 'VERİ YOK')}) | uzlaşma {consensus.get('counts',{}).get('CONSENSUS',0)} | çelişki {consensus.get('counts',{}).get('CONFLICT',0)} | tek kaynak {consensus.get('counts',{}).get('SINGLE_SOURCE_UNCONFIRMED',0)} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
+        lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | kaynak {esc(rotation_diag.get('source_consensus_status','VERİ YOK'))} ({rotation_diag.get('independent_source_count',0)}) | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
+        market_sources=market_diag.get('source_summary',{})
+        lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | {esc(market_sources.get('status','VERİ YOK'))} | kaynak {market_sources.get('source_count',0)} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | IDDAA {esc(market_diag.get('iddaa_status','NOT_CONFIGURED'))} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
+        if market_diag.get('fixture_reason'):
+            lines.append('Piyasa alt nedeni: '+esc(market_diag['fixture_reason']))
     sim=x.get('simulation')
     if sim:
         lines.extend([f"Monte Carlo: {sim['simulations']:,} senaryo | seed {sim['seed']}",
@@ -517,7 +659,7 @@ def render_analysis(p):
             f"Toplam P05–P95: {sim['total_quantiles']['p05']:.1f}–{sim['total_quantiles']['p95']:.1f}"])
     else:lines.append('Monte Carlo: doğrulanmış skor varyansı yetersiz; hesaplanmadı.')
     lines.extend([f"Geçmiş maç: Ev {p['history']['home']['n_games']} | Dep {p['history']['away']['n_games']}",
-        f"Kaynak: {esc(p['provider'])} | Tempo, kadro, sakatlık, rotasyon ve piyasa doğrulanmadı.",
+        f"Kaynak kapsamı: {esc(', '.join(p.get('evidence_diagnostics',{}).get('sources',{}).get('sources',[])) or p['provider'])} | Tempo, kadro, sakatlık, rotasyon ve piyasa kanıtları ayrı kapılardan değerlendirilir.",
         'Skor modeli geçmiş atılan/yenilen sayıları kullanır; çeyrekler geçmiş periyot ortalamalarıdır.',
         'Olasılıklar kalibre edilmedi; skor korelasyonu 0 varsayımıdır. Uzatma dahil değil.',
         f"{generation_line} | LIVE_PREMATCH_PREDICTION",
