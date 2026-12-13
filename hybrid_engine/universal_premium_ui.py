@@ -236,7 +236,7 @@ def _sections(snapshot, timeline_info):
                              "NOT_CALIBRATED · Kalibrasyon yok.", "LEAN — PLAY DEĞİL"])
         market = "\n".join(market_lines)
     else:
-        missing_market_label = market_state.get("status") or "VERİ YOK"
+        missing_market_label = market_label
         market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
                   "piyasa teklifi yok: VERİ YOK.\nPiyasa: " + html.escape(str(missing_market_label))
                   + "\nLEAN — PLAY DEĞİL")
