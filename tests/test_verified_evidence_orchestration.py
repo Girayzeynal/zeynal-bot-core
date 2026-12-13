@@ -179,6 +179,28 @@ class ImmutableRecordHashTests(unittest.TestCase):
             self.assertEqual(digest(reread), expected)
 
 
+    def test_single_official_roster_source_stays_unconfirmed_and_never_becomes_candidate(self):
+        pdf_url="https://official.nba.com/injury-report/test.pdf"
+        class FakeReviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",observed_at_utc=116,
+                    official_pdf_clock_verified=True,official_extraction_status="PARSED_TABLE_ROWS",
+                    official_parsed_rows=1,official_fixture_rows=1,
+                    sources=[dict(url=pdf_url,body_sha256="b"*64,observed_at_utc=116)],
+                    official_report=dict(source_url=pdf_url,report_timestamp_utc=105),
+                    records=[dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Out",source="NBA_OFFICIAL_PDF")])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=300,
+            prediction_generated_at_utc=110,model_digest="d"*64,
+            home_team_id="h1",away_team_id="a1",
+            home={"provider_id":"h1"},away={"provider_id":"a1"})
+        packet=_collect_roster_evidence(target,FakeReviewer())
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertEqual(packet["diagnostics"]["candidate_block_reason"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(packet["pre_signals"][0]["source_status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertFalse(packet["model_input"])
+
     def test_conflicting_independent_roster_sources_block_player_candidate(self):
         from hybrid_engine.current_roster import PREFIX
         pdf_url="https://official.nba.com/injury-report/test.pdf"

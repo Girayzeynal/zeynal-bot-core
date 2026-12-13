@@ -390,23 +390,20 @@ def _collect_roster_evidence(target, reviewer):
     candidates = []
     for (team_id, player_id), rows in paired.items():
         consensus = consensus_by_player.get((target["fixture_id"],team_id,player_id),{})
-        # Conflicting publishers are never resolved by picking the official row
-        # or by majority vote; retain the conflict in diagnostics only.
-        if consensus.get("status") == "CONFLICT":
+        # Candidate admission is stricter than preliminary display: only an
+        # exact same-player, same-status two-source consensus may proceed.
+        # Single-source rows remain visible as unconfirmed pre-signals only.
+        if consensus.get("status") != "CONSENSUS":
             continue
         by_source = {x["source"]:x for x in rows}
         pdf = by_source.get("NBA_OFFICIAL_PDF")
         espn = by_source.get("ESPN")
-        # Official NBA OUT/DOUBTFUL is exposed to the S2 evidence gate even
-        # when ESPN corroboration or rotation minutes are absent. The player
-        # input gate still refuses score adjustment until all rotation proofs
-        # are independently present.
-        if not pdf or pdf["status"] not in ("OUT","DOUBTFUL"):
+        if (not pdf or not espn or pdf["status"] not in ("OUT","DOUBTFUL") or
+                espn["status"] != pdf["status"] or
+                type(pdf["observed_at_utc"]) is not int or
+                type(espn["observed_at_utc"]) is not int):
             continue
-        if type(pdf["observed_at_utc"]) is not int:
-            continue
-        corroborated = bool(espn and espn["status"] == pdf["status"] and
-                            type(espn["observed_at_utc"]) is int)
+        corroborated = True
         source_hashes = [pdf["source_sha256"]]
         if corroborated:
             source_hashes.append(espn["source_sha256"])
@@ -516,6 +513,7 @@ def _collect_roster_evidence(target, reviewer):
             allowed_fixture_team_names=sorted(set(allowed_team_names.values())),
             candidate_block_reason=(None if candidates else
                 "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
+                else "SINGLE_SOURCE_UNCONFIRMED" if source_consensus.get("counts",{}).get("SINGLE_SOURCE_UNCONFIRMED",0)
                 else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
