@@ -341,6 +341,7 @@ def _collect_roster_evidence(target, reviewer):
         records=assessed["records"], rejected_count=assessed["rejected_count"],
         conflict_count=assessed["conflict_count"], player_candidates=candidates,
         pre_signals=pre_signals, evidence_maturity=roster_maturity_summary,
+        first_five_status="VERİ YOK", first_five_observations=[],
         model_input=False, source_count=len(receipts),
         review_sha256=digest(review), official_report=official.get("source_url"),
         evidence_available_at_utc=evidence_available_at_utc,
@@ -785,6 +786,10 @@ def render_analysis(p):
         lines.append(f"Kadro bilgi olgunluğu: {esc(maturity.get('status','VERİ YOK'))} | katman {esc(maturity.get('tier','NO_OBSERVATION'))} | maça kalan Δt {maturity.get('delta_seconds')} sn | belirsizlik {esc(maturity.get('uncertainty','HIGH'))}")
         for signal in p.get('roster_evidence',{}).get('pre_signals',[])[:12]:
             lines.append(f"ÖN SİNYAL · {esc(signal.get('player','Oyuncu kimliği yok'))} | {esc(signal.get('status','DURUM YOK'))} | {esc(signal.get('source_status','ÖN SİNYAL'))} | kaynak {esc(', '.join(signal.get('sources',[])) or 'VERİ YOK')} | model etkisi YOK")
+        roster_payload=p.get('roster_evidence',{})
+        lines.append('İlk beş / starting five: '+esc(roster_payload.get('first_five_status','VERİ YOK'))+
+            ' | doğrulanmış gözlem '+str(len(roster_payload.get('first_five_observations',[])))+
+            ' | bu sürümde doğrulanmış ilk beş kaynağı bağlı değil.')
         lines.append(f"NBA RESMÎ PDF: aşama {esc(roster_diag.get('official_stage') or 'NOT_REACHED')} | kod {esc(roster_diag.get('official_code') or 'NO_CODE')} | ayrıştırılan satır {roster_diag.get('official_parsed_rows',0)} | maç satırı {roster_diag.get('official_fixture_rows',0)} | saat doğrulandı {'EVET' if roster_diag.get('official_pdf_clock_verified') is True else 'HAYIR'} | en güncel rapor doğrulandı {'EVET' if roster_diag.get('latest_report_verified') is True else 'HAYIR'}")
         lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | kaynak {esc(rotation_diag.get('source_consensus_status','VERİ YOK'))} ({rotation_diag.get('independent_source_count',0)}) | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
         market_sources=market_diag.get('source_summary',{})
