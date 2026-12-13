@@ -36,8 +36,8 @@ def summary():
     return dict(header=dict(id='401000001', season=dict(year=2027), competitions=[dict(id='401000001',
         date='2026-11-17T00:00:00Z', competitors=teams,
         status=dict(type=dict(name='STATUS_SCHEDULED', completed=False)))]),
-        injuries=[dict(team=dict(id='1', displayName='Test Home'), injuries=[]),
-        dict(team=dict(id='2', displayName='Test Away'), injuries=[dict(status='Out', date='2026-11-16T14:00:00Z',
+        injuries=[dict(team=dict(id='1', displayName='Test Home', abbreviation='HOM'), injuries=[]),
+        dict(team=dict(id='2', displayName='Test Away', abbreviation='AWY'), injuries=[dict(status='Out', date='2026-11-16T14:00:00Z',
             athlete=dict(id='22', displayName='Test Player'), details=dict(type='Knee', side='Left'))])])
 
 
@@ -143,9 +143,41 @@ class RosterPureTests(TestCase):
 
     def test_injury_team_conflict_and_duplicate_group_are_not_merged(self):
         d=summary(); d['injuries'][1]['team']['id']='3'
-        with self.assertRaises(ValueError): espn_rows(d,self.teams,NOW)
+        rows, rejected = espn_rows(d,self.teams,NOW)
+        self.assertEqual(rows, []); self.assertEqual(rejected, 1)
         d=summary(); d['injuries']=[d['injuries'][1],deepcopy(d['injuries'][1])]
-        with self.assertRaises(ValueError): espn_rows(d,self.teams,NOW)
+        rows, rejected = espn_rows(d,self.teams,NOW)
+        self.assertEqual(len(rows), 1); self.assertEqual(rejected, 1)
+
+
+    def test_foreign_injury_groups_are_counted_and_skipped_without_aborting_fixture(self):
+        d=summary()
+        d['injuries'].append(dict(team=dict(id='3',displayName='Miami Heat',abbreviation='MIA'),
+            injuries=[dict(status='Out',date='2026-11-16T14:00:00Z',
+                athlete=dict(id='33',displayName='Norman Powell')),
+                dict(status='Out',date='2026-11-16T14:00:00Z',
+                athlete=dict(id='44',displayName='Caleb Wilson'))]))
+        rows,rejected=espn_rows(d,self.teams,NOW)
+        self.assertEqual([x['player_name'] for x in rows],['Test Player'])
+        self.assertEqual(rejected,2)
+
+    def test_empty_foreign_group_does_not_inflate_rejected_player_row_count(self):
+        d=summary()
+        d['injuries'].append(dict(team=dict(id='3',displayName='Miami Heat',abbreviation='MIA'),injuries=[]))
+        rows,rejected=espn_rows(d,self.teams,NOW)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rejected,0)
+
+    def test_player_level_team_conflict_is_rejected_against_group_identity(self):
+        d=summary(); athlete=d['injuries'][1]['injuries'][0]['athlete']
+        athlete['team']=dict(id='3',displayName='Miami Heat',abbreviation='MIA')
+        rows,rejected=espn_rows(d,self.teams,NOW)
+        self.assertEqual(rows,[]); self.assertEqual(rejected,1)
+
+    def test_group_abbreviation_must_match_fixture_team(self):
+        d=summary(); d['injuries'][1]['team']['abbreviation']='MIA'
+        rows,rejected=espn_rows(d,self.teams,NOW)
+        self.assertEqual(rows,[]); self.assertEqual(rejected,1)
 
     def test_roster_directory_requires_exact_name_team_and_season(self):
         d=dict(team=dict(id='2',displayName='Test Away'),season=dict(year=2027),

@@ -123,8 +123,10 @@ def get_document(provider, url, key, *, timeout):
 
 class ProviderAccess:
     """Per-process quota budget, positive cache, and failure cooldown; no retries."""
-    def __init__(self, keys, *, getter=get_document, clock=time.time, max_calls=24):
+    def __init__(self, keys, *, fallback_keys=None, getter=get_document, clock=time.time, max_calls=24):
         self._keys = dict(keys)
+        self._fallback_keys = dict(fallback_keys or {})
+        self._fallback_attempted = set()
         self.getter = getter
         self.clock = clock
         self.max_calls = max_calls
@@ -180,6 +182,30 @@ class ProviderAccess:
                 result = self.getter(provider, url, self._keys[provider], timeout=timeout)
             except Exception:
                 result = dict(status='PROVIDER_NETWORK_OR_RESPONSE_ERROR')
+            if result.get('status') == 'AUTHENTICATION_FAILED':
+                fallback = self._fallback_keys.get(provider)
+                if not fallback:
+                    result['auth_fallback_status'] = 'NO_APPROVED_FALLBACK_CONFIGURED'
+                elif fallback == self._keys[provider]:
+                    result['auth_fallback_status'] = 'FALLBACK_KEY_EQUALS_PRIMARY'
+                elif provider in self._fallback_attempted:
+                    result['auth_fallback_status'] = 'APPROVED_FALLBACK_ALREADY_ATTEMPTED'
+                elif deadline is not None and deadline-self.clock() <= .05:
+                    result['auth_fallback_status'] = 'FALLBACK_BLOCKED_TIME_BUDGET'
+                elif self.calls.get(budget_key, 0) >= self.max_calls:
+                    result['auth_fallback_status'] = 'FALLBACK_BLOCKED_DAILY_REQUEST_BUDGET'
+                else:
+                    self._fallback_attempted.add(provider)
+                    self.calls[budget_key] = self.calls.get(budget_key, 0)+1
+                    fallback_timeout = min(3., deadline-self.clock()) if deadline is not None else 3.
+                    try:
+                        fallback_result = self.getter(provider, url, fallback, timeout=fallback_timeout)
+                    except Exception:
+                        fallback_result = dict(status='PROVIDER_NETWORK_OR_RESPONSE_ERROR')
+                    result = fallback_result
+                    result['auth_fallback_status'] = ('APPROVED_FALLBACK_ACCEPTED' if fallback_result.get('status') == 'DOCUMENT_RECEIVED' else 'APPROVED_FALLBACK_REJECTED_'+str(fallback_result.get('status') or 'UNKNOWN'))
+                    if fallback_result.get('status') == 'DOCUMENT_RECEIVED':
+                        self._keys[provider] = fallback
             if result.get('status') == 'DOCUMENT_RECEIVED':
                 if (result.get('source_url') != url or result.get('provider') != provider or
                         result.get('document_sha256') != digest(result.get('document')) or
@@ -204,12 +230,20 @@ _shared_access_lock = threading.Lock()
 _shared_access = None
 
 
+def fallback_credentials(env=None):
+    values = os.environ if env is None else env
+    options = {values.get(name, '').strip() for name in ('ODDS_API_FALLBACK_KEY', 'THE_ODDS_API_FALLBACK_KEY') if values.get(name, '').strip()}
+    if len(options) > 1:
+        raise ValueError('CONFLICTING_PROVIDER_FALLBACK_KEY_ALIASES')
+    return {'THE_ODDS_API': options.pop()} if options else {}
+
+
 def shared_provider_access():
     """Return the process singleton; credentials are resolved only once."""
     global _shared_access
     with _shared_access_lock:
         if _shared_access is None:
-            _shared_access = ProviderAccess(credentials())
+            _shared_access = ProviderAccess(credentials(), fallback_keys=fallback_credentials())
         return _shared_access
 
 

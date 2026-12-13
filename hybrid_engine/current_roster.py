@@ -227,35 +227,74 @@ def bind_summary(document, context, now):
     return teams
 
 
-def espn_rows(document, teams, now):
-    rows = []; rejected = 0; seen = set()
+def espn_rows_detailed(document, teams, now):
+    """Bind each ESPN injury to its source group and exact fixture team identity.
+
+    ESPN's group-level team object is the authoritative association for its
+    athlete rows. If an athlete/item also carries a team object, every supplied
+    identity field must agree with that group. Foreign groups are counted and
+    skipped individually; they cannot abort the whole fixture review.
+    """
+    rows = []; rejected = 0; cross_team_rejected = 0; seen = set()
     groups = document.get('injuries')
-    if not isinstance(groups, list) or len(groups) > 2:
-        return [], 1
-    ids = {v['id']: v for v in teams.values()}
+    if not isinstance(groups, list) or len(groups) > 30:
+        return [], 1, 0
+    ids = {str(v['id']): v for v in teams.values()}
     for group in groups:
-        tid = group['team']['id']
-        if tid not in ids or tid in seen or team_key(group['team']['displayName']) != team_key(ids[tid]['name']):
-            raise ValueError('ROSTER_INJURY_TEAM_MISMATCH')
-        seen.add(tid)
-        source_rows = group['injuries']
+        source_rows = group.get('injuries') if isinstance(group, dict) else None
         if not isinstance(source_rows, list) or len(source_rows) > 50:
-            raise ValueError('ROSTER_ROW_BUDGET')
+            rejected += 1
+            continue
+        source_team = group.get('team') if isinstance(group, dict) else None
+        tid = str(source_team.get('id', '')) if isinstance(source_team, dict) else ''
+        expected = ids.get(tid)
+        abbreviation = source_team.get('abbreviation') if isinstance(source_team, dict) else None
+        display_name = source_team.get('displayName') if isinstance(source_team, dict) else None
+        group_matches = bool(expected and tid not in seen and isinstance(display_name, str)
+            and team_key(display_name) == team_key(expected['name'])
+            and isinstance(abbreviation, str)
+            and abbreviation.upper() == str(expected.get('abbreviation', '')).upper())
+        if not group_matches:
+            cross_team_rejected += len(source_rows)
+            continue
+        seen.add(tid)
         for item in source_rows:
             try:
+                if not isinstance(item, dict):
+                    raise ValueError('INVALID_INJURY_ROW')
                 athlete = item['athlete']; pid = athlete['id']; name = athlete['displayName']
+                # ESPN versions may repeat the team on the athlete or injury row.
+                # If present, it must match the enclosing group on ID, name and abbreviation.
+                nested_team = athlete.get('team') or item.get('team')
+                if nested_team is not None:
+                    if not isinstance(nested_team, dict):
+                        raise ValueError('INVALID_PLAYER_TEAM_IDENTITY')
+                    nested_id = str(nested_team.get('id', tid))
+                    nested_name = nested_team.get('displayName', display_name)
+                    nested_abbr = nested_team.get('abbreviation', abbreviation)
+                    if (nested_id != tid or not isinstance(nested_name, str) or
+                        team_key(nested_name) != team_key(display_name) or
+                        not isinstance(nested_abbr, str) or nested_abbr.upper() != abbreviation.upper()):
+                        cross_team_rejected += 1
+                        continue
                 at = utc(item['date']); status = item['status']
-                if not re.fullmatch('[0-9]{1,15}', pid) or status not in STATUS or not 0 < at <= now:
+                if not isinstance(pid, str) or not re.fullmatch('[0-9]{1,15}', pid) or status not in STATUS or not 0 < at <= now:
                     raise ValueError('INVALID_STATUS')
                 normalize_name(name)
                 detail = item.get('details', {})
                 note = ' · '.join(str(detail.get(k) or '') for k in ('type', 'detail', 'side')).strip(' ·')[:300]
-                rows.append(dict(team_id=tid, team_name=ids[tid]['name'], player_id=pid, player_name=name,
-                                 status=status, source='ESPN', status_updated_at_utc=at, note=note,
+                rows.append(dict(team_id=tid, team_name=expected['name'], team_abbreviation=abbreviation.upper(),
+                                 player_id=pid, player_name=name, status=status, source='ESPN',
+                                 status_updated_at_utc=at, note=note,
                                  identity_status='SOURCE_PLAYER_ID', independent_status_verified=False))
             except (KeyError, ValueError, TypeError):
                 rejected += 1
-    return rows, rejected
+    return rows, rejected, cross_team_rejected
+
+
+def espn_rows(document, teams, now):
+    rows, rejected, cross_team_rejected = espn_rows_detailed(document, teams, now)
+    return rows, rejected + cross_team_rejected
 
 
 def roster_ids(document, team, season):
@@ -478,8 +517,9 @@ class CurrentRosterReview:
                 base['warnings'].append('ESPN_SUMMARY_UNAVAILABLE_OFFICIAL_REPORT_FALLBACK')
             else:
                 document = json.loads(r['body']); teams = bind_summary(document, context, int(self.clock()))
-                rows, rejected = espn_rows(document, teams, int(self.clock()))
-                base['records'] = rows; base['rejected_rows'] = rejected
+                rows, rejected, cross_team_rejected = espn_rows_detailed(document, teams, int(self.clock()))
+                base['records'] = rows; base['rejected_rows'] = rejected + cross_team_rejected
+                base['cross_team_rejected_count'] = cross_team_rejected
                 base['sources'].append({k: v for k, v in r.items() if k != 'body'})
                 base['espn_summary_status']='VERIFIED_EXACT_FIXTURE'
             stage='INDEX_FETCH'
