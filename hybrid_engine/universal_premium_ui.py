@@ -160,7 +160,7 @@ def _periods(snapshot):
 
     market = layer.get("market_decision") or {}
     lines.append(
-        "Piyasa: " + html.escape(str(market.get("market_status", "DOĞRULANMADI")))
+        "Piyasa: " + html.escape(_canonical_market_label(snapshot))
         + " | " + html.escape(str(market.get("decision", "LEAN — PLAY DEĞİL")))
     )
     lines.append("NOT_CALIBRATED · Simülasyon sonucu doğrulanmış bahis olasılığı değildir.")
