@@ -29,8 +29,12 @@ class TelegramPreflightTests(unittest.TestCase):
 
     def test_non_time_refusal_keeps_original_renderer_output(self):
         report = {"stage": "FIXTURE", "reason": "FIXTURE_NOT_UNIQUELY_VERIFIED", "provider": "ESPN"}
-        self.assertEqual(render_identity_preflight(report, "2026-11-11"),
-                         "Analiz durduruldu: FIXTURE_NOT_UNIQUELY_VERIFIED\nAşama: FIXTURE\nKaynak: ESPN")
+        rendered = render_identity_preflight(report, "2026-11-11")
+        self.assertTrue(rendered.startswith(
+            "Analiz durduruldu: FIXTURE_NOT_UNIQUELY_VERIFIED\\nAşama: FIXTURE\\nKaynak: ESPN"
+        ))
+        self.assertNotIn("Doğrulanmış başlangıç (UTC):", rendered)
+        self.assertIn("Tahmin üretilmedi; mevcut tahmin kayıtları değiştirilmedi.", rendered)
 
 
 if __name__ == "__main__":
