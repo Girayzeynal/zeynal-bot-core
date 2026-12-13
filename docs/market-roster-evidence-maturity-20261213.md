@@ -4,7 +4,8 @@
 
 This isolated PR preserves V1/V3. It adds a presentation/diagnostic layer only:
 - `hybrid_engine/evidence_maturity.py` classifies current evidence as `TEYİTLİ KANIT`, `ÖN SİNYAL`, `VERİ YOK`, `ÇELİŞKİ`, or `DOĞRULANMIŞ TEKLİF`.
-- `verified_analysis.py` retains eligible ESPN-only player observations as `pre_signals` when the official report is not yet available, and renders them separately from `player_candidates`.
+- `verified_analysis.py` retains ESPN-only player observations as `pre_signals` (including unresolved player IDs) when the official report is not yet available, and renders them separately from `player_candidates`.
+- Starting-five status is explicitly `VERİ YOK`: the repository has no connected, verified live first-five feed. Historical box-score starters are not re-labelled as pregame lineup evidence.
 - Market diagnostics distinguish an admitted exact quote from missing data and fixture/identity conflict.
 
 ## Important admission boundaries
