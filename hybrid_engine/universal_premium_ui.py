@@ -231,7 +231,7 @@ def _sections(snapshot, timeline_info):
         if market_decision.get("edge_total_points") is not None:
             market_lines.append(f"Model − piyasa toplam farkı: {market_decision['edge_total_points']:+.2f} sayı")
         if market_decision.get("edge_home_cover_points") is not None:
-            market_lines.append(f"Model ev handikap farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
+            market_lines.append(f"Model − piyasa ima edilen ev marjı farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
         market_lines.extend(["Bu farklar kalibre bahis olasılığı veya PLAY sinyali değildir.",
                              "NOT_CALIBRATED · Kalibrasyon yok.", "LEAN — PLAY DEĞİL"])
         market = "\n".join(market_lines)
@@ -315,6 +315,9 @@ def _sections(snapshot, timeline_info):
                    + " | model etkisi YOK")
     roster += ("\nÖn sinyaller ayrı inceleme kuyruğunda tutulur; S1/S2/S0_CAL uygunluk bayraklarına otomatik terfi etmez. "
                "Teyitli oyuncu kimliği, resmî saat, rotasyon ve kalibrasyon kapıları korunur.")
+    rejected_team_rows = roster_diag.get("cross_team_rejected_count")
+    if type(rejected_team_rows) is int:
+        roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
                + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
                + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
