@@ -483,58 +483,59 @@ class CurrentRosterReview:
                 base['sources'].append({k: v for k, v in r.items() if k != 'body'})
                 base['espn_summary_status']='VERIFIED_EXACT_FIXTURE'
             stage='INDEX_FETCH'
-            explicit=None
             try:
-                index = self._get(season_index(context['season']), deadline)
-            except ValueError:
-                # First fallback is the NBA's own public injury-report page.
-                # It links the timestamped official CDN PDFs directly. This is
-                # the same publisher/source identity, not a new injury provider.
-                original_index_failure=deepcopy(self.last_source_failure)
-                if not original_index_failure or original_index_failure.get('http_status')!=403:
-                    raise
+                explicit=None
                 try:
-                    index = self._get(NBA_COM_INJURY_URL, deadline)
+                    index = self._get(season_index(context['season']), deadline)
                 except ValueError:
-                    # Preserve the existing opt-in explicit-link fallback only
-                    # when both official index surfaces return HTTP 403.
-                    if not self.last_source_failure or self.last_source_failure.get('http_status')!=403:
+                    # First fallback is the NBA's own public injury-report page.
+                    # It links the timestamped official CDN PDFs directly. This is
+                    # the same publisher/source identity, not a new injury provider.
+                    original_index_failure=deepcopy(self.last_source_failure)
+                    if not original_index_failure or original_index_failure.get('http_status')!=403:
                         raise
-                    if self.report_archive is None or not self.report_archive.is_dir():
-                        base['index_failure']=dict(stage='INDEX_FETCH',http_status=403,
-                            fallback='OFFICIAL_SEASON_INDEX_AND_NBA_COM_INDEX_HTTP_403')
-                        raise
-                    from hybrid_engine.official_report_link import select_link,reference,MAX_AGE
-                    selected=select_link(self.report_archive,context['season'],int(self.clock()))
-                    if selected is None:
-                        base['index_failure']=dict(stage='INDEX_FETCH',http_status=403,
-                            fallback='NO_FRESH_HASH_PINNED_EXPLICIT_OFFICIAL_PDF')
-                        raise
-                    explicit,entry_pin=selected
-                    ref=reference(explicit['url'],int(self.clock()))
-                    base.update(official_discovery_mode='EXPLICIT_OFFICIAL_CDN_LINK',latest_report_verified=False,
-                        explicit_report_entry_sha256=entry_pin,
-                        explicit_report_expires_at_utc=ref['report_timestamp_utc']+MAX_AGE,
-                        index_failure=dict(stage='INDEX_FETCH',http_status=403,
-                            fallback='OFFICIAL_SEASON_INDEX_AND_NBA_COM_INDEX_HTTP_403'))
-                    base['warnings'].append('INDEX_403_EXPLICIT_LINK_NOT_ASSERTED_LATEST')
+                    try:
+                        index = self._get(NBA_COM_INJURY_URL, deadline)
+                    except ValueError:
+                        # Preserve the existing opt-in explicit-link fallback only
+                        # when both official index surfaces return HTTP 403.
+                        if not self.last_source_failure or self.last_source_failure.get('http_status')!=403:
+                            raise
+                        if self.report_archive is None or not self.report_archive.is_dir():
+                            base['index_failure']=dict(stage='INDEX_FETCH',http_status=403,
+                                fallback='OFFICIAL_SEASON_INDEX_AND_NBA_COM_INDEX_HTTP_403')
+                            raise
+                        from hybrid_engine.official_report_link import select_link,reference,MAX_AGE
+                        selected=select_link(self.report_archive,context['season'],int(self.clock()))
+                        if selected is None:
+                            base['index_failure']=dict(stage='INDEX_FETCH',http_status=403,
+                                fallback='NO_FRESH_HASH_PINNED_EXPLICIT_OFFICIAL_PDF')
+                            raise
+                        explicit,entry_pin=selected
+                        ref=reference(explicit['url'],int(self.clock()))
+                        base.update(official_discovery_mode='EXPLICIT_OFFICIAL_CDN_LINK',latest_report_verified=False,
+                            explicit_report_entry_sha256=entry_pin,
+                            explicit_report_expires_at_utc=ref['report_timestamp_utc']+MAX_AGE,
+                            index_failure=dict(stage='INDEX_FETCH',http_status=403,
+                                fallback='OFFICIAL_SEASON_INDEX_AND_NBA_COM_INDEX_HTTP_403'))
+                        base['warnings'].append('INDEX_403_EXPLICIT_LINK_NOT_ASSERTED_LATEST')
+                    else:
+                        base['sources'].append({k: v for k, v in index.items() if k != 'body'})
+                        stage='INDEX_DISCOVERY'
+                        ref=latest_report(index['body'],int(self.clock()),context['season'],
+                                          context['fixture_start_utc'])
+                        base.update(official_discovery_mode='NBA_COM_OFFICIAL_INDEX_FALLBACK',
+                            latest_report_verified=ref is not None,
+                            index_failure=dict(stage='INDEX_FETCH',http_status=403,
+                                fallback='NBA_COM_OFFICIAL_INDEX'))
+                        if ref is None:
+                            base['warnings'].append('NBA_COM_INDEX_NO_FRESH_FIXTURE_DATE_PDF')
                 else:
                     base['sources'].append({k: v for k, v in index.items() if k != 'body'})
                     stage='INDEX_DISCOVERY'
-                    ref=latest_report(index['body'],int(self.clock()),context['season'],
-                                      context['fixture_start_utc'])
-                    base.update(official_discovery_mode='NBA_COM_OFFICIAL_INDEX_FALLBACK',
-                        latest_report_verified=ref is not None,
-                        index_failure=dict(stage='INDEX_FETCH',http_status=403,
-                            fallback='NBA_COM_OFFICIAL_INDEX'))
-                    if ref is None:
-                        base['warnings'].append('NBA_COM_INDEX_NO_FRESH_FIXTURE_DATE_PDF')
-            else:
-                base['sources'].append({k: v for k, v in index.items() if k != 'body'})
-                stage='INDEX_DISCOVERY'
-                ref = latest_report(index['body'], int(self.clock()), context['season'],
-                                    context['fixture_start_utc'])
-                base.update(official_discovery_mode='LIVE_OFFICIAL_INDEX',latest_report_verified=ref is not None)
+                    ref = latest_report(index['body'], int(self.clock()), context['season'],
+                                        context['fixture_start_utc'])
+                    base.update(official_discovery_mode='LIVE_OFFICIAL_INDEX',latest_report_verified=ref is not None)
                 base['official_report'] = ref
                 base.update(official_stage=stage,official_code='NO_RECENT_PUBLISHED_REPORT')
                 if ref:
