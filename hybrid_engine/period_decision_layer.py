@@ -311,10 +311,30 @@ def _no_vig_pair(prices, first_keys, second_keys):
     return a / total, b / total
 
 
+def _market_provider_pair_status(total_providers, spread_providers):
+    """A provider counts only when it independently supplies both full-game sides."""
+    paired = sorted(set(total_providers) & set(spread_providers))
+    status = ("ÇOKLU KAYNAK DOĞRULANDI" if len(paired) >= 2 else
+              "TEK KAYNAK" if len(paired) == 1 else "DOĞRULANMADI")
+    return status, paired
+
+
+def _home_spread_line_to_expected_margin(home_spread_line):
+    """Convert a signed home handicap line into the market-implied home margin.
+
+    A home spread of -4.75 means the home team is expected to win by +4.75.
+    The forecast margin convention is always home_score - away_score.
+    """
+    if type(home_spread_line) not in (int, float):
+        raise ValueError("NUMERIC_HOME_SPREAD_LINE_REQUIRED")
+    return -float(home_spread_line)
+
+
 def market_consensus(quotes, *, model_total=None, model_margin=None):
     """Median fixture-bound lines and paired no-vig prices; read-only."""
     from statistics import median
     totals, spreads, total_fair, home_fair = [], [], [], []
+    total_providers, spread_providers = set(), set()
     for row in quotes or ():
         payload = row.get("payload", {}) if isinstance(row, dict) else {}
         if payload.get("period") != "FULL":
@@ -322,19 +342,23 @@ def market_consensus(quotes, *, model_total=None, model_margin=None):
         kind, line = payload.get("market"), payload.get("line")
         if type(line) not in (int, float):
             continue
+        provider = str(payload.get("source_provider") or "").strip().upper()
         prices = payload.get("prices") or {}
         if kind == "TOTAL":
             totals.append(float(line))
+            if provider:
+                total_providers.add(provider)
             fair = _no_vig_pair(prices, ("over", "OVER"), ("under", "UNDER"))
             if fair:
                 total_fair.append((float(line), fair[0]))
-        elif kind == "HOME_HANDICAP":
-            if payload.get("handicap_orientation_verified") is True:
-                spreads.append(float(line))
-                fair = _no_vig_pair(prices, ("home", "home_cover", "over", "HOME"),
-                                    ("away", "away_cover", "under", "AWAY"))
-                if fair:
-                    home_fair.append((float(line), fair[0]))
+        elif kind == "HOME_HANDICAP" and payload.get("handicap_orientation_verified") is True:
+            spreads.append(float(line))
+            if provider:
+                spread_providers.add(provider)
+            fair = _no_vig_pair(prices, ("home", "home_cover", "over", "HOME"),
+                                ("away", "away_cover", "under", "AWAY"))
+            if fair:
+                home_fair.append((float(line), fair[0]))
     market_total = median(totals) if totals else None
     market_spread = median(spreads) if spreads else None
     # Probabilities are comparable only at the selected consensus line.
@@ -344,10 +368,17 @@ def market_consensus(quotes, *, model_total=None, model_margin=None):
                  if market_spread is not None and abs(line-market_spread) < 1e-8]
     edge_total = (float(model_total) - market_total
                   if market_total is not None and type(model_total) in (int, float) else None)
-    edge_spread = (float(model_margin) + market_spread
-                   if market_spread is not None and type(model_margin) in (int, float) else None)
+    implied_home_margin = (_home_spread_line_to_expected_margin(market_spread)
+                           if market_spread is not None else None)
+    # Both operands now use the same home_score - away_score convention.
+    edge_spread = (float(model_margin) - implied_home_margin
+                   if implied_home_margin is not None and type(model_margin) in (int, float) else None)
+    market_status, paired_providers = _market_provider_pair_status(total_providers, spread_providers)
     return dict(market_total=market_total, market_spread=market_spread,
-                market_verified=bool(totals and spreads),
+                market_implied_home_margin=implied_home_margin,
+                market_verified=bool(paired_providers), market_status=market_status,
+                joint_provider_count=len(paired_providers), joint_providers=paired_providers,
+                total_provider_count=len(total_providers), spread_provider_count=len(spread_providers),
                 total_quote_count=len(totals), spread_quote_count=len(spreads),
                 p_fair_total_over=median(total_fair) if total_fair else None,
                 p_fair_home_cover=median(home_fair) if home_fair else None,
@@ -355,14 +386,15 @@ def market_consensus(quotes, *, model_total=None, model_margin=None):
                 edge_total_points=edge_total, edge_home_cover_points=edge_spread)
 
 
-def decision_discipline(market_verified, model_market_edge=None):
+def decision_discipline(market_verified, model_market_edge=None, market_status=None):
+    status = market_status or ("DOĞRULANMADI" if not market_verified else "TEK KAYNAK")
     if not market_verified:
-        return {"market_status": "DOĞRULANMADI", "decision": "LEAN — PLAY DEĞİL",
-                "reason": "Resmi, zaman damgalı ve eşleşen piyasa baremi doğrulanmadı."}
+        return {"market_status": status, "decision": "LEAN — PLAY DEĞİL",
+                "reason": "Aynı sağlayıcıdan tam maç toplamı ve ev handikapı doğrulanmadı."}
     if model_market_edge is None:
-        return {"market_status": "DOĞRULANDI", "decision": "LEAN — PLAY DEĞİL",
-                "reason": "Doğrulanmış barem var; karşılaştırılabilir model kenarı yok."}
-    return {"market_status": "DOĞRULANDI", "decision": "LEAN — PLAY DEĞİL",
+        return {"market_status": status, "decision": "LEAN — PLAY DEĞİL",
+                "reason": "Teklif doğrulandı; karşılaştırılabilir ve kalibre model kenarı yok."}
+    return {"market_status": status, "decision": "LEAN — PLAY DEĞİL",
             "reason": "Kalibrasyon ve bağımsız edge doğrulaması olmadan PLAY kararı verilmez."}
 
 
@@ -395,7 +427,7 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
     model_total = None if model_scores is None else sum(model_scores) + home_delta + away_delta
     model_margin = None if model_scores is None else model_scores[0] - model_scores[1] + home_delta - away_delta
     market = market_consensus(market_quotes or [], model_total=model_total, model_margin=model_margin)
-    market_decision = decision_discipline(market["market_verified"])
+    market_decision = decision_discipline(market["market_verified"], market_status=market["market_status"])
     market_decision.update(market)
     return {
         "historical_profile": profile,
