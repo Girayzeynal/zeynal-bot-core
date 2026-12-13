@@ -75,5 +75,41 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("UNVERIFIED_NO_PLAYER_INPUTS", roster)
 
 
+    def test_official_index_403_keeps_fixture_bound_espn_pre_signal_out_of_player_inputs(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        class Reviewer:
+            def review(self, context):
+                return dict(
+                    status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
+                    official_stage="INDEX_FETCH",
+                    official_code="ROSTER_INDEX_HTTP_403_ACCESS_DENIED",
+                    official_http_status=403, official_pdf_clock_verified=False,
+                    official_report=None,
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",
+                                  body_sha256="a"*64, observed_at_utc=995)],
+                    records=[dict(team_id="home", player_id="player-1",
+                                  player_name="Player One", status="Questionable",
+                                  source="ESPN", status_updated_at_utc=990)],
+                )
+
+        target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=5000,
+            prediction_generated_at_utc=950, model_digest="d"*64,
+            home_team_id="home", away_team_id="away",
+            home={"provider_id":"home","official_name":"Home Team"},
+            away={"provider_id":"away","official_name":"Away Team"})
+        packet = _collect_roster_evidence(target, Reviewer())
+        self.assertEqual(packet["diagnostics"]["official_http_status"], 403)
+        self.assertEqual(packet["diagnostics"]["candidate_count"], 0)
+        self.assertEqual(packet["diagnostics"]["rotation"] if "rotation" in packet["diagnostics"] else None, None)
+        self.assertEqual(len(packet["pre_signals"]), 1)
+        self.assertEqual(packet["pre_signals"][0]["evidence_tier"], "PRE_SIGNAL_EARLY")
+        self.assertFalse(packet["pre_signals"][0]["model_effect_applied"])
+        self.assertEqual(packet["evidence_maturity"]["status"], "ÖN SİNYAL")
+        self.assertEqual(packet["diagnostics"]["candidate_block_reason"], "UNVERIFIED_NO_PLAYER_INPUTS")
+
+
 if __name__ == "__main__":
     unittest.main()
