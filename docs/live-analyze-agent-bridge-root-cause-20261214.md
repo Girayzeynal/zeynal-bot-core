@@ -54,3 +54,22 @@ The existing consensus functions are suitable for the final entity-level agreeme
 ## Required follow-up before implementing the actual bridge
 
 The next code change must be based on the concrete producer interfaces and their already-existing isolated storage paths for every source claimed as active. The current repository evidence does not provide a common durable read contract for a 16-agent pool. Inventing one, guessing paths, enabling agents, or polling more providers would violate the user's no-mutation/no-budget-change constraints. Therefore this PR records the verified root cause and the fail-closed integration contract; it intentionally does not pretend that an unimplemented collector bridge has been completed.
+
+
+## Code integration added on PR #205
+
+The follow-up implementation corrects two semantic leaks in the live analysis path:
+
+1. `source_inventory` now always reports `SOURCE_INVENTORY_ONLY`; source-name count can no longer imply `MULTI_SOURCE` corroboration.
+2. Roster maturity now requires the exact player's `summarize_observations` result to be `CONSENSUS` from at least two distinct source identities, as well as the existing verified official report clock. A lone official PDF row remains `SINGLE_SOURCE_UNCONFIRMED`; a conflict remains `CONFLICT`. The player-input/model gate remains unchanged.
+3. Market maturity now distinguishes broad multi-provider coverage from exact same-fixture, same-period, same-market, same-line agreement. Only the latter emits `VERIFIED_MULTI_SOURCE_LINE` / `ÇOKLU KAYNAK DOĞRULANDI`. Different lines across two providers remain `MULTI_SOURCE_COVERAGE_NO_EXACT_LINE_CONSENSUS`.
+4. The live premium UI consumes the new entity-level market consensus field. Legacy aggregate `MULTI_SOURCE_QUOTES` and source inventories are not reinterpreted as line corroboration.
+
+## Confirmed adapter/storage boundaries (unchanged)
+
+- `ProviderBridge._basketball` currently requests API-Basketball league/game/statistics only and explicitly returns `injuries_verified=False`, `lineups_verified=False`; it has no existing injury observation producer to bridge. Adding an API request to an injury endpoint would spend provider quota and is intentionally not done under the zero-budget-mutation constraint.
+- `market_observations.ObservationStore` currently stores manual screenshot transcriptions only and hard-codes `USER_TRANSCRIPTION_NOT_INDEPENDENTLY_VERIFIED`; those records are not admitted as native market quotes.
+- `market_snapshot_store.py` is a separate SQLite history with no exact canonical fixture/team/time/source attestation contract in its row schema. It is not read or modified by live verified analysis.
+- No dormant worker is enabled, no provider polling added, and no production storage path is traversed.
+
+The integration therefore fixes the existing false-consensus semantics and strengthens regression coverage, but does not claim an API-Basketball injury feed or a new native bookmaker source exists. The existing ESPN/NBA official injury and The Odds API/IDDAA quote collectors remain the only live admitted producers until an approved producer contract exists.

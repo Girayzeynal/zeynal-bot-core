@@ -14,25 +14,28 @@ from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
 
 def _canonical_market_label(snapshot):
-    """One conservative provider-pair label shared by every Telegram market panel."""
+    """Display entity-level line corroboration, never inventory breadth."""
     prediction = snapshot.get("prediction") or {}
     decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     evidence = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     state = evidence.get("market_state") or {}
-    pair_status = state.get("full_game_total_and_home_handicap")
-    overall_status = state.get("status")
-    # An explicit contradiction outranks any optimistic summary flag.
-    if pair_status == "ÇELİŞKİ" or overall_status == "CONFLICT":
+    if state.get("code") == "FIXTURE_OR_MARKET_CONFLICT" or state.get("status") == "ÇELİŞKİ":
         return "ÇELİŞKİ"
-    allowed = {"ÇOKLU KAYNAK DOĞRULANDI", "TEK KAYNAK", "DOĞRULANMADI", "VERİ YOK"}
-    if pair_status in allowed:
-        return pair_status
-    decision_status = decision.get("market_status")
-    if decision_status in allowed:
-        return decision_status
-    if overall_status == "MULTI_SOURCE_QUOTES":
+    line_status = state.get("line_consensus_status")
+    if line_status == "VERIFIED_MULTI_SOURCE_LINE":
         return "ÇOKLU KAYNAK DOĞRULANDI"
-    if overall_status == "SINGLE_SOURCE_UNCONFIRMED":
+    if line_status == "MULTI_SOURCE_COVERAGE_NO_EXACT_LINE_CONSENSUS":
+        return "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK"
+    if line_status == "SINGLE_SOURCE_UNCONFIRMED":
+        return "TEK KAYNAK"
+    if line_status == "VERİ YOK":
+        return "VERİ YOK"
+    # Legacy snapshots lack entity-level line consensus. Do not reinterpret
+    # aggregate source inventories or old MULTI_SOURCE_QUOTES as corroboration.
+    decision_status = decision.get("market_status")
+    if decision_status == "ÇELİŞKİ":
+        return "ÇELİŞKİ"
+    if decision_status == "TEK KAYNAK":
         return "TEK KAYNAK"
     return "DOĞRULANMADI"
 

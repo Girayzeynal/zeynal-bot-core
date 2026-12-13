@@ -128,7 +128,7 @@ class SourceInventorySeparationTests(unittest.TestCase):
         self.assertEqual(model["sources"],["ESPN"])
         self.assertEqual(model["status"],"SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(evidence["sources"],["ESPN","THE_ODDS_API","NBA_OFFICIAL_PDF"])
-        self.assertEqual(evidence["status"],"MULTI_SOURCE")
+        self.assertEqual(evidence["status"],"SOURCE_INVENTORY_ONLY")
 
 
 class ImmutableRecordHashTests(unittest.TestCase):

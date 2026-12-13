@@ -27,8 +27,9 @@ def source_inventory(observations, *, source_field="source", maximum=MAX_EVIDENC
         if name and name not in seen:
             seen.append(name)
     allowed = seen[:maximum]
-    return dict(status="MULTI_SOURCE" if len(allowed) > 1 else
-                "SINGLE_SOURCE_UNCONFIRMED" if allowed else "VERI YOK",
+    # Inventory breadth is not entity-level corroboration. Only
+    # summarize_observations / summarize_market_coverage may emit consensus.
+    return dict(status="SOURCE_INVENTORY_ONLY" if allowed else "VERI YOK",
                 source_count=len(allowed), sources=allowed,
                 rejected_source_count=max(0, len(seen)-maximum),
                 source_limit=maximum)
@@ -124,10 +125,13 @@ def summarize_market_coverage(quotes, *, maximum=MAX_EVIDENCE_SOURCES):
     entities = []
     for key, sources in sorted(grouped.items(), key=lambda item: repr(item[0])):
         entities.append(dict(identity=dict(zip(("fixture_id", "period", "market", "line"), key)),
-            status="MULTI_SOURCE_QUOTES" if len(sources) >= 2 else "SINGLE_SOURCE_UNCONFIRMED",
+            status="VERIFIED_MULTI_SOURCE_LINE" if len(sources) >= 2 else "SINGLE_SOURCE_UNCONFIRMED",
             source_count=len(sources), sources=sorted(sources)))
-    return dict(status="MULTI_SOURCE_QUOTES" if any(x["source_count"] >= 2 for x in entities)
-                else "SINGLE_SOURCE_UNCONFIRMED" if entities else "VERI YOK",
-                source_count=inventory["source_count"], sources=inventory["sources"],
+    verified = any(x["status"] == "VERIFIED_MULTI_SOURCE_LINE" for x in entities)
+    multi_coverage = len(inventory["sources"]) > 1
+    status = ("VERIFIED_MULTI_SOURCE_LINE" if verified else
+              "MULTI_SOURCE_COVERAGE_NO_EXACT_LINE_CONSENSUS" if multi_coverage else
+              "SINGLE_SOURCE_UNCONFIRMED" if entities else "VERI YOK")
+    return dict(status=status, source_count=inventory["source_count"], sources=inventory["sources"],
                 source_limit=maximum, entity_count=len(entities), entities=entities,
-                note="Provider coverage only; bookmaker prices are not averaged or treated as consensus probabilities.")
+                note="Exact fixture/period/market/line identity is required. Bookmaker prices are not averaged or treated as consensus probabilities.")

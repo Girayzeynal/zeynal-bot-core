@@ -395,7 +395,8 @@ def _collect_roster_evidence(target, reviewer):
         conflict=(consensus.get("status")=="CONFLICT" or len(statuses)>1)
         maturity=roster_maturity(now_utc=evidence_available_at_utc,
             tipoff_utc=target["fixture_start_utc"],observations=rows,
-            official_clock_verified=confirmed,conflict=conflict)
+            official_clock_verified=confirmed,conflict=conflict,
+            consensus_status=consensus.get("status","SINGLE_SOURCE_UNCONFIRMED"))
         if maturity["tier"]=="CONFIRMED_EVIDENCE" and player_id and (team_id,player_id) in candidate_keys:
             continue
         latest=max(rows,key=lambda x:(x.get("observed_at_utc") or 0,x.get("published_at_utc") or 0))
@@ -405,10 +406,15 @@ def _collect_roster_evidence(target, reviewer):
             evidence_tier=maturity["tier"],uncertainty=maturity["uncertainty"],
             sources=maturity.get("sources",[]),delta_seconds=maturity.get("delta_seconds"),
             model_effect_applied=False))
+    entity_rows=source_consensus.get("entities",[])
+    all_entities_consensus=bool(entity_rows) and all(x.get("status")=="CONSENSUS" for x in entity_rows)
     roster_maturity_summary=roster_maturity(now_utc=evidence_available_at_utc,
         tipoff_utc=target["fixture_start_utc"],observations=normalized,
         official_clock_verified=review.get("official_pdf_clock_verified") is True,
-        conflict=bool(source_consensus.get("counts",{}).get("CONFLICT",0)))
+        conflict=bool(source_consensus.get("counts",{}).get("CONFLICT",0)),
+        consensus_status=("CONFLICT" if source_consensus.get("counts",{}).get("CONFLICT",0)
+                          else "CONSENSUS" if all_entities_consensus
+                          else "SINGLE_SOURCE_UNCONFIRMED"))
     roster_source_rows=[]
     for receipt in receipts:
         url=receipt.get("url","")
