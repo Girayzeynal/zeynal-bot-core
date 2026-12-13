@@ -92,6 +92,28 @@ def _iddaa_status_code(message):
     return 'IDDAA_NO_VERIFIED_EXACT_QUOTE'
 
 
+def _market_window_clock_views(window):
+    """Render the same UTC provider window in TSİ and ET; never alter identity."""
+    if not isinstance(window, dict):
+        return {}
+    result = {}
+    for key in ("commenceTimeFrom", "commenceTimeTo"):
+        raw = window.get(key)
+        if not isinstance(raw, str):
+            continue
+        try:
+            value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if value.tzinfo is None:
+                continue
+            result[key] = dict(
+                utc=value.astimezone(timezone.utc).isoformat(),
+                tsi=value.astimezone(IST).isoformat(),
+                et=value.astimezone(ZoneInfo("America/New_York")).isoformat())
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return result
+
+
 def _collect_market_evidence(target, iddaa_bulletin=None):
     """Collect existing IDDAA + native API adapters under their existing budgets."""
     from hybrid_engine.provider_access import shared_provider_access
@@ -173,7 +195,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             fixture_start_utc=datetime.fromtimestamp(target["fixture_start_utc"],timezone.utc).isoformat(),
             fixture_start_tsi=datetime.fromtimestamp(target["fixture_start_utc"],IST).isoformat(),
             fixture_start_et=datetime.fromtimestamp(target["fixture_start_utc"],ZoneInfo("America/New_York")).isoformat(),
-            provider_window_utc=provider.get("discovery_window"))
+            provider_window_utc=provider.get("discovery_window"),
+            provider_window_tsi_et=_market_window_clock_views(provider.get("discovery_window")))
         from hybrid_engine.evidence_maturity import market_evidence_state
         market_state=market_evidence_state(quotes=quotes,
             provider_statuses=[provider.get("status"),fallback_status],
@@ -714,6 +737,9 @@ class VerifiedAnalyzeService:
                         fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
                         provider_status=market_evidence.get('diagnostics',{}).get('provider_status'),
                         discovery_window=market_evidence.get('diagnostics',{}).get('discovery_window'),
+                        fixture_clock=market_evidence.get('diagnostics',{}).get('fixture_clock',{}),
+                        market_state=market_evidence.get('diagnostics',{}).get('market_state',{}),
+                        provider_sources=market_evidence.get('diagnostics',{}).get('provider_sources',[]),
                         iddaa_failure=market_evidence.get('diagnostics',{}).get('iddaa_failure'),
                         source_summary=market_evidence.get('diagnostics',{}).get('source_summary',{}),
                         iddaa_status=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED'))),

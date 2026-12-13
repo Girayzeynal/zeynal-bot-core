@@ -37,15 +37,58 @@ class EvidenceMaturityTests(unittest.TestCase):
         self.assertEqual(result["status"], "VERİ YOK")
         self.assertEqual(result["uncertainty"], "HIGH")
 
-    def test_market_requires_admitted_exact_quote(self):
+    def test_single_provider_many_books_is_still_single_source(self):
+        quotes = [
+            {"payload": {"source_provider": "THE_ODDS_API", "period": "FULL",
+                         "market": "TOTAL", "line": 213.5}},
+            {"payload": {"source_provider": "THE_ODDS_API", "period": "FULL",
+                         "market": "HOME_HANDICAP", "line": -8.5}},
+            {"payload": {"source_provider": "THE_ODDS_API", "period": "FULL",
+                         "market": "TOTAL", "line": 214.5}},
+        ]
+        result = market_evidence_state(quotes=quotes)
+        self.assertEqual(result["status"], "TEK KAYNAK")
+        self.assertEqual(result["provider_count"], 1)
+        self.assertEqual(result["full_game_total_and_home_handicap"], "TEK KAYNAK")
+        self.assertEqual(result["full_game_pair_providers"], ["THE_ODDS_API"])
+
+    def test_two_independent_providers_cover_both_full_game_markets(self):
+        quotes = [
+            {"payload": {"source_provider": "THE_ODDS_API", "period": "FULL",
+                         "market": "TOTAL", "line": 213.5}},
+            {"payload": {"source_provider": "THE_ODDS_API", "period": "FULL",
+                         "market": "HOME_HANDICAP", "line": -8.5}},
+            {"payload": {"source_provider": "IDDAA", "period": "FULL",
+                         "market": "TOTAL", "line": 214.5}},
+            {"payload": {"source_provider": "IDDAA", "period": "FULL",
+                         "market": "HOME_HANDICAP", "line": -7.5}},
+        ]
+        result = market_evidence_state(quotes=quotes)
+        self.assertEqual(result["status"], "DOĞRULANMIŞ TEKLİF")
+        self.assertEqual(result["provider_count"], 2)
+        self.assertEqual(result["full_game_total_and_home_handicap"], "DOĞRULANMIŞ TEKLİF")
+        self.assertEqual(result["full_game_pair_provider_count"], 2)
+
+    def test_missing_one_side_does_not_claim_joint_full_game_coverage(self):
+        quotes = [
+            {"payload": {"source_provider": "THE_ODDS_API", "period": "FULL",
+                         "market": "TOTAL", "line": 213.5}},
+            {"payload": {"source_provider": "IDDAA", "period": "FULL",
+                         "market": "HOME_HANDICAP", "line": -7.5}},
+        ]
+        result = market_evidence_state(quotes=quotes)
+        self.assertEqual(result["status"], "DOĞRULANMIŞ TEKLİF")
+        self.assertEqual(result["full_game_pair_provider_count"], 0)
+        self.assertEqual(result["full_game_total_and_home_handicap"], "VERİ YOK")
+
+    def test_conflict_and_missing_remain_fail_closed(self):
         missing = market_evidence_state(quotes=[], provider_statuses=["EMPTY_PROVIDER_EVENT_LIST"])
-        verified = market_evidence_state(quotes=[{"fixture_id": "exact"}])
         conflict = market_evidence_state(quotes=[], fixture_conflict=True)
         self.assertEqual(missing["status"], "VERİ YOK")
-        self.assertEqual(verified["status"], "DOĞRULANMIŞ TEKLİF")
         self.assertEqual(conflict["status"], "ÇELİŞKİ")
         self.assertTrue(missing["fail_closed"])
         self.assertFalse(missing["invented_probability"])
+        self.assertFalse(missing["invented_line"])
 
 
 if __name__ == "__main__":
