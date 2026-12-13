@@ -16,7 +16,7 @@ class EvidenceMaturityTests(unittest.TestCase):
         result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 1800,
             observations=[{"source": "ESPN"}])
         self.assertEqual(result["tier"], "PRE_SIGNAL_LATE")
-        self.assertEqual(result["status"], "ÖN SİNYAL")
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
 
     def test_official_clock_and_observation_are_required_for_confirmed_tier(self):
         yes = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,

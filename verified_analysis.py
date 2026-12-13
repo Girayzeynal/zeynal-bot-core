@@ -385,7 +385,7 @@ def _collect_roster_evidence(target, reviewer):
     from hybrid_engine.evidence_consensus import summarize_observations, source_inventory
     source_consensus = summarize_observations(normalized,
         entity_fields=("fixture_id","team_id","player_id"),value_field="status")
-    consensus_by_player = {(x["entity"]["team_id"],x["entity"]["player_id"]):x
+    consensus_by_player = {(x["entity"]["fixture_id"],x["entity"]["team_id"],x["entity"]["player_id"]):x
         for x in source_consensus["entities"]}
     candidates = []
     for (team_id, player_id), rows in paired.items():
@@ -513,8 +513,8 @@ def _collect_roster_evidence(target, reviewer):
             allowed_fixture_team_names=sorted(set(allowed_team_names.values())),
             candidate_block_reason=(None if candidates else
                 "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
-                else "SINGLE_SOURCE_UNCONFIRMED" if source_consensus.get("counts",{}).get("SINGLE_SOURCE_UNCONFIRMED",0)
                 else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
+                else "SINGLE_SOURCE_UNCONFIRMED" if source_consensus.get("counts",{}).get("SINGLE_SOURCE_UNCONFIRMED",0)
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
 
