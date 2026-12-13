@@ -260,6 +260,8 @@ def _sections(snapshot, timeline_info):
                            "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
                            "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
                            "LOCAL_DAILY_REQUEST_BUDGET"} else "YOK")))
+                   + (" | HTTP: " + str(market_diag.get("http_status"))
+                      if type(market_diag.get("http_status")) is int else "")
                    + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
