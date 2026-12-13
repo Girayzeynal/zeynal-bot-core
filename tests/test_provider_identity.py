@@ -73,6 +73,21 @@ class EventClockBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "REVERSED_NATIVE_EVENT_CONFLICT"):
             bind(r,SNAPSHOT)
 
+    def test_unique_exact_reversed_pair_is_normalized_without_losing_team_identity(self):
+        r=discovery(0);e=r["document"][0]
+        e["home_team"],e["away_team"]=e["away_team"],e["home_team"]
+        r["document_sha256"]=digest(r["document"])
+        event_row,binding=bind(r,SNAPSHOT)
+        self.assertEqual(binding["payload"]["mode"],"REVERSED_ORDER_EXACT_SCHEDULE_NORMALIZED")
+        self.assertTrue(binding["payload"]["canonical_order_normalized"])
+        d=detail(0);d["document"]["home_team"],d["document"]["away_team"]=(
+            d["document"]["away_team"],d["document"]["home_team"])
+        d["document_sha256"]=digest(d["document"])
+        rows,rejected=odds_observations(d,SNAPSHOT,discovery=r)
+        self.assertEqual(rejected,0)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["payload"]["fixture"]["home_team_id"],SNAPSHOT["home"]["team_id"])
+
     def test_wrong_competition_cannot_use_nba_clock_rule(self):
         snap=deepcopy(SNAPSHOT);snap['league']='EUROLEAGUE'
         with self.assertRaises(ValueError):bind(discovery(),snap)
