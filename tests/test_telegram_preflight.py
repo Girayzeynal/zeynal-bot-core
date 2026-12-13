@@ -31,7 +31,7 @@ class TelegramPreflightTests(unittest.TestCase):
         report = {"stage": "FIXTURE", "reason": "FIXTURE_NOT_UNIQUELY_VERIFIED", "provider": "ESPN"}
         rendered = render_identity_preflight(report, "2026-11-11")
         self.assertTrue(rendered.startswith(
-            "Analiz durduruldu: FIXTURE_NOT_UNIQUELY_VERIFIED\\nAşama: FIXTURE\\nKaynak: ESPN"
+            "Analiz durduruldu: FIXTURE_NOT_UNIQUELY_VERIFIED\nAşama: FIXTURE\nKaynak: ESPN"
         ))
         self.assertNotIn("Doğrulanmış başlangıç (UTC):", rendered)
         self.assertIn("Tahmin üretilmedi; mevcut tahmin kayıtları değiştirilmedi.", rendered)
