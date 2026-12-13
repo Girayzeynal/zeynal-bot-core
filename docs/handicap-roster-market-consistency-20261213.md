@@ -43,8 +43,13 @@ rejection count. Existing player identity, report-clock, source consensus,
 rotation, S1/S2/S0_CAL and fail-closed eligibility gates are unchanged.
 
 This prevents a source packet containing rival-team records from leaking
-players such as Kawhi Leonard or Trayce Jackson-Davis into this fixture's
-pre-signal display. It does not infer team membership from player names.
+third-team players into this fixture's pre-signal display. It does not infer
+team membership from player names and does not apply a name-based blacklist.
+The official NBA 12/13/2026 10:00 ET report places Kawhi Leonard and Trayce
+Jackson-Davis in the Toronto Raptors section for TOR@OKC; they must therefore
+remain eligible as Toronto observations when their source team identity matches.
+The filter rejects them only if a source incorrectly assigns either row to a
+team outside the exact OKC/Toronto fixture pair.
 
 ## Market labels and joint provider coverage
 
