@@ -95,6 +95,43 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("UNVERIFIED_NO_PLAYER_INPUTS", roster)
 
 
+
+    def test_rival_team_player_rows_are_removed_before_any_candidate_or_signal(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        class Reviewer:
+            def review(self, context):
+                names = [
+                    ("home", "player-jw", "Jalen Williams"),
+                    ("home", "player-ch", "Chet Holmgren"),
+                    ("away", "player-cw", "Cason Wallace"),
+                    ("away", "player-ts", "Thomas Sorber"),
+                    ("rival-1", "player-kl", "Kawhi Leonard"),
+                    ("rival-2", "player-tjd", "Trayce Jackson-Davis"),
+                ]
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
+                    official_stage="INDEX_FETCH", official_code="ROSTER_INDEX_HTTP_403_ACCESS_DENIED",
+                    official_http_status=403, official_pdf_clock_verified=False, official_report=None,
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",
+                                  body_sha256="a"*64, observed_at_utc=995)],
+                    records=[dict(team_id=team, player_id=pid, player_name=name,
+                                  status="Out", source="ESPN", status_updated_at_utc=990)
+                             for team,pid,name in names])
+
+        target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=30000,
+            prediction_generated_at_utc=950, model_digest="d"*64,
+            home_team_id="home", away_team_id="away",
+            home={"provider_id":"home","official_name":"Oklahoma City Thunder"},
+            away={"provider_id":"away","official_name":"Toronto Raptors"})
+        packet=_collect_roster_evidence(target, Reviewer())
+        names={row["player"] for row in packet["pre_signals"]}
+        self.assertEqual(names, {"Jalen Williams","Chet Holmgren","Cason Wallace","Thomas Sorber"})
+        self.assertEqual(packet["diagnostics"]["cross_team_rejected_count"], 2)
+        self.assertEqual(packet["diagnostics"]["allowed_fixture_team_ids"], ["away","home"])
+        self.assertEqual(packet["diagnostics"]["candidate_count"], 0)
+
     def test_official_index_403_keeps_fixture_bound_espn_pre_signal_out_of_player_inputs(self):
         from verified_analysis import _collect_roster_evidence
         from hybrid_engine.current_roster import PREFIX
