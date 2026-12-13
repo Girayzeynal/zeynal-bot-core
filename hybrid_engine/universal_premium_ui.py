@@ -318,6 +318,9 @@ def _sections(snapshot, timeline_info):
     rejected_team_rows = roster_diag.get("cross_team_rejected_count")
     if type(rejected_team_rows) is int:
         roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
+    rejected_team_rows = roster_diag.get("cross_team_rejected_count")
+    if type(rejected_team_rows) is int:
+        roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
                + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
                + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
