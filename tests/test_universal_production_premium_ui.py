@@ -100,6 +100,11 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
             "market_total": 170.5, "market_spread": 3.5,
             "decision": "LEAN — PLAY DEĞİL",
         }
+        snapshot["evidence_diagnostics"] = {"market": {"market_state": {
+            "status": "TEK KAYNAK",
+            "full_game_total_and_home_handicap": "TEK KAYNAK",
+            "full_game_pair_provider_count": 1,
+        }}}
         cache = {}
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
         sections = next(iter(cache.values()))["sections"]
