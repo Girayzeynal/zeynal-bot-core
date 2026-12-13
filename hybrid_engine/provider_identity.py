@@ -22,6 +22,14 @@ def pair(event,snapshot):
     except (KeyError,ValueError,TypeError):return False
 
 
+def pair_unordered(event,snapshot):
+    from hybrid_engine.provider_bridge import team_side
+    try:
+        sides={team_side(event['home_team'],snapshot),team_side(event['away_team'],snapshot)}
+        return sides=={'home','away'}
+    except (KeyError,ValueError,TypeError):return False
+
+
 def bind(receipt,snapshot,*,asof_utc=None):
     from hybrid_engine.provider_bridge import SPORTS,utc,matches
     now=int(time.time()) if asof_utc is None else asof_utc
@@ -55,9 +63,6 @@ def bind(receipt,snapshot,*,asof_utc=None):
         event=exact[0]
     else:
         same=[e for e in events if pair(e,snapshot)]
-        # Detect the reversed pair before the generic zero-match refusal. The
-        # prior order made this diagnostic unreachable when the only candidate
-        # had provider home/away reversed, hiding a distinct identity conflict.
         from hybrid_engine.provider_bridge import name
         reversed_candidates=[]
         for other in events:
@@ -68,16 +73,27 @@ def bind(receipt,snapshot,*,asof_utc=None):
                     reversed_candidates.append(other)
             except (KeyError,TypeError,ValueError):
                 continue
-        if reversed_candidates:
+        # A reversed native order can be normalized only for one unique exact-time
+        # event. Outcome team names are mapped back to canonical home/away later;
+        # no handicap sign is inferred from provider array position.
+        reversed_exact=[e for e in reversed_candidates
+                        if utc(e['commence_time'])==snapshot['fixture_start_utc']]
+        if reversed_exact:
+            if len(reversed_exact)!=1 or same:
+                raise ValueError('AMBIGUOUS_NATIVE_EVENT_DISCOVERY')
+            event=reversed_exact[0]
+            mode='REVERSED_ORDER_EXACT_SCHEDULE_NORMALIZED'
+        elif reversed_candidates:
             raise ValueError('REVERSED_NATIVE_EVENT_CONFLICT')
-        if snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
+        elif snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
             raise ValueError('OFFICIAL_TEAM_ALIAS_OR_EXACT_START_REQUIRED')
-        if snapshot['league']!='NBA' or len(same)!=1:
-            raise ValueError('EXACT_OR_UNIQUE_NBA_PLUS600_MATCH_REQUIRED')
-        event=same[0]
-        if event.get('sport_key')!='basketball_nba' or utc(event['commence_time'])-snapshot['fixture_start_utc']!=600:
-            raise ValueError('EXPLICIT_NBA_PLUS600_ONLY')
-        mode='EXPLICIT_UNIQUE_NBA_PLUS600_ASSOCIATION'
+        else:
+            if snapshot['league']!='NBA' or len(same)!=1:
+                raise ValueError('EXACT_OR_UNIQUE_NBA_PLUS600_MATCH_REQUIRED')
+            event=same[0]
+            if event.get('sport_key')!='basketball_nba' or utc(event['commence_time'])-snapshot['fixture_start_utc']!=600:
+                raise ValueError('EXPLICIT_NBA_PLUS600_ONLY')
+            mode='EXPLICIT_UNIQUE_NBA_PLUS600_ASSOCIATION'
     eid=event.get('id');provider_start=utc(event['commence_time']);official_start=snapshot['fixture_start_utc']
     if (not isinstance(eid,str) or not re.fullmatch('[a-zA-Z0-9_-]{1,80}',eid) or
             event.get('sport_key',sport)!=sport):
@@ -91,6 +107,8 @@ def bind(receipt,snapshot,*,asof_utc=None):
         delta_seconds=provider_start-official_start,prematch_deadline_utc=cutoff,
         discovery_receipt_sha256=digest(receipt),discovery_document_sha256=receipt['document_sha256'],
         discovery_event_sha256=digest(event),available_at_utc=receipt['ingested_at_utc'],
+        native_home_team=event.get('home_team'),native_away_team=event.get('away_team'),
+        canonical_order_normalized=mode=='REVERSED_ORDER_EXACT_SCHEDULE_NORMALIZED',
         forecast_changed=False,scheduled_times_are_identical=provider_start==official_start)
     if snapshot.get('league') in ('EUROLEAGUE','EUROCUP') and snapshot.get('european_team_catalog') is not None:
         from hybrid_engine.europe_provider_identity import binding_evidence,RULE as EUROPE_RULE
@@ -109,7 +127,7 @@ def verify_detail(discovery,detail,snapshot):
     d=detail['document'];b=binding['payload'];uri=urlsplit(detail['source_url'])
     if (uri.scheme!='https' or uri.netloc!='api.the-odds-api.com' or
             uri.path!=f"/v4/sports/{event.get('sport_key')}/events/{event['id']}/odds" or
-            not isinstance(d,dict) or d.get('id')!=event['id'] or not pair(d,snapshot) or
+            not isinstance(d,dict) or d.get('id')!=event['id'] or not pair_unordered(d,snapshot) or
             d.get('sport_key')!=event.get('sport_key') or utc(d['commence_time'])!=b['provider_start_utc']):
         raise ValueError('DISCOVERY_AND_ODDS_DETAIL_IDENTITY_CONFLICT')
     observed=detail.get('observed_at_utc');ingested=detail.get('ingested_at_utc')
