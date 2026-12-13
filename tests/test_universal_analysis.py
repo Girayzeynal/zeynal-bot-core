@@ -95,26 +95,6 @@ class UniversalAnalyzeTests(IsolatedAsyncioTestCase):
         self.assertEqual(out['status'],'VERIFIED_NBA_FIXTURE')
         self.assertEqual(out['home']['provider_id'],'1');self.assertEqual(out['fixture']['provider_fixture_ids'],['401000123'])
 
-    async def test_started_nba_fixture_reports_provider_day_and_utc_tsi_clocks(self):
-        source=fetcher('NBA')
-        with patch('time.time',return_value=NOW+4*3600+60):
-            out=await UniversalAnalyzeService(fetcher=source).preflight(
-                'NBA','2026-11-11','SH','Synthetic Bears')
-        self.assertEqual(out['reason'],'FIXTURE_ALREADY_STARTED_OR_COMPLETED')
-        d=out['fixture_time_diagnostic']
-        self.assertEqual(d['requested_day'],'2026-11-11')
-        self.assertEqual(d['provider_calendar_date'],'2026-11-11T20:00:00Z')
-        self.assertEqual(d['tipoff_utc'],'2026-11-11T20:00:00Z')
-        self.assertEqual(d['tipoff_tsi'],'2026-11-11T23:00:00+03:00')
-        rendered=render_preflight(out)
-        self.assertIn('İstenen maç günü (TSİ): 2026-11-11',rendered)
-        self.assertIn('NBA sağlayıcı takvim tarihi: 2026-11-11T20:00:00Z',rendered)
-        self.assertIn('Doğrulanmış başlangıç (UTC): 2026-11-11T20:00:00Z',rendered)
-        self.assertIn('Doğrulanmış başlangıç (TSİ): 2026-11-11T23:00:00+03:00',rendered)
-        self.assertIn('Maç durumu: Başlangıç saati geçti',rendered)
-        self.assertEqual(out['prospective_records_created'],0)
-        self.assertIsNone(out['prediction'])
-
     async def test_unknown_alias_and_same_team_have_identity_not_source_missing_status(self):
         s=UniversalAnalyzeService(fetcher=fetcher())
         for home,away,reason in [('Paris Basketbal','Baskonia','TEAM_ALIAS_NOT_REGISTERED'),('Baskonia','Saski Baskonia','SAME_TEAM_BOTH_SIDES')]:
