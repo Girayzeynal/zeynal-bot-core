@@ -34,7 +34,7 @@ class EuropeCompetitionCatalogRoutingTests(TestCase):
 
     def test_unknown_competition_fails_closed(self):
         with self.assertRaisesRegex(ValueError, 'EUROPE_COMPETITION_CODE_UNCONFIGURED'):
-            _europe_catalog_url('FIBA', 2026)
+            _europe_catalog_url('FIBA EuroCup', 2026)
 
 
 
@@ -230,7 +230,7 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         r=await VerifiedAnalyzeService(None,fetcher()).analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertIn('ARCHIVE_UNAVAILABLE',r['html'])
         fetch=Mock(side_effect=AssertionError('NO_WRONG_PROVIDER'))
-        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('FIBA','2026-11-11','Any','Other')
+        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('FIBA EuroCup','2026-11-11','Any','Other')
         self.assertIn('LEAGUE_MODEL_NOT_CONFIGURED',r['html']);fetch.assert_not_called()
 
     async def test_actual_analyze_handler_format_and_free_nba_handler_route(self):
