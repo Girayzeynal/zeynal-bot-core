@@ -72,9 +72,12 @@ def bind(receipt,snapshot,*,asof_utc=None):
                     reversed_candidates.append(other)
             except (KeyError,TypeError,ValueError):
                 continue
-        # A reversed native order can be normalized only for one unique exact-time
-        # event. Outcome team names are mapped back to canonical home/away later;
-        # no handicap sign is inferred from provider array position.
+        # European competitions require the season-scoped official identity
+        # binding and the original ordered fixture pair. Never normalize a reversed
+        # EuroLeague/EuroCup event through the NBA/native generic fallback.
+        if reversed_candidates and snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
+            raise ValueError('EUROPE_REVERSED_ORDER_IDENTITY_CONFLICT')
+        # NBA-only reversed order normalization requires one unique exact-time event.
         reversed_exact=[e for e in reversed_candidates
                         if utc(e['commence_time'])==snapshot['fixture_start_utc']]
         if reversed_exact:
