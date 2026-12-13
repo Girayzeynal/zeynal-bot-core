@@ -210,5 +210,48 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertEqual(packet["diagnostics"]["candidate_block_reason"], "UNVERIFIED_NO_PLAYER_INPUTS")
 
 
+    def test_fixture_team_name_mismatch_is_rejected_at_pre_signal_boundary(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        class Reviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
+                    official_stage="INDEX_FETCH", official_code="ROSTER_INDEX_HTTP_403_ACCESS_DENIED",
+                    official_http_status=403, official_pdf_clock_verified=False, official_report=None,
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",
+                                  body_sha256="a"*64, observed_at_utc=995)],
+                    records=[dict(team_id="home", team_name="Philadelphia 76ers",
+                        player_id="pg", player_name="Paul George", status="Out",
+                        source="ESPN", status_updated_at_utc=990)])
+
+        target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=30000,
+            prediction_generated_at_utc=950, model_digest="d"*64,
+            home_team_id="home", away_team_id="away",
+            home={"provider_id":"home","official_name":"Boston Celtics"},
+            away={"provider_id":"away","official_name":"Brooklyn Nets"})
+        packet=_collect_roster_evidence(target, Reviewer())
+        self.assertEqual(packet["pre_signals"], [])
+        self.assertEqual(packet["diagnostics"]["cross_team_rejected_count"], 1)
+
+    def test_cross_team_counter_is_rendered_exactly_once(self):
+        snapshot=self._snapshot()
+        snapshot["evidence_diagnostics"]["roster"]["cross_team_rejected_count"]=2
+        roster=_sections(snapshot, "test")["roster"]
+        self.assertEqual(roster.count("Maç dışı takım kayıtları reddedildi: 2"), 1)
+
+    def test_authentication_failure_never_renders_error_yok(self):
+        snapshot=self._snapshot()
+        snapshot["market_snapshot"]=[]
+        snapshot["evidence_diagnostics"]["market"].update(
+            status="AUTHENTICATION_FAILED", provider_status="AUTHENTICATION_FAILED",
+            error_code=None, http_status=401)
+        market=_sections(snapshot, "test")["market"]
+        self.assertIn("durum: AUTHENTICATION_FAILED", market)
+        self.assertIn("hata: AUTHENTICATION_FAILED", market)
+        self.assertNotIn("hata: YOK", market)
+
+
 if __name__ == "__main__":
     unittest.main()
