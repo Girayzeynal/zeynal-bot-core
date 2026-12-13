@@ -73,3 +73,10 @@ The follow-up implementation corrects two semantic leaks in the live analysis pa
 - No dormant worker is enabled, no provider polling added, and no production storage path is traversed.
 
 The integration therefore fixes the existing false-consensus semantics and strengthens regression coverage, but does not claim an API-Basketball injury feed or a new native bookmaker source exists. The existing ESPN/NBA official injury and The Odds API/IDDAA quote collectors remain the only live admitted producers until an approved producer contract exists.
+
+
+## Existing ESPN market receipt bridge
+
+The live fixture preflight already fetches ESPN NBA scoreboard documents through `VerifiedAnalyzeService.fetch` and retains their full, positive-cache receipt for the existing 240-second cache window. The updated market collector may read only those already-cached ESPN scoreboard receipts; it does not make an ESPN request or alter the cache budget. The existing `observed_markets.observe_espn` adapter parses native ESPN scoreboard odds, then the new admission gate binds each row to the exact canonical fixture, ESPN provider fixture ID, home/away team IDs, season, start time, source URL, document hash and pre-publication observation/ingestion clocks. It preserves `settlement_scope=UNKNOWN` and `closing_time_verified=False`; no CLV, fair probability or settlement claim is inferred.
+
+This creates an actual third market-observation path when the already-fetched scoreboard contains native odds. It contributes one provider identity (`ESPN`) regardless of how many bookmakers the ESPN document contains. A quote is not assumed present: absent, stale, mismatched or malformed scoreboard odds remain absent/rejected. No additional API call, quota use, or cache/cooldown mutation is introduced.

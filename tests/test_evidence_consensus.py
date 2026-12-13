@@ -55,6 +55,11 @@ class EvidenceConsensusTests(unittest.TestCase):
         self.assertEqual(len(result["sources"]), 16)
         self.assertEqual(result["status"], "SOURCE_INVENTORY_ONLY")
 
+    def test_single_source_inventory_keeps_single_source_unconfirmed(self):
+        result = source_inventory([dict(source="ESPN")])
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["source_count"], 1)
+
     def test_market_coverage_counts_sources_only_on_exact_line_identity(self):
         rows = [
             dict(payload=dict(fixture_id="f1", period="FULL", market="TOTAL", line=220.5,
