@@ -109,7 +109,12 @@ class EuropeanProviderIdentityTests(TestCase):
             if change=='rival':e['away_team']='Another Club'
             else:e['home_team'],e['away_team']=e['away_team'],e['home_team']
             d['document_sha256']=digest(d['document'])
-            with self.subTest(change=change),self.assertRaises(ValueError):bind(d,s)
+            expected='EUROPE_REVERSED_ORDER_IDENTITY_CONFLICT' if change=='reversed' else None
+            with self.subTest(change=change):
+                if expected:
+                    with self.assertRaisesRegex(ValueError,expected):bind(d,s)
+                else:
+                    with self.assertRaises(ValueError):bind(d,s)
 
     def test_duplicate_event_and_changed_detail_id_are_refused(self):
         s=snapshot();d,q=source_pair(s);d['document'].append(deepcopy(d['document'][0]));d['document_sha256']=digest(d['document'])

@@ -130,7 +130,13 @@ async def reply_analysis(update,context,report,service):
             report = present(report, cache, chat_id, timeline_info)
     parts=list(report.get('html_parts') or [report['html']])
     if not report.get('presentation_version'):
-        parts[-1]=render_timeline(parts[-1],times)
+        try:
+            parts[-1]=render_timeline(parts[-1],times)
+        except ValueError as exc:
+            if str(exc)!='TIMELINE_MESSAGE_BUDGET':raise
+            # Preserve the complete analysis and deliver its verified timeline as
+            # a separate Telegram message rather than exceeding the 4096-unit cap.
+            parts.append(render_timeline('',times).lstrip('\\n'))
     journal=context.application.bot_data.get('delivery_journal')
     key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='ANALYZE')) if journal else None
     for i,text in enumerate(parts):
