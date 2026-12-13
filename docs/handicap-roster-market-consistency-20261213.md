@@ -94,6 +94,8 @@ their required evidence is absent.
 ## Non-mutation guarantees
 
 No Fly.io deployment, production machine action, /data access, SQLite/archive
-write, forecast rewrite, API request, provider quota/cache/cooldown change,
-source allowlist expansion, model calibration change or V1/V3 archive mutation
-is performed by this branch. Tests use synthetic fixtures and mocked providers.
+write, forecast rewrite, Odds API/API-Basketball request, provider quota/cache/
+cooldown change, source allowlist expansion, model calibration change or V1/V3
+archive mutation is performed by this branch. Runtime adds at most one bounded
+public NBA.com HTML GET after the existing season-index HTTP 403. Tests use
+synthetic fixtures and mocked providers.
