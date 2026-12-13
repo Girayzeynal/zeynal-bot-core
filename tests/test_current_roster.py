@@ -57,6 +57,11 @@ class FixtureSources:
         if url in self.fail: return dict(status='SOURCE_HTTP_ERROR', http_status=429, retry_after=600)
         if 'summary?' in url: body=json.dumps(self.document).encode()
         elif url==season_index('2026/2027'): body=('<html><a href="'+PDF_URL+'">Report</a></html>').encode()
+        elif url=='https://www.nba.com/players/injury-report':
+            # Legacy explicit-PDF fallback tests model the new official page
+            # as independently denied; the registry fallback is allowed only
+            # after both official index surfaces return an exact HTTP 403.
+            return dict(status='SOURCE_HTTP_ERROR', http_status=403, retry_after=600)
         elif url==PDF_URL: body=PDF
         elif '/roster?' in url:
             tid=url.split('/teams/')[1].split('/')[0]
