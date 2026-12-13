@@ -233,7 +233,7 @@ def _configured_official_report_archive():
 
 def _collect_roster_evidence(target, reviewer):
     """Read-only NBA roster evidence; status-only records cannot become model inputs."""
-    from hybrid_engine.current_roster import PREFIX
+    from hybrid_engine.current_roster import PREFIX, team_key
     from hybrid_engine.roster_evidence import assess_roster_evidence
     if target["league"] != "NBA":
         return dict(status="ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE", records=[],
@@ -254,11 +254,22 @@ def _collect_roster_evidence(target, reviewer):
     # injury row enter assessment, consensus, candidates or preliminary UI.
     allowed_team_ids = {str(target[side].get("provider_id")) for side in ("home", "away")}
     allowed_team_ids.discard("None")
+    allowed_team_names = {
+        str(target[side].get("provider_id")): team_key(str(target[side].get("official_name") or ""))
+        for side in ("home", "away") if str(target[side].get("provider_id")) in allowed_team_ids
+    }
     cross_team_rejected_count = 0
     status_names = {"Out": "OUT", "Doubtful": "DOUBTFUL", "Questionable": "QUESTIONABLE",
                     "Probable": "PROBABLE", "Available": "AVAILABLE"}
     for row in review.get("records", []):
-        if str(row.get("team_id")) not in allowed_team_ids:
+        row_team_id = str(row.get("team_id"))
+        row_team_name = row.get("team_name")
+        # Bind both the provider team ID and, when supplied, the source team
+        # name to the exact preflight fixture side. This catches a stale or
+        # mis-associated player row even when its team ID was copied wrongly.
+        if (row_team_id not in allowed_team_ids or
+                (isinstance(row_team_name, str) and row_team_name.strip() and
+                 team_key(row_team_name) != allowed_team_names.get(row_team_id))):
             cross_team_rejected_count += 1
             continue
         source = row.get("source")
@@ -270,7 +281,8 @@ def _collect_roster_evidence(target, reviewer):
                      else official.get("report_timestamp_utc"))
         if status is None or type(published) is not int:
             continue
-        item = dict(team_id=str(row.get("team_id")), player_id=str(row.get("player_id") or ""),
+        item = dict(team_id=row_team_id, team_name=row_team_name,
+                    player_id=str(row.get("player_id") or ""),
                     status=status, published_at_utc=published, source_url=receipt["url"],
                     source=source, source_sha256=receipt["body_sha256"],
                     observed_at_utc=receipt.get("observed_at_utc"))
@@ -280,7 +292,8 @@ def _collect_roster_evidence(target, reviewer):
             review.get("official_pdf_clock_verified") is True)
         item["player_name"] = str(row.get("player_name") or row.get("player_id") or "Kimliği eşleşmeyen oyuncu")
         normalized.append(dict(fixture_id=target["fixture_id"],team_id=item["team_id"],
-            player_id=item["player_id"],player_name=item["player_name"],status=item["status"],
+            team_name=item.get("team_name"),player_id=item["player_id"],
+            player_name=item["player_name"],status=item["status"],
             published_at_utc=item["published_at_utc"],source_url=item["source_url"],source=source,
             official_clock_verified=item["official_clock_verified"]))
         if item["player_id"]:
@@ -342,8 +355,18 @@ def _collect_roster_evidence(target, reviewer):
     from hybrid_engine.evidence_maturity import roster_maturity
     pre_signal_groups={}
     for row in normalized:
+        # Final admission guard at the actual pre-signal boundary. It is
+        # intentionally repeated after normalization so future upstream
+        # changes cannot bypass fixture team binding.
+        team_id = str(row.get("team_id"))
+        team_name = row.get("team_name")
+        if (team_id not in allowed_team_ids or
+                (isinstance(team_name, str) and team_name.strip() and
+                 team_key(team_name) != allowed_team_names.get(team_id))):
+            cross_team_rejected_count += 1
+            continue
         identity=row.get("player_id") or ("NAME:"+re.sub(r"[^a-z0-9]+","",str(row.get("player_name","")).casefold()))
-        pre_signal_groups.setdefault((row["team_id"],identity),[]).append(row)
+        pre_signal_groups.setdefault((team_id,identity),[]).append(row)
     pre_signals=[]
     candidate_keys={(c["team_id"],c["player_id"]) for c in candidates}
     for (team_id, identity), rows in pre_signal_groups.items():
@@ -408,6 +431,7 @@ def _collect_roster_evidence(target, reviewer):
             source_inventory=source_inventory(roster_source_rows),
             cross_team_rejected_count=cross_team_rejected_count,
             allowed_fixture_team_ids=sorted(allowed_team_ids),
+            allowed_fixture_team_names=sorted(set(allowed_team_names.values())),
             candidate_block_reason=(None if candidates else
                 "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
                 else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
@@ -744,7 +768,14 @@ class VerifiedAnalyzeService:
                         accepted=len(market_evidence.get('quotes',[])),
                         rejected=market_evidence.get('rejected',0),
                         status=market_evidence.get('status','VERİ YOK'),
-                        error_code=market_evidence.get('diagnostics',{}).get('error_code'),
+                        error_code=(market_evidence.get('diagnostics',{}).get('error_code') or
+                            market_evidence.get('diagnostics',{}).get('provider_status') or
+                            (market_evidence.get('status') if market_evidence.get('status') in {
+                                'AUTHENTICATION_FAILED','ACCESS_OR_PLAN_DENIED','RATE_LIMITED',
+                                'PROVIDER_COOLDOWN','PROVIDER_NETWORK_OR_RESPONSE_ERROR',
+                                'KEY_NOT_AVAILABLE_IN_TEST_PROCESS','PROVIDER_QUOTA_EXHAUSTED',
+                                'LOCAL_DAILY_REQUEST_BUDGET'} else None)),
+                        http_status=market_evidence.get('diagnostics',{}).get('http_status'),
                         fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
                         fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
                         provider_status=market_evidence.get('diagnostics',{}).get('provider_status'),
