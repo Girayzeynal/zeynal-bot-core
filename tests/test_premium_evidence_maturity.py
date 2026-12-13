@@ -63,6 +63,16 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("ortak sağlayıcı 1", market)
         self.assertIn("UTC / TSİ / ET", market)
 
+    def test_empty_market_keeps_veri_yok_label_instead_of_generic_unverified(self):
+        snapshot = self._snapshot()
+        snapshot["market_snapshot"] = []
+        snapshot["evidence_diagnostics"]["market"]["market_state"] = {
+            "status": "VERİ YOK", "full_game_total_and_home_handicap": "VERİ YOK",
+            "full_game_pair_provider_count": 0, "full_game_pair_providers": [],
+        }
+        sections = _sections(snapshot, "test")
+        self.assertIn("Piyasa: VERİ YOK", sections["market"])
+
     def test_early_roster_signal_is_visible_but_not_promoted_to_model_effect(self):
         sections = _sections(self._snapshot(), "test")
         roster = sections["roster"]
