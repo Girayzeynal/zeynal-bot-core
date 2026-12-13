@@ -14,22 +14,26 @@ from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
 
 def _canonical_market_label(snapshot):
-    """One honest provider-pair label shared by every Telegram market panel."""
+    """One conservative provider-pair label shared by every Telegram market panel."""
     prediction = snapshot.get("prediction") or {}
     decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     evidence = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     state = evidence.get("market_state") or {}
-    allowed = {"ÇOKLU KAYNAK DOĞRULANDI", "TEK KAYNAK", "ÇELİŞKİ", "DOĞRULANMADI", "VERİ YOK"}
-    for value in (decision.get("market_status"), state.get("full_game_total_and_home_handicap"),
-                  state.get("status")):
-        if value in allowed:
-            return value
-        if value == "MULTI_SOURCE_QUOTES":
-            return "ÇOKLU KAYNAK DOĞRULANDI"
-        if value == "SINGLE_SOURCE_UNCONFIRMED":
-            return "TEK KAYNAK"
-        if value == "CONFLICT":
-            return "ÇELİŞKİ"
+    pair_status = state.get("full_game_total_and_home_handicap")
+    overall_status = state.get("status")
+    # An explicit contradiction outranks any optimistic summary flag.
+    if pair_status == "ÇELİŞKİ" or overall_status == "CONFLICT":
+        return "ÇELİŞKİ"
+    allowed = {"ÇOKLU KAYNAK DOĞRULANDI", "TEK KAYNAK", "DOĞRULANMADI", "VERİ YOK"}
+    if pair_status in allowed:
+        return pair_status
+    decision_status = decision.get("market_status")
+    if decision_status in allowed:
+        return decision_status
+    if overall_status == "MULTI_SOURCE_QUOTES":
+        return "ÇOKLU KAYNAK DOĞRULANDI"
+    if overall_status == "SINGLE_SOURCE_UNCONFIRMED":
+        return "TEK KAYNAK"
     return "DOĞRULANMADI"
 
 
