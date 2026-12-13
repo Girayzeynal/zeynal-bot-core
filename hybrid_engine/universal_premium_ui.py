@@ -21,11 +21,18 @@ def _periods(snapshot):
     quarters = prediction.get("quarters") or {}
     halves = prediction.get("halves") or {}
     for key, label in (("1H", "İlk yarı"), ("2H", "İkinci yarı")):
-        pair = halves.get("home", [])
-        away = halves.get("away", [])
         index = 0 if key == "1H" else 1
-        if len(pair) > index and len(away) > index:
-            lines.append(f"<b>{label}</b>: {pair[index]:.2f} – {away[index]:.2f}")
+        quarter_index = 0 if key == "1H" else 2
+        if (len(quarter_home) >= quarter_index + 2 and
+                len(quarter_away) >= quarter_index + 2):
+            home_value = sum(quarter_home[quarter_index:quarter_index + 2])
+            away_value = sum(quarter_away[quarter_index:quarter_index + 2])
+            lines.append(f"<b>{label}</b>: {home_value:.2f} – {away_value:.2f}")
+        else:
+            pair = halves.get("home", [])
+            away = halves.get("away", [])
+            if len(pair) > index and len(away) > index:
+                lines.append(f"<b>{label}</b>: {pair[index]:.2f} – {away[index]:.2f}")
     for index in range(4):
         home = quarters.get("home", [])
         away = quarters.get("away", [])
