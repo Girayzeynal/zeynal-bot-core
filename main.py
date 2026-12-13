@@ -14,7 +14,8 @@ from baseline.team_baseline_store import TeamBaselineStore, TeamBaselineBootstra
 from providers.espn_adapter import ESPNAdapter
 from nba_command import nba_command
 from core.league_identity import resolve_league
-from universal_analysis import UniversalAnalyzeService,render_preflight
+from universal_analysis import UniversalAnalyzeService
+from telegram_preflight import render_identity_preflight
 from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
@@ -158,7 +159,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if identity_service is not None:
         identity_report=await identity_service.preflight(league,date_str,home,away)
         if league!='NBA' or identity_report['status']!='VERIFIED_NBA_FIXTURE':
-            await update.message.reply_text(render_preflight(identity_report))
+            await update.message.reply_text(render_identity_preflight(identity_report,date_str))
             return
         home=identity_report['home']['official_name'];away=identity_report['away']['official_name']
     elif league!='NBA':
