@@ -309,8 +309,8 @@ def _collect_roster_evidence(target, reviewer):
         player_id=identity if not identity.startswith("NAME:") else None
         consensus=consensus_by_player.get((target["fixture_id"],team_id,player_id),{}) if player_id else {}
         by_source={x["source"]:x for x in rows}
-        official=by_source.get("NBA_OFFICIAL_PDF")
-        confirmed=bool(official and official.get("official_clock_verified"))
+        official_row=by_source.get("NBA_OFFICIAL_PDF")
+        confirmed=bool(official_row and official_row.get("official_clock_verified"))
         statuses={x["status"] for x in rows}
         conflict=(consensus.get("status")=="CONFLICT" or len(statuses)>1)
         maturity=roster_maturity(now_utc=evidence_available_at_utc,
