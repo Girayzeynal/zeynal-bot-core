@@ -272,7 +272,7 @@ def _collect_roster_evidence(target, reviewer):
             and isinstance(target[side].get("official_name"), str)
             and target[side]["official_name"].strip())
     }
-    cross_team_rejected_count = 0
+    cross_team_rejected_count = int(review.get("cross_team_rejected_count", 0) or 0)
     status_names = {"Out": "OUT", "Doubtful": "DOUBTFUL", "Questionable": "QUESTIONABLE",
                     "Probable": "PROBABLE", "Available": "AVAILABLE"}
     for row in review.get("records", []):
