@@ -59,30 +59,37 @@ The same canonical label is rendered in the multilayer period panel and the
 market panel. A total from one provider and a handicap from another cannot be
 combined into a synthetic verified pair.
 
-## Official injury PDF / API-Basketball limitation
+## Official injury PDF discovery and API-Basketball boundary
 
-The existing official NBA season-index path can return HTTP 403. The repository
-already has a narrowly scoped, opt-in explicit-PDF bridge that accepts only a
-real timestamped official NBA CDN URL, verifies its URL publication clock,
-retrieved body SHA and PDF title clock, and marks it as not proven globally
-latest. It requires an explicit imported link in the isolated official-report
-archive; it does not discover a new URL automatically after the index returns
-403.
+When the season-specific `official.nba.com` index returns HTTP 403, the
+collector now performs one bounded fallback to NBA.com's official
+`/players/injury-report` page. This is the NBA's own injury-report page; it
+publishes direct links to timestamped `ak-static.cms.nba.com` PDFs. The page
+is accepted only at the exact HTTPS URL with no query or redirect. The parser
+extracts only official CDN PDF links already accepted by the existing URL
+validator, verifies the URL's Eastern publication timestamp, selects the
+newest report for the fixture's ET calendar date within the existing six-hour
+freshness bound, fetches the PDF, and verifies the PDF title clock against the
+URL clock and the received body SHA. The discovery mode is exposed as
+`NBA_COM_OFFICIAL_INDEX_FALLBACK`; the original season-index 403 remains
+visible in diagnostics. If both official index surfaces return 403, the
+pre-existing explicit-PDF archive fallback remains opt-in and unchanged.
+
+This adds an official NBA page endpoint, not a new provider or new evidence
+source identity. The 16-source cap is unchanged; no API-Basketball or Odds API
+quota is consumed. It adds at most one bounded official-page request after the
+season-index 403; there is no retry loop, guessed timestamp URL, proxy, or
+denied-path retry. PDF records still require exact fixture/date, roster/player
+identity and report-clock checks.
 
 API-Basketball's currently implemented NBA role is exact fixture/season and
 team-statistics cross-checking. Its own integration contract explicitly does
 not claim injuries or lineups. It is not an injury-status source and cannot
-corroborate an OUT/QUESTIONABLE status. Turning its statistics response into
-injury evidence would be unsafe.
-
-Therefore this PR does NOT claim to have solved automatic fresh official-PDF
-URL discovery or API-Basketball injury corroboration. Achieving those would
-require a verified, source-authorized discovery endpoint or injury feed and
-explicitly budgeted retrieval. Under this task's zero mutation requirement for
-provider quota/cache/cooldown and 16-source allowlist, no extra endpoint,
-provider, query, retry, secret or source registration is introduced. The
-existing 403 remains visible and player-input gates remain fail-closed. The
-team leakage is fixed independently.
+corroborate an OUT/QUESTIONABLE status. Injury status remains grounded in the
+official timestamped NBA PDF and exact ESPN fixture-bound player observations;
+API-Basketball statistics are not promoted into medical/availability evidence.
+S1/S2/S0_CAL and player-impact gates remain unchanged and fail closed when
+their required evidence is absent.
 
 ## Non-mutation guarantees
 
