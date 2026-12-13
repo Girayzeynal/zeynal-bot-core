@@ -181,7 +181,10 @@ def _sections(snapshot, timeline_info):
     record_sha = digest(snapshot) if snapshot.get("created_at_utc") and snapshot.get("model_digest") else None
     market_quotes = snapshot.get("market_snapshot") or []
     market_decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
+    market_diag = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
+    market_state = market_diag.get("market_state") or {}
     market_verified = market_decision.get("market_verified") is True
+    market_label = market_state.get("status") or ("DOĞRULANDI" if market_verified else "DOĞRULANMADI")
     model_total = prediction.get("total")
     model_spread = prediction.get("margin")
     market_total = market_decision.get("market_total")
@@ -190,7 +193,7 @@ def _sections(snapshot, timeline_info):
         market_lines = [
             "📈 <b>PİYASA</b>",
             f"{len(market_quotes)} maç ve zaman penceresi doğrulanmış teklif bu tahmin kaydına salt-okunur bağlandı.",
-            "Piyasa: " + ("DOĞRULANDI" if market_verified else "DOĞRULANMADI"),
+            "Piyasa: " + html.escape(str(market_label)),
         ]
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
             market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
@@ -213,7 +216,6 @@ def _sections(snapshot, timeline_info):
     else:
         market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
                   "piyasa teklifi yok: VERİ YOK.\nPiyasa: DOĞRULANMADI\nLEAN — PLAY DEĞİL")
-    market_diag = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     if market_diag:
         market_sources = market_diag.get("source_summary") or {}
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
@@ -223,6 +225,27 @@ def _sections(snapshot, timeline_info):
                    + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
+        if market_state:
+            market += ("\nTam maç toplam + ev handikapı: "
+                       + html.escape(str(market_state.get("full_game_total_and_home_handicap", "VERİ YOK")))
+                       + " | ortak sağlayıcı " + str(market_state.get("full_game_pair_provider_count", 0))
+                       + " | sağlayıcılar " + html.escape(", ".join(market_state.get("full_game_pair_providers") or [])))
+        fixture_clock = market_diag.get("fixture_clock") or {}
+        if fixture_clock:
+            market += ("\nMaç saati UTC / TSİ / ET: "
+                       + html.escape(str(fixture_clock.get("fixture_start_utc", "VERİ YOK"))) + " / "
+                       + html.escape(str(fixture_clock.get("fixture_start_tsi", "VERİ YOK"))) + " / "
+                       + html.escape(str(fixture_clock.get("fixture_start_et", "VERİ YOK"))))
+        window_views = fixture_clock.get("provider_window_tsi_et") or {}
+        if window_views:
+            for key in ("commenceTimeFrom", "commenceTimeTo"):
+                view = window_views.get(key) or {}
+                if view:
+                    market += ("\nPiyasa pencere " + ("başlangıç" if key.endswith("From") else "bitiş")
+                               + " UTC / TSİ / ET: "
+                               + html.escape(str(view.get("utc", "VERİ YOK"))) + " / "
+                               + html.escape(str(view.get("tsi", "VERİ YOK"))) + " / "
+                               + html.escape(str(view.get("et", "VERİ YOK"))))
         fixture_diag = market_diag.get("fixture_diagnostic") or {}
         if market_diag.get("fixture_reason"):
             market += "\nFixture eşleşme nedeni: " + html.escape(str(market_diag["fixture_reason"]))
@@ -253,6 +276,21 @@ def _sections(snapshot, timeline_info):
     roster_diag = diagnostics.get("roster") or {}
     rotation_diag = diagnostics.get("rotation") or {}
     market_diag = diagnostics.get("market") or {}
+    maturity = roster_diag.get("evidence_maturity") or {}
+    pre_signals = roster_packet.get("pre_signals") or []
+    roster += ("\nÖn sinyal havuzu: " + str(len(pre_signals))
+               + " | " + html.escape(str(maturity.get("status", "VERİ YOK")))
+               + " | " + html.escape(str(maturity.get("tier", "NO_OBSERVATION")))
+               + " | maça kalan Δt " + str(maturity.get("delta_seconds", "VERİ YOK")) + " sn")
+    for item in pre_signals[:12]:
+        roster += ("\nÖN SİNYAL · " + html.escape(str(item.get("player") or "Oyuncu kimliği yok"))
+                   + " | " + html.escape(str(item.get("status") or "DURUM YOK"))
+                   + " | " + html.escape(str(item.get("source_status") or "ÖN SİNYAL"))
+                   + " | kaynak " + html.escape(", ".join(item.get("sources") or []))
+                   + " | Δt " + str(item.get("delta_seconds", "VERİ YOK")) + " sn"
+                   + " | model etkisi YOK")
+    roster += ("\nÖn sinyaller ayrı inceleme kuyruğunda tutulur; S1/S2/S0_CAL uygunluk bayraklarına otomatik terfi etmez. "
+               "Teyitli oyuncu kimliği, resmî saat, rotasyon ve kalibrasyon kapıları korunur.")
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
                + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
                + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
