@@ -73,6 +73,18 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("ortak sağlayıcı 1", market)
         self.assertIn("UTC / TSİ / ET", market)
 
+    def test_all_market_panels_share_provider_truth_not_legacy_verified_flag(self):
+        snapshot = self._snapshot()
+        snapshot["prediction"]["multilayer"]["market_decision"].update({
+            "market_status": "DOĞRULANDI", "market_verified": True,
+        })
+        sections = _sections(snapshot, "test")
+        self.assertIn("Ortak piyasa durumu: TEK KAYNAK", sections["period"])
+        self.assertIn("Piyasa: TEK KAYNAK", sections["period"])
+        self.assertIn("Piyasa: TEK KAYNAK", sections["market"])
+        self.assertNotIn("DOĞRULANDI", sections["period"])
+        self.assertNotIn("DOĞRULANDI", sections["market"])
+
     def test_empty_market_keeps_veri_yok_label_instead_of_generic_unverified(self):
         snapshot = self._snapshot()
         snapshot["market_snapshot"] = []
