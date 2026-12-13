@@ -29,7 +29,8 @@ def source_inventory(observations, *, source_field="source", maximum=MAX_EVIDENC
     allowed = seen[:maximum]
     # Inventory breadth is not entity-level corroboration. Only
     # summarize_observations / summarize_market_coverage may emit consensus.
-    return dict(status="SOURCE_INVENTORY_ONLY" if allowed else "VERI YOK",
+    return dict(status=("SOURCE_INVENTORY_ONLY" if len(allowed) > 1 else
+                         "SINGLE_SOURCE_UNCONFIRMED" if allowed else "VERI YOK"),
                 source_count=len(allowed), sources=allowed,
                 rejected_source_count=max(0, len(seen)-maximum),
                 source_limit=maximum)
