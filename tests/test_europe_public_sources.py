@@ -163,7 +163,7 @@ class SourceHubUnitTests(unittest.TestCase):
             self.assertEqual(details["verified_player_records"],[])
             self.assertFalse(details["public_news_model_input"])
             self.assertEqual(details["public_news_source_inventory"]["source_count"],5)
-            self.assertEqual(details["public_news_source_inventory"]["status"],"MULTI_SOURCE")
+            self.assertEqual(details["public_news_source_inventory"]["status"],"SOURCE_INVENTORY_ONLY")
             self.assertFalse(details["forecast_changed"])
         finally:
             helper.doCleanups()
