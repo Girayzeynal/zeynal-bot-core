@@ -181,6 +181,16 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         self.assertIs(present(report, {}, 123), report)
 
 
+    def test_half_rows_are_rebuilt_from_quarters_not_stale_half_fields(self):
+        snapshot = self.snapshot("NBA")
+        snapshot["prediction"]["halves"] = {"home": [999, 1], "away": [999, 1]}
+        cache = {}
+        present({"status": "ANALYSIS_OK", "snapshot": snapshot}, cache, 123)
+        period = next(iter(cache.values()))["sections"]["period"]
+        self.assertIn("<b>İlk yarı</b>: 42.00 – 40.00", period)
+        self.assertIn("<b>İkinci yarı</b>: 46.00 – 44.00", period)
+        self.assertNotIn("999.00", period)
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -16,11 +16,26 @@ from unittest.mock import AsyncMock,Mock,patch
 from core.team_identity import digest
 from live_analysis_ledger import LiveAnalysisLedger
 from prediction_ledger import PredictionLedger,PredictionRecord,OutcomeRecord
-from verified_analysis import VerifiedAnalyzeService,project_scores,MODEL_DIGEST
+from verified_analysis import VerifiedAnalyzeService,project_scores,MODEL_DIGEST,_europe_catalog_url
 from verified_history import nba_history
 from season_archive_inventory import archive_catalog
 from tests.test_season_archive_audit import nba,euro,NOW
 from tests.test_universal_analysis import fetcher,games,response
+
+class EuropeCompetitionCatalogRoutingTests(TestCase):
+    def test_euroleague_and_eurocup_use_distinct_native_competition_codes(self):
+        from core.league_identity import resolve_league
+        self.assertEqual(resolve_league('EUROLEAGUE').competition_code, 'E')
+        self.assertEqual(resolve_league('EUROCUP').competition_code, 'U')
+        self.assertIn('/competitions/E/seasons/E2026/games',
+                      _europe_catalog_url('EUROLEAGUE', 2026))
+        self.assertIn('/competitions/U/seasons/U2026/games',
+                      _europe_catalog_url('EUROCUP', 2026))
+
+    def test_unknown_competition_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, 'EUROPE_COMPETITION_CODE_UNCONFIGURED'):
+            _europe_catalog_url('FIBA EuroCup', 2026)
+
 
 
 def live_payload(start=NOW+3600):
@@ -215,7 +230,7 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         r=await VerifiedAnalyzeService(None,fetcher()).analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertIn('ARCHIVE_UNAVAILABLE',r['html'])
         fetch=Mock(side_effect=AssertionError('NO_WRONG_PROVIDER'))
-        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('EUROCUP','2026-11-11','Any','Other')
+        r=await VerifiedAnalyzeService(self.ledger,fetch).analyze('FIBA EuroCup','2026-11-11','Any','Other')
         self.assertIn('LEAGUE_MODEL_NOT_CONFIGURED',r['html']);fetch.assert_not_called()
 
     async def test_actual_analyze_handler_format_and_free_nba_handler_route(self):
