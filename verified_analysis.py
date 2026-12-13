@@ -171,14 +171,18 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                     for k in ("status","error_codes")))
             provider_sources=[dict(source=k) for k,v in provider_rows.items()
                 if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")]
+            odds_failure=provider_rows.get("THE_ODDS_API") or {}
+            odds_status=odds_failure.get("status")
+            odds_error=(odds_failure.get("error_codes") or [None])[0] or odds_status
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
-                        report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
+                        (odds_status or report.get("status", "MARKET_EVIDENCE_UNAVAILABLE")),
                         quotes=fallback_quotes, rejected=0, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
                             source_summary=summary,market_state=market_state,provider_sources=provider_sources,
-                            error_code=report.get("status")))
+                            provider_status=odds_status,error_code=odds_error,
+                            http_status=odds_failure.get("http_status")))
         saved = bridge.read_receipt(pin)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
@@ -202,9 +206,16 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             provider_statuses=[provider.get("status"),fallback_status],
             fixture_conflict=bool(fixture_diag and fixture_diag.get("reason") in
                 ("ONLY_REVERSED_PAIR_FOUND","AMBIGUOUS_EXACT_MATCH","MATCHING_TEAMS_DIFFERENT_START")))
+        provider_status=provider.get("status")
+        provider_error=(provider.get("error_codes") or [None])[0] or (
+            provider_status if provider_status in {
+                "AUTHENTICATION_FAILED","ACCESS_OR_PLAN_DENIED","RATE_LIMITED",
+                "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
+                "KEY_NOT_AVAILABLE_IN_TEST_PROCESS","PROVIDER_QUOTA_EXHAUSTED",
+                "LOCAL_DAILY_REQUEST_BUDGET"} else None)
         diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
-            provider_status=provider.get("status"),
-            error_code=(provider.get("error_codes") or [None])[0],
+            provider_status=provider_status,
+            error_code=provider_error,http_status=provider.get("http_status"),
             fixture_reason=(fixture_diag or {}).get("reason"),
             fixture_diagnostic=fixture_diag,
             discovery_window=provider.get("discovery_window"),
