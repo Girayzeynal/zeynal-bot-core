@@ -30,13 +30,22 @@ def _canonical_market_label(snapshot):
         return "TEK KAYNAK"
     if line_status == "VERİ YOK":
         return "VERİ YOK"
-    # Legacy snapshots lack entity-level line consensus. Do not reinterpret
-    # aggregate source inventories or old MULTI_SOURCE_QUOTES as corroboration.
+    # Legacy snapshots lack entity-level line consensus. Preserve their
+    # single/empty coverage diagnostics, but never infer corroboration from
+    # aggregate MULTI_SOURCE_QUOTES or a source inventory count.
     decision_status = decision.get("market_status")
     if decision_status == "ÇELİŞKİ":
         return "ÇELİŞKİ"
-    if decision_status == "TEK KAYNAK":
+    if state.get("status") == "VERİ YOK" or (
+            state.get("quote_count") == 0 and state.get("provider_count", 0) == 0):
+        return "VERİ YOK"
+    provider_count = state.get("provider_count")
+    pair_count = state.get("full_game_pair_provider_count")
+    if provider_count == 1 or pair_count == 1 or decision_status == "TEK KAYNAK":
         return "TEK KAYNAK"
+    if (isinstance(provider_count, int) and provider_count > 1) or (
+            isinstance(pair_count, int) and pair_count > 1):
+        return "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK"
     return "DOĞRULANMADI"
 
 

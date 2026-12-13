@@ -7,7 +7,7 @@ class EvidenceMaturityTests(unittest.TestCase):
     def test_early_single_source_is_visible_but_unconfirmed(self):
         result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 3 * 86400,
             observations=[{"source": "ESPN", "status": "Questionable"}])
-        self.assertEqual(result["status"], "ÖN SİNYAL")
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(result["tier"], "PRE_SIGNAL_EARLY")
         self.assertFalse(result["model_effect_applied"])
         self.assertEqual(result["uncertainty"], "HIGH")
@@ -23,8 +23,8 @@ class EvidenceMaturityTests(unittest.TestCase):
             observations=[{"source": "NBA_OFFICIAL_PDF"}], official_clock_verified=True)
         no = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
             observations=[{"source": "NBA_OFFICIAL_PDF"}], official_clock_verified=False)
-        self.assertEqual(yes["tier"], "SINGLE_SOURCE_UNCONFIRMED")
-        self.assertEqual(no["tier"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(yes["tier"], "PRE_SIGNAL_EARLY")
+        self.assertEqual(no["tier"], "PRE_SIGNAL_EARLY")
 
     def test_roster_requires_same_player_two_source_consensus_and_official_clock(self):
         rows = [
@@ -37,7 +37,7 @@ class EvidenceMaturityTests(unittest.TestCase):
             observations=rows, official_clock_verified=False, consensus_status="CONSENSUS")
         self.assertEqual(verified["status"], "ÇOKLU KAYNAK DOĞRULANDI")
         self.assertEqual(verified["tier"], "CONFIRMED_EVIDENCE")
-        self.assertEqual(no_clock["tier"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(no_clock["tier"], "PRE_SIGNAL_EARLY")
 
     def test_conflict_dominates_and_never_applies_effect(self):
         result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,

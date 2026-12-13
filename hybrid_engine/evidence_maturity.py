@@ -19,7 +19,8 @@ def roster_maturity(*, now_utc, tipoff_utc, observations, official_clock_verifie
     elif official_clock_verified and rows and consensus_status == "CONSENSUS" and len(sources) >= 2:
         status, tier, uncertainty = "ÇOKLU KAYNAK DOĞRULANDI", "CONFIRMED_EVIDENCE", "EVIDENCE_DEPENDENT"
     elif rows:
-        status, tier, uncertainty = "SINGLE_SOURCE_UNCONFIRMED", "SINGLE_SOURCE_UNCONFIRMED", "HIGH"
+        tier = "PRE_SIGNAL_EARLY" if delta > 6 * 3600 else "PRE_SIGNAL_LATE"
+        status, uncertainty = "SINGLE_SOURCE_UNCONFIRMED", "HIGH"
     else:
         status, tier, uncertainty = "VERİ YOK", "NO_OBSERVATION", "HIGH"
     return dict(status=status, tier=tier, delta_seconds=delta,
