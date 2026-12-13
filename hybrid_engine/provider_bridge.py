@@ -31,6 +31,19 @@ class EvidenceCapacityError(ValueError):
     pass
 
 
+def _provider_access_failure(receipt, operation):
+    """Preserve a bounded provider failure code and transport metadata."""
+    status = str((receipt or {}).get("status") or "PROVIDER_FAILURE_UNCLASSIFIED")
+    result = dict(status=status, observations=[], error_codes=[status], operation=operation)
+    http_status = (receipt or {}).get("http_status")
+    retry_after = (receipt or {}).get("retry_after_seconds")
+    if type(http_status) is int and 100 <= http_status <= 599:
+        result["http_status"] = http_status
+    if type(retry_after) is int and 0 <= retry_after <= 3600:
+        result["retry_after_seconds"] = retry_after
+    return result
+
+
 def name(value):
     key = normalize_name(value)
     return ALIASES.get(key, key)
@@ -222,7 +235,7 @@ class ProviderBridge:
             return dict(status='LEAGUE_NOT_MAPPED', observations=[])
         sports = access.get('THE_ODDS_API', '/v4/sports/', deadline=deadline, ttl=3600)
         if sports['status'] != 'DOCUMENT_RECEIVED':
-            return dict(status=sports['status'], observations=[])
+            return _provider_access_failure(sports, 'SPORTS_CATALOG')
         if not isinstance(sports['document'], list):
             return dict(status='INVALID_PROVIDER_SCHEMA', observations=[], catalog_source_pin=self._save(sports))
         if not any(
@@ -241,7 +254,7 @@ class ProviderBridge:
         events = access.get('THE_ODDS_API', f'/v4/sports/{sport}/events',
                             discovery_window, deadline=deadline)
         if events['status'] != 'DOCUMENT_RECEIVED':
-            return dict(status=events['status'], observations=[])
+            return _provider_access_failure(events, 'EVENT_DISCOVERY')
         if not isinstance(events['document'], list):
             return dict(status='INVALID_PROVIDER_SCHEMA', observations=[],
                         operation='EVENT_DISCOVERY', discovery_window=discovery_window)
@@ -279,7 +292,7 @@ class ProviderBridge:
         r = access.get('THE_ODDS_API', f'/v4/sports/{sport}/events/{event_id}/odds',
                        dict(regions='us', markets=','.join(markets), oddsFormat='decimal'), deadline=deadline)
         if r['status'] != 'DOCUMENT_RECEIVED':
-            return dict(status=r['status'], observations=[])
+            return _provider_access_failure(r, 'ODDS_DETAIL')
         try:
             observations, rejected = odds_observations(r, snapshot,discovery=events)
         except (ValueError,KeyError,TypeError) as exc:
@@ -317,7 +330,7 @@ class ProviderBridge:
             return dict(status='LEAGUE_NOT_MAPPED')
         r = access.get('API_BASKETBALL', '/leagues', dict(name=league), deadline=deadline, ttl=3600)
         if r['status'] != 'DOCUMENT_RECEIVED':
-            return dict(status=r['status'])
+            return _provider_access_failure(r, 'LEAGUE_DISCOVERY')
         if r['document'].get('errors'):
             return blocked(r,'LEAGUE_DISCOVERY')
         leagues = [x for x in r['document'].get('response', []) if name(x.get('name', '')) == name(league)]
@@ -338,7 +351,7 @@ class ProviderBridge:
         r = access.get('API_BASKETBALL', '/games',
                        dict(league=lid, season=season, date=day, timezone='UTC'), deadline=deadline)
         if r['status'] != 'DOCUMENT_RECEIVED':
-            return dict(status=r['status'],**season_info)
+            return dict(_provider_access_failure(r, 'FIXTURE_QUERY'), **season_info)
         if r['document'].get('errors'):
             return blocked(r,'FIXTURE_QUERY',selection=selection)
         games = [x for x in r['document'].get('response', []) if matches(x, snapshot, basketball=True)]
