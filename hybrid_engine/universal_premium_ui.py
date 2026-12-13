@@ -14,26 +14,38 @@ from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
 
 def _canonical_market_label(snapshot):
-    """One conservative provider-pair label shared by every Telegram market panel."""
+    """Display entity-level line corroboration, never inventory breadth."""
     prediction = snapshot.get("prediction") or {}
     decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     evidence = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     state = evidence.get("market_state") or {}
-    pair_status = state.get("full_game_total_and_home_handicap")
-    overall_status = state.get("status")
-    # An explicit contradiction outranks any optimistic summary flag.
-    if pair_status == "ÇELİŞKİ" or overall_status == "CONFLICT":
+    if state.get("code") == "FIXTURE_OR_MARKET_CONFLICT" or state.get("status") == "ÇELİŞKİ":
         return "ÇELİŞKİ"
-    allowed = {"ÇOKLU KAYNAK DOĞRULANDI", "TEK KAYNAK", "DOĞRULANMADI", "VERİ YOK"}
-    if pair_status in allowed:
-        return pair_status
-    decision_status = decision.get("market_status")
-    if decision_status in allowed:
-        return decision_status
-    if overall_status == "MULTI_SOURCE_QUOTES":
+    line_status = state.get("line_consensus_status")
+    if line_status == "VERIFIED_MULTI_SOURCE_LINE":
         return "ÇOKLU KAYNAK DOĞRULANDI"
-    if overall_status == "SINGLE_SOURCE_UNCONFIRMED":
+    if line_status == "MULTI_SOURCE_COVERAGE_NO_EXACT_LINE_CONSENSUS":
+        return "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK"
+    if line_status == "SINGLE_SOURCE_UNCONFIRMED":
         return "TEK KAYNAK"
+    if line_status == "VERİ YOK":
+        return "VERİ YOK"
+    # Legacy snapshots lack entity-level line consensus. Preserve their
+    # single/empty coverage diagnostics, but never infer corroboration from
+    # aggregate MULTI_SOURCE_QUOTES or a source inventory count.
+    decision_status = decision.get("market_status")
+    if decision_status == "ÇELİŞKİ":
+        return "ÇELİŞKİ"
+    if state.get("status") == "VERİ YOK" or (
+            state.get("quote_count") == 0 and state.get("provider_count", 0) == 0):
+        return "VERİ YOK"
+    provider_count = state.get("provider_count")
+    pair_count = state.get("full_game_pair_provider_count")
+    if provider_count == 1 or pair_count == 1 or decision_status == "TEK KAYNAK":
+        return "TEK KAYNAK"
+    if (isinstance(provider_count, int) and provider_count > 1) or (
+            isinstance(pair_count, int) and pair_count > 1):
+        return "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK"
     return "DOĞRULANMADI"
 
 

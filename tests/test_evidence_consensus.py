@@ -53,6 +53,12 @@ class EvidenceConsensusTests(unittest.TestCase):
         self.assertEqual(result["source_count"], 16)
         self.assertEqual(result["rejected_source_count"], 3)
         self.assertEqual(len(result["sources"]), 16)
+        self.assertEqual(result["status"], "SOURCE_INVENTORY_ONLY")
+
+    def test_single_source_inventory_keeps_single_source_unconfirmed(self):
+        result = source_inventory([dict(source="ESPN")])
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["source_count"], 1)
 
     def test_market_coverage_counts_sources_only_on_exact_line_identity(self):
         rows = [
@@ -64,12 +70,29 @@ class EvidenceConsensusTests(unittest.TestCase):
                               source_provider="API_BASKETBALL", bookmaker_id="book-b")),
         ]
         result = summarize_market_coverage(rows)
-        self.assertEqual(result["status"], "MULTI_SOURCE_QUOTES")
+        self.assertEqual(result["status"], "VERIFIED_MULTI_SOURCE_LINE")
         exact = next(x for x in result["entities"] if x["identity"]["line"] == 220.5)
         self.assertEqual(exact["source_count"], 2)
-        self.assertEqual(exact["status"], "MULTI_SOURCE_QUOTES")
+        self.assertEqual(exact["status"], "VERIFIED_MULTI_SOURCE_LINE")
         other = next(x for x in result["entities"] if x["identity"]["line"] == 221.5)
         self.assertEqual(other["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["status"], "VERIFIED_MULTI_SOURCE_LINE")
+
+    def test_inventory_breadth_never_claims_entity_consensus(self):
+        result = source_inventory([dict(source="ESPN"), dict(source="NBA_OFFICIAL_PDF")])
+        self.assertEqual(result["status"], "SOURCE_INVENTORY_ONLY")
+        self.assertEqual(result["source_count"], 2)
+
+    def test_multiple_sources_on_different_lines_are_not_line_consensus(self):
+        rows = [
+            dict(payload=dict(fixture_id="f1", period="FULL", market="TOTAL", line=220.5,
+                              source_provider="IDDAA")),
+            dict(payload=dict(fixture_id="f1", period="FULL", market="TOTAL", line=221.5,
+                              source_provider="THE_ODDS_API")),
+        ]
+        result = summarize_market_coverage(rows)
+        self.assertEqual(result["status"], "MULTI_SOURCE_COVERAGE_NO_EXACT_LINE_CONSENSUS")
+        self.assertTrue(all(x["status"] == "SINGLE_SOURCE_UNCONFIRMED" for x in result["entities"]))
 
     def test_market_coverage_accepts_typed_quote_evidence(self):
         quote=SimpleNamespace(payload=dict(fixture_id="f1",period="FULL",market="TOTAL",
@@ -77,6 +100,7 @@ class EvidenceConsensusTests(unittest.TestCase):
         result=summarize_market_coverage([quote])
         self.assertEqual(result["status"],"SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(result["sources"],["THE_ODDS_API"])
+        self.assertEqual(result["status"],"SINGLE_SOURCE_UNCONFIRMED")
 
 
 if __name__ == "__main__":

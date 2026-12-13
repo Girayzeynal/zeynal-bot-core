@@ -7,7 +7,7 @@ class EvidenceMaturityTests(unittest.TestCase):
     def test_early_single_source_is_visible_but_unconfirmed(self):
         result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 3 * 86400,
             observations=[{"source": "ESPN", "status": "Questionable"}])
-        self.assertEqual(result["status"], "ÖN SİNYAL")
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(result["tier"], "PRE_SIGNAL_EARLY")
         self.assertFalse(result["model_effect_applied"])
         self.assertEqual(result["uncertainty"], "HIGH")
@@ -16,15 +16,28 @@ class EvidenceMaturityTests(unittest.TestCase):
         result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 1800,
             observations=[{"source": "ESPN"}])
         self.assertEqual(result["tier"], "PRE_SIGNAL_LATE")
-        self.assertEqual(result["status"], "ÖN SİNYAL")
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
 
     def test_official_clock_and_observation_are_required_for_confirmed_tier(self):
         yes = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
             observations=[{"source": "NBA_OFFICIAL_PDF"}], official_clock_verified=True)
         no = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
             observations=[{"source": "NBA_OFFICIAL_PDF"}], official_clock_verified=False)
-        self.assertEqual(yes["tier"], "CONFIRMED_EVIDENCE")
+        self.assertEqual(yes["tier"], "PRE_SIGNAL_EARLY")
         self.assertEqual(no["tier"], "PRE_SIGNAL_EARLY")
+
+    def test_roster_requires_same_player_two_source_consensus_and_official_clock(self):
+        rows = [
+            {"fixture_id":"f1","team_id":"h","player_id":"p1","status":"OUT","source":"ESPN"},
+            {"fixture_id":"f1","team_id":"h","player_id":"p1","status":"OUT","source":"NBA_OFFICIAL_PDF"},
+        ]
+        verified = roster_maturity(now_utc=1000, tipoff_utc=100000,
+            observations=rows, official_clock_verified=True, consensus_status="CONSENSUS")
+        no_clock = roster_maturity(now_utc=1000, tipoff_utc=100000,
+            observations=rows, official_clock_verified=False, consensus_status="CONSENSUS")
+        self.assertEqual(verified["status"], "ÇOKLU KAYNAK DOĞRULANDI")
+        self.assertEqual(verified["tier"], "CONFIRMED_EVIDENCE")
+        self.assertEqual(no_clock["tier"], "PRE_SIGNAL_EARLY")
 
     def test_conflict_dominates_and_never_applies_effect(self):
         result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
@@ -64,10 +77,21 @@ class EvidenceMaturityTests(unittest.TestCase):
                          "market": "HOME_HANDICAP", "line": -7.5}},
         ]
         result = market_evidence_state(quotes=quotes)
-        self.assertEqual(result["status"], "DOĞRULANMIŞ TEKLİF")
+        self.assertEqual(result["status"], "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK")
         self.assertEqual(result["provider_count"], 2)
-        self.assertEqual(result["full_game_total_and_home_handicap"], "DOĞRULANMIŞ TEKLİF")
+        self.assertEqual(result["full_game_total_and_home_handicap"], "ÇOKLU KAYNAK KAPSAMI")
         self.assertEqual(result["full_game_pair_provider_count"], 2)
+
+    def test_exact_same_market_line_from_two_providers_is_verified(self):
+        quotes = [
+            {"payload": {"fixture_id": "f1", "source_provider": "THE_ODDS_API",
+                         "period": "FULL", "market": "TOTAL", "line": 220.5}},
+            {"payload": {"fixture_id": "f1", "source_provider": "IDDAA",
+                         "period": "FULL", "market": "TOTAL", "line": 220.5}},
+        ]
+        result = market_evidence_state(quotes=quotes)
+        self.assertEqual(result["status"], "ÇOKLU KAYNAK DOĞRULANDI")
+        self.assertEqual(result["code"], "VERIFIED_MULTI_SOURCE_LINE")
 
     def test_missing_one_side_does_not_claim_joint_full_game_coverage(self):
         quotes = [
@@ -77,7 +101,7 @@ class EvidenceMaturityTests(unittest.TestCase):
                          "market": "HOME_HANDICAP", "line": -7.5}},
         ]
         result = market_evidence_state(quotes=quotes)
-        self.assertEqual(result["status"], "DOĞRULANMIŞ TEKLİF")
+        self.assertEqual(result["status"], "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK")
         self.assertEqual(result["full_game_pair_provider_count"], 0)
         self.assertEqual(result["full_game_total_and_home_handicap"], "VERİ YOK")
 

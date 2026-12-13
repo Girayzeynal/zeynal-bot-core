@@ -206,7 +206,7 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertEqual(len(packet["pre_signals"]), 1)
         self.assertEqual(packet["pre_signals"][0]["evidence_tier"], "PRE_SIGNAL_EARLY")
         self.assertFalse(packet["pre_signals"][0]["model_effect_applied"])
-        self.assertEqual(packet["evidence_maturity"]["status"], "ÖN SİNYAL")
+        self.assertEqual(packet["evidence_maturity"]["status"], "SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(packet["diagnostics"]["candidate_block_reason"], "UNVERIFIED_NO_PLAYER_INPUTS")
 
 

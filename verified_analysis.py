@@ -74,6 +74,55 @@ def _admit_market_quotes(observations, target, prediction_generated_at_utc):
     return admitted, rejected
 
 
+def _admit_espn_market_quotes(receipts, target, prediction_generated_at_utc):
+    """Admit only already-cached ESPN scoreboard quotes; never fetch or persist."""
+    from hybrid_engine.observed_markets import observe_espn
+    admitted = []
+    rejected = 0
+    provider_fixture_ids = {str(x) for x in target.get("provider_fixture_ids", [])}
+    for receipt in receipts or []:
+        try:
+            if (not isinstance(receipt, dict) or receipt.get("provider") != "ESPN" or
+                    receipt.get("status") != "DOCUMENT_RECEIVED" or receipt.get("http_status") != 200 or
+                    not isinstance(receipt.get("document"), dict) or
+                    digest(receipt["document"]) != receipt.get("document_sha256")):
+                raise ValueError("ESPN_MARKET_RECEIPT_INVALID")
+            observed = observe_espn(receipt, now_utc=prediction_generated_at_utc)
+            for row in observed.get("quotes", []):
+                payload = row.get("payload") if isinstance(row, dict) else None
+                if not isinstance(payload, dict) or row.get("sha256") != digest(payload):
+                    rejected += 1
+                    continue
+                if (payload.get("league") != target.get("league") or
+                        payload.get("season") != target.get("season") or
+                        payload.get("fixture_id") != target.get("fixture_id") or
+                        str(payload.get("provider_fixture_id")) not in provider_fixture_ids or
+                        payload.get("fixture_start_utc") != target.get("fixture_start_utc") or
+                        payload.get("home_team_id") != target.get("home_team_id") or
+                        payload.get("away_team_id") != target.get("away_team_id") or
+                        payload.get("source_url") != receipt.get("source_url") or
+                        type(payload.get("observed_at_utc")) is not int or
+                        type(payload.get("ingested_at_utc")) is not int or
+                        not (0 < payload["observed_at_utc"] <= payload["ingested_at_utc"] <=
+                             prediction_generated_at_utc) or
+                        prediction_generated_at_utc - payload["observed_at_utc"] > 300 or
+                        prediction_generated_at_utc >= target["fixture_start_utc"] - 300):
+                    rejected += 1
+                    continue
+                # Explicit provider identity is required by entity-level consensus.
+                # The source remains an observed ESPN feed, not a signed bookmaker
+                # quote; settlement_scope and closing_time_verified stay unchanged.
+                payload["source_provider"] = "ESPN"
+                row["sha256"] = digest(payload)
+                admitted.append(row)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            rejected += 1
+    unique = {}
+    for row in admitted:
+        unique[row["sha256"]] = row
+    return list(unique.values()), rejected
+
+
 def _iddaa_status_code(message):
     """Separate missing fixture from source transport, cooldown and cutoff."""
     value = str(message or '').casefold()
@@ -114,8 +163,8 @@ def _market_window_clock_views(window):
     return result
 
 
-def _collect_market_evidence(target, iddaa_bulletin=None):
-    """Collect existing IDDAA + native API adapters under their existing budgets."""
+def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
+    """Collect current provider quotes plus already-cached ESPN observations; no new ESPN request."""
     from hybrid_engine.provider_access import shared_provider_access
     from hybrid_engine.provider_bridge import ProviderBridge
     from hybrid_engine.evidence_consensus import summarize_market_coverage
@@ -160,8 +209,11 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             report = bridge.collect(context, finalize_prediction_clock=True)
             fallback_quotes,fallback_status=iddaa_future.result()
         generated = report.get("prediction_utc")
+        espn_quotes, espn_rejected = _admit_espn_market_quotes(
+            espn_receipts, target, generated if type(generated) is int else now)
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
+            fallback_quotes.extend(espn_quotes)
             summary=summarize_market_coverage(fallback_quotes)
             from hybrid_engine.evidence_maturity import market_evidence_state
             provider_rows=report.get("providers") or {}
@@ -176,11 +228,14 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             odds_error=(odds_failure.get("error_codes") or [None])[0] or odds_status
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
                         (odds_status or report.get("status", "MARKET_EVIDENCE_UNAVAILABLE")),
-                        quotes=fallback_quotes, rejected=0, source_pin=None,
+                        quotes=fallback_quotes, rejected=espn_rejected, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
-                            source_summary=summary,market_state=market_state,provider_sources=provider_sources,
+                            source_summary=summary,market_state=market_state,
+                            provider_sources=provider_sources+([dict(source="ESPN",status="CACHED_SCOREBOARD_QUOTES",
+                                quote_count=len(espn_quotes))] if espn_quotes else []),
+                            espn_market_quote_count=len(espn_quotes),espn_market_rejected=espn_rejected,
                             provider_status=odds_status,error_code=odds_error,
                             http_status=odds_failure.get("http_status"),
                             auth_fallback_status=odds_failure.get("auth_fallback_status")))
@@ -194,6 +249,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         provider = saved.get("providers", {}).get("THE_ODDS_API", {})
         quotes, rejected = _admit_market_quotes(provider.get("observations", []), target, generated)
         quotes.extend(fallback_quotes)
+        quotes.extend(espn_quotes)
+        rejected += espn_rejected
         fixture_diag = provider.get("fixture_diagnostic")
         summary=summarize_market_coverage(quotes)
         fixture_clock=dict(
@@ -224,8 +281,11 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
             iddaa_status=fallback_status,
             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
             source_summary=summary,
-            provider_sources=[dict(source=k) for k,v in saved.get("providers",{}).items()
-                if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")])
+            provider_sources=([dict(source=k) for k,v in saved.get("providers",{}).items()
+                if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")]+
+                ([dict(source="ESPN",status="CACHED_SCOREBOARD_QUOTES",quote_count=len(espn_quotes))]
+                 if espn_quotes else [])),
+            espn_market_quote_count=len(espn_quotes),espn_market_rejected=espn_rejected)
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
@@ -325,28 +385,25 @@ def _collect_roster_evidence(target, reviewer):
     from hybrid_engine.evidence_consensus import summarize_observations, source_inventory
     source_consensus = summarize_observations(normalized,
         entity_fields=("fixture_id","team_id","player_id"),value_field="status")
-    consensus_by_player = {(x["entity"]["team_id"],x["entity"]["player_id"]):x
+    consensus_by_player = {(x["entity"]["fixture_id"],x["entity"]["team_id"],x["entity"]["player_id"]):x
         for x in source_consensus["entities"]}
     candidates = []
     for (team_id, player_id), rows in paired.items():
         consensus = consensus_by_player.get((target["fixture_id"],team_id,player_id),{})
-        # Conflicting publishers are never resolved by picking the official row
-        # or by majority vote; retain the conflict in diagnostics only.
-        if consensus.get("status") == "CONFLICT":
+        # Candidate admission is stricter than preliminary display: only an
+        # exact same-player, same-status two-source consensus may proceed.
+        # Single-source rows remain visible as unconfirmed pre-signals only.
+        if consensus.get("status") != "CONSENSUS":
             continue
         by_source = {x["source"]:x for x in rows}
         pdf = by_source.get("NBA_OFFICIAL_PDF")
         espn = by_source.get("ESPN")
-        # Official NBA OUT/DOUBTFUL is exposed to the S2 evidence gate even
-        # when ESPN corroboration or rotation minutes are absent. The player
-        # input gate still refuses score adjustment until all rotation proofs
-        # are independently present.
-        if not pdf or pdf["status"] not in ("OUT","DOUBTFUL"):
+        if (not pdf or not espn or pdf["status"] not in ("OUT","DOUBTFUL") or
+                espn["status"] != pdf["status"] or
+                type(pdf["observed_at_utc"]) is not int or
+                type(espn["observed_at_utc"]) is not int):
             continue
-        if type(pdf["observed_at_utc"]) is not int:
-            continue
-        corroborated = bool(espn and espn["status"] == pdf["status"] and
-                            type(espn["observed_at_utc"]) is int)
+        corroborated = True
         source_hashes = [pdf["source_sha256"]]
         if corroborated:
             source_hashes.append(espn["source_sha256"])
@@ -395,7 +452,8 @@ def _collect_roster_evidence(target, reviewer):
         conflict=(consensus.get("status")=="CONFLICT" or len(statuses)>1)
         maturity=roster_maturity(now_utc=evidence_available_at_utc,
             tipoff_utc=target["fixture_start_utc"],observations=rows,
-            official_clock_verified=confirmed,conflict=conflict)
+            official_clock_verified=confirmed,conflict=conflict,
+            consensus_status=consensus.get("status","SINGLE_SOURCE_UNCONFIRMED"))
         if maturity["tier"]=="CONFIRMED_EVIDENCE" and player_id and (team_id,player_id) in candidate_keys:
             continue
         latest=max(rows,key=lambda x:(x.get("observed_at_utc") or 0,x.get("published_at_utc") or 0))
@@ -405,10 +463,15 @@ def _collect_roster_evidence(target, reviewer):
             evidence_tier=maturity["tier"],uncertainty=maturity["uncertainty"],
             sources=maturity.get("sources",[]),delta_seconds=maturity.get("delta_seconds"),
             model_effect_applied=False))
+    entity_rows=source_consensus.get("entities",[])
+    all_entities_consensus=bool(entity_rows) and all(x.get("status")=="CONSENSUS" for x in entity_rows)
     roster_maturity_summary=roster_maturity(now_utc=evidence_available_at_utc,
         tipoff_utc=target["fixture_start_utc"],observations=normalized,
         official_clock_verified=review.get("official_pdf_clock_verified") is True,
-        conflict=bool(source_consensus.get("counts",{}).get("CONFLICT",0)))
+        conflict=bool(source_consensus.get("counts",{}).get("CONFLICT",0)),
+        consensus_status=("CONFLICT" if source_consensus.get("counts",{}).get("CONFLICT",0)
+                          else "CONSENSUS" if all_entities_consensus
+                          else "SINGLE_SOURCE_UNCONFIRMED"))
     roster_source_rows=[]
     for receipt in receipts:
         url=receipt.get("url","")
@@ -451,6 +514,7 @@ def _collect_roster_evidence(target, reviewer):
             candidate_block_reason=(None if candidates else
                 "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
                 else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
+                else "SINGLE_SOURCE_UNCONFIRMED" if source_consensus.get("counts",{}).get("SINGLE_SOURCE_UNCONFIRMED",0)
                 else "NO_VERIFIED_OFFICIAL_OUT_DOUBTFUL_PLAYER_IDS")))
 
 
@@ -714,7 +778,10 @@ class VerifiedAnalyzeService:
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,input_clocks=inputs)
             try:
-                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target,self._iddaa_bulletin)
+                cached_espn_receipts=[deepcopy(value) for (provider,url),value in self.cache.items()
+                    if provider=="ESPN" and "/apis/site/v2/sports/basketball/nba/scoreboard?" in url]
+                market_evidence=await asyncio.to_thread(_collect_market_evidence,market_target,
+                    self._iddaa_bulletin,cached_espn_receipts)
                 prediction_generated_at_utc=market_evidence.get('prediction_generated_at_utc') or int(time.time())
             except Exception as exc:
                 prediction_generated_at_utc=int(time.time())

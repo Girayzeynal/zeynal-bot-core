@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from verified_analysis import _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence, render_analysis
+from verified_analysis import _admit_espn_market_quotes, _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence, render_analysis
 from hybrid_engine.player_inputs import assess_player_input_eligibility
 from live_analysis_ledger import LiveAnalysisLedger
 
@@ -26,6 +26,35 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
             admitted, rejected = _admit_market_quotes([{}, {}, {}], self.target, 1200)
         self.assertEqual(admitted, [good])
         self.assertEqual(rejected, 2)
+
+    def test_cached_espn_market_quote_requires_exact_fixture_and_clock(self):
+        from core.team_identity import digest
+        target=dict(self.target,provider_fixture_ids=["fixture-provider"],league="NBA",
+            season="2026/2027",home_team_id="h1",away_team_id="a1")
+        url="https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261214"
+        document={"events":[]}
+        receipt=dict(provider="ESPN",status="DOCUMENT_RECEIVED",http_status=200,
+            source_url=url,document=document,document_sha256=digest(document),
+            observed_at_utc=1100,ingested_at_utc=1110)
+        def quote(fixture="fixture-x", observed=1100):
+            payload=dict(league="NBA",season="2026/2027",fixture_id=fixture,
+                provider_fixture_id="fixture-provider",fixture_start_utc=2000,
+                home_team_id="h1",away_team_id="a1",market="TOTAL",line=220.5,
+                bookmaker_id="book-1",bookmaker="Synthetic",source_url=url,
+                document_sha256=receipt["document_sha256"],observed_at_utc=observed,
+                ingested_at_utc=1110,settlement_scope="UNKNOWN",
+                closing_time_verified=False)
+            return dict(payload=payload,sha256=digest(payload))
+        with patch("hybrid_engine.observed_markets.observe_espn",
+                   return_value={"quotes":[quote(),quote("wrong-fixture"),quote(observed=1300)]}) as observe:
+            admitted,rejected=_admit_espn_market_quotes([receipt],target,1200)
+        observe.assert_called_once_with(receipt,now_utc=1200)
+        self.assertEqual(len(admitted),1)
+        self.assertEqual(rejected,2)
+        self.assertEqual(admitted[0]["payload"]["source_provider"],"ESPN")
+        self.assertEqual(admitted[0]["sha256"],digest(admitted[0]["payload"]))
+        self.assertEqual(admitted[0]["payload"]["settlement_scope"],"UNKNOWN")
+        self.assertFalse(admitted[0]["payload"]["closing_time_verified"])
 
     def test_five_minute_cutoff_prevents_any_market_provider_call(self):
         with patch("hybrid_engine.provider_bridge.ProviderBridge") as bridge:
@@ -128,7 +157,7 @@ class SourceInventorySeparationTests(unittest.TestCase):
         self.assertEqual(model["sources"],["ESPN"])
         self.assertEqual(model["status"],"SINGLE_SOURCE_UNCONFIRMED")
         self.assertEqual(evidence["sources"],["ESPN","THE_ODDS_API","NBA_OFFICIAL_PDF"])
-        self.assertEqual(evidence["status"],"MULTI_SOURCE")
+        self.assertEqual(evidence["status"],"SOURCE_INVENTORY_ONLY")
 
 
 class ImmutableRecordHashTests(unittest.TestCase):
@@ -149,6 +178,28 @@ class ImmutableRecordHashTests(unittest.TestCase):
             reread = ledger.get("NBA", "fixture-hash", "d"*64)
             self.assertEqual(digest(reread), expected)
 
+
+    def test_single_official_roster_source_stays_unconfirmed_and_never_becomes_candidate(self):
+        pdf_url="https://official.nba.com/injury-report/test.pdf"
+        class FakeReviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",observed_at_utc=116,
+                    official_pdf_clock_verified=True,official_extraction_status="PARSED_TABLE_ROWS",
+                    official_parsed_rows=1,official_fixture_rows=1,
+                    sources=[dict(url=pdf_url,body_sha256="b"*64,observed_at_utc=116)],
+                    official_report=dict(source_url=pdf_url,report_timestamp_utc=105),
+                    records=[dict(team_id="h1",player_id="p1",player_name="Player One",
+                                  status="Out",source="NBA_OFFICIAL_PDF")])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=300,
+            prediction_generated_at_utc=110,model_digest="d"*64,
+            home_team_id="h1",away_team_id="a1",
+            home={"provider_id":"h1"},away={"provider_id":"a1"})
+        packet=_collect_roster_evidence(target,FakeReviewer())
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertEqual(packet["diagnostics"]["candidate_block_reason"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(packet["pre_signals"][0]["source_status"],"SINGLE_SOURCE_UNCONFIRMED")
+        self.assertFalse(packet["model_input"])
 
     def test_conflicting_independent_roster_sources_block_player_candidate(self):
         from hybrid_engine.current_roster import PREFIX
