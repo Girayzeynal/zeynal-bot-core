@@ -13,6 +13,26 @@ from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
 
+def _canonical_market_label(snapshot):
+    """One honest provider-pair label shared by every Telegram market panel."""
+    prediction = snapshot.get("prediction") or {}
+    decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
+    evidence = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
+    state = evidence.get("market_state") or {}
+    allowed = {"ÇOKLU KAYNAK DOĞRULANDI", "TEK KAYNAK", "ÇELİŞKİ", "DOĞRULANMADI", "VERİ YOK"}
+    for value in (decision.get("market_status"), state.get("full_game_total_and_home_handicap"),
+                  state.get("status")):
+        if value in allowed:
+            return value
+        if value == "MULTI_SOURCE_QUOTES":
+            return "ÇOKLU KAYNAK DOĞRULANDI"
+        if value == "SINGLE_SOURCE_UNCONFIRMED":
+            return "TEK KAYNAK"
+        if value == "CONFLICT":
+            return "ÇELİŞKİ"
+    return "DOĞRULANMADI" if decision.get("market_verified") is not True else "TEK KAYNAK"
+
+
 def _periods(snapshot):
     prediction = snapshot["prediction"]
     lines = ["📊 <b>PERİYOTLAR | KAYITLI PROJEKSİYON</b>",
@@ -61,7 +81,7 @@ def _periods(snapshot):
             " | eşitlik bozma: düşük gözlenen varyans, ardından erken periyot.")
     lines.append("Tarihsel eşleşme satırları: ham tarihsel temel; dinlenme etkisi bu satırlara geri dağıtılmaz.")
     market_state = ((prediction.get("multilayer") or {}).get("market_decision") or {})
-    lines.append("Ortak piyasa durumu: " + html.escape(str(market_state.get("market_status", "DOĞRULANMADI")))
+    lines.append("Ortak piyasa durumu: " + html.escape(_canonical_market_label(snapshot))
                  + " | " + html.escape(str(market_state.get("decision", "LEAN — PLAY DEĞİL"))))
     rest = (prediction.get("multilayer") or {}).get("rest_adjustment") or {}
     if rest:
@@ -184,7 +204,7 @@ def _sections(snapshot, timeline_info):
     market_diag = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     market_state = market_diag.get("market_state") or {}
     market_verified = market_decision.get("market_verified") is True
-    market_label = market_state.get("status") or ("DOĞRULANDI" if market_verified else "DOĞRULANMADI")
+    market_label = _canonical_market_label(snapshot)
     model_total = prediction.get("total")
     model_spread = prediction.get("margin")
     market_total = market_decision.get("market_total")
@@ -197,7 +217,9 @@ def _sections(snapshot, timeline_info):
         ]
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
             market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
-            market_lines.append(f"Ev farkı / handikap karşılaştırması · Model {model_spread:+.2f} | Piyasa medyanı {market_spread:+.2f}")
+            implied_margin = market_decision.get("market_implied_home_margin")
+            market_lines.append(f"Ev marjı / handikap · Model {model_spread:+.2f} | Piyasa çizgisi {market_spread:+.2f}"
+                                + (f" | çizginin ima ettiği ev marjı {float(implied_margin):+.2f}" if type(implied_margin) in (int, float) else ""))
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
         if market_decision.get("p_fair_total_over") is not None:
