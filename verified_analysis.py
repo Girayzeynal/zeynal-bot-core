@@ -132,7 +132,13 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         pin = report.get("source_pin")
         if not isinstance(pin, str) or len(pin) != 64:
             summary=summarize_market_coverage(fallback_quotes)
-            provider_sources=[dict(source=k) for k,v in (report.get("providers") or {}).items()
+            from hybrid_engine.evidence_maturity import market_evidence_state
+            provider_rows=report.get("providers") or {}
+            market_state=market_evidence_state(quotes=fallback_quotes,
+                provider_statuses=[provider_rows.get("THE_ODDS_API",{}).get("status"),fallback_status],
+                fixture_conflict=any("CONFLICT" in str(provider_rows.get("THE_ODDS_API",{}).get(k,""))
+                    for k in ("status","error_codes")))
+            provider_sources=[dict(source=k) for k,v in provider_rows.items()
                 if v.get("status") not in ("KEY_NOT_AVAILABLE_IN_TEST_PROCESS","NOT_CONFIGURED")]
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
                         report.get("status", "MARKET_EVIDENCE_UNAVAILABLE"),
@@ -140,7 +146,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
-                            source_summary=summary,provider_sources=provider_sources,
+                            source_summary=summary,market_state=market_state,provider_sources=provider_sources,
                             error_code=report.get("status")))
         saved = bridge.read_receipt(pin)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
@@ -762,9 +768,15 @@ def render_analysis(p):
         consensus=roster_diag.get('source_consensus',{})
         roster_sources=roster_diag.get('source_inventory',{})
         lines.append(f"Kadrolar: {esc(roster_diag.get('outcome','NOT_RECORDED'))} | {esc(consensus.get('status','VERİ YOK'))} | aktif kaynak {roster_sources.get('source_count',0)}/16 ({esc(', '.join(roster_sources.get('sources',[])) or 'VERİ YOK')}) | uzlaşma {consensus.get('counts',{}).get('CONSENSUS',0)} | çelişki {consensus.get('counts',{}).get('CONFLICT',0)} | tek kaynak {consensus.get('counts',{}).get('SINGLE_SOURCE_UNCONFIRMED',0)} | durum {esc(roster_diag.get('error_code') or p.get('roster_evidence',{}).get('status','UNKNOWN'))}")
+        maturity=roster_diag.get('evidence_maturity',{})
+        lines.append(f"Kadro bilgi olgunluğu: {esc(maturity.get('status','VERİ YOK'))} | katman {esc(maturity.get('tier','NO_OBSERVATION'))} | maça kalan Δt {maturity.get('delta_seconds')} sn | belirsizlik {esc(maturity.get('uncertainty','HIGH'))}")
+        for signal in p.get('roster_evidence',{}).get('pre_signals',[])[:12]:
+            lines.append(f"ÖN SİNYAL · {esc(signal.get('player','Oyuncu kimliği yok'))} | {esc(signal.get('status','DURUM YOK'))} | {esc(signal.get('source_status','ÖN SİNYAL'))} | kaynak {esc(', '.join(signal.get('sources',[])) or 'VERİ YOK')} | model etkisi YOK")
         lines.append(f"NBA RESMÎ PDF: aşama {esc(roster_diag.get('official_stage') or 'NOT_REACHED')} | kod {esc(roster_diag.get('official_code') or 'NO_CODE')} | ayrıştırılan satır {roster_diag.get('official_parsed_rows',0)} | maç satırı {roster_diag.get('official_fixture_rows',0)} | saat doğrulandı {'EVET' if roster_diag.get('official_pdf_clock_verified') is True else 'HAYIR'} | en güncel rapor doğrulandı {'EVET' if roster_diag.get('latest_report_verified') is True else 'HAYIR'}")
         lines.append(f"Rotasyon: {esc(rotation_diag.get('outcome','NOT_RECORDED'))} | kaynak {esc(rotation_diag.get('source_consensus_status','VERİ YOK'))} ({rotation_diag.get('independent_source_count',0)}) | aday {rotation_diag.get('candidates_before',0)} → {rotation_diag.get('candidates_after',0)} | gereken geçmiş maç {rotation_diag.get('required_games',6)} | neden {esc(rotation_diag.get('error_code') or 'YOK')}")
         market_sources=market_diag.get('source_summary',{})
+        market_state=market_diag.get('market_state',{})
+        lines.append(f"Piyasa kanıt durumu: {esc(market_state.get('status','VERİ YOK'))} | {esc(market_state.get('code','NO_VERIFIED_EXACT_MARKET_QUOTE'))} | doğrulanmış teklif {market_state.get('quote_count',0)}")
         lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | {esc(market_sources.get('status','VERİ YOK'))} | kaynak {market_sources.get('source_count',0)} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | IDDAA {esc(market_diag.get('iddaa_status','NOT_CONFIGURED'))} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
         if market_diag.get('fixture_reason'):
             lines.append('Piyasa alt nedeni: '+esc(market_diag['fixture_reason']))
