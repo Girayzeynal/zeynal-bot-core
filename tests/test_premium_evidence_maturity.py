@@ -55,6 +55,16 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
             },
         )
 
+    def test_provider_window_uses_one_utc_instant_for_tsi_and_et(self):
+        from verified_analysis import _market_window_clock_views
+        result = _market_window_clock_views({
+            "commenceTimeFrom": "2026-12-13T20:00:00Z",
+            "commenceTimeTo": "2026-12-13T20:30:00Z",
+        })
+        self.assertEqual(result["commenceTimeFrom"]["utc"], "2026-12-13T20:00:00+00:00")
+        self.assertEqual(result["commenceTimeFrom"]["tsi"], "2026-12-13T23:00:00+03:00")
+        self.assertEqual(result["commenceTimeFrom"]["et"], "2026-12-13T15:00:00-05:00")
+
     def test_single_source_and_joint_full_game_coverage_are_explicit(self):
         sections = _sections(self._snapshot(), "test")
         market = sections["market"]
