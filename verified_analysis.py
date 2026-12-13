@@ -160,12 +160,17 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         quotes.extend(fallback_quotes)
         fixture_diag = provider.get("fixture_diagnostic")
         summary=summarize_market_coverage(quotes)
+        fixture_clock=dict(
+            fixture_start_utc=datetime.fromtimestamp(target["fixture_start_utc"],timezone.utc).isoformat(),
+            fixture_start_tsi=datetime.fromtimestamp(target["fixture_start_utc"],IST).isoformat(),
+            fixture_start_et=datetime.fromtimestamp(target["fixture_start_utc"],ZoneInfo("America/New_York")).isoformat(),
+            provider_window_utc=provider.get("discovery_window"))
         from hybrid_engine.evidence_maturity import market_evidence_state
         market_state=market_evidence_state(quotes=quotes,
             provider_statuses=[provider.get("status"),fallback_status],
             fixture_conflict=bool(fixture_diag and fixture_diag.get("reason") in
                 ("ONLY_REVERSED_PAIR_FOUND","AMBIGUOUS_EXACT_MATCH","MATCHING_TEAMS_DIFFERENT_START")))
-        diagnostic = dict(stage="EVENT_DISCOVERY", market_state=market_state,
+        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
             provider_status=provider.get("status"),
             error_code=(provider.get("error_codes") or [None])[0],
             fixture_reason=(fixture_diag or {}).get("reason"),
@@ -234,8 +239,9 @@ def _collect_roster_evidence(target, reviewer):
             review.get("official_pdf_clock_verified") is True)
         item["player_name"] = str(row.get("player_name") or row.get("player_id") or "Kimliği eşleşmeyen oyuncu")
         normalized.append(dict(fixture_id=target["fixture_id"],team_id=item["team_id"],
-            player_id=item["player_id"],status=item["status"],published_at_utc=item["published_at_utc"],
-            source_url=item["source_url"],source=source))
+            player_id=item["player_id"],player_name=item["player_name"],status=item["status"],
+            published_at_utc=item["published_at_utc"],source_url=item["source_url"],source=source,
+            official_clock_verified=item["official_clock_verified"]))
         if item["player_id"]:
             paired.setdefault((item["team_id"],item["player_id"]),[]).append(item)
     # Source collection completes after initial preflight. Its receipt clock
@@ -293,25 +299,32 @@ def _collect_roster_evidence(target, reviewer):
     # Preliminary observations are surfaced independently from model candidates.
     # They are not passed to project_scores/player_inputs and never alter the frozen forecast.
     from hybrid_engine.evidence_maturity import roster_maturity
+    pre_signal_groups={}
+    for row in normalized:
+        identity=row.get("player_id") or ("NAME:"+re.sub(r"[^a-z0-9]+","",str(row.get("player_name","")).casefold()))
+        pre_signal_groups.setdefault((row["team_id"],identity),[]).append(row)
     pre_signals=[]
-    for (team_id, player_id), rows in paired.items():
-        consensus=consensus_by_player.get((target["fixture_id"],team_id,player_id),{})
+    candidate_keys={(c["team_id"],c["player_id"]) for c in candidates}
+    for (team_id, identity), rows in pre_signal_groups.items():
+        player_id=identity if not identity.startswith("NAME:") else None
+        consensus=consensus_by_player.get((target["fixture_id"],team_id,player_id),{}) if player_id else {}
         by_source={x["source"]:x for x in rows}
         official=by_source.get("NBA_OFFICIAL_PDF")
-        espn=by_source.get("ESPN")
         confirmed=bool(official and official.get("official_clock_verified"))
+        statuses={x["status"] for x in rows}
+        conflict=(consensus.get("status")=="CONFLICT" or len(statuses)>1)
         maturity=roster_maturity(now_utc=evidence_available_at_utc,
             tipoff_utc=target["fixture_start_utc"],observations=rows,
-            official_clock_verified=confirmed,conflict=consensus.get("status")=="CONFLICT")
-        if maturity["tier"]=="CONFIRMED_EVIDENCE" and (team_id,player_id) in {
-                (c["team_id"],c["player_id"]) for c in candidates}:
+            official_clock_verified=confirmed,conflict=conflict)
+        if maturity["tier"]=="CONFIRMED_EVIDENCE" and player_id and (team_id,player_id) in candidate_keys:
             continue
         latest=max(rows,key=lambda x:(x.get("observed_at_utc") or 0,x.get("published_at_utc") or 0))
         pre_signals.append(dict(team_id=team_id,player_id=player_id,
-            player=latest.get("player_name") or player_id,status=latest["status"],
-            source_status=maturity["status"],evidence_tier=maturity["tier"],
-            uncertainty=maturity["uncertainty"],sources=maturity.get("sources",[]),
-            delta_seconds=maturity.get("delta_seconds"),model_effect_applied=False))
+            player=latest.get("player_name") or player_id or "Kimliği eşleşmeyen oyuncu",
+            status=latest["status"],source_status=maturity["status"],
+            evidence_tier=maturity["tier"],uncertainty=maturity["uncertainty"],
+            sources=maturity.get("sources",[]),delta_seconds=maturity.get("delta_seconds"),
+            model_effect_applied=False))
     roster_maturity_summary=roster_maturity(now_utc=evidence_available_at_utc,
         tipoff_utc=target["fixture_start_utc"],observations=normalized,
         official_clock_verified=review.get("official_pdf_clock_verified") is True,
@@ -777,6 +790,11 @@ def render_analysis(p):
         market_sources=market_diag.get('source_summary',{})
         market_state=market_diag.get('market_state',{})
         lines.append(f"Piyasa kanıt durumu: {esc(market_state.get('status','VERİ YOK'))} | {esc(market_state.get('code','NO_VERIFIED_EXACT_MARKET_QUOTE'))} | doğrulanmış teklif {market_state.get('quote_count',0)}")
+        fixture_clock=market_diag.get('fixture_clock',{})
+        if fixture_clock:
+            lines.append('Fikstür saati UTC: '+esc(fixture_clock.get('fixture_start_utc','VERİ YOK'))+
+                ' | TSİ: '+esc(fixture_clock.get('fixture_start_tsi','VERİ YOK'))+
+                ' | ET: '+esc(fixture_clock.get('fixture_start_et','VERİ YOK')))
         lines.append(f"Piyasa: {esc(market_diag.get('outcome','NOT_RECORDED'))} | {esc(market_sources.get('status','VERİ YOK'))} | kaynak {market_sources.get('source_count',0)} | kabul {market_diag.get('accepted',0)} | ret {market_diag.get('rejected',0)} | IDDAA {esc(market_diag.get('iddaa_status','NOT_CONFIGURED'))} | durum {esc(market_diag.get('error_code') or market_diag.get('status','UNKNOWN'))}")
         if market_diag.get('fixture_reason'):
             lines.append('Piyasa alt nedeni: '+esc(market_diag['fixture_reason']))
