@@ -223,8 +223,11 @@ def _sections(snapshot, timeline_info):
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
             market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
             implied_margin = market_decision.get("market_implied_home_margin")
-            market_lines.append(f"Ev marjı / handikap · Model {model_spread:+.2f} | Piyasa çizgisi {market_spread:+.2f}"
-                                + (f" | çizginin ima ettiği ev marjı {float(implied_margin):+.2f}" if type(implied_margin) in (int, float) else ""))
+            market_lines.append(
+                f"Ev marjı (ev−dep) · Model {model_spread:+.2f}"
+                + f" | ham ev handikap çizgisi {market_spread:+.2f}"
+                + (f" | aynı eksende piyasanın ima ettiği ev marjı {float(implied_margin):+.2f}"
+                   if type(implied_margin) in (int, float) else " | piyasanın ima ettiği ev marjı doğrulanmadı"))
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
         if market_decision.get("p_fair_total_over") is not None:
@@ -250,7 +253,15 @@ def _sections(snapshot, timeline_info):
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
                    + " | durum: " + html.escape(str(market_diag.get("status", "VERİ YOK")))
-                   + " | hata: " + html.escape(str(market_diag.get("error_code") or "YOK"))
+                   + " | hata: " + html.escape(str(market_diag.get("error_code") or
+                       market_diag.get("provider_status") or
+                       (market_diag.get("status") if market_diag.get("status") in {
+                           "AUTHENTICATION_FAILED", "ACCESS_OR_PLAN_DENIED", "RATE_LIMITED",
+                           "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
+                           "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
+                           "LOCAL_DAILY_REQUEST_BUDGET"} else "YOK")))
+                   + (" | HTTP: " + str(market_diag.get("http_status"))
+                      if type(market_diag.get("http_status")) is int else "")
                    + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
@@ -320,9 +331,6 @@ def _sections(snapshot, timeline_info):
                    + " | model etkisi YOK")
     roster += ("\nÖn sinyaller ayrı inceleme kuyruğunda tutulur; S1/S2/S0_CAL uygunluk bayraklarına otomatik terfi etmez. "
                "Teyitli oyuncu kimliği, resmî saat, rotasyon ve kalibrasyon kapıları korunur.")
-    rejected_team_rows = roster_diag.get("cross_team_rejected_count")
-    if type(rejected_team_rows) is int:
-        roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
     rejected_team_rows = roster_diag.get("cross_team_rejected_count")
     if type(rejected_team_rows) is int:
         roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)

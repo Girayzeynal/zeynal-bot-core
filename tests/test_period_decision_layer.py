@@ -115,6 +115,22 @@ def test_home_spread_line_is_converted_to_home_margin_before_edge():
     assert result["market_status"] == "TEK KAYNAK"
 
 
+
+def test_positive_home_handicap_line_uses_same_home_margin_axis():
+    from hybrid_engine.period_decision_layer import _home_spread_line_to_expected_margin
+    quotes = [
+        {"payload": {"period":"FULL","market":"TOTAL","line":213.5,
+                     "source_provider":"THE_ODDS_API"}},
+        {"payload": {"period":"FULL","market":"HOME_HANDICAP","line":7.5,
+                     "handicap_orientation_verified":True,"source_provider":"THE_ODDS_API"}},
+    ]
+    result=market_consensus(quotes, model_total=215.68, model_margin=-4.82)
+    assert _home_spread_line_to_expected_margin(7.5) == pytest.approx(-7.5)
+    assert result["market_implied_home_margin"] == pytest.approx(-7.5)
+    assert result["edge_home_cover_points"] == pytest.approx(2.68)
+
+
+
 def test_market_requires_same_provider_for_total_and_home_handicap():
     quotes = [
         {"payload": {"period": "FULL", "market": "TOTAL", "line": 221.5,

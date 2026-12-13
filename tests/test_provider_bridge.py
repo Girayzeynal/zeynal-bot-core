@@ -467,6 +467,25 @@ if __name__ == '__main__':
 
 
 class SharedProviderAccessTests(unittest.TestCase):
+    def test_provider_auth_failure_preserves_code_and_http_status(self):
+        from hybrid_engine.provider_bridge import _provider_access_failure
+        result=_provider_access_failure(
+            {"status":"AUTHENTICATION_FAILED","http_status":401,"retry_after_seconds":300},
+            "SPORTS_CATALOG")
+        self.assertEqual(result["status"], "AUTHENTICATION_FAILED")
+        self.assertEqual(result["error_codes"], ["AUTHENTICATION_FAILED"])
+        self.assertEqual(result["http_status"], 401)
+        self.assertEqual(result["retry_after_seconds"], 300)
+        self.assertEqual(result["operation"], "SPORTS_CATALOG")
+
+    def test_provider_cooldown_is_fixture_diagnostic_not_stale_auth_state(self):
+        from hybrid_engine.provider_bridge import _provider_access_failure
+        result=_provider_access_failure(
+            {"status":"PROVIDER_COOLDOWN","retry_after_seconds":120},
+            "EVENT_DISCOVERY")
+        self.assertEqual(result["error_codes"], ["PROVIDER_COOLDOWN"])
+        self.assertNotIn("http_status", result)
+
     def setUp(self):
         _reset_shared_provider_access_for_tests()
 

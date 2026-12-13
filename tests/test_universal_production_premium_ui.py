@@ -113,7 +113,7 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         self.assertIn("1 maç ve zaman penceresi doğrulanmış teklif", sections["market"])
         self.assertIn("Piyasa: TEK KAYNAK", sections["market"])
         self.assertIn("Model 172.00 | Piyasa medyanı 170.50", sections["market"])
-        self.assertIn("Model +4.00 | Piyasa çizgisi +3.50", sections["market"])
+        self.assertIn("Model +4.00 | ham ev handikap çizgisi +3.50", sections["market"])
         self.assertIn("Ortak piyasa durumu: TEK KAYNAK", sections["period"])
         self.assertIn("LEAN — PLAY DEĞİL", sections["market"])
         self.assertIn("S2 koşullu OUT: KANIT VAR", sections["roster"])
