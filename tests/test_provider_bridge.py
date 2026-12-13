@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from core.team_identity import digest
-from hybrid_engine.provider_access import (credentials, ProviderAccess, get_document, NoRedirect, MAX_BYTES,
+from hybrid_engine.provider_access import (credentials, fallback_credentials, ProviderAccess, get_document, NoRedirect, MAX_BYTES,
     shared_provider_access, _reset_shared_provider_access_for_tests)
 from hybrid_engine.provider_bridge import ProviderBridge, odds_observations, matches, render
 from hybrid_engine.market_views import assess
@@ -142,6 +142,12 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(access.get('THE_ODDS_API', '/v4/sports/')['status'], state)
             self.assertEqual(access.get('THE_ODDS_API', '/v4/sports/other')['status'], 'PROVIDER_COOLDOWN')
             self.assertEqual(len(fake.calls), 1)
+
+    def test_fallback_credentials_are_explicit_trimmed_and_conflicts_fail_closed(self):
+        self.assertEqual(fallback_credentials({"ODDS_API_FALLBACK_KEY":"  APPROVED  "}),
+                         {"THE_ODDS_API":"APPROVED"})
+        with self.assertRaisesRegex(ValueError,"CONFLICTING_PROVIDER_FALLBACK_KEY_ALIASES"):
+            fallback_credentials({"ODDS_API_FALLBACK_KEY":"A","THE_ODDS_API_FALLBACK_KEY":"B"})
 
     def test_daily_local_budget(self):
         self.access.max_calls = 1

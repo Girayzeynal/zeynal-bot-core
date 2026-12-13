@@ -265,6 +265,8 @@ def _sections(snapshot, timeline_info):
                    + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
+        if market_diag.get("auth_fallback_status"):
+            market += chr(10) + "Kimlik doğrulama yedeği: " + html.escape(str(market_diag["auth_fallback_status"]))
         if market_state:
             market += ("\nTam maç toplam + ev handikapı: "
                        + html.escape(str(market_state.get("full_game_total_and_home_handicap", "VERİ YOK")))
@@ -417,6 +419,9 @@ def present(report, cache, chat_id, timeline_info=""):
     else:
         layer = prediction.get("multilayer") or {}
         profile = layer.get("historical_profile") or {}
+        market_decision = layer.get("market_decision") or {}
+        market_quick_line = ("📈 Piyasa: " + html.escape(_canonical_market_label(snapshot))
+            + " | " + html.escape(str(market_decision.get("decision", "LEAN — PLAY DEĞİL"))) + chr(10))
         layer_line = (
             "🧩 Çok katmanlı periyot: AKTİF · En net "
             + html.escape(str(profile.get("clearest_period", "VERİ YOK")))
@@ -430,6 +435,7 @@ def present(report, cache, chat_id, timeline_info=""):
             f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\n"
             f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\n"
             + layer_line
+            + market_quick_line
             + "NOT_CALIBRATED · Güven endeksi yok.\n"
             "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
         )

@@ -246,6 +246,26 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         roster=_sections(snapshot, "test")["roster"]
         self.assertEqual(roster.count("Maç dışı takım kayıtları reddedildi: 2"), 1)
 
+    def test_authentication_fallback_state_is_visible_without_credentials(self):
+        snapshot=self._snapshot()
+        snapshot["market_snapshot"]=[]
+        snapshot["evidence_diagnostics"]["market"].update(
+            status="AUTHENTICATION_FAILED", provider_status="AUTHENTICATION_FAILED",
+            error_code="AUTHENTICATION_FAILED", http_status=401,
+            auth_fallback_status="NO_APPROVED_FALLBACK_CONFIGURED")
+        market=_sections(snapshot, "test")["market"]
+        self.assertIn("HTTP: 401", market)
+        self.assertIn("Kimlik doğrulama yedeği: NO_APPROVED_FALLBACK_CONFIGURED", market)
+        self.assertNotIn("SYNTHETIC_SECRET", market)
+
+    def test_summary_includes_bettor_facing_market_state_without_inventing_lines(self):
+        from hybrid_engine.universal_premium_ui import present
+        snapshot=self._snapshot()
+        report=present({"status":"ANALYSIS_OK","snapshot":snapshot}, {}, chat_id=17)
+        self.assertIn("Piyasa: TEK KAYNAK", report["html"])
+        self.assertIn("NOT_CALIBRATED", report["html"])
+        self.assertIn("LEAN — PLAY DEĞİL", report["html"])
+
     def test_authentication_failure_never_renders_error_yok(self):
         snapshot=self._snapshot()
         snapshot["market_snapshot"]=[]

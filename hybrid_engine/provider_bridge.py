@@ -41,6 +41,9 @@ def _provider_access_failure(receipt, operation):
         result["http_status"] = http_status
     if type(retry_after) is int and 0 <= retry_after <= 3600:
         result["retry_after_seconds"] = retry_after
+    fallback_status = (receipt or {}).get("auth_fallback_status")
+    if isinstance(fallback_status, str):
+        result["auth_fallback_status"] = fallback_status[:100]
     return result
 
 

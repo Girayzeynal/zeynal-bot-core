@@ -182,7 +182,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
                             source_summary=summary,market_state=market_state,provider_sources=provider_sources,
                             provider_status=odds_status,error_code=odds_error,
-                            http_status=odds_failure.get("http_status")))
+                            http_status=odds_failure.get("http_status"),
+                            auth_fallback_status=odds_failure.get("auth_fallback_status")))
         saved = bridge.read_receipt(pin)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
@@ -216,6 +217,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
             provider_status=provider_status,
             error_code=provider_error,http_status=provider.get("http_status"),
+            auth_fallback_status=provider.get("auth_fallback_status"),
             fixture_reason=(fixture_diag or {}).get("reason"),
             fixture_diagnostic=fixture_diag,
             discovery_window=provider.get("discovery_window"),
@@ -272,7 +274,7 @@ def _collect_roster_evidence(target, reviewer):
             and isinstance(target[side].get("official_name"), str)
             and target[side]["official_name"].strip())
     }
-    cross_team_rejected_count = int(review.get("cross_team_rejected_count", 0) or 0)
+    cross_team_rejected_count = 0
     status_names = {"Out": "OUT", "Doubtful": "DOUBTFUL", "Questionable": "QUESTIONABLE",
                     "Probable": "PROBABLE", "Available": "AVAILABLE"}
     for row in review.get("records", []):
