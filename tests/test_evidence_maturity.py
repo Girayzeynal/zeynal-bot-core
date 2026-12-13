@@ -19,21 +19,21 @@ class EvidenceMaturityTests(unittest.TestCase):
         self.assertEqual(result["status"], "ÖN SİNYAL")
 
     def test_official_clock_and_observation_are_required_for_confirmed_tier(self):
-        yes = roster_maturity(now_utc=1000, tipoff_utc=5000,
+        yes = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
             observations=[{"source": "NBA_OFFICIAL_PDF"}], official_clock_verified=True)
-        no = roster_maturity(now_utc=1000, tipoff_utc=5000,
+        no = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
             observations=[{"source": "NBA_OFFICIAL_PDF"}], official_clock_verified=False)
         self.assertEqual(yes["tier"], "CONFIRMED_EVIDENCE")
         self.assertEqual(no["tier"], "PRE_SIGNAL_EARLY")
 
     def test_conflict_dominates_and_never_applies_effect(self):
-        result = roster_maturity(now_utc=1000, tipoff_utc=5000,
+        result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400,
             observations=[{"source": "ESPN"}], conflict=True)
         self.assertEqual(result["status"], "ÇELİŞKİ")
         self.assertFalse(result["model_effect_applied"])
 
     def test_no_data_is_not_full_roster(self):
-        result = roster_maturity(now_utc=1000, tipoff_utc=5000, observations=[])
+        result = roster_maturity(now_utc=1000, tipoff_utc=1000 + 86400, observations=[])
         self.assertEqual(result["status"], "VERİ YOK")
         self.assertEqual(result["uncertainty"], "HIGH")
 
