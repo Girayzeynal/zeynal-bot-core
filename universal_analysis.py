@@ -103,7 +103,20 @@ class UniversalAnalyzeService:
                 return dict(report,stage=stage,reason='FIXTURE_NOT_UNIQUELY_VERIFIED')
             fixture=targets[0];report.update(fixture=fixture,source_catalog_sha256=[c['sha256'] for c in catalogs])
             if fixture['completed'] or fixture['start_ts_utc']<=int(time.time()):
-                return dict(report,stage='TIME',reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED')
+                events=[e for c in catalogs for e in c['payload'].get('raw',{}).get('events',[])
+                    if e.get('id') in fixture['provider_fixture_ids']]
+                event=events[0] if len(events)==1 else {}
+                status=(event.get('competitions',[{}])[0].get('status',{}).get('type',{}).get('name')
+                    if event else None)
+                start_utc=datetime.fromtimestamp(fixture['start_ts_utc'],timezone.utc)
+                start_tsi=start_utc.astimezone(ISTANBUL)
+                diagnostic=dict(requested_day=day,command_timezone='Europe/Istanbul',
+                    provider_calendar_date=event.get('date'),provider=spec.provider,
+                    tipoff_utc=start_utc.isoformat().replace('+00:00','Z'),
+                    tipoff_tsi=start_tsi.isoformat(),fixture_completed=bool(fixture['completed']),
+                    provider_status=status,provider_fixture_ids=fixture['provider_fixture_ids'])
+                return dict(report,stage='TIME',reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED',
+                    fixture_time_diagnostic=diagnostic)
             # A scheduled status must be explicit; NBA postponed/delayed entries
             # cannot be promoted just because the start clock is in the future.
             if spec.code=='NBA':
@@ -143,6 +156,15 @@ def render_preflight(report):
     if 'participant_count' in report: lines.append('Sezon katılımcısı: '+str(report['participant_count']))
     if 'history' in report:
         lines.append('Doğrulanmış geçmiş: Ev '+str(report['history']['home']['n_games'])+' / Dep '+str(report['history']['away']['n_games']))
+    if report.get('fixture_time_diagnostic'):
+        d=report['fixture_time_diagnostic']
+        lines.extend(['İstenen maç günü (TSİ): '+d['requested_day'],
+            d['provider']+' sağlayıcı takvim tarihi: '+str(d.get('provider_calendar_date') or 'VERİ YOK'),
+            'Doğrulanmış başlangıç (UTC): '+d['tipoff_utc'],
+            'Doğrulanmış başlangıç (TSİ): '+d['tipoff_tsi'],
+            'Maç durumu: '+('TAMAMLANDI' if d['fixture_completed'] else 'Başlangıç saati geçti')+
+                (' | sağlayıcı: '+str(d['provider_status']) if d.get('provider_status') else ''),
+            'Sağlayıcı maç kimliği: '+', '.join(d['provider_fixture_ids'])])
     if report.get('date_diagnostic'):
         d=report['date_diagnostic']
         lines.extend(['Komut tarihi Türkiye takvim günüdür (Europe/Istanbul); ESPN sorgu günü farklı olabilir.',
