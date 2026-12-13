@@ -79,7 +79,7 @@ def bind(receipt,snapshot,*,asof_utc=None):
         reversed_exact=[e for e in reversed_candidates
                         if utc(e['commence_time'])==snapshot['fixture_start_utc']]
         if reversed_exact:
-            if len(reversed_exact)!=1 or same:
+            if len(reversed_exact)!=1 or len(reversed_candidates)!=1 or same:
                 raise ValueError('AMBIGUOUS_NATIVE_EVENT_DISCOVERY')
             event=reversed_exact[0]
             mode='REVERSED_ORDER_EXACT_SCHEDULE_NORMALIZED'
