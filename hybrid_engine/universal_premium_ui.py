@@ -30,7 +30,7 @@ def _canonical_market_label(snapshot):
             return "TEK KAYNAK"
         if value == "CONFLICT":
             return "ÇELİŞKİ"
-    return "DOĞRULANMADI" if decision.get("market_verified") is not True else "TEK KAYNAK"
+    return "DOĞRULANMADI"
 
 
 def _periods(snapshot):
@@ -203,8 +203,9 @@ def _sections(snapshot, timeline_info):
     market_decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     market_diag = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     market_state = market_diag.get("market_state") or {}
-    market_verified = market_decision.get("market_verified") is True
     market_label = _canonical_market_label(snapshot)
+    market_verified = (market_decision.get("market_verified") is True and
+                       market_label in {"TEK KAYNAK", "ÇOKLU KAYNAK DOĞRULANDI"})
     model_total = prediction.get("total")
     model_spread = prediction.get("margin")
     market_total = market_decision.get("market_total")
