@@ -119,8 +119,8 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
                     ("home", "player-ch", "Chet Holmgren"),
                     ("away", "player-cw", "Cason Wallace"),
                     ("away", "player-ts", "Thomas Sorber"),
-                    ("rival-1", "player-kl", "Kawhi Leonard"),
-                    ("rival-2", "player-tjd", "Trayce Jackson-Davis"),
+                    ("rival-1", "player-r1", "Rival Player One"),
+                    ("rival-2", "player-r2", "Rival Player Two"),
                 ]
                 return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
                     official_stage="INDEX_FETCH", official_code="ROSTER_INDEX_HTTP_403_ACCESS_DENIED",
@@ -140,6 +140,8 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         packet=_collect_roster_evidence(target, Reviewer())
         names={row["player"] for row in packet["pre_signals"]}
         self.assertEqual(names, {"Jalen Williams","Chet Holmgren","Cason Wallace","Thomas Sorber"})
+        self.assertNotIn("Rival Player One", names)
+        self.assertNotIn("Rival Player Two", names)
         self.assertEqual(packet["diagnostics"]["cross_team_rejected_count"], 2)
         self.assertEqual(packet["diagnostics"]["allowed_fixture_team_ids"], ["away","home"])
         self.assertEqual(packet["diagnostics"]["candidate_count"], 0)
