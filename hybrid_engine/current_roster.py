@@ -255,7 +255,7 @@ def espn_rows_detailed(document, teams, now):
             and isinstance(abbreviation, str)
             and abbreviation.upper() == str(expected.get('abbreviation', '')).upper())
         if not group_matches:
-            cross_team_rejected += max(1, len(source_rows))
+            cross_team_rejected += len(source_rows)
             continue
         seen.add(tid)
         for item in source_rows:

@@ -161,6 +161,13 @@ class RosterPureTests(TestCase):
         self.assertEqual([x['player_name'] for x in rows],['Test Player'])
         self.assertEqual(rejected,2)
 
+    def test_empty_foreign_group_does_not_inflate_rejected_player_row_count(self):
+        d=summary()
+        d['injuries'].append(dict(team=dict(id='3',displayName='Miami Heat',abbreviation='MIA'),injuries=[]))
+        rows,rejected=espn_rows(d,self.teams,NOW)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rejected,0)
+
     def test_player_level_team_conflict_is_rejected_against_group_identity(self):
         d=summary(); athlete=d['injuries'][1]['injuries'][0]['athlete']
         athlete['team']=dict(id='3',displayName='Miami Heat',abbreviation='MIA')
