@@ -266,8 +266,11 @@ def _collect_roster_evidence(target, reviewer):
     allowed_team_ids = {str(target[side].get("provider_id")) for side in ("home", "away")}
     allowed_team_ids.discard("None")
     allowed_team_names = {
-        str(target[side].get("provider_id")): team_key(str(target[side].get("official_name") or ""))
-        for side in ("home", "away") if str(target[side].get("provider_id")) in allowed_team_ids
+        str(target[side].get("provider_id")): team_key(target[side]["official_name"])
+        for side in ("home", "away")
+        if (str(target[side].get("provider_id")) in allowed_team_ids
+            and isinstance(target[side].get("official_name"), str)
+            and target[side]["official_name"].strip())
     }
     cross_team_rejected_count = 0
     status_names = {"Out": "OUT", "Doubtful": "DOUBTFUL", "Questionable": "QUESTIONABLE",
