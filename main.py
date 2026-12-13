@@ -15,7 +15,7 @@ from providers.espn_adapter import ESPNAdapter
 from nba_command import nba_command
 from core.league_identity import resolve_league
 from universal_analysis import UniversalAnalyzeService
-from telegram_preflight import render_identity_preflight
+from telegram_preflight import render_identity_preflight, render_service_preflight
 from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
@@ -147,6 +147,10 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text('Analiz hizmeti kullanılamıyor veya süre aşıldı. Arşiv durumu doğrulanamadı.')
             return
         report = dict(report, requested_league=league.upper())
+        # The production service returns structured preflight state; render its
+        # UTC/TSI diagnostic at the Telegram boundary without touching model pins.
+        if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
+            report["html"] = html.escape(render_service_preflight(report, date_str))
         await reply_analysis(update,context,report,release_service)
         return
     try:

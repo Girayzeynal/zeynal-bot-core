@@ -34,3 +34,12 @@ def render_identity_preflight(report, requested_day):
         "Sağlayıcı maç kimliği: " + (", ".join(str(value) for value in ids) or "VERİ YOK"),
     ]
     return rendered + "\n" + "\n".join(lines)
+
+
+
+def render_service_preflight(report, requested_day):
+    """Render the preflight carried by the production analysis service."""
+    preflight = report.get("preflight")
+    if report.get("status") != "ABSTAIN" or not isinstance(preflight, dict):
+        return report.get("html", "")
+    return render_identity_preflight(preflight, requested_day)
