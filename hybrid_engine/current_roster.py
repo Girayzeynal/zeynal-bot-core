@@ -535,57 +535,57 @@ class CurrentRosterReview:
                 ref = latest_report(index['body'], int(self.clock()), context['season'],
                                     context['fixture_start_utc'])
                 base.update(official_discovery_mode='LIVE_OFFICIAL_INDEX',latest_report_verified=ref is not None)
-                base['official_report'] = ref
-                base.update(official_stage=stage,official_code='NO_RECENT_PUBLISHED_REPORT')
-                if ref:
-                    stage='PDF_FETCH'
-                    pdf = self._get(ref['source_url'], deadline)
-                    if explicit and pdf['body_sha256']!=explicit['pdf_sha256']:
-                        raise ValueError('EXPLICIT_REPORT_BODY_CHANGED')
-                    base['sources'].append({k: v for k, v in pdf.items() if k != 'body'})
-                    stage='PDF_ARCHIVE'
-                    path = self.directory/('pdf-'+pdf['body_sha256']+'.pdf')
-                    if not pdf['body'].startswith(b'%PDF-'): raise ValueError('INVALID_OFFICIAL_PDF')
-                    try:
-                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                    except FileExistsError:
-                        if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != pdf['body_sha256']:
-                            raise ValueError('ROSTER_PDF_ARCHIVE_CONFLICT')
-                    else:
-                        with os.fdopen(fd, 'wb') as stream: stream.write(pdf['body']); stream.flush(); os.fsync(stream.fileno())
-                    stage='PDF_EXTRACTION'
-                    extraction = self.extractor(path, deadline=deadline)
-                    if explicit or extraction.get('report_titles'):
-                        from hybrid_engine.official_report_link import assert_report_title,reference
-                        if explicit: reference(ref['source_url'],int(self.clock()))
-                        assert_report_title(extraction,ref)
-                        base['official_pdf_clock_verified']=True
-                    base['official_extraction_status'] = extraction['status']
-                    base.update(official_stage=stage,official_code=extraction['status'],
-                        official_parsed_rows=len(extraction.get('rows',[])),
-                        official_parser_rejected_count=extraction.get('rejected_count'),
-                        official_parser_version=extraction.get('parser_version'),
-                        official_note_scope='ROW_FRAGMENTS_NOT_FULL_MEDICAL_REASONS' if
-                            any(row.get('reason_fragment') for row in extraction.get('rows',[])) else 'SOURCE_TABLE_CELLS')
-                    if extraction.get('rows'):
-                        if (extraction.get('source_pdf_sha256') != pdf['body_sha256'] or
-                                extraction.get('rows_sha256') != digest(extraction['rows']) or
-                                len(extraction['rows']) > 500):
-                            raise ValueError('ROSTER_EXTRACTION_PIN')
-                        directories = {}
-                        stage='PLAYER_IDENTITIES'
-                        for team in teams.values():
-                            try:
-                                dr = self._get(PREFIX+'teams/'+team['id']+'/roster?season='+context['season'][-4:], deadline)
-                                directories[team['id']] = roster_ids(json.loads(dr['body']), team, context['season'])
-                                base['sources'].append({k: v for k, v in dr.items() if k != 'body'})
-                            except (ValueError, KeyError, TypeError, OSError):
-                                base['warnings'].append('PLAYER_DIRECTORY_UNVERIFIED')
-                        stage='FIXTURE_ROWS'
-                        official, rejected = nba_rows(extraction, teams, directories, context, ref['report_timestamp_utc'])
-                        base['records'].extend(official); base['rejected_rows'] += rejected
-                        base.update(official_stage=stage,official_fixture_rows=len(official),
-                            official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' if official else 'NO_MATCHING_OFFICIAL_ROWS')
+            base['official_report'] = ref
+            base.update(official_stage=stage,official_code='NO_RECENT_PUBLISHED_REPORT')
+            if ref:
+                stage='PDF_FETCH'
+                pdf = self._get(ref['source_url'], deadline)
+                if explicit and pdf['body_sha256']!=explicit['pdf_sha256']:
+                    raise ValueError('EXPLICIT_REPORT_BODY_CHANGED')
+                base['sources'].append({k: v for k, v in pdf.items() if k != 'body'})
+                stage='PDF_ARCHIVE'
+                path = self.directory/('pdf-'+pdf['body_sha256']+'.pdf')
+                if not pdf['body'].startswith(b'%PDF-'): raise ValueError('INVALID_OFFICIAL_PDF')
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                except FileExistsError:
+                    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != pdf['body_sha256']:
+                        raise ValueError('ROSTER_PDF_ARCHIVE_CONFLICT')
+                else:
+                    with os.fdopen(fd, 'wb') as stream: stream.write(pdf['body']); stream.flush(); os.fsync(stream.fileno())
+                stage='PDF_EXTRACTION'
+                extraction = self.extractor(path, deadline=deadline)
+                if explicit or extraction.get('report_titles'):
+                    from hybrid_engine.official_report_link import assert_report_title,reference
+                    if explicit: reference(ref['source_url'],int(self.clock()))
+                    assert_report_title(extraction,ref)
+                    base['official_pdf_clock_verified']=True
+                base['official_extraction_status'] = extraction['status']
+                base.update(official_stage=stage,official_code=extraction['status'],
+                    official_parsed_rows=len(extraction.get('rows',[])),
+                    official_parser_rejected_count=extraction.get('rejected_count'),
+                    official_parser_version=extraction.get('parser_version'),
+                    official_note_scope='ROW_FRAGMENTS_NOT_FULL_MEDICAL_REASONS' if
+                        any(row.get('reason_fragment') for row in extraction.get('rows',[])) else 'SOURCE_TABLE_CELLS')
+                if extraction.get('rows'):
+                    if (extraction.get('source_pdf_sha256') != pdf['body_sha256'] or
+                            extraction.get('rows_sha256') != digest(extraction['rows']) or
+                            len(extraction['rows']) > 500):
+                        raise ValueError('ROSTER_EXTRACTION_PIN')
+                    directories = {}
+                    stage='PLAYER_IDENTITIES'
+                    for team in teams.values():
+                        try:
+                            dr = self._get(PREFIX+'teams/'+team['id']+'/roster?season='+context['season'][-4:], deadline)
+                            directories[team['id']] = roster_ids(json.loads(dr['body']), team, context['season'])
+                            base['sources'].append({k: v for k, v in dr.items() if k != 'body'})
+                        except (ValueError, KeyError, TypeError, OSError):
+                            base['warnings'].append('PLAYER_DIRECTORY_UNVERIFIED')
+                    stage='FIXTURE_ROWS'
+                    official, rejected = nba_rows(extraction, teams, directories, context, ref['report_timestamp_utc'])
+                    base['records'].extend(official); base['rejected_rows'] += rejected
+                    base.update(official_stage=stage,official_fixture_rows=len(official),
+                        official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' if official else 'NO_MATCHING_OFFICIAL_ROWS')
             except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
