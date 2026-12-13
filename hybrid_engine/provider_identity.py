@@ -31,7 +31,7 @@ def pair_unordered(event,snapshot):
 
 
 def bind(receipt,snapshot,*,asof_utc=None):
-    from hybrid_engine.provider_bridge import SPORTS,utc,matches
+    from hybrid_engine.provider_bridge import SPORTS,utc,matches,team_side
     now=int(time.time()) if asof_utc is None else asof_utc
     sport=SPORTS.get(snapshot['league'])
     expected='https://api.the-odds-api.com/v4/sports/'+str(sport)+'/events'
@@ -63,12 +63,11 @@ def bind(receipt,snapshot,*,asof_utc=None):
         event=exact[0]
     else:
         same=[e for e in events if pair(e,snapshot)]
-        from hybrid_engine.provider_bridge import name
         reversed_candidates=[]
         for other in events:
             try:
-                reversed_pair=(name(other['home_team'])==name(snapshot['away']['official_name']) and
-                               name(other['away_team'])==name(snapshot['home']['official_name']))
+                reversed_pair=(team_side(other['home_team'],snapshot)=='away' and
+                               team_side(other['away_team'],snapshot)=='home')
                 if reversed_pair and abs(utc(other['commence_time'])-snapshot['fixture_start_utc'])<=86400:
                     reversed_candidates.append(other)
             except (KeyError,TypeError,ValueError):
