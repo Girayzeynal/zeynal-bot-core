@@ -52,6 +52,94 @@ class OfficialPdfStageDiagnosticsTests(unittest.TestCase):
         self.assertFalse(diag["latest_report_verified"])
 
 
+
+class OfficialNbaComIndexFallbackTests(unittest.TestCase):
+    def test_official_nba_com_page_discovers_fresh_fixture_day_pdf_after_season_index_403(self):
+        import hashlib
+        import json
+        from datetime import datetime
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from zoneinfo import ZoneInfo
+        from core.team_identity import digest
+        from hybrid_engine.current_roster import (
+            CurrentRosterReview, NBA_COM_INJURY_URL, PREFIX, allowed_url, season_index,
+        )
+
+        et = ZoneInfo("America/New_York")
+        now = int(datetime(2026, 12, 13, 12, 0, tzinfo=et).timestamp())
+        tipoff = datetime(2026, 12, 13, 15, 30, tzinfo=et)
+        report_url = "https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-12-13_11_45AM.pdf"
+        report_body = b"%PDF-1.4 synthetic official report"
+        report_sha = hashlib.sha256(report_body).hexdigest()
+        report_title = "InjuryReport:12/13/2611:45AM"
+        old_day_url = "https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-12-12_11_55PM.pdf"
+        html_body = (f'<a href="{old_day_url}">old day</a>'
+                     f'<a href="{report_url}">latest fixture-day report</a>').encode()
+        summary = {
+            "header": {"id": "12345", "season": {"year": 2027}},
+            "injuries": [],
+            "competitions": [],
+        }
+        comp = {
+            "id": "12345", "date": tipoff.isoformat(),
+            "status": {"type": {"name": "STATUS_SCHEDULED", "completed": False}},
+            "competitors": [
+                {"id": "25", "homeAway": "home", "team": {
+                    "id": "25", "displayName": "Oklahoma City Thunder", "abbreviation": "OKC"}},
+                {"id": "28", "homeAway": "away", "team": {
+                    "id": "28", "displayName": "Toronto Raptors", "abbreviation": "TOR"}},
+            ],
+        }
+        summary["header"]["competitions"] = [comp]
+        summary_body = json.dumps(summary).encode()
+        calls = []
+
+        def receipt(url, body):
+            return dict(url=url, status="RECEIVED", started_at_utc=now-2,
+                        observed_at_utc=now, body_sha256=hashlib.sha256(body).hexdigest(),
+                        body=body)
+
+        def getter(url, *, deadline):
+            calls.append(url)
+            if url == PREFIX + "summary?event=12345":
+                return receipt(url, summary_body)
+            if url == season_index("2026/2027"):
+                return dict(url=url, status="SOURCE_HTTP_ERROR", http_status=403, retry_after=300)
+            if url == NBA_COM_INJURY_URL:
+                return receipt(url, html_body)
+            if url == report_url:
+                return receipt(url, report_body)
+            raise AssertionError("Unexpected source URL: " + url)
+
+        def extractor(path, *, deadline):
+            return dict(status="PARSED_TABLE_ROWS_REQUIRE_ID_VERIFICATION", rows=[],
+                        report_titles=[report_title], source_pdf_sha256=report_sha,
+                        rows_sha256=digest([]), rejected_count=0, parser_version="test")
+
+        context = dict(league="NBA", season="2026/2027", fixture_id="fixture-12345",
+            provider_fixture_ids=["12345"], fixture_start_utc=int(tipoff.timestamp()),
+            prediction_generated_at_utc=now-10, model_digest="d"*64,
+            original_snapshot_sha256="e"*64,
+            home={"provider_id":"25","official_name":"Oklahoma City Thunder"},
+            away={"provider_id":"28","official_name":"Toronto Raptors"})
+        self.assertTrue(allowed_url(NBA_COM_INJURY_URL))
+        self.assertFalse(allowed_url(NBA_COM_INJURY_URL + "?unapproved=1"))
+        with TemporaryDirectory() as tmp:
+            reviewer = CurrentRosterReview(Path(tmp)/"review", getter=getter,
+                extractor=extractor, clock=lambda:now)
+            result = reviewer.review(context)
+        self.assertEqual(result["official_discovery_mode"], "NBA_COM_OFFICIAL_INDEX_FALLBACK")
+        self.assertTrue(result["latest_report_verified"])
+        self.assertEqual(result["official_report"]["source_url"], report_url)
+        self.assertTrue(result["official_pdf_clock_verified"])
+        self.assertEqual(result["index_failure"]["http_status"], 403)
+        self.assertEqual(result["index_failure"]["fallback"], "NBA_COM_OFFICIAL_INDEX")
+        self.assertIn(NBA_COM_INJURY_URL, calls)
+        self.assertIn(report_url, calls)
+        self.assertNotIn(old_day_url, calls)
+
+
 class TargetBoundMarketWindowTests(unittest.TestCase):
     def test_empty_provider_event_list_has_distinct_fail_closed_diagnostic(self):
         from tempfile import TemporaryDirectory
