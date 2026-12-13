@@ -376,6 +376,7 @@ def _collect_roster_evidence(target, reviewer):
         if isinstance(url,str) and url.startswith(PREFIX):
             roster_source_rows.append(dict(source="ESPN"))
         elif isinstance(url,str) and (url.startswith("https://official.nba.com/") or
+                                      url.startswith("https://www.nba.com/players/injury-report") or
                                       url.startswith("https://ak-static.cms.nba.com/")):
             roster_source_rows.append(dict(source="NBA_OFFICIAL_PDF"))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
