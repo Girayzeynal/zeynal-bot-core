@@ -19,6 +19,8 @@ def _periods(snapshot):
              "Skor sırası: Ev sahibi – Deplasman. Yeni hesaplama yapılmadı.",
              "Projeksiyon: kayıtlı dinlenme düzeltmeleri uygulanmış değerler; tarihsel eşleşme matrisi ham temel karşılaştırmadır."]
     quarters = prediction.get("quarters") or {}
+    quarter_home = quarters.get("home", [])
+    quarter_away = quarters.get("away", [])
     halves = prediction.get("halves") or {}
     for key, label in (("1H", "İlk yarı"), ("2H", "İkinci yarı")):
         index = 0 if key == "1H" else 1
