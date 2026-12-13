@@ -154,7 +154,12 @@ def _collect_market_evidence(target, iddaa_bulletin=None):
         quotes.extend(fallback_quotes)
         fixture_diag = provider.get("fixture_diagnostic")
         summary=summarize_market_coverage(quotes)
-        diagnostic = dict(stage="EVENT_DISCOVERY",
+        from hybrid_engine.evidence_maturity import market_evidence_state
+        market_state=market_evidence_state(quotes=quotes,
+            provider_statuses=[provider.get("status"),fallback_status],
+            fixture_conflict=bool(fixture_diag and fixture_diag.get("reason") in
+                ("ONLY_REVERSED_PAIR_FOUND","AMBIGUOUS_EXACT_MATCH","MATCHING_TEAMS_DIFFERENT_START")))
+        diagnostic = dict(stage="EVENT_DISCOVERY", market_state=market_state,
             provider_status=provider.get("status"),
             error_code=(provider.get("error_codes") or [None])[0],
             fixture_reason=(fixture_diag or {}).get("reason"),
@@ -219,6 +224,9 @@ def _collect_roster_evidence(target, reviewer):
                     observed_at_utc=receipt.get("observed_at_utc"))
         if source == "NBA_OFFICIAL_PDF" and review.get("official_pdf_clock_verified") is not True:
             continue
+        item["official_clock_verified"] = (source == "NBA_OFFICIAL_PDF" and
+            review.get("official_pdf_clock_verified") is True)
+        item["player_name"] = str(row.get("player_name") or row.get("player_id") or "Kimliği eşleşmeyen oyuncu")
         normalized.append(dict(fixture_id=target["fixture_id"],team_id=item["team_id"],
             player_id=item["player_id"],status=item["status"],published_at_utc=item["published_at_utc"],
             source_url=item["source_url"],source=source))
@@ -276,6 +284,32 @@ def _collect_roster_evidence(target, reviewer):
                 and 0.0 <= x["availability_probability"] <= 1.0),None),
             player=next((x.get("player_name") for x in review.get("records",[])
                 if str(x.get("team_id"))==team_id and str(x.get("player_id"))==player_id),player_id)))
+    # Preliminary observations are surfaced independently from model candidates.
+    # They are not passed to project_scores/player_inputs and never alter the frozen forecast.
+    from hybrid_engine.evidence_maturity import roster_maturity
+    pre_signals=[]
+    for (team_id, player_id), rows in paired.items():
+        consensus=consensus_by_player.get((target["fixture_id"],team_id,player_id),{})
+        by_source={x["source"]:x for x in rows}
+        official=by_source.get("NBA_OFFICIAL_PDF")
+        espn=by_source.get("ESPN")
+        confirmed=bool(official and official.get("official_clock_verified"))
+        maturity=roster_maturity(now_utc=evidence_available_at_utc,
+            tipoff_utc=target["fixture_start_utc"],observations=rows,
+            official_clock_verified=confirmed,conflict=consensus.get("status")=="CONFLICT")
+        if maturity["tier"]=="CONFIRMED_EVIDENCE" and (team_id,player_id) in {
+                (c["team_id"],c["player_id"]) for c in candidates}:
+            continue
+        latest=max(rows,key=lambda x:(x.get("observed_at_utc") or 0,x.get("published_at_utc") or 0))
+        pre_signals.append(dict(team_id=team_id,player_id=player_id,
+            player=latest.get("player_name") or player_id,status=latest["status"],
+            source_status=maturity["status"],evidence_tier=maturity["tier"],
+            uncertainty=maturity["uncertainty"],sources=maturity.get("sources",[]),
+            delta_seconds=maturity.get("delta_seconds"),model_effect_applied=False))
+    roster_maturity_summary=roster_maturity(now_utc=evidence_available_at_utc,
+        tipoff_utc=target["fixture_start_utc"],observations=normalized,
+        official_clock_verified=review.get("official_pdf_clock_verified") is True,
+        conflict=bool(source_consensus.get("counts",{}).get("CONFLICT",0)))
     roster_source_rows=[]
     for receipt in receipts:
         url=receipt.get("url","")
@@ -287,6 +321,7 @@ def _collect_roster_evidence(target, reviewer):
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
         records=assessed["records"], rejected_count=assessed["rejected_count"],
         conflict_count=assessed["conflict_count"], player_candidates=candidates,
+        pre_signals=pre_signals, evidence_maturity=roster_maturity_summary,
         model_input=False, source_count=len(receipts),
         review_sha256=digest(review), official_report=official.get("source_url"),
         evidence_available_at_utc=evidence_available_at_utc,
@@ -304,7 +339,8 @@ def _collect_roster_evidence(target, reviewer):
             latest_report_verified=review.get("latest_report_verified"),
             index_failure=review.get("index_failure"),
             review_observed_at_utc=review.get("observed_at_utc"),
-            candidate_count=len(candidates),
+            candidate_count=len(candidates), pre_signal_count=len(pre_signals),
+            evidence_maturity=roster_maturity_summary,
             player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),
             source_consensus=source_consensus,
             source_inventory=source_inventory(roster_source_rows),
