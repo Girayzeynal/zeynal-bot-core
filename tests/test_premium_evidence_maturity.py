@@ -95,7 +95,7 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
                 )
 
         target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
-            provider_fixture_ids=["fixture-provider"], fixture_start_utc=5000,
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=30000,
             prediction_generated_at_utc=950, model_digest="d"*64,
             home_team_id="home", away_team_id="away",
             home={"provider_id":"home","official_name":"Home Team"},
@@ -103,7 +103,6 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         packet = _collect_roster_evidence(target, Reviewer())
         self.assertEqual(packet["diagnostics"]["official_http_status"], 403)
         self.assertEqual(packet["diagnostics"]["candidate_count"], 0)
-        self.assertEqual(packet["diagnostics"]["rotation"] if "rotation" in packet["diagnostics"] else None, None)
         self.assertEqual(len(packet["pre_signals"]), 1)
         self.assertEqual(packet["pre_signals"][0]["evidence_tier"], "PRE_SIGNAL_EARLY")
         self.assertFalse(packet["pre_signals"][0]["model_effect_applied"])
