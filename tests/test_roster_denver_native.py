@@ -80,7 +80,7 @@ class DenverNativeRosterTests(TestCase):
         now=c['captured_v1_review']['payload']['observed_at_utc']
         url=next(u for u in receipts if u.endswith('.pdf'))
         def getter(url,*,deadline):
-            if url==season_index(c['context']['season']):
+            if url in (season_index(c['context']['season']), 'https://www.nba.com/players/injury-report'):
                 return dict(status='SOURCE_HTTP_ERROR',http_status=403,retry_after=300)
             r=deepcopy(receipts[url]); r['body']=bytes.fromhex(r.pop('body_hex')); return r
         with TemporaryDirectory() as tmp:

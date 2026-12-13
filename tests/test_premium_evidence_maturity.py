@@ -73,6 +73,18 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("ortak sağlayıcı 1", market)
         self.assertIn("UTC / TSİ / ET", market)
 
+    def test_all_market_panels_share_provider_truth_not_legacy_verified_flag(self):
+        snapshot = self._snapshot()
+        snapshot["prediction"]["multilayer"]["market_decision"].update({
+            "market_status": "DOĞRULANDI", "market_verified": True,
+        })
+        sections = _sections(snapshot, "test")
+        self.assertIn("Ortak piyasa durumu: TEK KAYNAK", sections["period"])
+        self.assertIn("Piyasa: TEK KAYNAK", sections["period"])
+        self.assertIn("Piyasa: TEK KAYNAK", sections["market"])
+        self.assertNotIn("DOĞRULANDI", sections["period"])
+        self.assertNotIn("DOĞRULANDI", sections["market"])
+
     def test_empty_market_keeps_veri_yok_label_instead_of_generic_unverified(self):
         snapshot = self._snapshot()
         snapshot["market_snapshot"] = []
@@ -94,6 +106,74 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("S1 tarihsel rotasyon: ADAY HAZIR DEĞİL", roster)
         self.assertIn("UNVERIFIED_NO_PLAYER_INPUTS", roster)
 
+
+
+    def test_rival_team_player_rows_are_removed_before_any_candidate_or_signal(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        class Reviewer:
+            def review(self, context):
+                names = [
+                    ("home", "player-jw", "Jalen Williams"),
+                    ("home", "player-ch", "Chet Holmgren"),
+                    ("away", "player-cw", "Cason Wallace"),
+                    ("away", "player-ts", "Thomas Sorber"),
+                    ("rival-1", "player-r1", "Rival Player One"),
+                    ("rival-2", "player-r2", "Rival Player Two"),
+                ]
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
+                    official_stage="INDEX_FETCH", official_code="ROSTER_INDEX_HTTP_403_ACCESS_DENIED",
+                    official_http_status=403, official_pdf_clock_verified=False, official_report=None,
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",
+                                  body_sha256="a"*64, observed_at_utc=995)],
+                    records=[dict(team_id=team, player_id=pid, player_name=name,
+                                  status="Out", source="ESPN", status_updated_at_utc=990)
+                             for team,pid,name in names])
+
+        target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=30000,
+            prediction_generated_at_utc=950, model_digest="d"*64,
+            home_team_id="home", away_team_id="away",
+            home={"provider_id":"home","official_name":"Oklahoma City Thunder"},
+            away={"provider_id":"away","official_name":"Toronto Raptors"})
+        packet=_collect_roster_evidence(target, Reviewer())
+        names={row["player"] for row in packet["pre_signals"]}
+        self.assertEqual(names, {"Jalen Williams","Chet Holmgren","Cason Wallace","Thomas Sorber"})
+        self.assertNotIn("Rival Player One", names)
+        self.assertNotIn("Rival Player Two", names)
+        self.assertEqual(packet["diagnostics"]["cross_team_rejected_count"], 2)
+        self.assertEqual(packet["diagnostics"]["allowed_fixture_team_ids"], ["away","home"])
+        self.assertEqual(packet["diagnostics"]["candidate_count"], 0)
+
+    def test_kawhi_and_trayce_are_not_blacklisted_when_source_team_is_toronto(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        class Reviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
+                    official_stage="INDEX_FETCH", official_code="ROSTER_INDEX_HTTP_403_ACCESS_DENIED",
+                    official_http_status=403, official_pdf_clock_verified=False, official_report=None,
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",
+                                  body_sha256="a"*64, observed_at_utc=995)],
+                    records=[
+                        dict(team_id="away", player_id="kawhi", player_name="Kawhi Leonard",
+                             status="Out", source="ESPN", status_updated_at_utc=990),
+                        dict(team_id="away", player_id="trayce", player_name="Trayce Jackson-Davis",
+                             status="Out", source="ESPN", status_updated_at_utc=990),
+                    ])
+
+        target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=30000,
+            prediction_generated_at_utc=950, model_digest="d"*64,
+            home_team_id="home", away_team_id="away",
+            home={"provider_id":"home","official_name":"Oklahoma City Thunder"},
+            away={"provider_id":"away","official_name":"Toronto Raptors"})
+        packet=_collect_roster_evidence(target, Reviewer())
+        names={row["player"] for row in packet["pre_signals"]}
+        self.assertEqual(names, {"Kawhi Leonard", "Trayce Jackson-Davis"})
+        self.assertEqual(packet["diagnostics"]["cross_team_rejected_count"], 0)
 
     def test_official_index_403_keeps_fixture_bound_espn_pre_signal_out_of_player_inputs(self):
         from verified_analysis import _collect_roster_evidence

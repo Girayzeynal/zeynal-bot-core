@@ -13,6 +13,30 @@ from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
 
+def _canonical_market_label(snapshot):
+    """One conservative provider-pair label shared by every Telegram market panel."""
+    prediction = snapshot.get("prediction") or {}
+    decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
+    evidence = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
+    state = evidence.get("market_state") or {}
+    pair_status = state.get("full_game_total_and_home_handicap")
+    overall_status = state.get("status")
+    # An explicit contradiction outranks any optimistic summary flag.
+    if pair_status == "ÇELİŞKİ" or overall_status == "CONFLICT":
+        return "ÇELİŞKİ"
+    allowed = {"ÇOKLU KAYNAK DOĞRULANDI", "TEK KAYNAK", "DOĞRULANMADI", "VERİ YOK"}
+    if pair_status in allowed:
+        return pair_status
+    decision_status = decision.get("market_status")
+    if decision_status in allowed:
+        return decision_status
+    if overall_status == "MULTI_SOURCE_QUOTES":
+        return "ÇOKLU KAYNAK DOĞRULANDI"
+    if overall_status == "SINGLE_SOURCE_UNCONFIRMED":
+        return "TEK KAYNAK"
+    return "DOĞRULANMADI"
+
+
 def _periods(snapshot):
     prediction = snapshot["prediction"]
     lines = ["📊 <b>PERİYOTLAR | KAYITLI PROJEKSİYON</b>",
@@ -61,7 +85,7 @@ def _periods(snapshot):
             " | eşitlik bozma: düşük gözlenen varyans, ardından erken periyot.")
     lines.append("Tarihsel eşleşme satırları: ham tarihsel temel; dinlenme etkisi bu satırlara geri dağıtılmaz.")
     market_state = ((prediction.get("multilayer") or {}).get("market_decision") or {})
-    lines.append("Ortak piyasa durumu: " + html.escape(str(market_state.get("market_status", "DOĞRULANMADI")))
+    lines.append("Ortak piyasa durumu: " + html.escape(_canonical_market_label(snapshot))
                  + " | " + html.escape(str(market_state.get("decision", "LEAN — PLAY DEĞİL"))))
     rest = (prediction.get("multilayer") or {}).get("rest_adjustment") or {}
     if rest:
@@ -140,7 +164,7 @@ def _periods(snapshot):
 
     market = layer.get("market_decision") or {}
     lines.append(
-        "Piyasa: " + html.escape(str(market.get("market_status", "DOĞRULANMADI")))
+        "Piyasa: " + html.escape(_canonical_market_label(snapshot))
         + " | " + html.escape(str(market.get("decision", "LEAN — PLAY DEĞİL")))
     )
     lines.append("NOT_CALIBRATED · Simülasyon sonucu doğrulanmış bahis olasılığı değildir.")
@@ -183,8 +207,9 @@ def _sections(snapshot, timeline_info):
     market_decision = ((prediction.get("multilayer") or {}).get("market_decision") or {})
     market_diag = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
     market_state = market_diag.get("market_state") or {}
-    market_verified = market_decision.get("market_verified") is True
-    market_label = market_state.get("status") or ("DOĞRULANDI" if market_verified else "DOĞRULANMADI")
+    market_label = _canonical_market_label(snapshot)
+    market_verified = (market_decision.get("market_verified") is True and
+                       market_label in {"TEK KAYNAK", "ÇOKLU KAYNAK DOĞRULANDI"})
     model_total = prediction.get("total")
     model_spread = prediction.get("margin")
     market_total = market_decision.get("market_total")
@@ -197,7 +222,9 @@ def _sections(snapshot, timeline_info):
         ]
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
             market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
-            market_lines.append(f"Ev farkı / handikap karşılaştırması · Model {model_spread:+.2f} | Piyasa medyanı {market_spread:+.2f}")
+            implied_margin = market_decision.get("market_implied_home_margin")
+            market_lines.append(f"Ev marjı / handikap · Model {model_spread:+.2f} | Piyasa çizgisi {market_spread:+.2f}"
+                                + (f" | çizginin ima ettiği ev marjı {float(implied_margin):+.2f}" if type(implied_margin) in (int, float) else ""))
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
         if market_decision.get("p_fair_total_over") is not None:
@@ -209,12 +236,12 @@ def _sections(snapshot, timeline_info):
         if market_decision.get("edge_total_points") is not None:
             market_lines.append(f"Model − piyasa toplam farkı: {market_decision['edge_total_points']:+.2f} sayı")
         if market_decision.get("edge_home_cover_points") is not None:
-            market_lines.append(f"Model ev handikap farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
+            market_lines.append(f"Model − piyasa ima edilen ev marjı farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
         market_lines.extend(["Bu farklar kalibre bahis olasılığı veya PLAY sinyali değildir.",
                              "NOT_CALIBRATED · Kalibrasyon yok.", "LEAN — PLAY DEĞİL"])
         market = "\n".join(market_lines)
     else:
-        missing_market_label = market_state.get("status") or "VERİ YOK"
+        missing_market_label = market_label
         market = ("📈 <b>PİYASA</b>\nBu analiz kaydına bağlanmış, maç ve zaman damgası doğrulanmış "
                   "piyasa teklifi yok: VERİ YOK.\nPiyasa: " + html.escape(str(missing_market_label))
                   + "\nLEAN — PLAY DEĞİL")
@@ -293,6 +320,12 @@ def _sections(snapshot, timeline_info):
                    + " | model etkisi YOK")
     roster += ("\nÖn sinyaller ayrı inceleme kuyruğunda tutulur; S1/S2/S0_CAL uygunluk bayraklarına otomatik terfi etmez. "
                "Teyitli oyuncu kimliği, resmî saat, rotasyon ve kalibrasyon kapıları korunur.")
+    rejected_team_rows = roster_diag.get("cross_team_rejected_count")
+    if type(rejected_team_rows) is int:
+        roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
+    rejected_team_rows = roster_diag.get("cross_team_rejected_count")
+    if type(rejected_team_rows) is int:
+        roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
                + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
                + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))

@@ -100,16 +100,21 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
             "market_total": 170.5, "market_spread": 3.5,
             "decision": "LEAN — PLAY DEĞİL",
         }
+        snapshot["evidence_diagnostics"] = {"market": {"market_state": {
+            "status": "TEK KAYNAK",
+            "full_game_total_and_home_handicap": "TEK KAYNAK",
+            "full_game_pair_provider_count": 1,
+        }}}
         cache = {}
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
         sections = next(iter(cache.values()))["sections"]
         from core.team_identity import digest
         self.assertIn("Kayıt SHA-256: " + digest(snapshot), sections["archive"])
         self.assertIn("1 maç ve zaman penceresi doğrulanmış teklif", sections["market"])
-        self.assertIn("Piyasa: DOĞRULANDI", sections["market"])
+        self.assertIn("Piyasa: TEK KAYNAK", sections["market"])
         self.assertIn("Model 172.00 | Piyasa medyanı 170.50", sections["market"])
-        self.assertIn("Model +4.00 | Piyasa medyanı +3.50", sections["market"])
-        self.assertIn("Piyasa: DOĞRULANDI", sections["period"])
+        self.assertIn("Model +4.00 | Piyasa çizgisi +3.50", sections["market"])
+        self.assertIn("Ortak piyasa durumu: TEK KAYNAK", sections["period"])
         self.assertIn("LEAN — PLAY DEĞİL", sections["market"])
         self.assertIn("S2 koşullu OUT: KANIT VAR", sections["roster"])
         self.assertIn("S1 tarihsel rotasyon: ADAY HAZIR DEĞİL", sections["roster"])

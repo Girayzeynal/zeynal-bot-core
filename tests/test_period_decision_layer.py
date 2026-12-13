@@ -70,11 +70,11 @@ def test_unverified_market_never_authorizes_play():
 
 def test_market_consensus_requires_both_comparable_full_game_lines():
     quotes = [
-        {"payload": {"period": "FULL", "market": "TOTAL", "line": 220.5}},
-        {"payload": {"period": "FULL", "market": "TOTAL", "line": 218.5}},
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 220.5, "source_provider": "THE_ODDS_API"}},
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 218.5, "source_provider": "THE_ODDS_API"}},
         {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -2.5,
-                     "handicap_orientation_verified": True}},
-        {"payload": {"period": "1H", "market": "TOTAL", "line": 110.5}},
+                     "handicap_orientation_verified": True, "source_provider": "THE_ODDS_API"}},
+        {"payload": {"period": "1H", "market": "TOTAL", "line": 110.5, "source_provider": "THE_ODDS_API"}},
     ]
     result = market_consensus(quotes)
     assert result["market_verified"] is True
@@ -86,10 +86,10 @@ def test_market_consensus_requires_both_comparable_full_game_lines():
 def test_market_consensus_strips_vig_and_reports_model_point_edge():
     quotes = [
         {"payload": {"period": "FULL", "market": "TOTAL", "line": 220.5,
-                     "prices": {"over": 1.91, "under": 1.91}}},
+                     "prices": {"over": 1.91, "under": 1.91}, "source_provider": "THE_ODDS_API"}},
         {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -2.5,
                      "handicap_orientation_verified": True,
-                     "prices": {"home": 1.80, "away": 2.00}}},
+                     "prices": {"home": 1.80, "away": 2.00}, "source_provider": "THE_ODDS_API"}},
     ]
     result = market_consensus(quotes, model_total=223.0, model_margin=4.0)
     assert result["p_fair_total_over"] == pytest.approx(0.5)
@@ -97,6 +97,50 @@ def test_market_consensus_strips_vig_and_reports_model_point_edge():
     assert result["edge_total_points"] == pytest.approx(2.5)
     assert result["edge_home_cover_points"] == pytest.approx(1.5)
 
+
+
+def test_home_spread_line_is_converted_to_home_margin_before_edge():
+    from hybrid_engine.period_decision_layer import _home_spread_line_to_expected_margin
+    quotes = [
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 221.5,
+                     "source_provider": "THE_ODDS_API"}},
+        {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -4.75,
+                     "handicap_orientation_verified": True, "source_provider": "THE_ODDS_API"}},
+    ]
+    result = market_consensus(quotes, model_total=227.73, model_margin=-2.47)
+    assert _home_spread_line_to_expected_margin(-4.75) == pytest.approx(4.75)
+    assert result["market_implied_home_margin"] == pytest.approx(4.75)
+    # Both values now mean home_score - away_score: -2.47 - (+4.75).
+    assert result["edge_home_cover_points"] == pytest.approx(-7.22)
+    assert result["market_status"] == "TEK KAYNAK"
+
+
+def test_market_requires_same_provider_for_total_and_home_handicap():
+    quotes = [
+        {"payload": {"period": "FULL", "market": "TOTAL", "line": 221.5,
+                     "source_provider": "THE_ODDS_API"}},
+        {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": -4.5,
+                     "handicap_orientation_verified": True, "source_provider": "IDDAA"}},
+    ]
+    result = market_consensus(quotes)
+    assert result["market_verified"] is False
+    assert result["market_status"] == "DOĞRULANMADI"
+    assert result["joint_providers"] == []
+
+
+def test_market_multi_provider_label_requires_two_independent_joint_providers():
+    quotes = []
+    for provider, total, spread in (("THE_ODDS_API", 221.5, -4.5), ("IDDAA", 222.0, -5.0)):
+        quotes.extend([
+            {"payload": {"period": "FULL", "market": "TOTAL", "line": total,
+                         "source_provider": provider}},
+            {"payload": {"period": "FULL", "market": "HOME_HANDICAP", "line": spread,
+                         "handicap_orientation_verified": True, "source_provider": provider}},
+        ])
+    result = market_consensus(quotes)
+    assert result["market_verified"] is True
+    assert result["market_status"] == "ÇOKLU KAYNAK DOĞRULANDI"
+    assert result["joint_provider_count"] == 2
 
 def test_cross_team_pace_uses_paired_historical_game_totals_and_fails_closed():
     rows = _games(1) + _games(2)

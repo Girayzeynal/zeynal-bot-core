@@ -249,9 +249,18 @@ def _collect_roster_evidence(target, reviewer):
     pdf_receipt = next((x for x in receipts if x.get("url") == official.get("source_url")), None)
     normalized = []
     paired = {}
+    # Defense in depth: a fixture packet may contain only the exact two ESPN
+    # team identities already bound by preflight. Never let a third team's
+    # injury row enter assessment, consensus, candidates or preliminary UI.
+    allowed_team_ids = {str(target[side].get("provider_id")) for side in ("home", "away")}
+    allowed_team_ids.discard("None")
+    cross_team_rejected_count = 0
     status_names = {"Out": "OUT", "Doubtful": "DOUBTFUL", "Questionable": "QUESTIONABLE",
                     "Probable": "PROBABLE", "Available": "AVAILABLE"}
     for row in review.get("records", []):
+        if str(row.get("team_id")) not in allowed_team_ids:
+            cross_team_rejected_count += 1
+            continue
         source = row.get("source")
         receipt = espn_receipt if source == "ESPN" else pdf_receipt if source == "NBA_OFFICIAL_PDF" else None
         if not receipt or not receipt.get("body_sha256") or not receipt.get("url"):
@@ -367,6 +376,7 @@ def _collect_roster_evidence(target, reviewer):
         if isinstance(url,str) and url.startswith(PREFIX):
             roster_source_rows.append(dict(source="ESPN"))
         elif isinstance(url,str) and (url.startswith("https://official.nba.com/") or
+                                      url.startswith("https://www.nba.com/players/injury-report") or
                                       url.startswith("https://ak-static.cms.nba.com/")):
             roster_source_rows.append(dict(source="NBA_OFFICIAL_PDF"))
     return dict(status=review.get("status","ROSTER_REVIEW_UNAVAILABLE"),
@@ -396,6 +406,8 @@ def _collect_roster_evidence(target, reviewer):
             player_id_verified_count=sum(bool(c.get("player_id")) for c in candidates),
             source_consensus=source_consensus,
             source_inventory=source_inventory(roster_source_rows),
+            cross_team_rejected_count=cross_team_rejected_count,
+            allowed_fixture_team_ids=sorted(allowed_team_ids),
             candidate_block_reason=(None if candidates else
                 "CONFLICTING_INDEPENDENT_PLAYER_STATUS" if source_consensus.get("counts",{}).get("CONFLICT",0)
                 else "UNVERIFIED_NO_PLAYER_INPUTS" if review.get("official_pdf_clock_verified") is not True
