@@ -36,6 +36,15 @@ MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
+def _europe_catalog_url(league, season_start_year):
+    resolved = resolve_league(league)
+    competition = resolved.competition_code
+    if (resolved.code not in ('EUROLEAGUE', 'EUROCUP') or competition not in ('E', 'U') or
+            type(season_start_year) is not int or not 2000 <= season_start_year <= 2100):
+        raise ValueError('EUROPE_COMPETITION_CODE_UNCONFIGURED')
+    return f'https://api-live.euroleague.net/v2/competitions/{competition}/seasons/{competition}{season_start_year}/games'
+
+
 def _diagnostic_error_code(exc):
     """Return a bounded, non-sensitive reason code without changing admission."""
     value = str(exc)
@@ -548,7 +557,7 @@ class VerifiedAnalyzeService:
         try:
             if self.configuration_error:return dict(status='ABSTAIN',html=html.escape(self.configuration_error))
             code = resolve_league(league).code
-            if code not in ('NBA','EUROLEAGUE'):
+            if code not in ('NBA','EUROLEAGUE','EUROCUP'):
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
@@ -584,10 +593,11 @@ class VerifiedAnalyzeService:
                     unique[cid]=row
                 games=list(unique.values())
             else:
-                url=f'https://api-live.euroleague.net/v2/competitions/E/seasons/E{year}/games'
+                competition=resolve_league(code).competition_code
+                url=_europe_catalog_url(code,year)
                 r=await asyncio.to_thread(checked_fetch,self.fetch,'EUROLEAGUE_LIVE',url)
                 cat=archive_catalog(r['document'],provider='EUROLEAGUE_LIVE',season_start_year=year,
-                    observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
+                    competition_code=competition,observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
             # Freeze the exact source pins used by the score/history model before
