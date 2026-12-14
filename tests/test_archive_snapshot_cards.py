@@ -121,5 +121,52 @@ class FiveCardSummaryTests(unittest.TestCase):
         self.assertEqual(result["status"],"ABSTAIN")
 
 
+    def test_cards_one_and_two_show_signal_strength_lowest_variance_and_riskiest_period(self):
+        fixture=sample_snapshot()
+        profile=fixture["prediction"]["multilayer"]["historical_profile"]
+        profile.update(clearest_period="1Q",riskiest_period="3Q",matchup=[
+            {"period":"1Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":63.10,"signal_to_noise":0.120},
+            {"period":"2Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":51.15,"signal_to_noise":0.059},
+            {"period":"3Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":105.42,"signal_to_noise":0.279},
+            {"period":"4Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":36.70,"signal_to_noise":0.099},
+        ])
+        result=present({"status":"ANALYSIS_OK","snapshot":fixture,"html":"old"},{},1)
+        body="\\n".join(result["html_parts"])
+        expected="En net (S/G): 1Q · En düşük varyans: 4Q · En riskli: 3Q"
+        self.assertGreaterEqual(body.count(expected),2)
+
+    def test_period_selector_fails_closed_when_any_quarter_variance_is_missing(self):
+        fixture=sample_snapshot()
+        profile=fixture["prediction"]["multilayer"]["historical_profile"]
+        profile.update(clearest_period="1Q",riskiest_period="3Q",matchup=[
+            {"period":"1Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":63.10},
+            {"period":"2Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":51.15},
+            {"period":"3Q","home_expected":26.0,"away_expected":25.0,"expected_margin":1.0,"margin_variance":105.42},
+        ])
+        result=present({"status":"ANALYSIS_OK","snapshot":fixture,"html":"old"},{},1)
+        body="\\n".join(result["html_parts"])
+        self.assertIn("En net (S/G): 1Q · En düşük varyans: VERİ YOK · En riskli: 3Q",body)
+        self.assertNotIn("En düşük varyans: 4Q",body)
+
+
+    def test_card_five_labels_each_pre_signal_with_fixture_team_abbreviation(self):
+        fixture=sample_snapshot()
+        fixture["roster_evidence"]["pre_signals"]=[
+            {"player":"Cade Cunningham","team_abbreviation":"DET","status":"OUT",
+             "source_status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"],
+             "model_effect_applied":False},
+            {"player":"Nolan Traore","team_abbreviation":"BKN","status":"OUT",
+             "source_status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"],
+             "model_effect_applied":False},
+        ]
+        result=present({"status":"ANALYSIS_OK","snapshot":fixture,"html":"old"},{},1)
+        body="\\n".join(result["html_parts"])
+        self.assertIn("Cade Cunningham (DET)",body)
+        self.assertIn("Nolan Traore (BKN)",body)
+        self.assertIn("model etkisi YOK",body)
+
+
+
+
 if __name__=="__main__":
     unittest.main()

@@ -476,5 +476,80 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
         self.assertEqual(admitted[0]["payload"]["period"],"FULL")
         self.assertEqual(admitted[0]["sha256"],digest(admitted[0]["payload"]))
 
+
+class RosterTeamLabelTests(unittest.TestCase):
+    def test_pre_signals_are_bound_to_det_bkn_and_foreign_team_rows_are_rejected(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        class Reviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS", observed_at_utc=1000,
+                    official_pdf_clock_verified=False, official_report=None,
+                    sources=[dict(url=PREFIX+"summary?event=fixture-provider",
+                                  body_sha256="a"*64, observed_at_utc=995)],
+                    records=[
+                        dict(team_id="home", team_name="Detroit Pistons",
+                             player_id="cade", player_name="Cade Cunningham",
+                             status="Out", source="ESPN", status_updated_at_utc=990),
+                        dict(team_id="away", team_name="Brooklyn Nets",
+                             player_id="nolan", player_name="Nolan Traore",
+                             status="Out", source="ESPN", status_updated_at_utc=990),
+                        dict(team_id="home", team_name="Philadelphia 76ers",
+                             player_id="foreign", player_name="Foreign Player",
+                             status="Out", source="ESPN", status_updated_at_utc=990),
+                    ])
+
+        target=dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"], fixture_start_utc=30000,
+            prediction_generated_at_utc=950, model_digest="d"*64,
+            home_team_id="home", away_team_id="away",
+            home={"provider_id":"home", "official_name":"Detroit Pistons"},
+            away={"provider_id":"away", "official_name":"Brooklyn Nets"})
+        packet=_collect_roster_evidence(target, Reviewer())
+        signals={row["player"]:row for row in packet["pre_signals"]}
+        self.assertEqual(set(signals), {"Cade Cunningham", "Nolan Traore"})
+        self.assertEqual(signals["Cade Cunningham"]["team_abbreviation"], "DET")
+        self.assertEqual(signals["Nolan Traore"]["team_abbreviation"], "BKN")
+        self.assertEqual(signals["Cade Cunningham"]["team_name"], "Detroit Pistons")
+        self.assertEqual(signals["Nolan Traore"]["team_name"], "Brooklyn Nets")
+        self.assertEqual(packet["diagnostics"]["cross_team_rejected_count"], 1)
+        self.assertEqual(packet["player_candidates"], [])
+        self.assertFalse(packet["model_input"])
+
+
+
+    def test_same_player_two_source_doubtful_consensus_is_not_an_out_candidate(self):
+        from verified_analysis import _collect_roster_evidence
+        from hybrid_engine.current_roster import PREFIX
+
+        pdf_url="https://official.nba.com/injury-report/test.pdf"
+        class Reviewer:
+            def review(self, context):
+                return dict(status="CURRENT_SOURCE_OBSERVATIONS",observed_at_utc=1000,
+                    official_pdf_clock_verified=True,
+                    official_report=dict(source_url=pdf_url,report_timestamp_utc=980),
+                    sources=[
+                        dict(url=PREFIX+"summary?event=fixture-provider",body_sha256="a"*64,observed_at_utc=995),
+                        dict(url=pdf_url,body_sha256="b"*64,observed_at_utc=1000),
+                    ],
+                    records=[
+                        dict(team_id="home",team_name="Detroit Pistons",player_id="cade",
+                             player_name="Cade Cunningham",status="Doubtful",source="ESPN",
+                             status_updated_at_utc=990),
+                        dict(team_id="home",team_name="Detroit Pistons",player_id="cade",
+                             player_name="Cade Cunningham",status="Doubtful",source="NBA_OFFICIAL_PDF"),
+                    ])
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=30000,
+            prediction_generated_at_utc=950,model_digest="d"*64,
+            home_team_id="home",away_team_id="away",
+            home={"provider_id":"home","official_name":"Detroit Pistons"},
+            away={"provider_id":"away","official_name":"Brooklyn Nets"})
+        packet=_collect_roster_evidence(target,Reviewer())
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertFalse(packet["model_input"])
+
+
 if __name__ == "__main__":
     unittest.main()

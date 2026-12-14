@@ -137,6 +137,7 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
     # Rank at the same 3-decimal precision shown in Telegram. Ties prefer
     # lower observed variance, then the earlier period as a stable final key.
     clearest, tied = _select_clearest_period(signal_noise, risk_variance, riskiest)
+    lowest_variance = min(range(4), key=lambda i: (risk_variance[i], i))
     for q, row in enumerate(matrix):
         row["margin_variance"] = risk_variance[q]
         row["signal_to_noise"] = signal_noise[q]
@@ -146,7 +147,9 @@ def historical_quarter_matrix(games, home_id, away_id, limit=10):
     )
     return {
         "teams": result, "matchup": matrix,
-        "clearest_period": PERIODS[clearest], "riskiest_period": PERIODS[riskiest],
+        "clearest_period": PERIODS[clearest],
+        "lowest_variance_period": PERIODS[lowest_variance],
+        "riskiest_period": PERIODS[riskiest],
         "clearest_period_candidates": [PERIODS[i] for i in tied],
         "clearest_period_tie_break": "ROUNDED_SNR_THEN_LOWEST_VARIANCE_THEN_EARLIEST_PERIOD",
         "first_half_margin": first_half_margin,

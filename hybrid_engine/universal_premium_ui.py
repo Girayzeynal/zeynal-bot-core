@@ -5,6 +5,7 @@ writes forecasts, or mutates the prediction ledger. Missing candidate evidence
 is rendered explicitly rather than inferred.
 """
 import html
+import math
 import re
 import secrets
 import time
@@ -121,6 +122,34 @@ def _market_line_comparison(snapshot, model_total, model_margin):
     }
 
 
+def _period_selection_text(profile):
+    """Show signal strength, minimum observed variance and highest risk separately."""
+    clearest = str(profile.get("clearest_period") or "VERİ YOK")
+    riskiest = str(profile.get("riskiest_period") or "VERİ YOK")
+    lowest = profile.get("lowest_variance_period")
+    periods = ("1Q", "2Q", "3Q", "4Q")
+    if lowest not in periods:
+        variance_by_period = {
+            str(row.get("period")): row.get("margin_variance")
+            for row in (profile.get("matchup") or []) if isinstance(row, dict)
+        }
+        valid = all(
+            period in variance_by_period
+            and type(variance_by_period[period]) in (int, float)
+            and math.isfinite(float(variance_by_period[period]))
+            and float(variance_by_period[period]) >= 0
+            for period in periods
+        )
+        if valid:
+            lowest = min(periods, key=lambda period: (
+                float(variance_by_period[period]), periods.index(period)))
+    if lowest not in periods:
+        lowest = "VERİ YOK"
+    return (f"En net (S/G): {html.escape(clearest)} · "
+            f"En düşük varyans: {html.escape(str(lowest))} · "
+            f"En riskli: {html.escape(riskiest)}")
+
+
 def _periods(snapshot):
     prediction = snapshot["prediction"]
     lines = ["📊 <b>PERİYOTLAR | KAYITLI PROJEKSİYON</b>",
@@ -158,10 +187,7 @@ def _periods(snapshot):
 
     profile = layer.get("historical_profile") or {}
     matrix = profile.get("matchup") or []
-    lines.append(
-        f"Son 10 maç çeyrek matrisi | En net: {html.escape(str(profile.get('clearest_period', 'VERİ YOK')))}"
-        f" | En riskli: {html.escape(str(profile.get('riskiest_period', 'VERİ YOK')))}"
-    )
+    lines.append("Son 10 maç çeyrek matrisi | " + _period_selection_text(profile))
     tied_periods = profile.get("clearest_period_candidates") or []
     if len(tied_periods) > 1:
         lines.append("Gösterilen S/G eşitliği (3 basamak): " + ", ".join(
@@ -429,7 +455,9 @@ def _sections(snapshot, timeline_info):
                + " | " + html.escape(str(maturity.get("tier", "NO_OBSERVATION")))
                + " | maça kalan Δt " + str(maturity.get("delta_seconds", "VERİ YOK")) + " sn")
     for item in pre_signals[:12]:
+        team_label = item.get("team_abbreviation") or item.get("team_name") or "TAKIM BİLİNMİYOR"
         roster += ("\nÖN SİNYAL · " + html.escape(str(item.get("player") or "Oyuncu kimliği yok"))
+            + " (" + html.escape(str(team_label)) + ")"
                    + " | " + html.escape(str(item.get("status") or "DURUM YOK"))
                    + " | " + html.escape(str(item.get("source_status") or "ÖN SİNYAL"))
                    + " | kaynak " + html.escape(", ".join(item.get("sources") or []))
@@ -535,7 +563,8 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     elif espn_lines:
         card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Handikap farkı {espn_lines['margin_delta']:+.2f} · {espn_lines['handicap_direction']}")
     else:card1.append("Piyasa handikap tarafı: VERİ YOK · taraf türetilmedi.")
-    card1.extend(["En net periyot: "+html.escape(str(profile.get("clearest_period","VERİ YOK")))+" · En riskli: "+html.escape(str(profile.get("riskiest_period","VERİ YOK"))),
+    period_selection = _period_selection_text(profile)
+    card1.extend([period_selection,
         "Çok katmanlı periyot: "+("AKTİF" if layer else "bu kayıtta VERİ YOK"),
         "Karar kapısı: "+html.escape(str(decision.get("decision","LEAN — PLAY DEĞİL")))+" · NOT_CALIBRATED"])
     if archived_readonly:card1.append("<b>YENİ TAHMİN ÜRETİLMEDİ · ARŞİV OKUMASI</b>")
@@ -548,7 +577,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         elif len(halves.get("home") or [])>index and len(halves.get("away") or [])>index:card2.append(f"{label}: {show(halves['home'][index])} – {show(halves['away'][index])}")
         else:card2.append(f"{label}: VERİ YOK")
     for index in range(4):card2.append(f"{index+1}Q: {show(qh[index])} – {show(qa[index])}" if len(qh)>index and len(qa)>index else f"{index+1}Q: VERİ YOK")
-    card2.append("En net: "+html.escape(str(profile.get("clearest_period","VERİ YOK")))+" · En riskli: "+html.escape(str(profile.get("riskiest_period","VERİ YOK"))))
+    card2.append(period_selection)
     rest=layer.get("rest_adjustment") or {}
     for side,label in (("home","Ev"),("away","Dep")):
         item=rest.get(side) or {}
@@ -618,7 +647,8 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         status=str(item.get("status") or "DURUM YOK").upper()
         sources=", ".join(item.get("sources") or []) or "VERİ YOK"
         source_status=str(item.get("source_status") or "ÖN SİNYAL")
-        card5.append("Ön Sinyal · "+html.escape(player)+" · "+html.escape(status)
+        team_label=item.get("team_abbreviation") or item.get("team_name") or "TAKIM BİLİNMİYOR"
+        card5.append("Ön Sinyal · "+html.escape(player)+" ("+html.escape(str(team_label))+") · "+html.escape(status)
             +" · "+html.escape(source_status)+" · kaynak "+html.escape(sources)+" · model etkisi YOK")
         signal_keys.add((player.casefold(),status))
         listed+=1
