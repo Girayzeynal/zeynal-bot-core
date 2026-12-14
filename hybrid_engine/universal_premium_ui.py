@@ -5,12 +5,30 @@ writes forecasts, or mutates the prediction ledger. Missing candidate evidence
 is rendered explicitly rather than inferred.
 """
 import html
+import re
 import secrets
 import time
 
 from core.team_identity import digest
 from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
+
+
+def _dedupe_distribution_card(value):
+    """Collapse repeated distribution-card fragments without truncating later cards."""
+    if not isinstance(value, str):
+        return value
+    # Cards may be joined with real newlines or escaped backslash-n separators.
+    parts = re.split(r"((?:\\n|\n){2})", value)
+    seen_distribution = False
+    for index in range(0, len(parts), 2):
+        if "🎯 <b>DAĞILIM ARALIKLARI</b>" not in parts[index]:
+            continue
+        if seen_distribution:
+            parts[index] = ""
+        else:
+            seen_distribution = True
+    return "".join(parts)
 
 
 def _canonical_market_label(snapshot):
@@ -262,21 +280,39 @@ def _sections(snapshot, timeline_info):
                   + "\nLEAN — PLAY DEĞİL")
     if market_diag:
         market_sources = market_diag.get("source_summary") or {}
+        market_result = str(market_diag.get("status") or "VERİ YOK")
+        failure_states = {
+            "AUTHENTICATION_FAILED", "ACCESS_OR_PLAN_DENIED", "RATE_LIMITED",
+            "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
+            "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
+            "LOCAL_DAILY_REQUEST_BUDGET"}
+        current_error = market_diag.get("error_code")
+        if not current_error and market_result in failure_states:
+            current_error = market_result
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
-                   + " | durum: " + html.escape(str(market_diag.get("status", "VERİ YOK")))
-                   + " | hata: " + html.escape(str(market_diag.get("error_code") or
-                       market_diag.get("provider_status") or
-                       (market_diag.get("status") if market_diag.get("status") in {
-                           "AUTHENTICATION_FAILED", "ACCESS_OR_PLAN_DENIED", "RATE_LIMITED",
-                           "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
-                           "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
-                           "LOCAL_DAILY_REQUEST_BUDGET"} else "YOK")))
+                   + " | piyasa sonucu: " + html.escape(market_result)
+                   + (" | mevcut adım hatası: " + html.escape(str(current_error)) if current_error else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
                       if type(market_diag.get("http_status")) is int else "")
                    + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
+        quote_sources = sorted({str((row.get("payload") or {}).get("source_provider"))
+                                for row in market_quotes
+                                if (row.get("payload") or {}).get("source_provider")})
+        if quote_sources:
+            market += "\nTeklif kaynağı: " + html.escape(", ".join(quote_sources))
+        for failure in market_diag.get("provider_failures") or []:
+            provider = str(failure.get("provider") or "UNKNOWN")
+            status = str(failure.get("status") or failure.get("error_code") or "PROVIDER_ERROR")
+            http = failure.get("http_status")
+            market += "\n" + html.escape(provider) + ": " + html.escape(status)
+            if type(http) is int:
+                market += " (HTTP " + str(http) + ")"
+        iddaa_status = str(market_diag.get("iddaa_status") or "")
+        if iddaa_status == "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE":
+            market += "\nİddaa kapsamı: kaynak erişimi veya veri şeması doğrulanamadı"
         if market_diag.get("auth_fallback_status"):
             market += chr(10) + "Kimlik doğrulama yedeği: " + html.escape(str(market_diag["auth_fallback_status"]))
         if market_state:
@@ -366,13 +402,19 @@ def _sections(snapshot, timeline_info):
                + "\nPiyasa: " + html.escape(str(market_diag.get("outcome", "NOT_RECORDED")))
                + f" | kabul {market_diag.get('accepted', 0)} | ret {market_diag.get('rejected', 0)}"
                + " | " + html.escape(str(market_diag.get("error_code") or market_diag.get("status", "UNKNOWN"))))
+    seal_line=next((line for line in timeline_info.splitlines() if line.startswith("Arşiv SHA-256: ")), "")
+    seal_value=seal_line.split(": ",1)[1] if seal_line else ""
+    receipt_line=next((line for line in timeline_info.splitlines() if line.startswith("Arşiv commit makbuzu: ")), "")
+    seal_verified=(receipt_line == "Arşiv commit makbuzu: DOĞRULANDI"
+        and seal_value == digest(snapshot) and bool(seal_value))
     archive = ("🗃 <b>İLK TAHMİN — ARŞİV</b>\n"
                "Gösterilen kayıt, analiz servisinin döndürdüğü aynı snapshot'tır.\n"
                f"Lig: {html.escape(league)}\n"
                f"Fixture: {html.escape(str(snapshot.get('fixture_id', 'BİLİNMİYOR')))}\n"
                f"Kayıt SHA-256: {html.escape(str(record_sha or 'KALICI TAHMİN KAYDI YOK'))}\n"
-               "Ayrı bir V1 arşiv kimliği bu raporda doğrulanmadı: VERİ YOK. "
-               "Orijinal snapshot değiştirilmedi.")
+               + (html.escape(timeline_info) if timeline_info else "İlk arşiv zamanı: VERİ YOK.")
+               + ("\nDeğişmez commit makbuzu: DOĞRULANDI" if seal_verified else "\nDeğişmez commit makbuzu: VERİ YOK")
+               + "\nOrijinal snapshot değiştirilmedi; arşiv kaydı yeniden yazılmadı.")
     diagnostics = snapshot.get("evidence_diagnostics") or {}
     model_sources = diagnostics.get("model_sources") or {}
     evidence_sources = diagnostics.get("sources") or {}
@@ -399,75 +441,161 @@ def _sections(snapshot, timeline_info):
     }
 
 
+def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
+    prediction=snapshot.get("prediction") or {}
+    layer=prediction.get("multilayer") or {}
+    profile=layer.get("historical_profile") or {}
+    decision=layer.get("market_decision") or {}
+    market_label=_canonical_market_label(snapshot)
+    market_verified=(decision.get("market_verified") is True
+        and market_label in {"TEK KAYNAK","ÇOKLU KAYNAK DOĞRULANDI"}
+        and bool(snapshot.get("market_snapshot")))
+    numeric=lambda value:type(value) in (int,float)
+    show=lambda value,precision=2:(f"{float(value):.{precision}f}" if numeric(value) else "VERİ YOK")
+    home,away=prediction.get("home"),prediction.get("away")
+    total,margin=prediction.get("total"),prediction.get("margin")
+    home_name=html.escape(str((snapshot.get("home") or {}).get("official_name","Ev sahibi")))
+    away_name=html.escape(str((snapshot.get("away") or {}).get("official_name","Deplasman")))
+    league_name=html.escape(str(snapshot.get("league") or "UNKNOWN"))
+    covariance=layer.get("covariance_simulation") or {}
+    simulation=prediction.get("simulation") or {}
+    quantiles=simulation.get("total_quantiles") or {}
+    sim_count=covariance.get("simulations")
+    if type(sim_count) is not int:sim_count=simulation.get("simulations")
+    heading="3/5 · 🎲 10.000 SİMÜLASYON & DAĞILIM RİSKİ" if sim_count==10000 else "3/5 · 🎲 SİMÜLASYON & DAĞILIM RİSKİ"
+    card1=["<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>",league_name,f"{home_name} – {away_name}",
+        f"Beklenen skor: {show(home)} – {show(away)} | Toplam: {show(total)} | Ev marjı: {show(margin)}"]
+    if market_verified and numeric(total) and numeric(decision.get("market_total")):
+        delta=float(total)-float(decision["market_total"])
+        card1.append(f"Piyasa toplam farkı: {delta:+.2f} sayı · "+("ÜST eğilimi" if delta>0 else "ALT eğilimi" if delta<0 else "ÇİZGİYLE EŞİT"))
+    else:card1.append("Piyasa toplam yönü: VERİ YOK · yön türetilmedi.")
+    implied=decision.get("market_implied_home_margin")
+    if market_verified and numeric(margin) and numeric(implied):
+        edge=float(margin)-float(implied)
+        card1.append(f"Piyasa handikapına göre: {edge:+.2f} sayı · "+("EV sahibi taraf eğilimi" if edge>0 else "DEPLASMAN taraf eğilimi" if edge<0 else "Piyasa marjıyla eşit"))
+    else:card1.append("Piyasa handikap tarafı: VERİ YOK · taraf türetilmedi.")
+    card1.extend(["En net periyot: "+html.escape(str(profile.get("clearest_period","VERİ YOK")))+" · En riskli: "+html.escape(str(profile.get("riskiest_period","VERİ YOK"))),
+        "Çok katmanlı periyot: "+("AKTİF" if layer else "bu kayıtta VERİ YOK"),
+        "Karar kapısı: "+html.escape(str(decision.get("decision","LEAN — PLAY DEĞİL")))+" · NOT_CALIBRATED"])
+    if archived_readonly:card1.append("<b>YENİ TAHMİN ÜRETİLMEDİ · ARŞİV OKUMASI</b>")
+
+    quarters=prediction.get("quarters") or {};qh=quarters.get("home") or [];qa=quarters.get("away") or []
+    halves=prediction.get("halves") or {};card2=["<b>2/5 · 📊 PERİYOT & DEVRE KIRILIMI</b>"]
+    for label,index in (("1H",0),("2H",1)):
+        start=index*2
+        if len(qh)>=start+2 and len(qa)>=start+2:card2.append(f"{label}: {show(sum(qh[start:start+2]))} – {show(sum(qa[start:start+2]))}")
+        elif len(halves.get("home") or [])>index and len(halves.get("away") or [])>index:card2.append(f"{label}: {show(halves['home'][index])} – {show(halves['away'][index])}")
+        else:card2.append(f"{label}: VERİ YOK")
+    for index in range(4):card2.append(f"{index+1}Q: {show(qh[index])} – {show(qa[index])}" if len(qh)>index and len(qa)>index else f"{index+1}Q: VERİ YOK")
+    card2.append("En net: "+html.escape(str(profile.get("clearest_period","VERİ YOK")))+" · En riskli: "+html.escape(str(profile.get("riskiest_period","VERİ YOK"))))
+
+    card3=["<b>"+heading+"</b>","Kayıtlı simülasyon sayısı: "+(f"{sim_count:,}" if type(sim_count) is int else "VERİ YOK")]
+    for key in ("p05","p25","p50","p75","p95"):card3.append(f"{key.upper()}: {show(quantiles.get(key))}")
+    p05,p50,p95=quantiles.get("p05"),quantiles.get("p50"),quantiles.get("p95")
+    if all(numeric(v) for v in (p05,p50,p95)) and p95>=p05 and p50>0:
+        width=float(p95)-float(p05);card3.append(f"P05–P95 genişliği: {width:.2f} sayı · P50'nin %{100*width/float(p50):.1f}'i")
+    else:card3.append("P05–P95 genişliği: VERİ YOK · hesaplanmadı")
+    counts=covariance.get("scenario_counts") or {};simulations=covariance.get("simulations")
+    if type(simulations) is int and simulations>0 and counts and all(type(v) is int and v>=0 for v in counts.values()) and sum(counts.values())==simulations:
+        labels={"TEMEL_KONTROL":"Temel Kontrol","KOPARMA":"Koparma","DIRENIS_SON_TOP":"Son Top"}
+        for key,label in labels.items():
+            if key in counts:card3.append(f"{label}: %{100*counts[key]/simulations:.1f}")
+    else:card3.append("Senaryo yüzdeleri: VERİ YOK · sayaç toplamı doğrulanmadı")
+    card3.append("NOT_CALIBRATED · Dağılım bandı kalibre hata olasılığı değildir.")
+
+    quotes=snapshot.get("market_snapshot") or []
+    sources=((snapshot.get("evidence_diagnostics") or {}).get("market") or {}).get("source_summary") or {}
+    card4=["<b>4/5 · 📈 PİYASA ÇİZGİSİ & FİYAT FARKI</b>","Piyasa: "+html.escape(str(market_label)),
+        "Aktif teklif: "+(str(len(quotes)) if quotes else "VERİ YOK")+" · Kaynak: "+html.escape(", ".join(sources.get("sources") or []) or "VERİ YOK")]
+    market_total=decision.get("market_total")
+    if market_verified and numeric(total) and numeric(market_total):
+        card4.append(f"Toplam · Model {float(total):.2f} | Piyasa {float(market_total):.2f} | Fark {float(total)-float(market_total):+.2f}")
+        card4.append("Yön: "+("ÜST" if float(total)>float(market_total) else "ALT" if float(total)<float(market_total) else "EŞİT"))
+    else:card4.append("Toplam çizgisi/farkı: VERİ YOK · yön türetilmedi.")
+    market_spread=decision.get("market_spread")
+    card4.append(f"Marj · Model {float(margin):+.2f} | ham ev handikap çizgisi {float(market_spread):+.2f}" if market_verified and numeric(margin) and numeric(market_spread) else "Handikap karşılaştırması: VERİ YOK.")
+    for key,label in (("p_fair_total_over","No-vig ÜST"),("p_fair_home_cover","No-vig ev handikap")):
+        value=decision.get(key);card4.append(f"{label}: %{100*value:.1f}" if market_verified and numeric(value) else f"{label}: VERİ YOK")
+    if not quotes:card4.append("Piyasa yok; oran veya yön üretilmedi.")
+    card4.append("LEAN — PLAY DEĞİL · NOT_CALIBRATED")
+
+    assessment=snapshot.get("player_input_assessment") or {};roster=snapshot.get("roster_evidence") or {}
+    records=roster.get("records") or [];pre_signals=roster.get("pre_signals") or []
+    card5=["<b>5/5 · 🏥 KADRO / SAKATLIK / KALİBRASYON</b>","Oyuncu uygunluğu: "+html.escape(str(assessment.get("status","UNVERIFIED_NO_PLAYER_INPUTS")))]
+    listed=0
+    for item in records:
+        status=str(item.get("status") or "").upper()
+        if status in {"OUT","DOUBTFUL","QUESTIONABLE","PROBABLE","GTD","DAY-TO-DAY"}:
+            card5.append("Oyuncu: "+html.escape(str(item.get("player_name") or item.get("player") or "Oyuncu kimliği yok"))+" · "+html.escape(status)+" · kaynak "+html.escape(str(item.get("source") or "VERİ YOK")))
+            listed+=1
+            if listed>=8:break
+    if listed==0:
+        for item in pre_signals[:8]:card5.append("Ön sinyal: "+html.escape(str(item.get("player") or "Oyuncu kimliği yok"))+" · "+html.escape(str(item.get("status") or "DURUM YOK"))+" · model etkisi YOK")
+    adjustment=layer.get("injury_rotation") or {}
+    effects=[]
+    for side in ("home","away"):
+        item=adjustment.get(side) or {}
+        raw=item.get("raw_quarters") or []
+        adjusted=item.get("adjusted_quarters") or []
+        if len(raw)==4 and len(adjusted)==4 and all(numeric(v) for v in raw+adjusted):
+            effects.append(sum(adjusted)-sum(raw))
+    if len(effects)==2:
+        effect=sum(effects)
+        if abs(effect)<1e-9 and assessment.get("eligible") is not True:
+            reason=str(assessment.get("status") or
+                (adjustment.get("home") or {}).get("status") or "UNVERIFIED_NO_PLAYER_INPUTS")
+            card5.append("Skor etkisi: 0.0 · model_input=False; doğrulanmış oyuncu girdisi yok ("+html.escape(reason)+").")
+        else:
+            card5.append(f"Skor etkisi (ev + dep): {effect:+.2f} sayı · kayıtlı ham/revize periyot farkı.")
+    elif assessment.get("eligible") is not True:
+        reason=str(assessment.get("status") or
+            (adjustment.get("home") or {}).get("status") or "UNVERIFIED_NO_PLAYER_INPUTS")
+        card5.append("Skor etkisi: 0.0 · model_input=False; doğrulanmış oyuncu girdisi uygulanmadı ("+html.escape(reason)+").")
+    else:
+        card5.append("Skor etkisi: VERİ YOK · kayıtlı ham/revize periyot farkı bulunmuyor.")
+    card5.append("Kalibrasyon: "+html.escape(str(snapshot.get("calibration_status") or "NOT_CALIBRATED")))
+    evidence=(snapshot.get("evidence_diagnostics") or {}).get("sources") or {}
+    source_count=evidence.get("source_count")
+    source_count_text=str(source_count) if type(source_count) is int else "VERİ YOK"
+    card5.append("Aktif kanıt kapsamı: "+html.escape(str(evidence.get("status","VERİ YOK")))+f" · {source_count_text}/16 · "+html.escape(", ".join(evidence.get("sources") or []) or "VERİ YOK"))
+    card5.extend(["<b>İLK TAHMİN — ARŞİV MÜHRÜ</b>","Snapshot SHA-256: "+html.escape(digest(snapshot)),
+        html.escape(timeline_info) if timeline_info else "İlk arşiv zamanı / değişmez commit makbuzu: VERİ YOK"])
+    return ["\n".join(card) for card in (card1,card2,card3,card4,card5)]
+
+
 def present(report, cache, chat_id, timeline_info=""):
-    """Attach a cached, league-neutral detail keyboard to verified or abstained analyses."""
-    if not isinstance(report, dict):
-        return report
-    unavailable = report.get("status") == "ABSTAIN"
+    """Attach a cached five-card summary and read-only detail keyboard."""
+    if not isinstance(report,dict):return report
+    archived_readonly=(report.get("status")=="ABSTAIN" and report.get("archived_snapshot") is True
+        and isinstance(report.get("snapshot"),dict) and isinstance(report["snapshot"].get("prediction"),dict))
+    unavailable=report.get("status")=="ABSTAIN" and not archived_readonly
     if unavailable:
-        league = str(report.get("requested_league") or "UNKNOWN")
-        snapshot = {
-            "league": league, "fixture_id": "NOT_CREATED", "prediction": {},
-            "home": {}, "away": {}, "model_version": "NOT_CONFIGURED",
-            "model_digest": "NOT_AVAILABLE", "provider": "NOT_VERIFIED",
-        }
+        league=str(report.get("requested_league") or "UNKNOWN")
+        snapshot={"league":league,"fixture_id":"NOT_CREATED","prediction":{},"home":{},"away":{},
+            "model_version":"NOT_CONFIGURED","model_digest":"NOT_AVAILABLE","provider":"NOT_VERIFIED"}
     else:
-        if report.get("status") != "ANALYSIS_OK":
-            return report
-        snapshot = report.get("snapshot")
-        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("prediction"), dict):
-            return report
-        league = str(snapshot.get("league") or "UNKNOWN")
-    home = html.escape(str(snapshot.get("home", {}).get("official_name", "Ev sahibi")))
-    away = html.escape(str(snapshot.get("away", {}).get("official_name", "Deplasman")))
-    prediction = snapshot["prediction"]
+        if report.get("status")!="ANALYSIS_OK" and not archived_readonly:return report
+        snapshot=report.get("snapshot")
+        if not isinstance(snapshot,dict) or not isinstance(snapshot.get("prediction"),dict):return report
+        league=str(snapshot.get("league") or "UNKNOWN")
     if unavailable:
-        summary = (
-            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
-            "<b>TAHMİN ÜRETİLMEDİ</b> · Bu lig için doğrulanmış üretim analiz motoru hazır değil.\n"
-            + html.escape(str(report.get("html") or "VERİ YOK / ADAY HAZIR DEĞİL"))
-            + "\nDetay düğmeleri yalnızca eksik veri ve kapsam durumunu gösterir."
-        )
+        summary=("🏀 <b>ZEYNAL | "+html.escape(league)+" ANALİZ</b>\n"
+            "<b>TAHMİN ÜRETİLMEDİ</b> · "+html.escape(str(report.get("html") or "VERİ YOK"))
+            +"\nDetay düğmeleri yalnızca doğrulanmış kayıtlı veriyi gösterir.")
+        summary_parts=[summary];sections=_sections(snapshot,timeline_info)
     else:
-        layer = prediction.get("multilayer") or {}
-        profile = layer.get("historical_profile") or {}
-        market_decision = layer.get("market_decision") or {}
-        market_quick_line = ("📈 Piyasa: " + html.escape(_canonical_market_label(snapshot))
-            + " | " + html.escape(str(market_decision.get("decision", "LEAN — PLAY DEĞİL"))) + chr(10))
-        layer_line = (
-            "🧩 Çok katmanlı periyot: AKTİF · En net "
-            + html.escape(str(profile.get("clearest_period", "VERİ YOK")))
-            + " · En riskli " + html.escape(str(profile.get("riskiest_period", "VERİ YOK")))
-            + " (ayrıntı: Periyotlar).\n"
-            if layer else "🧩 Çok katmanlı periyot: bu kayıtta VERİ YOK.\n"
-        )
-        summary = (
-            f"🏀 <b>ZEYNAL | {html.escape(league)} ANALİZ</b>\n"
-            f"<b>{home}</b> 🆚 <b>{away}</b>\n"
-            f"Skor: <b>{prediction.get('home', 0):.2f} – {prediction.get('away', 0):.2f}</b>\n"
-            f"Toplam: {prediction.get('total', 0):.2f} · Ev farkı: {prediction.get('margin', 0):+.2f}\n"
-            + layer_line
-            + market_quick_line
-            + "NOT_CALIBRATED · Güven endeksi yok.\n"
-            "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
-        )
-    sections = _sections(snapshot, timeline_info)
-    pages = {key: split_blocks(value.splitlines(), limit=3200) for key, value in sections.items()}
-    token = secrets.token_hex(6)
-    entry = {
-        "summary": summary,
-        "sections": sections,
-        "section_pages": pages,
-        "chat_id": chat_id,
-        "tipoff_utc": snapshot.get("fixture_start_utc"),
-        "decision_card": False,
-        "league": league,
-    }
-    cache_report(cache, token, entry)
-    return dict(report, html_parts=[summary], html=summary,
-                reply_markup=keyboard(token),
-                presentation_version="UNIVERSAL_V1_V3_PRODUCTION_UNAVAILABLE" if unavailable
-                else "UNIVERSAL_V1_V3_PRODUCTION_V1")
+        sections=_sections(snapshot,timeline_info)
+        cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly)
+        summary_parts=split_blocks(cards,limit=3200);summary="\n\n".join(cards)
+    pages={key:split_blocks(value.splitlines(),limit=3200) for key,value in sections.items()}
+    token=secrets.token_hex(6)
+    entry={"summary":summary if not unavailable else summary_parts[0],"sections":sections,
+        "section_pages":pages,"chat_id":chat_id,"tipoff_utc":snapshot.get("fixture_start_utc"),
+        "decision_card":False,"league":league,"archived_snapshot":archived_readonly}
+    cache_report(cache,token,entry)
+    return dict(report,html_parts=summary_parts,html=summary_parts[0],reply_markup=keyboard(token),
+        presentation_version="UNIVERSAL_V1_V3_PRODUCTION_UNAVAILABLE" if unavailable
+            else "UNIVERSAL_V1_V3_PRODUCTION_V1")
 
 
 def install(app):

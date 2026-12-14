@@ -90,6 +90,36 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
         store.assert_not_called()
 
 
+
+    def test_espn_fallback_keeps_odds_api_401_as_provider_failure_not_market_result(self):
+        now=1000
+        target=dict(self.target,fixture_start_utc=5000,
+            provider_fixture_ids=["fixture-provider"],
+            home={"provider_id":"h1","official_name":"Home"},
+            away={"provider_id":"a1","official_name":"Away"})
+        from core.team_identity import digest
+        quote_payload=dict(fixture_id="fixture-x",fixture_start_utc=5000,
+            source_provider="ESPN",period="FULL",market="TOTAL",line=220.5,
+            observed_at_utc=990,ingested_at_utc=995)
+        quote=dict(payload=quote_payload,sha256=digest(quote_payload))
+        class FakeBridge:
+            def __init__(self,access,directory,*,extended=False): pass
+            def collect(self,context,*,finalize_prediction_clock=False):
+                return dict(source_pin=None,prediction_utc=now,status="AUTHENTICATION_FAILED",
+                    providers={"THE_ODDS_API":{"status":"AUTHENTICATION_FAILED",
+                        "error_codes":["AUTHENTICATION_FAILED"],"http_status":401}})
+        with patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()), \
+             patch("hybrid_engine.provider_bridge.ProviderBridge",FakeBridge), \
+             patch("verified_analysis._admit_espn_market_quotes",return_value=([quote],0)), \
+             patch("verified_analysis.time.time",return_value=now):
+            result=_collect_market_evidence(target)
+        self.assertEqual(result["status"],"VERIFIED_PREMATCH_QUOTES")
+        self.assertEqual(result["diagnostics"]["source_summary"]["sources"],["ESPN"])
+        self.assertIsNone(result["diagnostics"]["error_code"])
+        self.assertEqual(result["diagnostics"]["provider_failures"],[{
+            "provider":"THE_ODDS_API","status":"AUTHENTICATION_FAILED",
+            "error_code":"AUTHENTICATION_FAILED","http_status":401}])
+
 class RosterEvidenceOrchestrationTests(unittest.TestCase):
     def test_two_source_status_without_minutes_or_rotation_stays_out_of_model(self):
         from hybrid_engine.current_roster import PREFIX

@@ -62,7 +62,12 @@ class DeliveryJournal:
 
 
 def timeline(report,service,now):
-    if 'timeline' in report:return dict(report['timeline'],response_prepared_at_utc=now)
+    if 'timeline' in report:
+        # Caller-supplied timeline metadata is not a durable ledger receipt.
+        supplied=dict(report['timeline'],response_prepared_at_utc=now)
+        supplied['snapshot_sha256']=None
+        supplied['commit_receipt_verified']=False
+        return supplied
     p=report.get('snapshot')
     if p is None:return None
     archived=None;ledger=getattr(service,'ledger',None)
@@ -85,14 +90,15 @@ def timeline(report,service,now):
             archived=row[3]
             snapshot_sha=row[1]
         else:
-            snapshot_sha=digest(p)
+            snapshot_sha=None
     else:
-        snapshot_sha=digest(p)
+        snapshot_sha=None
     return dict(prediction_generated_at_utc=p.get('prediction_generated_at_utc'),
         snapshot_created_at_utc=p['created_at_utc'],first_archived_at_utc=archived,
         archive_published_at_utc=archived,tipoff_utc=p.get('fixture_start_utc'),telegram_reply_at_utc=None,
         response_prepared_at_utc=now,telegram_sent_at_utc=None,
-        snapshot_sha256=snapshot_sha,reused_forecast=report.get('new_record') is False)
+        snapshot_sha256=snapshot_sha,commit_receipt_verified=snapshot_sha is not None,
+        reused_forecast=report.get('new_record') is False)
 
 
 def render_timeline(text,times):
@@ -121,6 +127,8 @@ async def reply_analysis(update,context,report,service):
         timeline_info = '\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
+            'Arşiv SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('commit_receipt_verified') is True else 'VERİ YOK · commit makbuzu doğrulanmadı'),
+            'Arşiv commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else 'DOĞRULANMADI'),
             'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
         ]) if times is not None else 'Zaman çizelgesi: doğrulanmış kayıt yok.'
         chat = getattr(update, 'effective_chat', None)

@@ -226,6 +226,11 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
             odds_failure=provider_rows.get("THE_ODDS_API") or {}
             odds_status=odds_failure.get("status")
             odds_error=(odds_failure.get("error_codes") or [None])[0] or odds_status
+            provider_failures=([dict(provider="THE_ODDS_API",status=odds_status,
+                error_code=odds_error,http_status=odds_failure.get("http_status"))]
+                if odds_status in {"AUTHENTICATION_FAILED","ACCESS_OR_PLAN_DENIED","RATE_LIMITED",
+                    "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
+                    "PROVIDER_QUOTA_EXHAUSTED","LOCAL_DAILY_REQUEST_BUDGET"} else [])
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
                         (odds_status or report.get("status", "MARKET_EVIDENCE_UNAVAILABLE")),
                         quotes=fallback_quotes, rejected=espn_rejected, source_pin=None,
@@ -236,7 +241,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                             provider_sources=provider_sources+([dict(source="ESPN",status="CACHED_SCOREBOARD_QUOTES",
                                 quote_count=len(espn_quotes))] if espn_quotes else []),
                             espn_market_quote_count=len(espn_quotes),espn_market_rejected=espn_rejected,
-                            provider_status=odds_status,error_code=odds_error,
+                            provider_status=odds_status,error_code=None if fallback_quotes else odds_error,
+                            provider_failures=provider_failures,
                             http_status=odds_failure.get("http_status"),
                             auth_fallback_status=odds_failure.get("auth_fallback_status")))
         saved = bridge.read_receipt(pin)
@@ -700,7 +706,11 @@ class VerifiedAnalyzeService:
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
-            if not ready:
+            archive_replay=(not ready and report.get('status')=='ABSTAIN'
+                and report.get('stage')=='TIME'
+                and report.get('reason')=='FIXTURE_ALREADY_STARTED_OR_COMPLETED'
+                and isinstance(report.get('fixture'),dict))
+            if not ready and not archive_replay:
                 if code == 'NBA' and report.get('reason') == 'FIXTURE_NOT_UNIQUELY_VERIFIED':
                     from hybrid_engine.fixture_rejection_diagnostic import enrich_fixture_rejection, render_fixture_rejection
                     diagnostic_report = await enrich_fixture_rejection(report, day, self.fetch)
@@ -712,7 +722,27 @@ class VerifiedAnalyzeService:
                 return dict(status='ABSTAIN',html=html.escape(render_preflight(report)),preflight=report,requested_league=code)
             if self.ledger is None and self.ledger_factory is not None:self.ledger=await asyncio.to_thread(self.ledger_factory)
             if self.ledger is None:return dict(status='ABSTAIN',html='Kalıcı tahmin arşivi kullanılamıyor; tahmin kaydedilmedi. ARCHIVE_UNAVAILABLE')
-            g=report['fixture'];code=report['league'];year=int(report['season_id'].split('/')[0])
+            g=report['fixture'];code=report['league']
+            if archive_replay:
+                try:
+                    old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
+                    if old is not None:
+                        actual=(old.get('league'),old.get('fixture_id'),old.get('model_digest'),
+                            old.get('fixture_start_utc'),(old.get('home') or {}).get('provider_id'),
+                            (old.get('away') or {}).get('provider_id'))
+                        expected=(code,g['canonical_id'],MODEL_DIGEST,g['start_ts_utc'],
+                            report['home']['provider_id'],report['away']['provider_id'])
+                        if actual!=expected:raise ValueError('ARCHIVED_FIXTURE_IDENTITY_CONFLICT')
+                except (ValueError,KeyError,TypeError,sqlite3.Error):
+                    return dict(status='ABSTAIN',html='Maç başladı/bitti; kayıtlı snapshot kimlik, SHA-256 veya değişmez commit makbuzundan doğrulanamadı. Yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_UNVERIFIED',
+                        preflight=report,requested_league=code)
+                if old is not None:
+                    return dict(status='ABSTAIN',snapshot=old,archived_snapshot=True,new_record=False,
+                        html=render_analysis(old),preflight=report,requested_league=code,
+                        abstain_reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED')
+                return dict(status='ABSTAIN',html=html.escape(render_preflight(report))+'\\nKayıtlı snapshot bulunamadı; yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_NOT_FOUND',
+                    preflight=report,requested_league=code)
+            year=int(report['season_id'].split('/')[0])
             old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
             if old:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
@@ -852,12 +882,12 @@ class VerifiedAnalyzeService:
                         rejected=market_evidence.get('rejected',0),
                         status=market_evidence.get('status','VERİ YOK'),
                         error_code=(market_evidence.get('diagnostics',{}).get('error_code') or
-                            market_evidence.get('diagnostics',{}).get('provider_status') or
                             (market_evidence.get('status') if market_evidence.get('status') in {
                                 'AUTHENTICATION_FAILED','ACCESS_OR_PLAN_DENIED','RATE_LIMITED',
                                 'PROVIDER_COOLDOWN','PROVIDER_NETWORK_OR_RESPONSE_ERROR',
                                 'KEY_NOT_AVAILABLE_IN_TEST_PROCESS','PROVIDER_QUOTA_EXHAUSTED',
                                 'LOCAL_DAILY_REQUEST_BUDGET'} else None)),
+                        provider_failures=market_evidence.get('diagnostics',{}).get('provider_failures',[]),
                         http_status=market_evidence.get('diagnostics',{}).get('http_status'),
                         fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
                         fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
