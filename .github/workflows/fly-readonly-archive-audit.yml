@@ -1,10 +1,12 @@
 name: Fly existing-machine read-only archive audit
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/fly-readonly-archive-audit.yml"
+  workflow_dispatch:
+    inputs:
+      expected_release_sha:
+        description: "Exact ZEYNAL_RELEASE_SHA expected on the existing production machine"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -24,10 +26,12 @@ jobs:
       - name: Verify exact existing machine and mounted volume
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          EXPECTED_RELEASE_SHA: ${{ inputs.expected_release_sha }}
         shell: bash
         run: |
           set -euo pipefail
           test -n "$FLY_API_TOKEN"
+          [[ "$EXPECTED_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid expected_release_sha; refusing audit" >&2; exit 1; }
           flyctl machines list --app zeynal-bot-core --json > /tmp/machines.json
           flyctl volumes list --app zeynal-bot-core --json > /tmp/volumes.json
           python3 - <<'PY'
@@ -36,12 +40,15 @@ jobs:
           vs=json.load(open('/tmp/volumes.json'))
           target=[m for m in ms if m.get('id')=='830932f77d2598']
           assert len(target)==1 and target[0].get('state')=='started', 'Expected existing machine is not uniquely started'
+          assert target[0].get('region')=='ams', 'Unexpected production machine region'
           mounts=target[0].get('config',{}).get('mounts') or []
           assert any(x.get('volume')=='vol_4581deoz3xjnp594' and x.get('path')=='/data' for x in mounts), 'Expected /data mount missing'
           assert any(v.get('id')=='vol_4581deoz3xjnp594' and v.get('attached_machine_id')=='830932f77d2598' for v in vs), 'Expected volume attachment missing'
-          env=target[0].get('config',{}).get('env',{})
-          assert env.get('ZEYNAL_RELEASE_SHA')=='0b77db9c15bab6b3d16cbc55ee46c004c1d286f0', 'Unexpected machine release SHA; refusing audit'
           volume=next(v for v in vs if v.get('id')=='vol_4581deoz3xjnp594')
+          assert volume.get('region')=='ams', 'Unexpected production volume region'
+          env=target[0].get('config',{}).get('env',{})
+          expected=__import__('os').environ['EXPECTED_RELEASE_SHA']
+          assert env.get('ZEYNAL_RELEASE_SHA')==expected, 'Machine release SHA does not match the manually supplied expected SHA; refusing audit'
           print(json.dumps({'machine_id':target[0]['id'],'machine_state':target[0].get('state'),
             'region':target[0].get('region'),'release_sha':env.get('ZEYNAL_RELEASE_SHA'),
             'machine_mounts':mounts,'volume_id':volume.get('id'),'volume_name':volume.get('name'),
@@ -49,13 +56,20 @@ jobs:
             'volume_attached_machine_id':volume.get('attached_machine_id')},sort_keys=True))
           PY
           echo "READINESS_PROBE:"
-          curl --fail --silent --show-error --retry 3 --retry-delay 2 --max-time 15 https://zeynal-bot-core.fly.dev/ready | python3 -m json.tool
+          curl --fail --silent --show-error --retry 3 --retry-delay 2 --max-time 15 https://zeynal-bot-core.fly.dev/ready > /tmp/ready.json
+          python3 - <<'PY'
+          import json,os
+          ready=json.load(open('/tmp/ready.json'))
+          assert ready.get('ready') is True, 'Production readiness is false'
+          assert ready.get('release_sha')==os.environ['EXPECTED_RELEASE_SHA'], 'HTTP readiness release SHA mismatch'
+          print(json.dumps(ready,sort_keys=True))
+          PY
 
       - name: Read-only snapshot and integrity audit on the existing machine
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           AUDIT_SCRIPT: |
-            import hashlib,json,shutil,sqlite3,tempfile
+            import hashlib,json,shutil,sqlite3,tempfile,os
             from pathlib import Path
             import sys
             sys.path.insert(0,'/app')
@@ -76,14 +90,21 @@ jobs:
                 try:
                     db.execute('PRAGMA query_only=ON')
                     integrity=db.execute('PRAGMA integrity_check(1)').fetchone()[0]
+                    if integrity!='ok': raise RuntimeError('SOURCE_SQLITE_INTEGRITY_FAILED')
                     tables=sorted(r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'"))
                     out=sqlite3.connect(dst)
                     try: db.backup(out,pages=256,sleep=0.05)
                     finally: out.close()
                 finally: db.close()
+                check=sqlite3.connect(dst)
+                try:
+                    copied_integrity=check.execute('PRAGMA integrity_check(1)').fetchone()[0]
+                    if copied_integrity!='ok': raise RuntimeError('SNAPSHOT_SQLITE_INTEGRITY_FAILED')
+                finally: check.close()
                 after=sha(src)
                 side_after={s:sha(src.with_name(src.name+s)) for s in ('-wal','-shm') if src.with_name(src.name+s).is_file()}
-                return {'integrity':integrity,'tables':tables,'source_sha256_before':before,'source_sha256_after':after,
+                if before!=after or side_before!=side_after: raise RuntimeError('SOURCE_SQLITE_CHANGED_DURING_READ_ONLY_SNAPSHOT')
+                return {'integrity':integrity,'snapshot_integrity':copied_integrity,'tables':tables,'source_sha256_before':before,'source_sha256_after':after,
                         'source_main_file_unchanged':before==after,'source_sidecars_before':side_before,
                         'source_sidecars_after':side_after,'source_sidecars_unchanged':side_before==side_after,
                         'snapshot_sha256':sha(dst),'snapshot_bytes':dst.stat().st_size}
@@ -102,6 +123,11 @@ jobs:
                     if p.suffix.lower() in ('.sqlite','.sqlite3','.db'):
                         candidates.append(p)
                 (work/'live-nba').mkdir()
+                def file_state(p):
+                    return {'sha256':sha(p),'bytes':p.stat().st_size} if p.is_file() else None
+                source_states={str(p.relative_to(source)): {'main':file_state(p),
+                    'wal':file_state(p.with_name(p.name+'-wal')),
+                    'shm':file_state(p.with_name(p.name+'-shm'))} for p in candidates}
                 db_reports=[]; ledger_found=False; journal_found=False
                 for src in sorted(candidates):
                     if src.stat().st_size>1073741824:
@@ -163,9 +189,16 @@ jobs:
                             if count>20000 or total>536870912: raise RuntimeError('ASSET_COPY_BUDGET_EXCEEDED')
                     shutil.copytree(assets,work/'live-nba/assets')
                     asset_status={'source_relative_path':str(assets.relative_to(source)),'files':count,'bytes':total}
+                if not ledger_found: raise RuntimeError('NBA_LIVE_LEDGER_NOT_FOUND')
                 report=inspect(work)
+                source_states_after={str(p.relative_to(source)): {'main':file_state(p),
+                    'wal':file_state(p.with_name(p.name+'-wal')),
+                    'shm':file_state(p.with_name(p.name+'-shm'))} for p in candidates}
+                if source_states_after!=source_states: raise RuntimeError('PRODUCTION_SQLITE_FILES_CHANGED_DURING_AUDIT')
                 print(json.dumps({'status':'READ_ONLY_AUDIT_FINISHED','files_scanned':scanned,
                     'data_inventory':inventory,'sqlite_databases':db_reports,'sqlite_table_profiles':table_profiles,
+                    'all_production_sqlite_files_unchanged':True,'production_sqlite_file_states_before':source_states,
+                    'production_sqlite_file_states_after':source_states_after,
                     'ledger_snapshot_created':ledger_found,'telegram_journal_snapshot_created':journal_found,
                     'assets':asset_status,'device_verification':report},ensure_ascii=False,allow_nan=False))
             finally:
