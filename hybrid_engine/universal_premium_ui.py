@@ -274,13 +274,20 @@ def _sections(snapshot, timeline_info):
                   + "\nLEAN — PLAY DEĞİL")
     if market_diag:
         market_sources = market_diag.get("source_summary") or {}
+        current_error = market_diag.get("error_code")
+        if (not current_error and not market_quotes and market_diag.get("status") in {
+                "AUTHENTICATION_FAILED","ACCESS_OR_PLAN_DENIED","RATE_LIMITED",
+                "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
+                "KEY_NOT_AVAILABLE_IN_TEST_PROCESS","PROVIDER_QUOTA_EXHAUSTED",
+                "LOCAL_DAILY_REQUEST_BUDGET"}):
+            current_error = market_diag.get("status")
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
                    + " | piyasa sonucu: " + html.escape(str(market_diag.get("status", "VERİ YOK")))
-                   + (" | mevcut adım hatası: " + html.escape(str(market_diag.get("error_code")))
-                      if market_diag.get("error_code") else "")
+                   + (" | mevcut adım hatası: " + html.escape(str(current_error))
+                      if current_error else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
-                      if type(market_diag.get("http_status")) is int else "")
+                      if current_error and type(market_diag.get("http_status")) is int else "")
                    + "\nTeklif kaynağı: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | İddaa: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
