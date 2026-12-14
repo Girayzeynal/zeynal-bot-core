@@ -273,8 +273,8 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
             status="AUTHENTICATION_FAILED", provider_status="AUTHENTICATION_FAILED",
             error_code=None, http_status=401)
         market=_sections(snapshot, "test")["market"]
-        self.assertIn("durum: AUTHENTICATION_FAILED", market)
-        self.assertIn("hata: AUTHENTICATION_FAILED", market)
+        self.assertIn("piyasa sonucu: AUTHENTICATION_FAILED", market)
+        self.assertIn("mevcut adım hatası: AUTHENTICATION_FAILED", market)
         self.assertNotIn("hata: YOK", market)
         self.assertIn("HTTP: 401", market)
 
