@@ -1,4 +1,4 @@
-"""Opt-in participant coverage report for every configured/requested league."""
+"""Opt-in participant and source-code namespace coverage report for configured leagues."""
 import argparse
 import json
 import time
