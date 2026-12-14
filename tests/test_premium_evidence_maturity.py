@@ -279,5 +279,57 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         self.assertIn("HTTP: 401", market)
 
 
+
+    def test_verified_espn_fallback_does_not_inherit_odds_api_401_as_current_step_error(self):
+        snapshot=self._snapshot()
+        snapshot["market_snapshot"]=[
+            {"payload":{"source_provider":"ESPN","period":"FULL","market":"TOTAL","line":208.5}}
+        ]
+        market_diag=snapshot["evidence_diagnostics"]["market"]
+        market_diag.update(
+            status="VERIFIED_PREMATCH_QUOTES",
+            error_code=None,
+            provider_status="AUTHENTICATION_FAILED",
+            http_status=None,
+            provider_failures=[{"provider":"THE_ODDS_API","status":"AUTHENTICATION_FAILED",
+                                "error_code":"AUTHENTICATION_FAILED","http_status":401}],
+            iddaa_status="IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE",
+            source_summary={"status":"SINGLE_SOURCE_UNCONFIRMED","source_count":1,
+                            "sources":["ESPN"]})
+        market=_sections(snapshot,"test")["market"]
+        self.assertIn("piyasa sonucu: VERIFIED_PREMATCH_QUOTES",market)
+        self.assertIn("Teklif kaynağı: ESPN",market)
+        self.assertIn("THE_ODDS_API: AUTHENTICATION_FAILED (HTTP 401)",market)
+        self.assertIn("İddaa kapsamı: kaynak erişimi veya veri şeması doğrulanamadı",market)
+        self.assertNotIn("mevcut adım hatası:",market)
+        self.assertNotIn("| hata: AUTHENTICATION_FAILED",market)
+        self.assertIn("LEAN — PLAY DEĞİL",market)
+
+    def test_distribution_card_heading_is_rendered_once_in_cached_section(self):
+        from hybrid_engine.universal_premium_ui import present
+        snapshot=self._snapshot()
+        snapshot["prediction"]["simulation"]={"total_quantiles":{
+            "p05":190.0,"p25":202.0,"p50":210.0,"p75":218.0,"p95":230.0}}
+        report=present({"status":"ANALYSIS_OK","snapshot":snapshot},{},chat_id=17)
+        token=report["reply_markup"].inline_keyboard[0][1].callback_data.split(":")[1]
+        # The cached card is a single canonical section, not an extra message
+        # appended to the forecast summary.
+        self.assertEqual(report["html_parts"],[report["html"]])
+        self.assertNotIn("DAĞILIM ARALIKLARI",report["html"])
+        self.assertEqual(report["html"].count("DAĞILIM ARALIKLARI"),0)
+        from hybrid_engine.telegram_premium_ui import page_view
+        entry_cache={}
+        present({"status":"ANALYSIS_OK","snapshot":snapshot},entry_cache,chat_id=17)
+        entry=next(iter(entry_cache.values()))
+        ranges,_=page_view(entry,"ranges",0,now=1000)
+        self.assertEqual(ranges.count("🎯 <b>DAĞILIM ARALIKLARI</b>"),1)
+
+    def test_repeated_distribution_card_fragment_is_collapsed(self):
+        from hybrid_engine.universal_premium_ui import _dedupe_distribution_card
+        card=("🎯 <b>DAĞILIM ARALIKLARI</b>\\nP05: 190\\nP50: 210\\nP95: 230")
+        result=_dedupe_distribution_card(card+"\\n\\n"+card)
+        self.assertEqual(result.count("🎯 <b>DAĞILIM ARALIKLARI</b>"),1)
+        self.assertIn("P95: 230",result)
+
 if __name__ == "__main__":
     unittest.main()
