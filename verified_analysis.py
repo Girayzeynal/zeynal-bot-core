@@ -243,7 +243,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                             espn_market_quote_count=len(espn_quotes),espn_market_rejected=espn_rejected,
                             provider_status=odds_status,error_code=odds_error if not fallback_quotes else None,
                             provider_failures=provider_failures,
-                            http_status=odds_failure.get("http_status"),
+                            http_status=odds_failure.get("http_status") if not fallback_quotes else None,
                             auth_fallback_status=odds_failure.get("auth_fallback_status")))
         saved = bridge.read_receipt(pin)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
