@@ -67,6 +67,60 @@ def _canonical_market_label(snapshot):
     return "DOĞRULANMADI"
 
 
+def _single_source_espn_full_game_lines(snapshot):
+    """Read only fixture-bound, archived ESPN FULL quotes; never infer prices or calibration."""
+    quotes = snapshot.get("market_snapshot") or []
+    fixture_id = snapshot.get("fixture_id")
+    fixture_start = snapshot.get("fixture_start_utc")
+    sources = {
+        str((row.get("payload") or {}).get("source_provider") or "").upper()
+        for row in quotes if isinstance(row, dict)
+    }
+    if sources != {"ESPN"}:
+        return {}
+    market_state = ((snapshot.get("evidence_diagnostics") or {}).get("market") or {}).get("market_state") or {}
+    if (market_state.get("full_game_total_and_home_handicap") != "TEK KAYNAK"
+            or market_state.get("full_game_pair_provider_count") != 1
+            or set(market_state.get("full_game_pair_providers") or []) != {"ESPN"}):
+        return {}
+    values = {"TOTAL": [], "HOME_HANDICAP": []}
+    for row in quotes:
+        payload = row.get("payload") if isinstance(row, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if (payload.get("source_provider") != "ESPN" or payload.get("period") != "FULL"
+                or payload.get("fixture_id") != fixture_id
+                or payload.get("fixture_start_utc") != fixture_start):
+            continue
+        kind, line = payload.get("market"), payload.get("line")
+        if kind == "HOME_HANDICAP" and payload.get("handicap_orientation_verified") is not True:
+            continue
+        if kind in values and type(line) in (int, float):
+            values[kind].append(float(line))
+    # Multiple archived ESPN books may differ. Use their median line, not a
+    # fabricated consensus or a no-vig probability.
+    from statistics import median
+    return {kind: median(lines) for kind, lines in values.items() if lines}
+
+
+def _market_line_comparison(snapshot, model_total, model_margin):
+    lines = _single_source_espn_full_game_lines(snapshot)
+    if "TOTAL" not in lines or "HOME_HANDICAP" not in lines:
+        return {}
+    market_margin = -float(lines["HOME_HANDICAP"])
+    return {
+        "total_line": float(lines["TOTAL"]),
+        "total_delta": float(model_total) - float(lines["TOTAL"]),
+        "total_direction": ("ÜST" if model_total > lines["TOTAL"] else
+                            "ALT" if model_total < lines["TOTAL"] else "EŞİT"),
+        "home_handicap_line": float(lines["HOME_HANDICAP"]),
+        "market_implied_home_margin": market_margin,
+        "margin_delta": float(model_margin) - market_margin,
+        "handicap_direction": ("EV sahibi taraf eğilimi" if model_margin > market_margin else
+                               "DEPLASMAN taraf eğilimi" if model_margin < market_margin else "EŞİT"),
+    }
+
+
 def _periods(snapshot):
     prediction = snapshot["prediction"]
     lines = ["📊 <b>PERİYOTLAR | KAYITLI PROJEKSİYON</b>",
@@ -286,7 +340,9 @@ def _sections(snapshot, timeline_info):
             "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
             "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
             "LOCAL_DAILY_REQUEST_BUDGET"}
-        current_error = market_diag.get("error_code")
+        # A provider failure is not the current market-step failure when a
+        # valid fallback quote set completed the step.
+        current_error = market_diag.get("error_code") if market_result in failure_states else None
         if not current_error and market_result in failure_states:
             current_error = market_result
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
@@ -294,7 +350,7 @@ def _sections(snapshot, timeline_info):
                    + " | piyasa sonucu: " + html.escape(market_result)
                    + (" | mevcut adım hatası: " + html.escape(str(current_error)) if current_error else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
-                      if type(market_diag.get("http_status")) is int else "")
+                      if market_result in failure_states and type(market_diag.get("http_status")) is int else "")
                    + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
                    + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
@@ -465,14 +521,19 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     heading="3/5 · 🎲 10.000 SİMÜLASYON & DAĞILIM RİSKİ" if sim_count==10000 else "3/5 · 🎲 SİMÜLASYON & DAĞILIM RİSKİ"
     card1=["<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>",league_name,f"{home_name} – {away_name}",
         f"Beklenen skor: {show(home)} – {show(away)} | Toplam: {show(total)} | Ev marjı: {show(margin)}"]
+    espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
     if market_verified and numeric(total) and numeric(decision.get("market_total")):
         delta=float(total)-float(decision["market_total"])
         card1.append(f"Piyasa toplam farkı: {delta:+.2f} sayı · "+("ÜST eğilimi" if delta>0 else "ALT eğilimi" if delta<0 else "ÇİZGİYLE EŞİT"))
+    elif espn_lines:
+        card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Toplam farkı {espn_lines['total_delta']:+.2f} · {espn_lines['total_direction']} eğilimi")
     else:card1.append("Piyasa toplam yönü: VERİ YOK · yön türetilmedi.")
     implied=decision.get("market_implied_home_margin")
     if market_verified and numeric(margin) and numeric(implied):
         edge=float(margin)-float(implied)
         card1.append(f"Piyasa handikapına göre: {edge:+.2f} sayı · "+("EV sahibi taraf eğilimi" if edge>0 else "DEPLASMAN taraf eğilimi" if edge<0 else "Piyasa marjıyla eşit"))
+    elif espn_lines:
+        card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Handikap farkı {espn_lines['margin_delta']:+.2f} · {espn_lines['handicap_direction']}")
     else:card1.append("Piyasa handikap tarafı: VERİ YOK · taraf türetilmedi.")
     card1.extend(["En net periyot: "+html.escape(str(profile.get("clearest_period","VERİ YOK")))+" · En riskli: "+html.escape(str(profile.get("riskiest_period","VERİ YOK"))),
         "Çok katmanlı periyot: "+("AKTİF" if layer else "bu kayıtta VERİ YOK"),
@@ -488,6 +549,25 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         else:card2.append(f"{label}: VERİ YOK")
     for index in range(4):card2.append(f"{index+1}Q: {show(qh[index])} – {show(qa[index])}" if len(qh)>index and len(qa)>index else f"{index+1}Q: VERİ YOK")
     card2.append("En net: "+html.escape(str(profile.get("clearest_period","VERİ YOK")))+" · En riskli: "+html.escape(str(profile.get("riskiest_period","VERİ YOK"))))
+    rest=layer.get("rest_adjustment") or {}
+    for side,label in (("home","Ev"),("away","Dep")):
+        item=rest.get(side) or {}
+        if item.get("rest_days") is not None:
+            card2.append(f"{label} dinlenme: {item.get('rest_days')} gün"+(" · B2B" if item.get("b2b") is True else ""))
+        else:
+            card2.append(f"{label} dinlenme: VERİ YOK")
+    matchup_rows = {
+        str(row.get("period")): row
+        for row in profile.get("matchup") or []
+        if isinstance(row, dict) and row.get("period")
+    }
+    for period in ("1Q", "2Q", "3Q", "4Q"):
+        row = matchup_rows.get(period) or {}
+        variance = row.get("margin_variance")
+        snr = row.get("signal_to_noise")
+        variance_text = f"{float(variance):.2f}" if numeric(variance) else "VERİ YOK"
+        snr_text = f"{float(snr):.3f}" if numeric(snr) else "VERİ YOK"
+        card2.append(f"{period} risk tanısı: gözlenen fark varyansı {variance_text} · S/G {snr_text}")
 
     card3=["<b>"+heading+"</b>","Kayıtlı simülasyon sayısı: "+(f"{sim_count:,}" if type(sim_count) is int else "VERİ YOK")]
     for key in ("p05","p25","p50","p75","p95"):card3.append(f"{key.upper()}: {show(quantiles.get(key))}")
@@ -508,12 +588,21 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     card4=["<b>4/5 · 📈 PİYASA ÇİZGİSİ & FİYAT FARKI</b>","Piyasa: "+html.escape(str(market_label)),
         "Aktif teklif: "+(str(len(quotes)) if quotes else "VERİ YOK")+" · Kaynak: "+html.escape(", ".join(sources.get("sources") or []) or "VERİ YOK")]
     market_total=decision.get("market_total")
+    espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
     if market_verified and numeric(total) and numeric(market_total):
         card4.append(f"Toplam · Model {float(total):.2f} | Piyasa {float(market_total):.2f} | Fark {float(total)-float(market_total):+.2f}")
         card4.append("Yön: "+("ÜST" if float(total)>float(market_total) else "ALT" if float(total)<float(market_total) else "EŞİT"))
+    elif espn_lines:
+        card4.append(f"Toplam · Model {float(total):.2f} | ESPN {espn_lines['total_line']:.2f} | Fark {espn_lines['total_delta']:+.2f} · {espn_lines['total_direction']}")
+        card4.append("TEK KAYNAK (ESPN) · KALİBRE DEĞİL")
     else:card4.append("Toplam çizgisi/farkı: VERİ YOK · yön türetilmedi.")
     market_spread=decision.get("market_spread")
-    card4.append(f"Marj · Model {float(margin):+.2f} | ham ev handikap çizgisi {float(market_spread):+.2f}" if market_verified and numeric(margin) and numeric(market_spread) else "Handikap karşılaştırması: VERİ YOK.")
+    if market_verified and numeric(margin) and numeric(market_spread):
+        card4.append(f"Marj · Model {float(margin):+.2f} | ham ev handikap çizgisi {float(market_spread):+.2f}")
+    elif espn_lines:
+        card4.append(f"Handikap · Model ev marjı {float(margin):+.2f} | ESPN ev handikapı {espn_lines['home_handicap_line']:+.2f} | piyasa ima ev marjı {espn_lines['market_implied_home_margin']:+.2f} | fark {espn_lines['margin_delta']:+.2f} · {espn_lines['handicap_direction']}")
+        card4.append("TEK KAYNAK (ESPN) · KALİBRE DEĞİL")
+    else:card4.append("Handikap karşılaştırması: VERİ YOK.")
     for key,label in (("p_fair_total_over","No-vig ÜST"),("p_fair_home_cover","No-vig ev handikap")):
         value=decision.get(key);card4.append(f"{label}: %{100*value:.1f}" if market_verified and numeric(value) else f"{label}: VERİ YOK")
     if not quotes:card4.append("Piyasa yok; oran veya yön üretilmedi.")
@@ -523,14 +612,27 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     records=roster.get("records") or [];pre_signals=roster.get("pre_signals") or []
     card5=["<b>5/5 · 🏥 KADRO / SAKATLIK / KALİBRASYON</b>","Oyuncu uygunluğu: "+html.escape(str(assessment.get("status","UNVERIFIED_NO_PLAYER_INPUTS")))]
     listed=0
+    signal_keys=set()
+    for item in pre_signals[:8]:
+        player=str(item.get("player") or "Oyuncu kimliği yok")
+        status=str(item.get("status") or "DURUM YOK").upper()
+        sources=", ".join(item.get("sources") or []) or "VERİ YOK"
+        source_status=str(item.get("source_status") or "ÖN SİNYAL")
+        card5.append("Ön Sinyal · "+html.escape(player)+" · "+html.escape(status)
+            +" · "+html.escape(source_status)+" · kaynak "+html.escape(sources)+" · model etkisi YOK")
+        signal_keys.add((player.casefold(),status))
+        listed+=1
     for item in records:
         status=str(item.get("status") or "").upper()
-        if status in {"OUT","DOUBTFUL","QUESTIONABLE","PROBABLE","GTD","DAY-TO-DAY"}:
-            card5.append("Oyuncu: "+html.escape(str(item.get("player_name") or item.get("player") or "Oyuncu kimliği yok"))+" · "+html.escape(status)+" · kaynak "+html.escape(str(item.get("source") or "VERİ YOK")))
+        raw_player=item.get("player_name") or item.get("player")
+        if not raw_player and pre_signals:
+            continue
+        player=str(raw_player or "Oyuncu kimliği yok")
+        if status in {"OUT","DOUBTFUL","QUESTIONABLE","PROBABLE","GTD","DAY-TO-DAY"} and (player.casefold(),status) not in signal_keys:
+            card5.append("Oyuncu: "+html.escape(player)+" · "+html.escape(status)+" · kaynak "+html.escape(str(item.get("source") or "VERİ YOK")))
             listed+=1
             if listed>=8:break
-    if listed==0:
-        for item in pre_signals[:8]:card5.append("Ön sinyal: "+html.escape(str(item.get("player") or "Oyuncu kimliği yok"))+" · "+html.escape(str(item.get("status") or "DURUM YOK"))+" · model etkisi YOK")
+    if listed==0:card5.append("Oyuncu / ön sinyal kaydı: VERİ YOK")
     adjustment=layer.get("injury_rotation") or {}
     effects=[]
     for side in ("home","away"):
