@@ -2,7 +2,8 @@ import unittest
 from types import SimpleNamespace
 
 from hybrid_engine.evidence_consensus import (
-    MAX_EVIDENCE_SOURCES, source_inventory, summarize_observations, summarize_market_coverage,
+    MAX_EVIDENCE_SOURCES, APPROVED_OBSERVATION_SOURCES, source_inventory,
+    summarize_observations, summarize_market_coverage,
 )
 
 
@@ -58,6 +59,32 @@ class EvidenceConsensusTests(unittest.TestCase):
         self.assertEqual(result["entities"][0]["source_count"], 1)
         self.assertEqual(result["sources"], ["ESPN"])
         self.assertEqual(result["unapproved_source_count"], 1)
+
+    def test_approved_source_allowlist_is_immutable_and_caller_cannot_override_it(self):
+        self.assertIsInstance(APPROVED_OBSERVATION_SOURCES, frozenset)
+        self.assertEqual(APPROVED_OBSERVATION_SOURCES, frozenset({"ESPN", "NBA_OFFICIAL_PDF"}))
+        rows = [
+            dict(fixture_id="f1", player_id="p1", status="OUT", source="ESPN"),
+            dict(fixture_id="f1", player_id="p1", status="OUT", source="UNKNOWN_BLOG"),
+        ]
+        with self.assertRaises(TypeError):
+            summarize_observations(
+                rows, entity_fields=("fixture_id", "player_id"), value_field="status",
+                approved_sources={"ESPN", "UNKNOWN_BLOG"})
+
+    def test_multiple_unapproved_publishers_never_create_consensus_or_conflict_vote(self):
+        rows = [
+            dict(fixture_id="f1", player_id="p1", status="OUT", source="ESPN"),
+            dict(fixture_id="f1", player_id="p1", status="OUT", source="UNKNOWN_BLOG"),
+            dict(fixture_id="f1", player_id="p1", status="AVAILABLE", source="UNTRUSTED_FEED"),
+        ]
+        result = summarize_observations(
+            rows, entity_fields=("fixture_id", "player_id"), value_field="status")
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["entities"][0]["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["entities"][0]["source_count"], 1)
+        self.assertEqual(result["entities"][0]["sources"], ["ESPN"])
+        self.assertEqual(result["unapproved_source_count"], 2)
 
     def test_source_inventory_never_exceeds_sixteen(self):
         rows = [dict(source="SOURCE_%02d" % i) for i in range(MAX_EVIDENCE_SOURCES + 3)]
