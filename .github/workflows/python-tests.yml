@@ -1,6 +1,7 @@
 name: Python regression tests
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -12,6 +13,7 @@ on:
       - "feature/model-data-pipeline-audit-20261118"
       - "feature/issue90-chronological-engine-audit-20261118"
       - "feature/integrated-test-bot-20261119"
+      - "fix/analyze-roster-period-bridge-20261214"
   pull_request:
     branches:
       - main
@@ -96,6 +98,25 @@ jobs:
           zeynal-bot-core:ci python -m hybrid_engine.runtime_probe --require-cgroup-limits
           --forward-euroleague-packet /app/docs/evidence/handoff-forward-el-20261115.tar.gz
           --fixture /app/docs/prospective/euroleague-20261112/index-c87489f84f5efa2c3abfae51f641bc066a6ab875f44c94bc197a0a49588b03d1.json
+
+  sources-ptb-and-simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-test.txt
+      - name: Verify source, PTB and simulation regressions
+        run: |
+          python -m compileall -q .
+          python -m pytest -q
 
   europe-source-audit:
     if: github.event_name == 'push' && contains(github.event.head_commit.message, '[europe-source-audit]')
