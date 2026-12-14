@@ -200,3 +200,85 @@ class ResultTests(TestCase):
             service=ResearchReports(ProspectiveResults(self.archive,tmp));r=service.read('EUROLEAGUE','E2026_103')
             self.assertEqual(len(r['rows']),4);self.assertIn('Araştırma',service.render_compare(r))
             self.assertEqual(service.read('NBA')['comparison']['models'],{})
+
+
+class ArchivedSnapshotRestoreTests(IsolatedAsyncioTestCase):
+    def _preflight(self,reason="FIXTURE_ALREADY_STARTED_OR_COMPLETED"):
+        return dict(status="ABSTAIN",stage="TIME",reason=reason,league="NBA",season_id="2026/2027",
+            fixture=dict(canonical_id="fixture-archived",start_ts_utc=2000,completed=False),
+            home=dict(provider_id="home-id",official_name="Home"),
+            away=dict(provider_id="away-id",official_name="Away"),provider="ESPN")
+
+    async def test_started_fixture_reuses_identity_matched_snapshot_and_keeps_abstain(self):
+        from types import SimpleNamespace
+        from verified_analysis import VerifiedAnalyzeService,MODEL_DIGEST
+        saved=dict(league="NBA",fixture_id="fixture-archived",model_digest=MODEL_DIGEST,
+            fixture_start_utc=2000,home={"provider_id":"home-id"},away={"provider_id":"away-id"},
+            prediction={"home":100.0,"away":99.0})
+        class Ledger:
+            def __init__(self):self.calls=[]
+            def get(self,*args):self.calls.append(args);return saved
+        ledger=Ledger();service=VerifiedAnalyzeService(ledger)
+        service.identity=SimpleNamespace(preflight=AsyncMock(return_value=self._preflight()))
+        with patch("verified_analysis.render_analysis",return_value="archived"):
+            report=await service.analyze("NBA","2026-12-14","Home","Away")
+        self.assertEqual(report["status"],"ABSTAIN");self.assertIs(report["snapshot"],saved)
+        self.assertTrue(report["archived_snapshot"]);self.assertFalse(report["new_record"])
+        self.assertEqual(len(ledger.calls),1)
+
+    async def test_fixture_identity_mismatch_does_not_attach_snapshot(self):
+        from types import SimpleNamespace
+        from verified_analysis import VerifiedAnalyzeService,MODEL_DIGEST
+        saved=dict(league="NBA",fixture_id="fixture-archived",model_digest=MODEL_DIGEST,
+            fixture_start_utc=2000,home={"provider_id":"wrong-home"},away={"provider_id":"away-id"},
+            prediction={"home":100.0,"away":99.0})
+        class Ledger:
+            def get(self,*args):return saved
+        service=VerifiedAnalyzeService(Ledger())
+        service.identity=SimpleNamespace(preflight=AsyncMock(return_value=self._preflight()))
+        report=await service.analyze("NBA","2026-12-14","Home","Away")
+        self.assertEqual(report["status"],"ABSTAIN")
+        self.assertNotIn("snapshot",report)
+        self.assertIn("ARCHIVED_SNAPSHOT_UNVERIFIED",report["html"])
+
+    async def test_missing_snapshot_or_unverified_fixture_remains_fail_closed(self):
+        from types import SimpleNamespace
+        from verified_analysis import VerifiedAnalyzeService
+        class Ledger:
+            def __init__(self):self.calls=0
+            def get(self,*args):self.calls+=1;return None
+        ledger=Ledger();service=VerifiedAnalyzeService(ledger)
+        service.identity=SimpleNamespace(preflight=AsyncMock(return_value=self._preflight()))
+        report=await service.analyze("NBA","2026-12-14","Home","Away")
+        self.assertEqual(report["status"],"ABSTAIN");self.assertNotIn("snapshot",report)
+        service.identity=SimpleNamespace(preflight=AsyncMock(return_value=self._preflight("FIXTURE_NOT_UNIQUELY_VERIFIED")))
+        report=await service.analyze("NBA","2026-12-14","Home","Away")
+        self.assertEqual(report["status"],"ABSTAIN");self.assertNotIn("snapshot",report)
+        self.assertEqual(ledger.calls,1)
+
+
+class ArchiveSealTransferTests(IsolatedAsyncioTestCase):
+    async def test_verified_snapshot_sha_and_first_archive_time_reach_premium_renderer(self):
+        from types import SimpleNamespace
+        from live_analysis_ledger import LiveAnalysisLedger
+        from telegram_delivery import reply_analysis
+        now=1800000000
+        payload=dict(record_type="LIVE_PREMATCH_PREDICTION",evaluation_class="LIVE_RECORDED",
+            actual=None,league="NBA",season="2026/2027",fixture_id="seal-fixture",
+            fixture_start_utc=now+3600,home={"provider_id":"h","official_name":"Home"},
+            away={"provider_id":"a","official_name":"Away"},scope="REGULATION_ONLY",
+            record_deadline_utc=now+3600,cutoff_utc=now,model_version="V1",model_digest="d"*64,
+            prediction={"home":100.0,"away":99.0},
+            input_clocks=[dict(observed_at_utc=now-20,ingested_at_utc=now-10)])
+        with TemporaryDirectory() as folder,patch("live_analysis_ledger.time.time",return_value=now),patch("telegram_delivery.time.time",return_value=now):
+            ledger=LiveAnalysisLedger(Path(folder)/"ledger.sqlite")
+            saved,_=ledger.commit(payload);pin=digest(saved)
+            update=SimpleNamespace(update_id=88,effective_chat=SimpleNamespace(id=7),
+                message=SimpleNamespace(text="/analyze NBA",reply_text=AsyncMock(return_value=SimpleNamespace(date=datetime.fromtimestamp(now,timezone.utc),message_id=4))))
+            context=SimpleNamespace(application=SimpleNamespace(bot_data={"production_premium_ui_enabled":True}))
+            service=SimpleNamespace(ledger=ledger);report=dict(status="ANALYSIS_OK",snapshot=saved,new_record=True,html="analysis")
+            with patch("hybrid_engine.universal_premium_ui.present",side_effect=lambda r,c,ch,info:(self.assertIn(pin,info) or r)) as present:
+                await reply_analysis(update,context,report,service)
+            self.assertIn(pin,present.call_args.args[3]);self.assertIn(tsi(now),present.call_args.args[3])
+
+

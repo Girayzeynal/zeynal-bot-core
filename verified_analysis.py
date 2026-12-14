@@ -700,7 +700,11 @@ class VerifiedAnalyzeService:
                 return dict(status='ABSTAIN',html='Bu lig için doğrulanmış analiz motoru henüz bağlı değil. LEAGUE_MODEL_NOT_CONFIGURED')
             report=await self.identity.preflight(league,day,home,away)
             ready=(report['status']=='VERIFIED_NBA_FIXTURE' or report.get('reason')=='VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
-            if not ready:
+            archive_replay=(not ready and report.get('status')=='ABSTAIN'
+                and report.get('stage')=='TIME'
+                and report.get('reason')=='FIXTURE_ALREADY_STARTED_OR_COMPLETED'
+                and isinstance(report.get('fixture'),dict))
+            if not ready and not archive_replay:
                 if code == 'NBA' and report.get('reason') == 'FIXTURE_NOT_UNIQUELY_VERIFIED':
                     from hybrid_engine.fixture_rejection_diagnostic import enrich_fixture_rejection, render_fixture_rejection
                     diagnostic_report = await enrich_fixture_rejection(report, day, self.fetch)
@@ -712,7 +716,27 @@ class VerifiedAnalyzeService:
                 return dict(status='ABSTAIN',html=html.escape(render_preflight(report)),preflight=report,requested_league=code)
             if self.ledger is None and self.ledger_factory is not None:self.ledger=await asyncio.to_thread(self.ledger_factory)
             if self.ledger is None:return dict(status='ABSTAIN',html='Kalıcı tahmin arşivi kullanılamıyor; tahmin kaydedilmedi. ARCHIVE_UNAVAILABLE')
-            g=report['fixture'];code=report['league'];year=int(report['season_id'].split('/')[0])
+            g=report['fixture'];code=report['league']
+            if archive_replay:
+                try:
+                    old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
+                    if old is not None:
+                        actual=(old.get('league'),old.get('fixture_id'),old.get('model_digest'),
+                            old.get('fixture_start_utc'),(old.get('home') or {}).get('provider_id'),
+                            (old.get('away') or {}).get('provider_id'))
+                        expected=(code,g['canonical_id'],MODEL_DIGEST,g['start_ts_utc'],
+                            report['home']['provider_id'],report['away']['provider_id'])
+                        if actual!=expected:raise ValueError('ARCHIVED_FIXTURE_IDENTITY_CONFLICT')
+                except (ValueError,KeyError,TypeError,sqlite3.Error):
+                    return dict(status='ABSTAIN',html='Maç başladı/bitti; kayıtlı snapshot kimlik, SHA-256 veya değişmez commit makbuzundan doğrulanamadı. Yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_UNVERIFIED',
+                        preflight=report,requested_league=code)
+                if old is not None:
+                    return dict(status='ABSTAIN',snapshot=old,archived_snapshot=True,new_record=False,
+                        html=render_analysis(old),preflight=report,requested_league=code,
+                        abstain_reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED')
+                return dict(status='ABSTAIN',html=html.escape(render_preflight(report))+'\\nKayıtlı snapshot bulunamadı; yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_NOT_FOUND',
+                    preflight=report,requested_league=code)
+            year=int(report['season_id'].split('/')[0])
             old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
             if old:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
