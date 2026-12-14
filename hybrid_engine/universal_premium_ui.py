@@ -208,6 +208,18 @@ def _ranges(snapshot):
     return "\n".join(lines)
 
 
+def _dedupe_distribution_card(text):
+    """Keep one canonical distribution card if upstream render fragments were merged."""
+    heading = "🎯 <b>DAĞILIM ARALIKLARI</b>"
+    if not isinstance(text, str) or text.count(heading) <= 1:
+        return text
+    first = text.find(heading)
+    second = text.find(heading, first + len(heading))
+    # The ranges section is a standalone card; a repeated copy is never a
+    # second independent evidence item and must not be shown twice.
+    return text[:second].rstrip()
+
+
 def _sections(snapshot, timeline_info):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
@@ -264,19 +276,29 @@ def _sections(snapshot, timeline_info):
         market_sources = market_diag.get("source_summary") or {}
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
-                   + " | durum: " + html.escape(str(market_diag.get("status", "VERİ YOK")))
-                   + " | hata: " + html.escape(str(market_diag.get("error_code") or
-                       market_diag.get("provider_status") or
-                       (market_diag.get("status") if market_diag.get("status") in {
-                           "AUTHENTICATION_FAILED", "ACCESS_OR_PLAN_DENIED", "RATE_LIMITED",
-                           "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
-                           "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
-                           "LOCAL_DAILY_REQUEST_BUDGET"} else "YOK")))
+                   + " | piyasa sonucu: " + html.escape(str(market_diag.get("status", "VERİ YOK")))
+                   + (" | mevcut adım hatası: " + html.escape(str(market_diag.get("error_code")))
+                      if market_diag.get("error_code") else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
                       if type(market_diag.get("http_status")) is int else "")
-                   + "\nKaynak: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
+                   + "\nTeklif kaynağı: " + html.escape(", ".join(market_sources.get("sources") or []) or "VERİ YOK")
                    + " | sağlayıcı sayısı: " + str(market_sources.get("source_count", 0))
-                   + " | IDDAA: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
+                   + " | İddaa: " + html.escape(str(market_diag.get("iddaa_status", "NOT_CONFIGURED"))))
+        provider_failures = market_diag.get("provider_failures") or []
+        if provider_failures:
+            details = []
+            for failure in provider_failures:
+                provider = str(failure.get("provider") or "BİLİNMİYOR")
+                status = str(failure.get("error_code") or failure.get("status") or "BAŞARISIZ")
+                http_status = failure.get("http_status")
+                details.append(provider + ": " + status +
+                               ((" (HTTP " + str(http_status) + ")") if type(http_status) is int else ""))
+            market += "\nSağlayıcı erişim sorunu: " + html.escape("; ".join(details))
+        iddaa_status = str(market_diag.get("iddaa_status") or "")
+        if iddaa_status == "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE":
+            market += "\nİddaa kapsamı: kaynak erişimi veya veri şeması doğrulanamadı; doğrulanmış İddaa baremi yok."
+        elif iddaa_status not in ("", "NOT_CONFIGURED", "IDDAA_QUOTES_VERIFIED"):
+            market += "\nİddaa kapsamı: doğrulanmış İddaa baremi yok (" + html.escape(iddaa_status) + ")."
         if market_diag.get("auth_fallback_status"):
             market += chr(10) + "Kimlik doğrulama yedeği: " + html.escape(str(market_diag["auth_fallback_status"]))
         if market_state:
@@ -452,6 +474,7 @@ def present(report, cache, chat_id, timeline_info=""):
             "Detay düğmeleri aynı kayıtlı tahmini okur; yeni tahmin üretmez."
         )
     sections = _sections(snapshot, timeline_info)
+    sections = {key: _dedupe_distribution_card(value) for key, value in sections.items()}
     pages = {key: split_blocks(value.splitlines(), limit=3200) for key, value in sections.items()}
     token = secrets.token_hex(6)
     entry = {
