@@ -31,6 +31,34 @@ def file_sha(path):
     return h.hexdigest()
 
 
+def acceptance_gates(nba, telegram, *, running_model_identity='NOT_VERIFIED',
+                     registered_future_model_comparison='NOT_VERIFIED'):
+    """Report independent evidence gates; one passing gate never implies another."""
+    present = nba.get('status') != 'NOT_PRESENT'
+    storage_ok = present and nba.get('sqlite_integrity') == 'ok' and nba.get('database_bytes_unchanged') is True
+    native_ok = (nba.get('status') == 'READ_ONLY_NATIVE_VERIFIED' and
+                 nba.get('all_original_input_sources_verified') is True)
+    telegram_present = telegram.get('status') != 'NOT_PRESENT'
+    telegram_ok = (telegram.get('actual_telegram_delivery_verified') is True and
+                   telegram.get('complete_command_suite_verified') is True)
+    runtime_ok = running_model_identity == 'VERIFIED'
+    future_ok = registered_future_model_comparison == 'VERIFIED'
+    gates = {
+        'storage_integrity': {'status': 'PASS' if storage_ok else ('BLOCKED' if present else 'NOT_TESTED'),
+                              'scope': 'SQLITE_INTEGRITY_AND_SOURCE_FILE_IMMUTABILITY'},
+        'native_evidence_integrity': {'status': 'PASS' if native_ok else ('BLOCKED' if present else 'NOT_TESTED'),
+                                      'scope': 'ORIGINAL_INPUT_ASSETS_FIXTURE_ID_AND_GENERATION_CLOCK'},
+        'telegram_delivery': {'status': 'PASS' if telegram_ok else ('BLOCKED' if telegram_present else 'NOT_TESTED'),
+                              'scope': 'REAL_DELIVERY_AND_COMPLETE_COMMAND_SUITE'},
+        'running_model_identity': {'status': 'PASS' if runtime_ok else 'NOT_VERIFIED',
+                                   'scope': 'LIVE_PROCESS_MODEL_AND_ARTIFACT_IDENTITY'},
+        'registered_future_model_comparison': {'status': 'PASS' if future_ok else 'NOT_VERIFIED',
+                                               'scope': 'PRE_REGISTERED_FORWARD_COMPARISON'},
+    }
+    gates['overall'] = 'GO' if all(v['status'] == 'PASS' for k,v in gates.items() if k != 'overall') else 'NO_GO'
+    return gates
+
+
 def read_journal(path,*,asof_utc):
     path=local_path(path)
     if not path.is_file():return dict(status='NOT_PRESENT',actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
@@ -55,8 +83,6 @@ def read_journal(path,*,asof_utc):
                 if type(event) is not dict or digest(event)!=pin:raise ValueError('HASH')
                 events.append(event)
         evidence=evidence_report(events,asof_utc=asof_utc)
-        # Export known command names and counts only: no chat/bot/update/message
-        # IDs, raw commands, native API bodies, URLs or paths in the summary.
         counts=Counter(r['command'] for r in evidence['api_verified'] if r['command'] in COMMANDS)
         excluded=Counter(reason for r in evidence['excluded'] for reason in r['reasons'])
         result=dict(status='LOCAL_JOURNAL_INSPECTED',events=len(events),
@@ -95,14 +121,17 @@ def inspect(directory):
                 unique_fixtures=a['unique_fixtures'],native_audit_findings=dict(Counter(c for row in a['rows'] for c in row['findings'])),
                 comparison=comparison_summary(full),
                 quality_groups=(full.get('current_quality') or {}).get('groups',[]))
-            # monitor groups contain only aggregate cohort IDs/metrics, not raw inputs.
         except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):
             result['nba']=dict(status='NOT_VERIFIED_NATIVE_ARCHIVE_AUDIT_FAILED')
     result['telegram']=read_journal(root/'telegram-delivery.sqlite',asof_utc=now)
+    result['acceptance_gates']=acceptance_gates(
+        result['nba'], result['telegram'],
+        running_model_identity=result['running_process_identity'])
     result['remaining_checks']=[code for code,ok in (
-        ('NATIVE_DEVICE_ARCHIVE',result['nba'].get('status')=='READ_ONLY_NATIVE_VERIFIED' and result['nba'].get('all_original_input_sources_verified')),
-        ('REAL_TELEGRAM_COMMAND_SUITE',result['telegram'].get('complete_command_suite_verified')),
-        ('RUNNING_MODEL_IDENTITY',False),('REGISTERED_FUTURE_MODEL_COMPARISON',False)) if not ok]
+        ('NATIVE_DEVICE_ARCHIVE',result['acceptance_gates']['native_evidence_integrity']['status']=='PASS'),
+        ('REAL_TELEGRAM_COMMAND_SUITE',result['acceptance_gates']['telegram_delivery']['status']=='PASS'),
+        ('RUNNING_MODEL_IDENTITY',result['acceptance_gates']['running_model_identity']['status']=='PASS'),
+        ('REGISTERED_FUTURE_MODEL_COMPARISON',result['acceptance_gates']['registered_future_model_comparison']['status']=='PASS')) if not ok]
     result['status']='REVIEW_COMPLETED_WITH_GAPS'
     return result
 
