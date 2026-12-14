@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from hybrid_engine.universal_premium_ui import _sections
 
@@ -330,6 +331,150 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
         result=_dedupe_distribution_card(card+"\\n\\n"+card)
         self.assertEqual(result.count("🎯 <b>DAĞILIM ARALIKLARI</b>"),1)
         self.assertIn("P95: 230",result)
+
+
+class PremiumFourAtomicRegressionTests(unittest.TestCase):
+    def _espn_snapshot(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=PremiumEvidenceMaturityPresentationTests()._snapshot()
+        snapshot["market_snapshot"]=[
+            {"payload":{"source_provider":"ESPN","period":"FULL","market":"TOTAL","line":205.5,
+                "fixture_id":"fixture-x","fixture_start_utc":2000}},
+            {"payload":{"source_provider":"ESPN","period":"FULL","market":"HOME_HANDICAP","line":-3.5,
+                "fixture_id":"fixture-x","fixture_start_utc":2000,"handicap_orientation_verified":True}},
+        ]
+        snapshot["prediction"]["multilayer"]["market_decision"].update(
+            market_verified=True,market_total=None,market_spread=None,market_implied_home_margin=None)
+        snapshot["evidence_diagnostics"]["market"].update(
+            source_summary={"status":"SINGLE_SOURCE_UNCONFIRMED","source_count":1,"sources":["ESPN"]},
+            market_state={"status":"TEK KAYNAK","line_consensus_status":"SINGLE_SOURCE_UNCONFIRMED",
+                "full_game_total_and_home_handicap":"TEK KAYNAK","full_game_pair_provider_count":1,
+                "full_game_pair_providers":["ESPN"]})
+        return snapshot
+
+    def test_card5_prefers_named_pre_signals_and_preserves_source_maturity(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=self._espn_snapshot()
+        snapshot["roster_evidence"]={"records":[
+            {"status":"OUT"},{"status":"OUT"},{"status":"OUT"}],
+            "pre_signals":[
+                {"player":"Kon Knueppel","status":"OUT","source_status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"],"model_effect_applied":False},
+                {"player":"Collin Murray-Boyles","status":"OUT","source_status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"],"model_effect_applied":False},
+                {"player":"Trayce Jackson-Davis","status":"OUT","source_status":"SINGLE_SOURCE_UNCONFIRMED","sources":["ESPN"],"model_effect_applied":False}]}
+        card5=_five_card_blocks(snapshot,"Arşiv commit makbuzu: DOĞRULANDI")[4]
+        for name in ("Kon Knueppel","Collin Murray-Boyles","Trayce Jackson-Davis"):
+            self.assertIn(name,card5)
+        self.assertEqual(card5.count("SINGLE_SOURCE_UNCONFIRMED"),3)
+        self.assertEqual(card5.count("kaynak ESPN"),3)
+        self.assertIn("Ön Sinyal",card5)
+        self.assertNotIn("Oyuncu kimliği yok",card5)
+        self.assertIn("Skor etkisi: 0.0 · model_input=False",card5)
+        self.assertIn("UNVERIFIED_NO_PLAYER_INPUTS",card5)
+        self.assertIn("Arşiv commit makbuzu: DOĞRULANDI",card5)
+
+    def test_single_source_espn_lines_render_explicit_non_calibrated_tendencies(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        cards=_five_card_blocks(self._espn_snapshot(),"test")
+        self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL",cards[0])
+        self.assertIn("ÜST eğilimi",cards[0])
+        self.assertIn("DEPLASMAN taraf eğilimi",cards[0])
+        self.assertIn("ESPN 205.50",cards[3])
+        self.assertIn("Fark +2.50",cards[3])
+        self.assertIn("piyasa ima ev marjı +3.50",cards[3])
+        self.assertIn("fark -1.50",cards[3])
+        self.assertIn("No-vig ÜST: VERİ YOK",cards[3])
+        self.assertIn("LEAN — PLAY DEĞİL · NOT_CALIBRATED",cards[3])
+
+    def test_single_source_market_comparison_fails_closed_without_both_exact_lines(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=self._espn_snapshot()
+        snapshot["market_snapshot"]=snapshot["market_snapshot"][:1]
+        cards=_five_card_blocks(snapshot,"test")
+        self.assertIn("Toplam çizgisi/farkı: VERİ YOK",cards[3])
+        self.assertIn("Handikap karşılaştırması: VERİ YOK",cards[3])
+        self.assertIn("Piyasa toplam yönü: VERİ YOK",cards[0])
+        self.assertIn("LEAN — PLAY DEĞİL",cards[3])
+        self.assertNotIn("PLAY sinyali",cards[3])
+
+    def test_single_source_market_comparison_rejects_unverified_handicap_orientation(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=self._espn_snapshot()
+        snapshot["market_snapshot"][1]["payload"].pop("handicap_orientation_verified")
+        cards=_five_card_blocks(snapshot,"test")
+        self.assertIn("Toplam çizgisi/farkı: VERİ YOK",cards[3])
+        self.assertIn("Handikap karşılaştırması: VERİ YOK",cards[3])
+        self.assertIn("Piyasa toplam yönü: VERİ YOK",cards[0])
+        self.assertIn("LEAN — PLAY DEĞİL",cards[3])
+
+    def test_card2_exposes_rest_b2b_and_each_quarter_variance_snr(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=self._espn_snapshot()
+        layer=snapshot["prediction"]["multilayer"]
+        layer["rest_adjustment"]={"home":{"rest_days":1,"b2b":False},
+            "away":{"rest_days":0,"b2b":True}}
+        layer["historical_profile"]={"matchup":[
+            {"period":"1Q","margin_variance":44.92,"signal_to_noise":0.047},
+            {"period":"2Q","margin_variance":17.35,"signal_to_noise":0.255},
+            {"period":"3Q","margin_variance":58.68,"signal_to_noise":0.083},
+            {"period":"4Q","margin_variance":51.05,"signal_to_noise":0.168}]}
+        card2=_five_card_blocks(snapshot,"test")[1]
+        self.assertIn("Ev dinlenme: 1 gün",card2)
+        self.assertIn("Dep dinlenme: 0 gün · B2B",card2)
+        self.assertIn("2Q risk tanısı: gözlenen fark varyansı 17.35 · S/G 0.255",card2)
+        self.assertIn("3Q risk tanısı: gözlenen fark varyansı 58.68 · S/G 0.083",card2)
+
+    def test_card2_missing_rest_and_variance_remains_explicitly_missing(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=self._espn_snapshot()
+        snapshot["prediction"]["multilayer"]["historical_profile"]={"matchup":[
+            {"period":"1Q"},{"period":"2Q"},{"period":"3Q"},{"period":"4Q"}]}
+        card2=_five_card_blocks(snapshot,"test")[1]
+        self.assertIn("Ev dinlenme: VERİ YOK",card2)
+        self.assertIn("Dep dinlenme: VERİ YOK",card2)
+        for period in ("1Q", "2Q", "3Q", "4Q"):
+            self.assertIn(f"{period} risk tanısı: gözlenen fark varyansı VERİ YOK · S/G VERİ YOK",card2)
+
+    def test_verified_fallback_hides_stale_step_error_but_keeps_provider_401(self):
+        snapshot=self._espn_snapshot()
+        market_diag=snapshot["evidence_diagnostics"]["market"]
+        market_diag.update(status="VERIFIED_PREMATCH_QUOTES",error_code="AUTHENTICATION_FAILED",
+            http_status=401,provider_failures=[{"provider":"THE_ODDS_API",
+                "status":"AUTHENTICATION_FAILED","error_code":"AUTHENTICATION_FAILED","http_status":401}])
+        market=_sections(snapshot,"test")["market"]
+        self.assertIn("piyasa sonucu: VERIFIED_PREMATCH_QUOTES",market)
+        self.assertNotIn("mevcut adım hatası:",market)
+        self.assertNotIn("| HTTP: 401",market)
+        self.assertIn("THE_ODDS_API: AUTHENTICATION_FAILED (HTTP 401)",market)
+
+    def test_failed_market_step_still_shows_its_own_error_and_http_status(self):
+        snapshot=PremiumEvidenceMaturityPresentationTests()._snapshot()
+        market_diag=snapshot["evidence_diagnostics"]["market"]
+        market_diag.update(status="AUTHENTICATION_FAILED",error_code="AUTHENTICATION_FAILED",http_status=401)
+        market=_sections(snapshot,"test")["market"]
+        self.assertIn("mevcut adım hatası: AUTHENTICATION_FAILED",market)
+        self.assertIn("HTTP: 401",market)
+
+    def test_espn_home_handicap_orientation_is_pinned_only_after_native_pair_validation(self):
+        from verified_analysis import _admit_espn_market_quotes
+        from core.team_identity import digest
+        target=dict(league="NBA",season="2026/2027",fixture_id="fixture-x",
+            provider_fixture_ids=["fixture-provider"],fixture_start_utc=2000,
+            home_team_id="h1",away_team_id="a1")
+        url="https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261214"
+        document={"events":[]}
+        receipt={"provider":"ESPN","status":"DOCUMENT_RECEIVED","http_status":200,
+            "source_url":url,"document":document,"document_sha256":digest(document)}
+        payload={"league":"NBA","season":"2026/2027","fixture_id":"fixture-x",
+            "provider_fixture_id":"fixture-provider","fixture_start_utc":2000,
+            "home_team_id":"h1","away_team_id":"a1","market":"HOME_HANDICAP","line":-3.5,
+            "observed_at_utc":1100,"ingested_at_utc":1110,"source_url":url}
+        quote={"payload":payload,"sha256":digest(payload)}
+        with patch("hybrid_engine.observed_markets.observe_espn",return_value={"quotes":[quote]}):
+            admitted,rejected=_admit_espn_market_quotes([receipt],target,1200)
+        self.assertEqual(rejected,0)
+        self.assertTrue(admitted[0]["payload"]["handicap_orientation_verified"])
+        self.assertEqual(admitted[0]["payload"]["period"],"FULL")
+        self.assertEqual(admitted[0]["sha256"],digest(admitted[0]["payload"]))
 
 if __name__ == "__main__":
     unittest.main()

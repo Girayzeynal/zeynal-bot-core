@@ -113,6 +113,11 @@ def _admit_espn_market_quotes(receipts, target, prediction_generated_at_utc):
                 # The source remains an observed ESPN feed, not a signed bookmaker
                 # quote; settlement_scope and closing_time_verified stay unchanged.
                 payload["source_provider"] = "ESPN"
+                # ESPN scoreboard offers are full-game markets; the parser emits
+                # HOME_HANDICAP only after validating the native home/away line pair.
+                payload["period"] = "FULL"
+                if payload.get("market") == "HOME_HANDICAP":
+                    payload["handicap_orientation_verified"] = True
                 row["sha256"] = digest(payload)
                 admitted.append(row)
         except (ValueError, KeyError, TypeError, AttributeError):
