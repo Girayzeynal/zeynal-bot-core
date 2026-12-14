@@ -429,3 +429,47 @@ class ImmutableEvidenceSnapshotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CachedEspnMarketEndToEndTests(unittest.TestCase):
+    def test_market_collection_passes_only_cached_receipt_through_admission(self):
+        from core.team_identity import digest
+        now = 1000
+        target = dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_ids=["provider-x"], home_team_id="h1", away_team_id="a1",
+            fixture_start_utc=5000, home={"provider_id":"h1"}, away={"provider_id":"a1"},
+            model_version="V1", model_digest="d"*64, input_clocks=[])
+        document = {"events":[]}
+        url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261214"
+        receipt = dict(provider="ESPN", status="DOCUMENT_RECEIVED", http_status=200,
+            source_url=url, document=document, document_sha256=digest(document),
+            observed_at_utc=990, ingested_at_utc=995)
+        payload = dict(league="NBA", season="2026/2027", fixture_id="fixture-x",
+            provider_fixture_id="provider-x", fixture_start_utc=5000, home_team_id="h1",
+            away_team_id="a1", bookmaker_id="book-1", bookmaker="Observed book",
+            market="TOTAL", line=220.5, observed_at_utc=990, ingested_at_utc=995,
+            source_url=url, settlement_scope="UNKNOWN", closing_time_verified=False)
+        quote = dict(payload=payload, sha256=digest(payload))
+
+        class FakeBridge:
+            def __init__(self, access, directory, *, extended=False):
+                pass
+            def collect(self, context, *, finalize_prediction_clock=False):
+                return dict(source_pin=None, prediction_utc=now, status="AUTHENTICATION_FAILED",
+                    providers={"THE_ODDS_API":{"status":"AUTHENTICATION_FAILED",
+                        "error_codes":["AUTHENTICATION_FAILED"],"http_status":401}})
+
+        with patch("hybrid_engine.provider_access.shared_provider_access", return_value=object()), \\
+             patch("hybrid_engine.provider_bridge.ProviderBridge", FakeBridge), \\
+             patch("hybrid_engine.observed_markets.observe_espn",
+                   return_value={"quotes":[dict(payload=payload, sha256=digest(payload))]}), \\
+             patch("verified_analysis.time.time", return_value=now):
+            result = _collect_market_evidence(target, espn_receipts=[receipt])
+
+        self.assertEqual(result["status"], "VERIFIED_PREMATCH_QUOTES")
+        self.assertEqual(len(result["quotes"]), 1)
+        self.assertEqual(result["quotes"][0]["payload"]["source_provider"], "ESPN")
+        self.assertEqual(result["quotes"][0]["payload"]["settlement_scope"], "UNKNOWN")
+        self.assertFalse(result["quotes"][0]["payload"]["closing_time_verified"])
+        self.assertEqual(result["diagnostics"]["provider_failures"][0]["http_status"], 401)
+        self.assertEqual(result["diagnostics"]["espn_market_quote_count"], 1)
