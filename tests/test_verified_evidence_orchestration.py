@@ -106,9 +106,9 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
                 return dict(source_pin=None,prediction_utc=now,status="AUTHENTICATION_FAILED",
                     providers={"THE_ODDS_API":{"status":"AUTHENTICATION_FAILED",
                         "error_codes":["AUTHENTICATION_FAILED"],"http_status":401}})
-        with patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()), \\
-             patch("hybrid_engine.provider_bridge.ProviderBridge",FakeBridge), \\
-             patch("verified_analysis._admit_espn_market_quotes",return_value=([quote],0)), \\
+        with patch("hybrid_engine.provider_access.shared_provider_access",return_value=object()), \
+             patch("hybrid_engine.provider_bridge.ProviderBridge",FakeBridge), \
+             patch("verified_analysis._admit_espn_market_quotes",return_value=([quote],0)), \
              patch("verified_analysis.time.time",return_value=now):
             result=_collect_market_evidence(target)
         self.assertEqual(result["status"],"VERIFIED_PREMATCH_QUOTES")
