@@ -1,4 +1,4 @@
-"""Bounded, source-independent consensus diagnostics for existing evidence adapters.
+""""Bounded, source-independent consensus diagnostics for existing evidence adapters.
 
 This module performs no I/O and registers no providers. Callers supply only
 fixture-bound observations already obtained through existing source adapters.
@@ -7,6 +7,10 @@ The hard cap is 16 distinct source identities per evidence packet.
 from collections import defaultdict
 
 MAX_EVIDENCE_SOURCES = 16
+# This summarizer is currently consumed by the NBA roster bridge. Keep the
+# authority boundary explicit: source labels supplied by an observation are
+# data, not credentials to vote. Extend only alongside a verified adapter.
+APPROVED_OBSERVATION_SOURCES = frozenset({"ESPN", "NBA_OFFICIAL_PDF"})
 
 
 def _source(row, source_field):
@@ -37,20 +41,32 @@ def source_inventory(observations, *, source_field="source", maximum=MAX_EVIDENC
 
 
 def summarize_observations(observations, *, entity_fields, value_field,
-                           source_field="source", maximum=MAX_EVIDENCE_SOURCES):
-    """Group exact entity observations and classify agreement without majority voting.
+                           source_field="source", maximum=MAX_EVIDENCE_SOURCES,
+                           approved_sources=APPROVED_OBSERVATION_SOURCES):
+    """Group exact entity observations from approved sources only.
 
     Different values are always CONFLICT; one source never becomes consensus.
     Duplicate rows from the same source count as one independent observation.
+    Unapproved source labels are rejected and cannot supply a second vote.
     """
     rows = [r for r in observations or () if isinstance(r, dict)]
-    inventory = source_inventory(rows, source_field=source_field, maximum=maximum)
+    approved = {str(name).strip().upper() for name in approved_sources
+                if isinstance(name, str) and name.strip()}
+    eligible = [row for row in rows if _source(row, source_field) in approved]
+    inventory = source_inventory(eligible, source_field=source_field, maximum=maximum)
     allowed = set(inventory["sources"])
     grouped = defaultdict(dict)
     rejected = 0
+    unapproved = 0
     for row in rows:
         source = _source(row, source_field)
-        if source is None or source not in allowed:
+        if source is None:
+            rejected += 1
+            continue
+        if source not in approved:
+            unapproved += 1
+            continue
+        if source not in allowed:
             rejected += 1
             continue
         key = tuple(row.get(field) for field in entity_fields)
@@ -88,6 +104,7 @@ def summarize_observations(observations, *, entity_fields, value_field,
                 sources=inventory["sources"], source_limit=maximum,
                 rejected_observation_count=rejected,
                 rejected_source_count=inventory["rejected_source_count"],
+                unapproved_source_count=unapproved,
                 entity_count=len(results), counts=counts, entities=results)
 
 
