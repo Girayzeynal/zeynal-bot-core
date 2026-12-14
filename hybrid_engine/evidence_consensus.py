@@ -1,4 +1,4 @@
-""""Bounded, source-independent consensus diagnostics for existing evidence adapters.
+"""Bounded, source-independent consensus diagnostics for existing evidence adapters.
 
 This module performs no I/O and registers no providers. Callers supply only
 fixture-bound observations already obtained through existing source adapters.
@@ -41,8 +41,7 @@ def source_inventory(observations, *, source_field="source", maximum=MAX_EVIDENC
 
 
 def summarize_observations(observations, *, entity_fields, value_field,
-                           source_field="source", maximum=MAX_EVIDENCE_SOURCES,
-                           approved_sources=APPROVED_OBSERVATION_SOURCES):
+                           source_field="source", maximum=MAX_EVIDENCE_SOURCES):
     """Group exact entity observations from approved sources only.
 
     Different values are always CONFLICT; one source never becomes consensus.
@@ -50,8 +49,8 @@ def summarize_observations(observations, *, entity_fields, value_field,
     Unapproved source labels are rejected and cannot supply a second vote.
     """
     rows = [r for r in observations or () if isinstance(r, dict)]
-    approved = {str(name).strip().upper() for name in approved_sources
-                if isinstance(name, str) and name.strip()}
+    # Trust is a module-level invariant, never caller-controlled.
+    approved = APPROVED_OBSERVATION_SOURCES
     eligible = [row for row in rows if _source(row, source_field) in approved]
     inventory = source_inventory(eligible, source_field=source_field, maximum=maximum)
     allowed = set(inventory["sources"])
