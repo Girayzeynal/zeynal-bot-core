@@ -459,11 +459,13 @@ class CachedEspnMarketEndToEndTests(unittest.TestCase):
                     providers={"THE_ODDS_API":{"status":"AUTHENTICATION_FAILED",
                         "error_codes":["AUTHENTICATION_FAILED"],"http_status":401}})
 
-        with patch("hybrid_engine.provider_access.shared_provider_access", return_value=object()), \\
-             patch("hybrid_engine.provider_bridge.ProviderBridge", FakeBridge), \\
-             patch("hybrid_engine.observed_markets.observe_espn",
-                   return_value={"quotes":[dict(payload=payload, sha256=digest(payload))]}), \\
-             patch("verified_analysis.time.time", return_value=now):
+        with (
+            patch("hybrid_engine.provider_access.shared_provider_access", return_value=object()),
+            patch("hybrid_engine.provider_bridge.ProviderBridge", FakeBridge),
+            patch("hybrid_engine.observed_markets.observe_espn",
+                  return_value={"quotes":[dict(payload=payload, sha256=digest(payload))]}),
+            patch("verified_analysis.time.time", return_value=now),
+        ):
             result = _collect_market_evidence(target, espn_receipts=[receipt])
 
         self.assertEqual(result["status"], "VERIFIED_PREMATCH_QUOTES")
