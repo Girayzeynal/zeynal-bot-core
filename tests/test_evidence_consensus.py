@@ -7,7 +7,7 @@ from hybrid_engine.evidence_consensus import (
 
 
 class EvidenceConsensusTests(unittest.TestCase):
-    def test_two_independent_sources_agree(self):
+    def test_two_independent_approved_sources_agree_on_exact_entity_and_value(self):
         rows = [
             dict(fixture_id="f1", team_id="h", player_id="p1", status="OUT", source="ESPN"),
             dict(fixture_id="f1", team_id="h", player_id="p1", status="OUT", source="NBA_OFFICIAL_PDF"),
@@ -17,12 +17,12 @@ class EvidenceConsensusTests(unittest.TestCase):
         self.assertEqual(result["status"], "MULTI_SOURCE_CONSENSUS")
         self.assertEqual(result["entities"][0]["status"], "CONSENSUS")
         self.assertEqual(result["entities"][0]["source_count"], 2)
+        self.assertEqual(result["unapproved_source_count"], 0)
 
     def test_conflict_is_not_resolved_by_majority(self):
         rows = [
             dict(fixture_id="f1", team_id="h", player_id="p1", status="OUT", source="ESPN"),
-            dict(fixture_id="f1", team_id="h", player_id="p1", status="OUT", source="NBA_OFFICIAL_PDF"),
-            dict(fixture_id="f1", team_id="h", player_id="p1", status="AVAILABLE", source="EUROLEAGUE_LIVE"),
+            dict(fixture_id="f1", team_id="h", player_id="p1", status="AVAILABLE", source="NBA_OFFICIAL_PDF"),
         ]
         result = summarize_observations(
             rows, entity_fields=("fixture_id", "team_id", "player_id"), value_field="status")
@@ -46,6 +46,18 @@ class EvidenceConsensusTests(unittest.TestCase):
                                         value_field="status")
         self.assertEqual(result["entities"][0]["source_count"], 1)
         self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
+
+    def test_unapproved_publisher_cannot_create_a_second_vote(self):
+        rows = [
+            dict(fixture_id="f1", player_id="p1", status="OUT", source="ESPN"),
+            dict(fixture_id="f1", player_id="p1", status="OUT", source="UNKNOWN_BLOG"),
+        ]
+        result = summarize_observations(rows, entity_fields=("fixture_id", "player_id"),
+                                        value_field="status")
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["entities"][0]["source_count"], 1)
+        self.assertEqual(result["sources"], ["ESPN"])
+        self.assertEqual(result["unapproved_source_count"], 1)
 
     def test_source_inventory_never_exceeds_sixteen(self):
         rows = [dict(source="SOURCE_%02d" % i) for i in range(MAX_EVIDENCE_SOURCES + 3)]
@@ -97,10 +109,9 @@ class EvidenceConsensusTests(unittest.TestCase):
     def test_market_coverage_accepts_typed_quote_evidence(self):
         quote=SimpleNamespace(payload=dict(fixture_id="f1",period="FULL",market="TOTAL",
             line=220.5,source_url="https://api.the-odds-api.com/v4/sports"))
-        result=summarize_market_coverage([quote])
-        self.assertEqual(result["status"],"SINGLE_SOURCE_UNCONFIRMED")
-        self.assertEqual(result["sources"],["THE_ODDS_API"])
-        self.assertEqual(result["status"],"SINGLE_SOURCE_UNCONFIRMED")
+        result = summarize_market_coverage([quote])
+        self.assertEqual(result["status"], "SINGLE_SOURCE_UNCONFIRMED")
+        self.assertEqual(result["sources"], ["THE_ODDS_API"])
 
 
 if __name__ == "__main__":
