@@ -299,6 +299,10 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b['status'], 'PREMATCH_FIXTURE_CROSSCHECKED')
         self.assertEqual(len(b['statistics']), 2)
         self.assertFalse(b['injuries_verified']); self.assertFalse(b['forecast_inputs_changed'])
+        self.assertFalse(b['lineups_verified'])
+        self.assertFalse(b['pace_verified'])
+        self.assertFalse(any('/injuries' in str(call) for call in self.fake.calls))
+        self.assertFalse(any(call[0] == 'API_BASKETBALL' and '/odds' in call[1] for call in self.fake.calls))
         self.assertEqual(digest(snap), before)
         self.assertNotIn(SECRET, json.dumps(report))
         for path in self.bridge.root.glob('*.json'):

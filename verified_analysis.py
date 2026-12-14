@@ -317,7 +317,7 @@ def _configured_official_report_archive():
 
 def _collect_roster_evidence(target, reviewer):
     """Read-only NBA roster evidence; status-only records cannot become model inputs."""
-    from hybrid_engine.current_roster import PREFIX, team_key
+    from hybrid_engine.current_roster import PREFIX, team_key, _NBA_ABBREVIATIONS
     from hybrid_engine.roster_evidence import assess_roster_evidence
     if target["league"] != "NBA":
         return dict(status="ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE", records=[],
@@ -344,6 +344,16 @@ def _collect_roster_evidence(target, reviewer):
         if (str(target[side].get("provider_id")) in allowed_team_ids
             and isinstance(target[side].get("official_name"), str)
             and target[side]["official_name"].strip())
+    }
+    allowed_team_display_names = {
+        str(target[side].get("provider_id")): target[side]["official_name"]
+        for side in ("home", "away")
+        if str(target[side].get("provider_id")) in allowed_team_ids
+        and isinstance(target[side].get("official_name"), str)
+    }
+    allowed_team_abbreviations = {
+        team_id: _NBA_ABBREVIATIONS.get(allowed_team_names[team_id])
+        for team_id in allowed_team_names
     }
     cross_team_rejected_count = 0
     status_names = {"Out": "OUT", "Doubtful": "DOUBTFUL", "Questionable": "QUESTIONABLE",
@@ -409,8 +419,8 @@ def _collect_roster_evidence(target, reviewer):
         by_source = {x["source"]:x for x in rows}
         pdf = by_source.get("NBA_OFFICIAL_PDF")
         espn = by_source.get("ESPN")
-        if (not pdf or not espn or pdf["status"] not in ("OUT","DOUBTFUL") or
-                espn["status"] != pdf["status"] or
+        if (not pdf or not espn or pdf["status"] != "OUT" or
+                espn["status"] != "OUT" or
                 type(pdf["observed_at_utc"]) is not int or
                 type(espn["observed_at_utc"]) is not int):
             continue
@@ -468,7 +478,10 @@ def _collect_roster_evidence(target, reviewer):
         if maturity["tier"]=="CONFIRMED_EVIDENCE" and player_id and (team_id,player_id) in candidate_keys:
             continue
         latest=max(rows,key=lambda x:(x.get("observed_at_utc") or 0,x.get("published_at_utc") or 0))
-        pre_signals.append(dict(team_id=team_id,player_id=player_id,
+        pre_signals.append(dict(team_id=team_id,
+            team_name=latest.get("team_name") or allowed_team_display_names.get(team_id),
+            team_abbreviation=allowed_team_abbreviations.get(team_id),
+            player_id=player_id,
             player=latest.get("player_name") or player_id or "Kimliği eşleşmeyen oyuncu",
             status=latest["status"],source_status=maturity["status"],
             evidence_tier=maturity["tier"],uncertainty=maturity["uncertainty"],
@@ -982,7 +995,8 @@ def render_analysis(p):
         maturity=roster_diag.get('evidence_maturity',{})
         lines.append(f"Kadro bilgi olgunluğu: {esc(maturity.get('status','VERİ YOK'))} | katman {esc(maturity.get('tier','NO_OBSERVATION'))} | maça kalan Δt {maturity.get('delta_seconds')} sn | belirsizlik {esc(maturity.get('uncertainty','HIGH'))}")
         for signal in p.get('roster_evidence',{}).get('pre_signals',[])[:12]:
-            lines.append(f"ÖN SİNYAL · {esc(signal.get('player','Oyuncu kimliği yok'))} | {esc(signal.get('status','DURUM YOK'))} | {esc(signal.get('source_status','ÖN SİNYAL'))} | kaynak {esc(', '.join(signal.get('sources',[])) or 'VERİ YOK')} | model etkisi YOK")
+            team_label=signal.get('team_abbreviation') or signal.get('team_name') or 'TAKIM BİLİNMİYOR'
+            lines.append(f"ÖN SİNYAL · {esc(signal.get('player','Oyuncu kimliği yok'))} ({esc(str(team_label))}) | {esc(signal.get('status','DURUM YOK'))} | {esc(signal.get('source_status','ÖN SİNYAL'))} | kaynak {esc(', '.join(signal.get('sources',[])) or 'VERİ YOK')} | model etkisi YOK")
         roster_payload=p.get('roster_evidence',{})
         lines.append('İlk beş / starting five: '+esc(roster_payload.get('first_five_status','VERİ YOK'))+
             ' | doğrulanmış gözlem '+str(len(roster_payload.get('first_five_observations',[])))+

@@ -3,7 +3,7 @@ import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from hybrid_engine.period_decision_layer import _select_clearest_period
+from hybrid_engine.period_decision_layer import _select_clearest_period, historical_quarter_matrix
 from verified_analysis import _iddaa_status_code, _collect_roster_evidence
 
 
@@ -272,6 +272,28 @@ class PeriodDisplayTieBreakTests(unittest.TestCase):
             [80.62,54.12,60.00,31.04],3)
         self.assertEqual(tied,[0,1,2])
         self.assertEqual(selected,1)
+
+
+class LowestVariancePeriodTests(unittest.TestCase):
+    def test_signal_strength_lowest_variance_and_highest_risk_are_independent(self):
+        margins = {
+            "1Q": [2, 3, 4, 5, 2, 4],
+            "2Q": [0, 1, 2, 0, 1, 2],
+            "3Q": [-10, -5, 0, 5, 10, 0],
+            "4Q": [1, 1, 2, 1, 1, 2],
+        }
+        games=[]
+        for index in range(6):
+            home=[25+margins[q][index] for q in ("1Q","2Q","3Q","4Q")]
+            away=[25,25,25,25]
+            games.append(dict(canonical_id=f"paired-{index}",start_ts_utc=100+index,
+                home_team_id="home",away_team_id="away",
+                periods={"home":home,"away":away}))
+        profile=historical_quarter_matrix(games,"home","away")
+        self.assertEqual(profile["clearest_period"],"1Q")
+        self.assertEqual(profile["lowest_variance_period"],"4Q")
+        self.assertEqual(profile["riskiest_period"],"3Q")
+
 
 
 if __name__ == "__main__":
