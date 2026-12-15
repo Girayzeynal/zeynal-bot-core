@@ -124,7 +124,7 @@ class ProductionParityTests(unittest.TestCase):
             return report
         with patch.object(parity, "_read_history", read_history):
             asyncio.run(parity.history_command(update, context))
-        output = "\\n".join(msg.sent)
+        output = "\n".join(msg.sent)
         self.assertIn("2 maç grubu", output)
         self.assertIn("3 model kaydı", output)
         self.assertIn("LIVE_SNAPSHOT_HASH_MISMATCH=2", output)
@@ -146,10 +146,10 @@ class ProductionParityTests(unittest.TestCase):
             "NBA", "2026-12-15", "Boston Celtics", "vs", "Washington Wizards"])
         async def read_history(*args):
             return report
-        with patch.object(parity, "_read_history", read_history), \\
+        with patch.object(parity, "_read_history", read_history), \
              patch.object(parity, "render_result", return_value="Test sonucu"):
             asyncio.run(parity.result_command(update, context))
-        output = "\\n".join(msg.sent)
+        output = "\n".join(msg.sent)
         self.assertIn("Test sonucu", output)
         self.assertIn("LIVE_SNAPSHOT_HASH_MISMATCH=1", output)
 
@@ -166,7 +166,7 @@ class ProductionParityTests(unittest.TestCase):
             return report
         with patch.object(parity, "_read_history", read_history):
             asyncio.run(parity.history_command(update, context))
-        output = "\\n".join(msg.sent)
+        output = "\n".join(msg.sent)
         self.assertNotIn("Ret kodları:", output)
         self.assertNotIn("Onaysız snapshot:", output)
 
