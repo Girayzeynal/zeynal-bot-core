@@ -1005,6 +1005,12 @@ def render_analysis(p):
         lines.append(f"H2H ÇEYREK MATRİSİ: {h2h.get('status','VERİ YOK')} | maç {h2h.get('n_games',0)}")
         for row in h2h.get('quarters',[]):
             lines.append(f"{row['period']} H2H: {row['home_points_for']:.1f}-{row['away_points_for']:.1f} | fark {row['expected_margin']:+.1f} | σ {row['margin_sigma']:.2f} | S/G {row['signal_to_noise']:.3f}")
+        for period, row in h2h.get('halves',{}).items():
+            lines.append(f"{period} H2H: fark {row['expected_margin']:+.1f} | σ {row['margin_sigma']:.2f} | S/G {row['signal_to_noise']:.3f}")
+        form=layer.get('recent_form_profile',{})
+        for side,label in (('home','Ev'),('away','Dep')):
+            item=form.get(side,{})
+            lines.append(f"{label} SON MAÇ FORMU: {item.get('status','VERİ YOK')} | son 5 fark ort. {item.get('recent_margin_mean','VERİ YOK')} | önceki maçlar baz çizgisi {item.get('baseline_margin_mean','VERİ YOK')} | trend Δ {item.get('trend_delta','VERİ YOK')} | son maç anomali {item.get('anomaly_status','VERİ YOK')} | model girdisi HAYIR")
         for side,label in (('home','Ev'),('away','Dep')):
             item=rest.get(side,{})
             lines.append(f"{label} fikstür yoğunluğu: son 7 günde {item.get('games_in_prior_7_days','VERİ YOK')} maç | 4/7 {item.get('schedule_status','VERİ YOK')}")
@@ -1013,7 +1019,8 @@ def render_analysis(p):
             probs=item['raw_probabilities']
             lines.append(f"PİYASA {item['period']} {item['market']} {item['line']:+g}: model {item['model_mean']:.2f} | σ {item['model_sigma']:.2f} | P05–P95 {item['model_p05']:.1f}–{item['model_p95']:.1f} | ham dağılım {probs} | no-vig {item['no_vig_probabilities'] or 'VERİ YOK'} | NOT_CALIBRATED")
         context=layer.get('context_evidence',{})
-        lines.append(f"BAĞLAM: koç değişimi {context.get('verified',{}).get('coach_change','VERİ YOK')} | saha/nötr saha {context.get('verified',{}).get('venue_neutral_site','VERİ YOK')} | doğrulanmamış oyuncu etkisi 0.0 | senaryo projeksiyona uygulanmadı.")
+        lines.append(f"BAĞLAM VERIFIED: oyuncu Ev={context.get('verified',{}).get('player_inputs',{}).get('home','VERİ YOK')} / Dep={context.get('verified',{}).get('player_inputs',{}).get('away','VERİ YOK')} | dinlenme/7g fikstür Ev={context.get('verified',{}).get('rest_schedule',{}).get('home','VERİ YOK')} / Dep={context.get('verified',{}).get('rest_schedule',{}).get('away','VERİ YOK')} | koç={context.get('verified',{}).get('coach_change','VERİ YOK')} | saha/nötr={context.get('verified',{}).get('venue_neutral_site','VERİ YOK')}")
+        lines.append(f"BAĞLAM SCENARIO: koç/saha senaryosu projeksiyona uygulanmadı | doğrulanmamış oyuncu etkisi 0.0 | senaryo etkisi 0.0 | {context.get('scenario',{}).get('applied_to_projection',False)}")
         lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f"{v:+.1f}" for v in cov['cumulative_margin']))
         lines.append('Senaryolar: '+' | '.join(f"{k} {v}" for k,v in sorted(cov['scenario_counts'].items())))
         lines.append(f"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}")
