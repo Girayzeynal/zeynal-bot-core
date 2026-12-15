@@ -15,6 +15,7 @@ on:
       - "feature/integrated-test-bot-20261119"
       - "fix/analyze-roster-period-bridge-20261214"
       - "fix/systemic-source-registry-20261215"
+      - "fix/iddaa-fixture-diagnostics-20261215"
   pull_request:
     branches:
       - main
