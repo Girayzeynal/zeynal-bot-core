@@ -1015,7 +1015,10 @@ def render_analysis(p):
             item=rest.get(side,{})
             lines.append(f"{label} fikstür yoğunluğu: son 7 günde {item.get('games_in_prior_7_days','VERİ YOK')} maç | 4/7 {item.get('schedule_status','VERİ YOK')}")
         lines.append(f"Kupon korelasyonu: {cov.get('coupon_correlation_status','VERİ YOK')} | farklı maç ortak yolları olmadan bağımsızlık varsayımı yapılmadı.")
-        for item in cov.get('market_line_comparisons',{}).get('lines',[]):
+        line_view=cov.get('market_line_comparisons',{})
+        if not line_view.get('lines'):
+            lines.append("PERİYOT/TAKIM PİYASA ÇİZGİLERİ: VERİ YOK | model dağılımı ile kıyaslanacak doğrulanmış barem bulunamadı.")
+        for item in line_view.get('lines',[]):
             probs=item['raw_probabilities']
             lines.append(f"PİYASA {item['period']} {item['market']} {item['line']:+g}: model {item['model_mean']:.2f} | σ {item['model_sigma']:.2f} | P05–P95 {item['model_p05']:.1f}–{item['model_p95']:.1f} | ham dağılım {probs} | no-vig {item['no_vig_probabilities'] or 'VERİ YOK'} | NOT_CALIBRATED")
         context=layer.get('context_evidence',{})
