@@ -32,3 +32,18 @@ def test_iddaa_diagnostic_schema_contains_required_provenance_fields():
     assert len(diagnostic["source_document_sha256"]) == 64
     assert diagnostic["candidate_count"] == 0
     assert diagnostic["start_epoch_difference_seconds"] == 0
+
+def test_legacy_exact_fixture_message_remains_compatible():
+    assert _iddaa_status_code(
+        "İddaa · Aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi."
+    ) == "IDDAA_NO_EXACT_FIXTURE"
+
+
+def test_legacy_and_current_no_fixture_messages_share_only_fixture_status():
+    messages = (
+        "İddaa · Aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi.",
+        "İddaa · Aynı ligde kesin maç eşleşmesi bulunamadı.",
+    )
+    assert {_iddaa_status_code(message) for message in messages} == {
+        "IDDAA_NO_EXACT_FIXTURE"
+    }
