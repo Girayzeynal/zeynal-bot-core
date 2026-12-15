@@ -475,3 +475,38 @@ class CachedEspnMarketEndToEndTests(unittest.TestCase):
         self.assertFalse(result["quotes"][0]["payload"]["closing_time_verified"])
         self.assertEqual(result["diagnostics"]["provider_failures"][0]["http_status"], 401)
         self.assertEqual(result["diagnostics"]["espn_market_quote_count"], 1)
+
+
+class LeagueRosterConfigurationTests(unittest.TestCase):
+    def test_european_leagues_have_explicit_registration_only_adapter_and_zero_player_effect(self):
+        for league in ("EUROLEAGUE","EUROCUP"):
+            target=dict(league=league,season="2026/2027",fixture_id="fixture-"+league.lower(),
+                provider_fixture_ids=["provider-"+league.lower()],fixture_start_utc=1900000000,
+                prediction_generated_at_utc=1800000000,model_digest="d"*64,
+                home={"provider_id":"ZAL","official_name":"Home"},
+                away={"provider_id":"PAN","official_name":"Away"},
+                home_team_id="ZAL",away_team_id="PAN")
+            before=digest(target)
+            with patch("hybrid_engine.europe_native_roster_source.pair",side_effect=AssertionError("network adapter must not run")):
+                packet=_collect_roster_evidence(target)
+            self.assertEqual(packet["status"],"ROSTER_SOURCE_CONFIGURED_REGISTRATION_ONLY")
+            self.assertEqual(packet["fixture_id"],target["fixture_id"])
+            self.assertEqual(packet["prediction_generated_at_utc"],target["prediction_generated_at_utc"])
+            self.assertEqual(packet["original_snapshot_sha256"],digest({
+                k:target.get(k) for k in ("league","season","fixture_id","provider_fixture_ids",
+                    "fixture_start_utc","prediction_generated_at_utc","model_digest","home","away")}))
+            self.assertEqual(packet["source_count"],0)
+            self.assertEqual(packet["source_receipts"],[])
+            self.assertEqual(packet["player_candidates"],[])
+            self.assertFalse(packet["model_input"])
+            self.assertEqual(packet["unverified_player_effect"],0.0)
+            self.assertEqual(packet["diagnostics"]["availability_status"],"UNVERIFIED_NO_PLAYER_INPUTS")
+            self.assertEqual(packet["diagnostics"]["source_observation"],"NOT_QUERIED_SHARED_BUDGET_PRESERVED")
+            self.assertEqual(digest(target),before)
+
+    def test_unknown_league_remains_fail_closed(self):
+        packet=_collect_roster_evidence(dict(league="UNKNOWN_LEAGUE"))
+        self.assertEqual(packet["status"],"ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE")
+        self.assertEqual(packet["player_candidates"],[])
+        self.assertFalse(packet["model_input"])
+        self.assertEqual(packet["unverified_player_effect"],0.0)
