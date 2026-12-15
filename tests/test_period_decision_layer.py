@@ -349,3 +349,20 @@ def test_build_period_layer_forwards_verified_player_inputs_by_side():
     assert sum(result["injury_rotation"]["home"]["adjusted_quarters"]) < 98
     assert result["injury_rotation"]["away"]["status"] == "UNVERIFIED_NO_PLAYER_INPUTS"
     assert result["injury_rotation"]["away"]["adjusted_quarters"] == [24, 25, 24, 22]
+
+def test_pregame_projection_skips_incomplete_historical_period_rows():
+    from verified_analysis import project_scores
+
+    history = _games(1) + _games(2)
+    # A single malformed historical row must not abort the whole pregame run.
+    history[0]["periods"]["home"] = [25, 24, 26]
+    prediction, _ = project_scores(history, 1, 2)
+
+    assert len(prediction["quarters"]["home"]) == 4
+    assert len(prediction["quarters"]["away"]) == 4
+    quality = prediction["multilayer"]["historical_period_quality"]
+    assert quality["input_games"] == 20
+    assert quality["accepted_games"] == 19
+    assert quality["rejected_incomplete_or_invalid_games"] == 1
+    assert quality["policy"] == "FOUR_COMPLETE_REGULATION_PERIODS_PER_HISTORICAL_GAME"
+
