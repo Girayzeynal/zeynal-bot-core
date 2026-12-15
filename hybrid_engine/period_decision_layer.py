@@ -208,7 +208,7 @@ def _cross_team_pace(history):
 
 
 def head_to_head_quarter_matrix(games, home_id, away_id, *, asof_utc=None, minimum_games=3):
-    """Exact-pair quarter history; insufficient samples remain explicitly unavailable."""
+    """Exact-pair quarter history in the requested fixture's home/away orientation."""
     rows = [g for g in games
             if {g.get("home_team_id"), g.get("away_team_id")} == {home_id, away_id}
             and type(g.get("start_ts_utc")) is int
@@ -217,16 +217,22 @@ def head_to_head_quarter_matrix(games, home_id, away_id, *, asof_utc=None, minim
     margins = [[] for _ in range(4)]
     home_for = [[] for _ in range(4)]
     away_for = [[] for _ in range(4)]
+    half_margins = {"1H": [], "2H": []}
     for game in rows:
-        h = _require_periods(game["periods"]["home"][:4])
-        a = _require_periods(game["periods"]["away"][:4])
+        current_home_is_host = game["home_team_id"] == home_id
+        home_periods = _require_periods(
+            game["periods"]["home" if current_home_is_host else "away"][:4])
+        away_periods = _require_periods(
+            game["periods"]["away" if current_home_is_host else "home"][:4])
         for q in range(4):
-            home_for[q].append(h[q])
-            away_for[q].append(a[q])
-            margins[q].append(h[q] - a[q])
+            home_for[q].append(home_periods[q])
+            away_for[q].append(away_periods[q])
+            margins[q].append(home_periods[q] - away_periods[q])
+        half_margins["1H"].append(sum(home_periods[:2]) - sum(away_periods[:2]))
+        half_margins["2H"].append(sum(home_periods[2:]) - sum(away_periods[2:]))
     if len(rows) < minimum_games:
         return dict(status="INSUFFICIENT_VERIFIED_H2H_HISTORY", n_games=len(rows),
-                    minimum_games=minimum_games, quarters=[])
+                    minimum_games=minimum_games, quarters=[], halves={})
     quarters = []
     for q, period in enumerate(PERIODS):
         avg_margin = mean(margins[q])
@@ -236,8 +242,15 @@ def head_to_head_quarter_matrix(games, home_id, away_id, *, asof_utc=None, minim
             away_points_for=mean(away_for[q]), expected_margin=avg_margin,
             margin_variance=variance, margin_sigma=sqrt(variance),
             signal_to_noise=abs(avg_margin) / sqrt(max(variance, 1e-9))))
+    halves = {}
+    for period, values in half_margins.items():
+        avg_margin = mean(values)
+        variance = pstdev(values) ** 2
+        halves[period] = dict(expected_margin=avg_margin, margin_variance=variance,
+                              margin_sigma=sqrt(variance),
+                              signal_to_noise=abs(avg_margin) / sqrt(max(variance, 1e-9)))
     return dict(status="VERIFIED_H2H_HISTORY", n_games=len(rows),
-                minimum_games=minimum_games, quarters=quarters)
+                minimum_games=minimum_games, quarters=quarters, halves=halves)
 
 
 def _distribution_summary(values):
