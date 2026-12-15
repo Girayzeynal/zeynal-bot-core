@@ -14,6 +14,7 @@ on:
       - "feature/issue90-chronological-engine-audit-20261118"
       - "feature/integrated-test-bot-20261119"
       - "fix/analyze-roster-period-bridge-20261214"
+      - "fix/systemic-source-registry-20261215"
   pull_request:
     branches:
       - main
