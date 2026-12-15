@@ -129,17 +129,30 @@ def _admit_espn_market_quotes(receipts, target, prediction_generated_at_utc):
 
 
 def _iddaa_status_code(message):
-    """Separate missing fixture from source transport, cooldown and cutoff."""
+    """Map bulletin outcomes without collapsing fixture, market and league failures."""
+    if isinstance(message, dict):
+        code = message.get('code')
+        allowed = {'IDDAA_NO_EXACT_FIXTURE','IDDAA_AMBIGUOUS_FIXTURE',
+                   'IDDAA_NO_SUPPORTED_MARKET','IDDAA_MARKET_SCHEMA_UNAVAILABLE',
+                   'IDDAA_LEAGUE_IDENTITY_CONFLICT'}
+        if code in allowed:
+            return code
+        message = message.get('message', '')
     value = str(message or '').casefold()
-    if any(x in value for x in ('tekil maç eşleşmedi', 'maç kimliği doğrulanamadı',
-                                'eşleşmiş maç öncesi toplam baremi bulunamadı')):
+    if 'birden fazla kesin maç adayı' in value:
+        return 'IDDAA_AMBIGUOUS_FIXTURE'
+    if 'kesin maç eşleşmesi bulunamadı' in value:
         return 'IDDAA_NO_EXACT_FIXTURE'
+    if 'desteklenen aktif market bulunamadı' in value:
+        return 'IDDAA_NO_SUPPORTED_MARKET'
+    if 'market şeması doğrulanamadı' in value:
+        return 'IDDAA_MARKET_SCHEMA_UNAVAILABLE'
+    if 'lig kimliği bültende doğrulanamadı' in value:
+        return 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
     if 'kaynak beklemede' in value:
         return 'IDDAA_COOLDOWN_OR_BUSY'
     if 'maç başladı' in value:
         return 'IDDAA_PREMATCH_CUTOFF'
-    if 'lig kimliği bültende doğrulanamadı' in value:
-        return 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
     if any(x in value for x in ('kaynak doğrulanamadı', 'bülten alınamadı',
                                 'beklenmeyen belge türü', 'kaynak erişim')):
         return 'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'

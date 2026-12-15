@@ -373,16 +373,36 @@ class Bulletin:
             stamp, board, bp = self.document(EVENTS, 60, deadline)
             code, title = LEAGUES[league]
             if [r.get('n') for r in competitions if r.get('i') == code and r.get('si') == '2'] != [title]:
+                self.last_failure = dict(code='IDDAA_LEAGUE_IDENTITY_CONFLICT',
+                    league_id=code, source_document_sha256=cp,
+                    source_observed_at_utc=stamp, candidate_count=0,
+                    normalized_home_identity=normalize_name(ctx['home']['official_name']) if ctx else None,
+                    normalized_away_identity=normalize_name(ctx['away']['official_name']) if ctx else None,
+                    start_epoch_difference_seconds=None, rejection_reason='COMPETITION_ID_OR_TITLE_MISMATCH')
                 return 'İddaa · Lig kimliği bültende doğrulanamadı.'
             if board.get('isdiff') is not False or not isinstance(board['events'], list):
                 raise SourceError('Tam bülten alınamadı')
             now = int(self.clock())
-            events = [e for e in board['events'] if isinstance(e, dict) and e.get('ci') == code
+            league_events = [e for e in board['events'] if isinstance(e, dict) and e.get('ci') == code
                       and e.get('sid') == 2 and e.get('s') == 0 and type(e.get('d')) is int and e['d'] > now
                       and all(isinstance(e.get(k), str) and 0 < len(e[k]) <= 100 for k in ('hn','an'))
-                      and type(e.get('i')) is int and (not ctx or matching(e, ctx))]
+                      and type(e.get('i')) is int]
+            events = [e for e in league_events if not ctx or matching(e, ctx)]
             if ctx and len(events) != 1:
-                return 'İddaa · Aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi.'
+                reason = ('MULTIPLE_EXACT_FIXTURES' if len(events) > 1 else
+                          'NO_EXACT_FIXTURE')
+                nearest = min(league_events, key=lambda e: abs(e['d']-ctx['fixture_start_utc']), default=None)
+                self.last_failure = dict(
+                    code=('IDDAA_AMBIGUOUS_FIXTURE' if len(events)>1 else 'IDDAA_NO_EXACT_FIXTURE'),
+                    league_id=code, source_document_sha256=bp, source_observed_at_utc=stamp,
+                    candidate_count=len(events),
+                    normalized_home_identity=normalize_name(nearest.get('hn','')) if nearest else None,
+                    normalized_away_identity=normalize_name(nearest.get('an','')) if nearest else None,
+                    start_epoch_difference_seconds=(nearest['d']-ctx['fixture_start_utc']) if nearest else None,
+                    rejection_reason=reason if not nearest else
+                        ('MULTIPLE_EXACT_FIXTURES' if len(events)>1 else 'TEAM_OR_START_TIME_IDENTITY_MISMATCH'))
+                return ('İddaa · Birden fazla kesin maç adayı bulundu.' if len(events)>1 else
+                        'İddaa · Aynı ligde kesin maç eşleşmesi bulunamadı.')
             if len({e['i'] for e in events}) != len(events):
                 raise SourceError('Çakışan maç kimliği')
             observed = []
@@ -396,7 +416,20 @@ class Bulletin:
                         event_record['normalized_markets']=normalized_markets(raw,config['m'])
                     observed.append(event_record)
             if not observed:
-                return 'İddaa · '+league+' için eşleşmiş maç öncesi toplam baremi bulunamadı.'
+                matched = events[0] if ctx and len(events)==1 else None
+                raw_rows = raw_market_rows(matched, config['m']) if matched and not first_only else []
+                code_name = ('IDDAA_MARKET_SCHEMA_UNAVAILABLE' if not isinstance(config,dict) or
+                             not isinstance(config.get('m'),dict) else 'IDDAA_NO_SUPPORTED_MARKET')
+                self.last_failure = dict(code=code_name, league_id=code,
+                    source_document_sha256=bp, source_observed_at_utc=stamp,
+                    candidate_count=len(events),
+                    normalized_home_identity=normalize_name(matched.get('hn','')) if matched else None,
+                    normalized_away_identity=normalize_name(matched.get('an','')) if matched else None,
+                    start_epoch_difference_seconds=(matched['d']-ctx['fixture_start_utc']) if matched and ctx else None,
+                    rejection_reason=('MARKET_CATALOG_SCHEMA_INVALID' if code_name.endswith('SCHEMA_UNAVAILABLE')
+                                      else 'NO_RECOGNIZED_ACTIVE_MARKET'))
+                return ('İddaa · Market şeması doğrulanamadı.' if code_name.endswith('SCHEMA_UNAVAILABLE')
+                        else 'İddaa · Maç eşleşti ancak desteklenen aktif market bulunamadı.')
             if int(self.clock()) >= min(e['start'] for e in observed):
                 return 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.'
             from hybrid_engine.iddaa_comparison import first_path, indexable, remember
