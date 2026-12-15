@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from core.team_identity import digest
 
-RULE='NBA_ORDERED_UNIQUE_PAIR_WITHIN_900S_V2'
+RULE='NBA_ORDERED_UNIQUE_PAIR_WITHIN_900S_V1'
 
 
 def pair(event,snapshot):
@@ -58,7 +58,9 @@ def bind(receipt,snapshot,*,asof_utc=None):
         raise ValueError('FRESH_EVENT_DISCOVERY_CLOCK_REQUIRED')
     events=receipt['document']
     exact=[e for e in events if matches(e,snapshot)]
-    if len(exact)>1:
+    eligible=([e for e in events if matches(e,snapshot,tolerance_seconds=900)]
+              if snapshot.get('league')=='NBA' else exact)
+    if len(exact)>1 or len(eligible)>1:
         raise ValueError('AMBIGUOUS_NATIVE_EVENT_DISCOVERY')
     mode='EXACT_SCHEDULE_MATCH'
     if len(exact)==1:
