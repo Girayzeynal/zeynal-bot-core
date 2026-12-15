@@ -132,6 +132,27 @@ class ProductionParityTests(unittest.TestCase):
         self.assertIn("7 kayıt", output)
         self.assertIn("4 maç grubu", output)
 
+    def test_result_command_reuses_history_diagnostics(self):
+        from unittest.mock import patch
+        report = {
+            "status": "VERIFIED_LIVE_REPORT", "query_read_only": True,
+            "forecasts": [], "rejected_fixture_groups": 1,
+            "rejected_model_records": 1,
+            "rejected_error_codes": {"LIVE_SNAPSHOT_HASH_MISMATCH": 1},
+            "unconfirmed_snapshot_groups": 0,
+            "unconfirmed_snapshot_records": 0,
+        }
+        update, context, msg = fixture(Reader(), [
+            "NBA", "2026-12-15", "Boston Celtics", "vs", "Washington Wizards"])
+        async def read_history(*args):
+            return report
+        with patch.object(parity, "_read_history", read_history), \\
+             patch.object(parity, "render_result", return_value="Test sonucu"):
+            asyncio.run(parity.result_command(update, context))
+        output = "\\n".join(msg.sent)
+        self.assertIn("Test sonucu", output)
+        self.assertIn("LIVE_SNAPSHOT_HASH_MISMATCH=1", output)
+
     def test_history_omits_zero_diagnostic_noise(self):
         from unittest.mock import patch
         report = {
