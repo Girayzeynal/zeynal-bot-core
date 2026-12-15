@@ -1006,6 +1006,10 @@ def render_analysis(p):
             item=dispersion.get(key)
             if item:
                 lines.append(f"{label} DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f} | n={item['samples']} | NOT_CALIBRATED")
+        for period,item in dispersion.get('quarter_margins',{}).items():
+            lines.append(f"{period} FARK DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f}")
+        for period,item in dispersion.get('half_margins',{}).items():
+            lines.append(f"{period} FARK DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f}")
         h2h=layer.get('head_to_head_profile',{})
         lines.append(f"H2H ÇEYREK MATRİSİ: {h2h.get('status','VERİ YOK')} | maç {h2h.get('n_games',0)}")
         for row in h2h.get('quarters',[]):
