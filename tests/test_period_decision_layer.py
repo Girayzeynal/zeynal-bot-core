@@ -289,13 +289,13 @@ def test_doubtful_player_without_availability_probability_fails_closed():
 
 def test_analysis_html_split_respects_telegram_utf16_budget_without_losing_lines():
     from verified_analysis import split_analysis_html
-    original = "\\n".join(
+    original = "\n".join(
         f"<b>ANALİZ {index}</b> " + ("kanıtlı veri " * 90)
         for index in range(70)
     )
     parts = split_analysis_html(original, limit=3600)
     assert len(parts) > 1
-    assert "\\n".join(parts) == original
+    assert "\n".join(parts) == original
     assert all(len(part.encode("utf-16-le")) // 2 <= 4096 for part in parts)
     assert all(part.count("<b>") == part.count("</b>") for part in parts)
 
