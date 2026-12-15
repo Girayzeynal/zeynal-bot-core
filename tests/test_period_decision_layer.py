@@ -263,6 +263,11 @@ def test_four_games_in_seven_days_requires_complete_recent_schedule_window():
     incomplete = _rest_adjustment(games[-4:], 1, fixture_start)
     assert incomplete["fourth_game_in_7_days"] is None
     assert incomplete["schedule_status"] == "SCHEDULE_COVERAGE_INSUFFICIENT"
+    partial = games[-4:]
+    partial[0]["periods"]["home"] = [25, 24, 26]
+    partial_result = _rest_adjustment(partial, 1, fixture_start)
+    assert partial_result["games_in_prior_7_days"] == 4
+    assert partial_result["observations"] == 3
 
 
 def test_recent_form_is_descriptive_and_never_a_model_input():
