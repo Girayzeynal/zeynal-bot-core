@@ -36,7 +36,7 @@ def failure(receipt, operation):
 def fixture_diagnostic(events,snapshot,*,basketball=False):
     from hybrid_engine.provider_bridge import name, utc, matches
     home=name(snapshot['home']['official_name']);away=name(snapshot['away']['official_name'])
-    target=snapshot['fixture_start_utc'];same=[];reversed_rows=[];near=[];invalid=0;starts=[];exact=0
+    target=snapshot['fixture_start_utc'];same=[];reversed_rows=[];near=[];within=[];invalid=0;starts=[];exact=0
     for e in events[:1000]:
         try:
             if basketball:
@@ -50,12 +50,17 @@ def fixture_diagnostic(events,snapshot,*,basketball=False):
             row=dict(provider_fixture_id=pid,home=h[:120],away=a[:120],
                      start_utc=datetime.fromtimestamp(start,timezone.utc).isoformat(),
                      delta_seconds=start-target)
-            if hn==home and an==away:same.append(row)
+            if hn==home and an==away:
+                same.append(row)
+                if matches(e,snapshot,basketball=basketball,tolerance_seconds=900):
+                    within.append(row)
             elif hn==away and an==home:reversed_rows.append(row)
             elif abs(start-target)<=86400:near.append(row)
             exact+=int(matches(e,snapshot,basketball=basketball))
         except (ValueError,KeyError,TypeError,OverflowError):invalid+=1
-    reason=('EXACT_MATCH' if exact==1 else 'AMBIGUOUS_EXACT_MATCH' if exact>1 else
+    reason=('AMBIGUOUS_EXACT_MATCH' if exact>1 else 'EXACT_MATCH' if exact==1 else
+            'UNIQUE_MATCH_WITHIN_900S' if len(within)==1 else
+            'AMBIGUOUS_EXACT_MATCH' if len(within)>1 else
             'MATCHING_TEAMS_DIFFERENT_START' if same else 'ONLY_REVERSED_PAIR_FOUND' if reversed_rows else
             'EMPTY_PROVIDER_EVENT_LIST' if not events else 'NO_TEAM_PAIR_IN_RETURNED_EVENTS')
     candidates=(same+reversed_rows)[:5] if same or reversed_rows else sorted(near,key=lambda r:abs(r['delta_seconds']))[:5]

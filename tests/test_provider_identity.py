@@ -52,13 +52,28 @@ class EventClockBindingTests(unittest.TestCase):
     def test_exact_match_retains_exact_mode(self):
         self.assertEqual(bind(discovery(0),SNAPSHOT)[1]['payload']['mode'],'EXACT_SCHEDULE_MATCH')
 
-    def test_other_offsets_not_a_general_time_tolerance(self):
-        for offset in (-600,1,300,599,601,900,3600,86400):
-            with self.subTest(offset=offset),self.assertRaises(ValueError):bind(discovery(offset),SNAPSHOT)
+    def test_offsets_within_900_seconds_are_accepted(self):
+        for offset in (600,660,900,-600,-660,-900):
+            with self.subTest(offset=offset):
+                _,binding=bind(discovery(offset),SNAPSHOT)
+                self.assertEqual(binding['payload']['delta_seconds'],offset)
+                self.assertEqual(binding['payload']['mode'],'UNIQUE_NBA_WITHIN_900S_ASSOCIATION')
+
+    def test_offsets_outside_900_seconds_are_rejected(self):
+        for offset in (901,-901,3600,86400):
+            with self.subTest(offset=offset),self.assertRaises(ValueError):
+                bind(discovery(offset),SNAPSHOT)
 
     def test_offset_requires_unambiguous_same_order_pair(self):
         r=discovery();r['document'].append(deepcopy(r['document'][0]));r['document_sha256']=digest(r['document'])
         with self.assertRaises(ValueError):bind(r,SNAPSHOT)
+
+    def test_exact_plus_offset_candidate_is_ambiguous(self):
+        r=discovery(0);other=event();other['id']='second-event'
+        other['commence_time']=iso(SNAPSHOT['fixture_start_utc']+900)
+        r['document'].append(other);r['document_sha256']=digest(r['document'])
+        with self.assertRaisesRegex(ValueError,'AMBIGUOUS_NATIVE_EVENT_DISCOVERY'):
+            bind(r,SNAPSHOT)
 
     def test_reversed_pair_nearby_rejects_binding(self):
         r=discovery();e=deepcopy(r['document'][0]);e['id']='other-event'
@@ -100,7 +115,7 @@ class EventClockBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'NATIVE_EVENT_DISCOVERY_PROOF_REQUIRED'):
             bind(discovery(window_delta_minutes=60),SNAPSHOT)
         self.assertEqual(bind(discovery(),SNAPSHOT)[1]['payload']['mode'],
-                         'EXPLICIT_UNIQUE_NBA_PLUS600_ASSOCIATION')
+                         'UNIQUE_NBA_WITHIN_900S_ASSOCIATION')
 
     def test_forged_or_unbound_native_receipt_refused(self):
         for field,value in [('source_url','https://other.invalid/events'),('provider','OTHER'),('document_sha256','f'*64)]:

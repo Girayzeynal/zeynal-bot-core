@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from core.team_identity import digest
 
-RULE='NBA_ORDERED_UNIQUE_PAIR_PLUS600_V1'
+RULE='NBA_ORDERED_UNIQUE_PAIR_WITHIN_900S_V2'
 
 
 def pair(event,snapshot):
@@ -56,8 +56,10 @@ def bind(receipt,snapshot,*,asof_utc=None):
             not 0<receipt['observed_at_utc']<=receipt['ingested_at_utc']<=now<=int(time.time()) or
             now-receipt['observed_at_utc']>120):
         raise ValueError('FRESH_EVENT_DISCOVERY_CLOCK_REQUIRED')
-    events=receipt['document'];exact=[e for e in events if matches(e,snapshot)]
-    if len(exact)>1:raise ValueError('AMBIGUOUS_NATIVE_EVENT_DISCOVERY')
+    events=receipt['document']
+    exact=[e for e in events if matches(e,snapshot)]
+    if len(exact)>1:
+        raise ValueError('AMBIGUOUS_NATIVE_EVENT_DISCOVERY')
     mode='EXACT_SCHEDULE_MATCH'
     if len(exact)==1:
         event=exact[0]
@@ -90,12 +92,19 @@ def bind(receipt,snapshot,*,asof_utc=None):
         elif snapshot['league'] in ('EUROLEAGUE','EUROCUP'):
             raise ValueError('OFFICIAL_TEAM_ALIAS_OR_EXACT_START_REQUIRED')
         else:
-            if snapshot['league']!='NBA' or len(same)!=1:
-                raise ValueError('EXACT_OR_UNIQUE_NBA_PLUS600_MATCH_REQUIRED')
-            event=same[0]
-            if event.get('sport_key')!='basketball_nba' or utc(event['commence_time'])-snapshot['fixture_start_utc']!=600:
-                raise ValueError('EXPLICIT_NBA_PLUS600_ONLY')
-            mode='EXPLICIT_UNIQUE_NBA_PLUS600_ASSOCIATION'
+            if snapshot['league']!='NBA':
+                raise ValueError('EXACT_OR_UNIQUE_NBA_WITHIN_900S_MATCH_REQUIRED')
+            eligible=[e for e in events
+                      if matches(e,snapshot,tolerance_seconds=900)]
+            if len(eligible)>1:
+                raise ValueError('AMBIGUOUS_NATIVE_EVENT_DISCOVERY')
+            if len(eligible)!=1:
+                raise ValueError('EXACT_OR_UNIQUE_NBA_WITHIN_900S_MATCH_REQUIRED')
+            event=eligible[0]
+            delta=utc(event['commence_time'])-snapshot['fixture_start_utc']
+            if event.get('sport_key')!='basketball_nba' or abs(delta)>900:
+                raise ValueError('NBA_EVENT_CLOCK_OUTSIDE_900S')
+            mode='UNIQUE_NBA_WITHIN_900S_ASSOCIATION'
     eid=event.get('id');provider_start=utc(event['commence_time']);official_start=snapshot['fixture_start_utc']
     if (not isinstance(eid,str) or not re.fullmatch('[a-zA-Z0-9_-]{1,80}',eid) or
             event.get('sport_key',sport)!=sport):

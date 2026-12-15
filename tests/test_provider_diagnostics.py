@@ -15,12 +15,20 @@ from tests.test_provider_bridge import FakeProvider,SNAPSHOT,NOW,SECRET,event,is
 
 
 class ProviderDiagnosticTests(unittest.TestCase):
-    def test_same_teams_time_difference_is_reported_never_accepted(self):
-        e=event();e['commence_time']=iso(SNAPSHOT['fixture_start_utc']+600)
+    def test_unique_same_order_event_within_900s_is_diagnosed(self):
+        for offset in (1,600,660,900):
+            e=event();e['commence_time']=iso(SNAPSHOT['fixture_start_utc']+offset)
+            d=fixture_diagnostic([e],SNAPSHOT)
+            self.assertEqual(d['reason'],'UNIQUE_MATCH_WITHIN_900S')
+            self.assertEqual(d['candidates'][0]['delta_seconds'],offset)
+            self.assertFalse(matches(e,SNAPSHOT))
+            self.assertFalse(d['equivalence_inferred'])
+
+    def test_same_teams_beyond_900s_are_not_accepted(self):
+        e=event();e['commence_time']=iso(SNAPSHOT['fixture_start_utc']+901)
         d=fixture_diagnostic([e],SNAPSHOT)
         self.assertEqual(d['reason'],'MATCHING_TEAMS_DIFFERENT_START')
-        self.assertEqual(d['candidates'][0]['delta_seconds'],600)
-        self.assertFalse(matches(e,SNAPSHOT));self.assertFalse(d['equivalence_inferred'])
+        self.assertEqual(d['candidates'][0]['delta_seconds'],901)
 
     def test_reversed_home_away_is_not_a_match(self):
         e=event();e['home_team'],e['away_team']=e['away_team'],e['home_team']

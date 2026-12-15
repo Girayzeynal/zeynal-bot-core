@@ -69,18 +69,32 @@ def team_side(value,snapshot):
     return sides[0] if len(sides)==1 else None
 
 
-def matches(event, snapshot, *, basketball=False):
+def matches(event, snapshot, *, basketball=False, tolerance_seconds=0):
+    """Match an ordered, same-league fixture; tolerance is explicit and bounded."""
     try:
+        if type(tolerance_seconds) is not int or not 0 <= tolerance_seconds <= 900:
+            return False
         if basketball:
             h, a = event['teams']['home']['name'], event['teams']['away']['name']
             start = utc(event['date'])
+            league = event.get('league')
+            expected_id = snapshot.get('provider_league_id')
+            if expected_id is not None and league.get('id') != expected_id:
+                return False
+            if league and league.get('name'):
+                expected_name = {'NBA': 'nba', 'EUROLEAGUE': 'euroleague',
+                                 'EUROCUP': 'eurocup'}.get(snapshot.get('league'))
+                if name(league['name']) != expected_name:
+                    return False
         else:
             h, a = event['home_team'], event['away_team']
             start = utc(event['commence_time'])
+            if event.get('sport_key') != SPORTS.get(snapshot.get('league')):
+                return False
         return (team_side(h,snapshot)=='home' and
                 team_side(a,snapshot)=='away' and
-                start == snapshot['fixture_start_utc'])
-    except (KeyError, ValueError, TypeError):
+                abs(start - snapshot['fixture_start_utc']) <= tolerance_seconds)
+    except (KeyError, ValueError, TypeError, AttributeError):
         return False
 
 

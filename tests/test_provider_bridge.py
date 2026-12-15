@@ -254,6 +254,19 @@ class OddsParserTests(unittest.TestCase):
         e = event(); e['home_team'], e['away_team'] = e['away_team'], e['home_team']
         self.assertFalse(matches(e, SNAPSHOT))
 
+    def test_explicit_clock_tolerance_is_ordered_league_scoped_and_bounded(self):
+        for offset in (600, 660, 900):
+            e = event(); e['commence_time'] = iso(SNAPSHOT['fixture_start_utc']+offset)
+            self.assertTrue(matches(e, SNAPSHOT, tolerance_seconds=900))
+            self.assertFalse(matches(e, SNAPSHOT))
+        for offset in (901, -901):
+            e = event(); e['commence_time'] = iso(SNAPSHOT['fixture_start_utc']+offset)
+            self.assertFalse(matches(e, SNAPSHOT, tolerance_seconds=900))
+        e = event(); e['sport_key'] = 'basketball_euroleague'
+        self.assertFalse(matches(e, SNAPSHOT, tolerance_seconds=900))
+        e = event(); e['home_team'], e['away_team'] = e['away_team'], e['home_team']
+        self.assertFalse(matches(e, SNAPSHOT, tolerance_seconds=900))
+
     def test_stale_future_missing_clock_and_invalid_prices_rejected(self):
         for value in [iso(NOW-301), iso(NOW+1), 'not-a-clock']:
             e = priced_event(); e['bookmakers'][0]['markets'][0]['last_update'] = value
