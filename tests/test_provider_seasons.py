@@ -118,37 +118,3 @@ class ProviderSeasonQueryTests(TestCase):
         bridge=ProviderBridge(ProviderAccess({'THE_ODDS_API':'SYNTHETIC_ONLY'},getter=getter,clock=lambda:NOW),Path(self.tmp.name)/'bad-odds',clock=lambda:NOW)
         r=bridge.collect(SNAP)['providers']['THE_ODDS_API']
         self.assertEqual(r['status'],'INVALID_PROVIDER_SCHEMA')
-
-
-class ExactLeagueMappingTests(TestCase):
-    def test_api_basketball_does_not_fallback_to_a_different_european_competition(self):
-        with TemporaryDirectory() as tmp,patch('time.time',return_value=NOW):
-            calls=[]
-            def getter(provider,url,key,timeout):
-                calls.append(url)
-                if urlsplit(url).path=='/leagues':
-                    doc=dict(errors=[],response=[dict(id=91,name='Euroleague',seasons=[row(2026,start='2026-09-01',end='2027-06-30')])])
-                else:
-                    doc=dict(errors=[],response=[])
-                return dict(provider=provider,status='DOCUMENT_RECEIVED',http_status=200,source_url=url,
-                    document=doc,document_sha256=digest(doc),observed_at_utc=NOW,ingested_at_utc=NOW)
-            access=ProviderAccess({'API_BASKETBALL':'SYNTHETIC_ONLY'},getter=getter,clock=lambda:NOW)
-            report=ProviderBridge(access,Path(tmp)/'eurocup',clock=lambda:NOW).collect(SNAP)
-            row_result=report['providers']['API_BASKETBALL']
-            self.assertEqual(row_result['status'],'LEAGUE_NOT_AVAILABLE_FROM_PROVIDER')
-            self.assertEqual(row_result['requested_league'],'EUROCUP')
-            self.assertEqual(row_result['matched_provider_names'],[])
-            self.assertEqual(row_result['fallback_policy'],'NO_CROSS_LEAGUE_OR_SIMILAR_NAME_FALLBACK')
-            self.assertFalse(any('/games?' in url for url in calls))
-
-    def test_ambiguous_exact_provider_league_aliases_are_refused(self):
-        with TemporaryDirectory() as tmp,patch('time.time',return_value=NOW):
-            def getter(provider,url,key,timeout):
-                doc=dict(errors=[],response=[
-                    dict(id=91,name='Eurocup',seasons=[row(2026,start='2026-09-01',end='2027-06-30')]),
-                    dict(id=92,name='BKT EuroCup',seasons=[row(2026,start='2026-09-01',end='2027-06-30')])])
-                return dict(provider=provider,status='DOCUMENT_RECEIVED',http_status=200,source_url=url,
-                    document=doc,document_sha256=digest(doc),observed_at_utc=NOW,ingested_at_utc=NOW)
-            access=ProviderAccess({'API_BASKETBALL':'SYNTHETIC_ONLY'},getter=getter,clock=lambda:NOW)
-            report=ProviderBridge(access,Path(tmp)/'ambiguous',clock=lambda:NOW).collect(SNAP)
-            self.assertEqual(report['providers']['API_BASKETBALL']['status'],'AMBIGUOUS_PROVIDER_LEAGUE_MAPPING')

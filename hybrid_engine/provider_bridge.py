@@ -20,13 +20,6 @@ from hybrid_engine.market_observations import VERSION, fixture_identity, quote_r
 from hybrid_engine.provider_access import ProviderAccess
 
 SPORTS = {'NBA': 'basketball_nba', 'EUROLEAGUE': 'basketball_euroleague', 'EUROCUP': 'basketball_eurocup'}
-# Exact provider display-name aliases only; no fuzzy or cross-league fallback.
-BASKETBALL_LEAGUE_NAMES = {
-    'NBA': frozenset(('nba',)),
-    'EUROLEAGUE': frozenset(('euroleague', 'turkishairlineseuroleague')),
-    'EUROCUP': frozenset(('eurocup', 'bkteurocup', '7dayseurocup')),
-}
-NO_CROSS_LEAGUE_FALLBACK = 'NO_CROSS_LEAGUE_OR_SIMILAR_NAME_FALLBACK'
 # Requests beyond the three featured markets require explicit local opt-in.
 CORE_MARKETS = ('h2h', 'spreads', 'totals')
 EXTRA_MARKETS = ('alternate_spreads', 'alternate_totals', 'team_totals',
@@ -249,12 +242,9 @@ class ProviderBridge:
 
     def _odds(self, snapshot, deadline):
         access = self.access
-        league=snapshot.get('league')
-        sport = SPORTS.get(league)
+        sport = SPORTS.get(snapshot['league'])
         if sport is None:
-            return dict(status='LEAGUE_NOT_MAPPED',observations=[],
-                requested_league=league,configured_leagues=sorted(SPORTS),
-                fallback_policy=NO_CROSS_LEAGUE_FALLBACK)
+            return dict(status='LEAGUE_NOT_MAPPED', observations=[])
         sports = access.get('THE_ODDS_API', '/v4/sports/', deadline=deadline, ttl=3600)
         if sports['status'] != 'DOCUMENT_RECEIVED':
             return _provider_access_failure(sports, 'SPORTS_CATALOG')
@@ -265,11 +255,8 @@ class ProviderBridge:
             candidates=[dict(key=x['key'],title=str(x.get('title',''))[:120]) for x in sports.get('document',[])
                         if isinstance(x,dict) and isinstance(x.get('key'),str) and
                         re.fullmatch(r'basketball_[a-z0-9_]{1,60}',x['key']) and x.get('active') is True] if isinstance(sports.get('document'),list) else []
-            return dict(status='LEAGUE_NOT_AVAILABLE_FROM_PROVIDER',observations=[],
-                requested_league=league,expected_sport_key=sport,
-                coverage_status='EXPECTED_KEY_NOT_ACTIVE_IN_PROVIDER_CATALOG',
-                fallback_policy=NO_CROSS_LEAGUE_FALLBACK,
-                active_basketball_sports=candidates[:12],catalog_source_pin=self._save(sports))
+            return dict(status='LEAGUE_NOT_AVAILABLE_FROM_PROVIDER', observations=[],expected_sport_key=sport,
+                        active_basketball_sports=candidates[:12],catalog_source_pin=self._save(sports))
         # One target-bound discovery call replaces the unfiltered upcoming slate.
         # +/-15m contains exact start and the explicitly permitted NBA +600s clock.
         target_start = datetime.fromtimestamp(snapshot['fixture_start_utc'], timezone.utc)
@@ -351,27 +338,16 @@ class ProviderBridge:
                 self.coverage_blocks[coverage_key]=dict(row)
             return row
         league = {'NBA': 'NBA', 'EUROLEAGUE': 'Euroleague', 'EUROCUP': 'Eurocup'}.get(snapshot['league'])
-        aliases=BASKETBALL_LEAGUE_NAMES.get(snapshot.get('league'))
-        if league is None or aliases is None:
-            return dict(status='LEAGUE_NOT_MAPPED',requested_league=snapshot.get('league'),
-                configured_leagues=sorted(BASKETBALL_LEAGUE_NAMES),
-                fallback_policy=NO_CROSS_LEAGUE_FALLBACK)
+        if league is None:
+            return dict(status='LEAGUE_NOT_MAPPED')
         r = access.get('API_BASKETBALL', '/leagues', dict(name=league), deadline=deadline, ttl=3600)
         if r['status'] != 'DOCUMENT_RECEIVED':
             return _provider_access_failure(r, 'LEAGUE_DISCOVERY')
         if r['document'].get('errors'):
             return blocked(r,'LEAGUE_DISCOVERY')
-        leagues = [x for x in r['document'].get('response', [])
-                   if isinstance(x,dict) and name(x.get('name','')) in aliases]
-        catalog_pin=self._save(r)
+        leagues = [x for x in r['document'].get('response', []) if name(x.get('name', '')) == name(league)]
         if len(leagues) != 1 or type(leagues[0].get('id')) is not int:
-            return dict(status=('LEAGUE_NOT_AVAILABLE_FROM_PROVIDER' if not leagues
-                                else 'AMBIGUOUS_PROVIDER_LEAGUE_MAPPING'),
-                operation='LEAGUE_DISCOVERY',requested_league=snapshot.get('league'),
-                requested_provider_name=league,accepted_exact_provider_names=sorted(aliases),
-                matched_provider_names=[str(x.get('name',''))[:120] for x in leagues[:8]],
-                league_catalog_source_pin=catalog_pin,
-                fallback_policy=NO_CROSS_LEAGUE_FALLBACK)
+            return dict(status='EXACT_LEAGUE_MAPPING_REQUIRED')
         lid = leagues[0]['id']
         day = datetime.fromtimestamp(snapshot['fixture_start_utc'], timezone.utc).strftime('%Y-%m-%d')
         season = snapshot['season'].replace('/', '-')
@@ -447,9 +423,7 @@ class ProviderBridge:
         config = self.access.configuration()
         report = dict(format='ISOLATED_PROVIDER_REVIEW_V1', fixture_id=snapshot['fixture_id'],
                       prediction_utc=snapshot['prediction_generated_at_utc'], evaluated_at_utc=now,
-                      configuration=config,credential_diagnostics=(self.access.credential_diagnostics()
-                          if hasattr(self.access,'credential_diagnostics') else {}),
-                      providers={}, forecast_changed=False,
+                      configuration=config, providers={}, forecast_changed=False,
                       calibration_status='NOT_CALIBRATED', confidence_index=None,diagnostic_only=self.diagnostic_only)
         if snapshot.get('current_team_identity'):report['current_team_identity']=snapshot['current_team_identity']
         if now >= snapshot['fixture_start_utc']:
@@ -505,14 +479,6 @@ def render(report):
         if identity.get('catalog_sha256'):
             lines.append('Güncel resmî takım kataloğu SHA: '+identity['catalog_sha256'])
             lines.append('Bu kanıt güncel kaynak eşleştirmesidir; ilk tahmin girdisi değildir.')
-    for provider, diagnostic in report.get('credential_diagnostics',{}).items():
-        lines.append(html.escape(provider+' secret adları: '+', '.join(diagnostic.get('accepted_primary_secret_names',[]))))
-        lines.append(html.escape(provider+' header: '+str(diagnostic.get('request_header','NOT_CONFIGURED'))+
-            ' | anahtar yapılandırması: '+('VAR' if diagnostic.get('primary_key_configured') else 'YOK')))
-        if diagnostic.get('accepted_fallback_secret_names'):
-            lines.append(html.escape(provider+' fallback secret adları: '+
-                ', '.join(diagnostic['accepted_fallback_secret_names'])+
-                ' | yapılandırma: '+('VAR' if diagnostic.get('fallback_key_configured') else 'YOK')))
     for provider, config in report['configuration'].items():
         row = report['providers'].get(provider, {})
         state = row.get('status', config)
@@ -528,14 +494,8 @@ def render(report):
                 lines.append('Plan veya sezon hatası bildirildi; kesin neden ayrıca doğrulanmalı. Tahmin verisi uydurulmadı.')
         if row.get('expected_sport_key'):
             lines.append('Beklenen lig kodu: '+html.escape(row['expected_sport_key']))
-            lines.append('Kapsam tanısı: '+html.escape(str(row.get('coverage_status','NOT_AVAILABLE'))))
-            lines.append('Fallback politikası: '+html.escape(str(row.get('fallback_policy',NO_CROSS_LEAGUE_FALLBACK))))
             active=row.get('active_basketball_sports',[])
             if active:lines.append('Aktif basketbol kodları: '+html.escape(', '.join(x['key'] for x in active)))
-        if row.get('accepted_exact_provider_names'):
-            lines.append('Kabul edilen kesin lig adları: '+html.escape(', '.join(row['accepted_exact_provider_names'])))
-            lines.append('Katalog eşleşmeleri: '+html.escape(', '.join(row.get('matched_provider_names',[])) or 'YOK'))
-            lines.append('Fallback politikası: '+html.escape(str(row.get('fallback_policy',NO_CROSS_LEAGUE_FALLBACK))))
         selected=row.get('season_selection')
         if selected:
             lines.append('Sezon denetimi: '+html.escape(message(selected['status'])))

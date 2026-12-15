@@ -129,31 +129,17 @@ def _admit_espn_market_quotes(receipts, target, prediction_generated_at_utc):
 
 
 def _iddaa_status_code(message):
-    """Map bulletin outcomes without collapsing fixture, market and league failures."""
-    if isinstance(message, dict):
-        code = message.get('code')
-        allowed = {'IDDAA_NO_EXACT_FIXTURE','IDDAA_AMBIGUOUS_FIXTURE',
-                   'IDDAA_NO_SUPPORTED_MARKET','IDDAA_MARKET_SCHEMA_UNAVAILABLE',
-                   'IDDAA_LEAGUE_IDENTITY_CONFLICT'}
-        if code in allowed:
-            return code
-        message = message.get('message', '')
+    """Separate missing fixture from source transport, cooldown and cutoff."""
     value = str(message or '').casefold()
-    if 'birden fazla kesin maç adayı' in value:
-        return 'IDDAA_AMBIGUOUS_FIXTURE'
-    if ('kesin maç eşleşmesi bulunamadı' in value or
-            'aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi' in value):
+    if any(x in value for x in ('tekil maç eşleşmedi', 'maç kimliği doğrulanamadı',
+                                'eşleşmiş maç öncesi toplam baremi bulunamadı')):
         return 'IDDAA_NO_EXACT_FIXTURE'
-    if 'desteklenen aktif market bulunamadı' in value:
-        return 'IDDAA_NO_SUPPORTED_MARKET'
-    if 'market şeması doğrulanamadı' in value:
-        return 'IDDAA_MARKET_SCHEMA_UNAVAILABLE'
-    if 'lig kimliği bültende doğrulanamadı' in value:
-        return 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
     if 'kaynak beklemede' in value:
         return 'IDDAA_COOLDOWN_OR_BUSY'
     if 'maç başladı' in value:
         return 'IDDAA_PREMATCH_CUTOFF'
+    if 'lig kimliği bültende doğrulanamadı' in value:
+        return 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
     if any(x in value for x in ('kaynak doğrulanamadı', 'bülten alınamadı',
                                 'beklenmeyen belge türü', 'kaynak erişim')):
         return 'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
@@ -329,53 +315,13 @@ def _configured_official_report_archive():
     return path if path.is_dir() else None
 
 
-def _collect_roster_evidence(target, reviewer=None):
-    """League-aware, read-only roster evidence; registration is never availability."""
-    league=target.get("league")
-    if league in ("EUROLEAGUE","EUROCUP"):
-        # The native EuroLeague API has a season-registration directory, not a
-        # fixture-time injury/availability feed. Validate the exact official
-        # club/season route without issuing extra requests or consuming the
-        # shared provider quota/cache/cooldown budget.
-        from hybrid_engine.europe_native_roster_source import endpoint as native_roster_endpoint
-        context={k:target.get(k) for k in (
-            "league","season","fixture_id","provider_fixture_ids","fixture_start_utc",
-            "prediction_generated_at_utc","model_digest","home","away")}
-        context["original_snapshot_sha256"]=digest(context)
-        clubs={}
-        for side in ("home","away"):
-            club=(target.get(side) or {}).get("provider_id")
-            try:
-                clubs[side]=dict(status="EXACT_NATIVE_REGISTRATION_ROUTE_CONFIGURED",
-                    endpoint_template=native_roster_endpoint(league,target.get("season"),club))
-            except (TypeError,ValueError):
-                clubs[side]=dict(status="OFFICIAL_CLUB_CODE_UNVERIFIED")
-        return dict(status="ROSTER_SOURCE_CONFIGURED_REGISTRATION_ONLY",
-            fixture_id=target.get("fixture_id"),
-            prediction_generated_at_utc=target.get("prediction_generated_at_utc"),
-            original_snapshot_sha256=context["original_snapshot_sha256"],
-            records=[],player_candidates=[],pre_signals=[],model_input=False,
-            unverified_player_effect=0.0,source_count=0,source_receipts=[],
-            diagnostics=dict(stage="ROSTER_REVIEW",outcome="COMPLETED",
-                source_adapter="EUROLEAGUE_NATIVE_SEASON_REGISTRATION",
-                source_scope="SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY",
-                team_routes=clubs,source_observation="NOT_QUERIED_SHARED_BUDGET_PRESERVED",
-                availability_status="UNVERIFIED_NO_PLAYER_INPUTS",
-                model_input=False,unverified_player_effect=0.0,
-                fixture_id=target.get("fixture_id"),
-                prediction_generated_at_utc=target.get("prediction_generated_at_utc"),
-                original_snapshot_sha256=context["original_snapshot_sha256"]))
-    if league != "NBA":
-        return dict(status="ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE",records=[],
-            player_candidates=[],pre_signals=[],model_input=False,
-            unverified_player_effect=0.0,source_count=0,source_receipts=[],
-            diagnostics=dict(stage="ROSTER_REVIEW",outcome="NOT_CONFIGURED",
-                league=league,availability_status="UNVERIFIED_NO_PLAYER_INPUTS",
-                model_input=False,unverified_player_effect=0.0))
-    if reviewer is None:
-        raise ValueError("NBA_ROSTER_REVIEWER_REQUIRED")
+def _collect_roster_evidence(target, reviewer):
+    """Read-only NBA roster evidence; status-only records cannot become model inputs."""
     from hybrid_engine.current_roster import PREFIX, team_key, _NBA_ABBREVIATIONS
     from hybrid_engine.roster_evidence import assess_roster_evidence
+    if target["league"] != "NBA":
+        return dict(status="ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE", records=[],
+                    player_candidates=[], model_input=False, source_count=0)
     context = {k: target[k] for k in (
         "league", "season", "fixture_id", "provider_fixture_ids", "fixture_start_utc",
         "prediction_generated_at_utc", "model_digest", "home", "away")}
@@ -640,12 +586,6 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
         return dict(rest_days=None,b2b=None,score_delta=0.0,coefficient=0.0,
                     status='REST_HISTORY_UNAVAILABLE',timezone='America/New_York')
     target_rest=max(0,(_et_day(fixture_start_utc)-_et_day(rows[-1]['start_ts_utc'])).days-1)
-    window_start=fixture_start_utc-7*86400
-    schedule_rows=[g for g in rows if window_start < g['start_ts_utc'] < fixture_start_utc]
-    schedule_coverage_verified=(len(rows)>=10 and rows[-10]['start_ts_utc'] <= window_start)
-    schedule_status=('SCHEDULE_COVERAGE_INSUFFICIENT' if not schedule_coverage_verified else
-                     'VERIFIED_4_IN_7' if len(schedule_rows)>=4 else
-                     'VERIFIED_NOT_4_IN_7')
     samples=[]; previous_day=None
     for game in rows:
         day=_et_day(game['start_ts_utc'])
@@ -675,8 +615,6 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
     status=('SHRUNK_HISTORICAL_ASSOCIATION_NOT_CAUSAL'
             if coefficient or rest_coefficient else 'REST_EFFECT_NOT_ESTIMABLE')
     return dict(rest_days=target_rest,b2b=target_rest==0,score_delta=delta,
-                games_in_prior_7_days=len(schedule_rows),fourth_game_in_7_days=(len(schedule_rows)>=4 if schedule_coverage_verified else None),
-                schedule_coverage_verified=schedule_coverage_verified,schedule_status=schedule_status,
                 coefficient=coefficient,rest_day_coefficient=rest_coefficient,
                 observations=len(samples),b2b_samples=len(b2b),rested_samples=len(rested),
                 status=status,timezone='America/New_York',
@@ -708,7 +646,7 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         + (rest.get(s,{}).get('score_delta',0.0)/4.0) for q in range(4)] for s in ('home','away')}
     multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,
-                                  market_quotes=market_quotes,model_scores=(h,a),fixture_start_utc=fixture_start_utc)
+                                  market_quotes=market_quotes,model_scores=(h,a))
     for side in ('home','away'):
         adjusted=multilayer['injury_rotation'][side]['adjusted_quarters']
         delta=sum(adjusted)-sum(quarters[side])
@@ -717,18 +655,6 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
         quarters[side]=list(adjusted)
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
     multilayer['rest_adjustment']=rest or {'status':'REST_FIXTURE_CLOCK_UNAVAILABLE'}
-    multilayer['context_evidence']['verified'] = {
-        'player_inputs': {side: multilayer['injury_rotation'][side]['status'] for side in ('home','away')},
-        'rest_schedule': {side: (rest.get(side,{}).get('schedule_status','VERİ YOK')) for side in ('home','away')},
-        'coach_change': 'VERİ YOK',
-        'venue_neutral_site': 'VERİ YOK',
-    }
-    multilayer['context_evidence']['scenario'] = {
-        'coach_change': {'status':'NOT_SUPPLIED', 'score_effect':0.0},
-        'neutral_site': {'status':'NOT_SUPPLIED', 'score_effect':0.0},
-        'unverified_player_effect': 0.0,
-        'applied_to_projection': False,
-    }
     from hybrid_engine.period_decision_layer import market_consensus
     multilayer['market_decision'].update(market_consensus(
         market_quotes or [],model_total=h+a,model_margin=h-a))
@@ -829,9 +755,8 @@ class VerifiedAnalyzeService:
                     return dict(status='ABSTAIN',html='Maç başladı/bitti; kayıtlı snapshot kimlik, SHA-256 veya değişmez commit makbuzundan doğrulanamadı. Yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_UNVERIFIED',
                         preflight=report,requested_league=code)
                 if old is not None:
-                    rendered=render_analysis(old)
                     return dict(status='ABSTAIN',snapshot=old,archived_snapshot=True,new_record=False,
-                        html=rendered,html_parts=split_analysis_html(rendered),preflight=report,requested_league=code,
+                        html=render_analysis(old),preflight=report,requested_league=code,
                         abstain_reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED')
                 return dict(status='ABSTAIN',html=html.escape(render_preflight(report))+'\\nKayıtlı snapshot bulunamadı; yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_NOT_FOUND',
                     preflight=report,requested_league=code)
@@ -839,9 +764,7 @@ class VerifiedAnalyzeService:
             old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
             if old:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
-                rendered=render_analysis(old)
-                return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,
-                            html=rendered,html_parts=split_analysis_html(rendered))
+                return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,html=render_analysis(old))
             snapshot=await asyncio.to_thread(self.identity.participants.load,code,year)
             inputs=list(snapshot['payload']['source_pins'].values())
             if code=='NBA':
@@ -1004,9 +927,7 @@ class VerifiedAnalyzeService:
             payload['evidence_diagnostics']['market']['source_summary']=market_evidence.get('diagnostics',{}).get('source_summary',{})
             payload['evidence_diagnostics']['market']['iddaa_status']=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
-            rendered=render_analysis(saved)
-            return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,
-                        html=rendered,html_parts=split_analysis_html(rendered))
+            return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
         except (ValueError,KeyError,TypeError,OSError) as exc:
             return dict(status='ABSTAIN',html='Analiz kaydedilmedi: '+html.escape(str(exc) if isinstance(exc,ValueError) else 'SOURCE_OR_ARCHIVE_ERROR'))
         except sqlite3.Error:
@@ -1055,38 +976,6 @@ def render_analysis(p):
         lines.append(f"Deterministik periyot toplamı: {sum(x['quarters']['home']):.2f}-{sum(x['quarters']['away']):.2f}")
         lines.append(f"Kovaryanslı simülasyon: {cov['simulations']:,} | varsayım {cov['covariance_assumption']}")
         lines.append(f"Simülasyon örneklem ortalaması: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}")
-        dispersion=cov.get('dispersion',{})
-        for key,label in (('total','TOPLAM'),('margin','PUAN FARKI')):
-            item=dispersion.get(key)
-            if item:
-                lines.append(f"{label} DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f} | n={item['samples']} | NOT_CALIBRATED")
-        for period,item in dispersion.get('quarter_margins',{}).items():
-            lines.append(f"{period} FARK DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f}")
-        for period,item in dispersion.get('half_margins',{}).items():
-            lines.append(f"{period} FARK DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f}")
-        h2h=layer.get('head_to_head_profile',{})
-        lines.append(f"H2H ÇEYREK MATRİSİ: {h2h.get('status','VERİ YOK')} | maç {h2h.get('n_games',0)}")
-        for row in h2h.get('quarters',[]):
-            lines.append(f"{row['period']} H2H: {row['home_points_for']:.1f}-{row['away_points_for']:.1f} | fark {row['expected_margin']:+.1f} | σ {row['margin_sigma']:.2f} | S/G {row['signal_to_noise']:.3f}")
-        for period, row in h2h.get('halves',{}).items():
-            lines.append(f"{period} H2H: fark {row['expected_margin']:+.1f} | σ {row['margin_sigma']:.2f} | S/G {row['signal_to_noise']:.3f}")
-        form=layer.get('recent_form_profile',{})
-        for side,label in (('home','Ev'),('away','Dep')):
-            item=form.get(side,{})
-            lines.append(f"{label} SON MAÇ FORMU: {item.get('status','VERİ YOK')} | son 5 fark ort. {item.get('recent_margin_mean','VERİ YOK')} | önceki maçlar baz çizgisi {item.get('baseline_margin_mean','VERİ YOK')} | trend Δ {item.get('trend_delta','VERİ YOK')} | son maç anomali {item.get('anomaly_status','VERİ YOK')} | model girdisi HAYIR")
-        for side,label in (('home','Ev'),('away','Dep')):
-            item=rest.get(side,{})
-            lines.append(f"{label} fikstür yoğunluğu: son 7 günde {item.get('games_in_prior_7_days','VERİ YOK')} maç | 4/7 {item.get('schedule_status','VERİ YOK')}")
-        lines.append(f"Kupon korelasyonu: {cov.get('coupon_correlation_status','VERİ YOK')} | farklı maç ortak yolları olmadan bağımsızlık varsayımı yapılmadı.")
-        line_view=cov.get('market_line_comparisons',{})
-        if not line_view.get('lines'):
-            lines.append("PERİYOT/TAKIM PİYASA ÇİZGİLERİ: VERİ YOK | model dağılımı ile kıyaslanacak doğrulanmış barem bulunamadı.")
-        for item in line_view.get('lines',[]):
-            probs=item['raw_probabilities']
-            lines.append(f"PİYASA {item['period']} {item['market']} {item['line']:+g}: model {item['model_mean']:.2f} | edge {item['edge_points']:+.2f} | σ {item['model_sigma']:.2f} | P05–P95 {item['model_p05']:.1f}–{item['model_p95']:.1f} | ham dağılım {probs} | implied {item['implied_probabilities_with_vig'] or 'VERİ YOK'} | no-vig olasılık {item['no_vig_probabilities'] or 'VERİ YOK'} | adil oran {item['no_vig_fair_decimal_odds'] or 'VERİ YOK'} | NOT_CALIBRATED")
-        context=layer.get('context_evidence',{})
-        lines.append(f"BAĞLAM VERIFIED: oyuncu Ev={context.get('verified',{}).get('player_inputs',{}).get('home','VERİ YOK')} / Dep={context.get('verified',{}).get('player_inputs',{}).get('away','VERİ YOK')} | dinlenme/7g fikstür Ev={context.get('verified',{}).get('rest_schedule',{}).get('home','VERİ YOK')} / Dep={context.get('verified',{}).get('rest_schedule',{}).get('away','VERİ YOK')} | koç={context.get('verified',{}).get('coach_change','VERİ YOK')} | saha/nötr={context.get('verified',{}).get('venue_neutral_site','VERİ YOK')}")
-        lines.append(f"BAĞLAM SCENARIO: koç/saha senaryosu projeksiyona uygulanmadı | doğrulanmamış oyuncu etkisi 0.0 | senaryo etkisi 0.0 | {context.get('scenario',{}).get('applied_to_projection',False)}")
         lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f"{v:+.1f}" for v in cov['cumulative_margin']))
         lines.append('Senaryolar: '+' | '.join(f"{k} {v}" for k,v in sorted(cov['scenario_counts'].items())))
         lines.append(f"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}")
@@ -1145,54 +1034,6 @@ def render_analysis(p):
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
     return '\n'.join(lines)
-
-
-def split_analysis_html(value, limit=3600):
-    """Split rendered HTML on line/word boundaries below Telegram's UTF-16 cap."""
-    if type(limit) is not int or not 256 <= limit <= 4096:
-        raise ValueError("TELEGRAM_SPLIT_LIMIT_INVALID")
-    def units(text):
-        return len(text.encode("utf-16-le")) // 2
-    lines = str(value).split("\n")
-    parts = []
-    current = ""
-    for line in lines:
-        if units(line) > limit:
-            if current:
-                parts.append(current)
-                current = ""
-            words = line.split(" ")
-            chunk = ""
-            for word in words:
-                candidate = word if not chunk else chunk + " " + word
-                if units(candidate) <= limit:
-                    chunk = candidate
-                else:
-                    if chunk:
-                        parts.append(chunk)
-                    if units(word) > limit:
-                        # A single pathological token is split without dropping data.
-                        start = 0
-                        while start < len(word):
-                            end = start + max(1, limit // 2)
-                            parts.append(word[start:end])
-                            start = end
-                        chunk = ""
-                    else:
-                        chunk = word
-            if chunk:
-                parts.append(chunk)
-            continue
-        candidate = line if not current else current + "\n" + line
-        if units(candidate) <= limit:
-            current = candidate
-        else:
-            if current:
-                parts.append(current)
-            current = line
-    if current:
-        parts.append(current)
-    return parts or [""]
 
 
 def production_service():
