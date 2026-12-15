@@ -141,7 +141,8 @@ def _iddaa_status_code(message):
     value = str(message or '').casefold()
     if 'birden fazla kesin maç adayı' in value:
         return 'IDDAA_AMBIGUOUS_FIXTURE'
-    if 'kesin maç eşleşmesi bulunamadı' in value:
+    if ('kesin maç eşleşmesi bulunamadı' in value or
+            'aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi' in value):
         return 'IDDAA_NO_EXACT_FIXTURE'
     if 'desteklenen aktif market bulunamadı' in value:
         return 'IDDAA_NO_SUPPORTED_MARKET'
