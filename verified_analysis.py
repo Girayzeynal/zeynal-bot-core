@@ -1095,7 +1095,7 @@ def split_analysis_html(value, limit=3600):
         raise ValueError("TELEGRAM_SPLIT_LIMIT_INVALID")
     def units(text):
         return len(text.encode("utf-16-le")) // 2
-    lines = str(value).split("\\n")
+    lines = str(value).split("\n")
     parts = []
     current = ""
     for line in lines:
@@ -1125,7 +1125,7 @@ def split_analysis_html(value, limit=3600):
             if chunk:
                 parts.append(chunk)
             continue
-        candidate = line if not current else current + "\\n" + line
+        candidate = line if not current else current + "\n" + line
         if units(candidate) <= limit:
             current = candidate
         else:
