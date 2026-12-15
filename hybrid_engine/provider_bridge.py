@@ -79,13 +79,13 @@ def matches(event, snapshot, *, basketball=False, tolerance_seconds=0):
             start = utc(event['date'])
             league = event.get('league')
             expected_id = snapshot.get('provider_league_id')
-            if expected_id is not None and league.get('id') != expected_id:
-                return False
-            if league and league.get('name'):
-                expected_name = {'NBA': 'nba', 'EUROLEAGUE': 'euroleague',
-                                 'EUROCUP': 'eurocup'}.get(snapshot.get('league'))
-                if name(league['name']) != expected_name:
+            expected_name = {'NBA': 'nba', 'EUROLEAGUE': 'euroleague',
+                             'EUROCUP': 'eurocup'}.get(snapshot.get('league'))
+            if expected_id is not None:
+                if not isinstance(league, dict) or league.get('id') != expected_id:
                     return False
+            elif not isinstance(league, dict) or not league.get('name') or name(league['name']) != expected_name:
+                return False
         else:
             h, a = event['home_team'], event['away_team']
             start = utc(event['commence_time'])
