@@ -60,21 +60,32 @@ class UniversalAnalyzeService:
             if h.internal_id==a.internal_id: raise IdentityRefusal('SAME_TEAM_BOTH_SIDES')
             report.update(home=dict(internal_id=h.internal_id,official_name=h.official_name,provider_id=h.provider_ids[0][1]),
                           away=dict(internal_id=a.internal_id,official_name=a.official_name,provider_id=a.provider_ids[0][1]))
-            stage='FIXTURE';catalogs=[]
+            stage='FIXTURE';catalogs=[];source_failures=[]
             if spec.code=='NBA':
                 dates=[requested-timedelta(days=1),requested]
                 urls=['https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates='+d.strftime('%Y%m%d')+'&limit=1000' for d in dates]
             else:
                 urls=[f'https://api-live.euroleague.net/v2/competitions/{spec.competition_code}/seasons/{spec.competition_code}{year}/games']
             for url in urls:
-                r=await asyncio.to_thread(self.fetcher,spec.provider,url)
-                if r.get('status')!='DOCUMENT_RECEIVED': raise ParticipantSourceError(r.get('status','SOURCE_RECEIPT_MISSING'))
-                if r.get('source_url')!=url or r.get('provider')!=spec.provider or r.get('http_status')!=200 or digest(r['document'])!=r['document_sha256']:
-                    raise ParticipantSourceError('FIXTURE_SOURCE_BINDING_MISMATCH')
-                require_fresh_source(r)
-                catalogs.append(archive_catalog(r['document'],provider=spec.provider,season_start_year=year,
-                    competition_code='U' if spec.code=='EUROCUP' else None,
-                    observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc']))
+                try:
+                    r=await asyncio.to_thread(self.fetcher,spec.provider,url)
+                    if r.get('status')!='DOCUMENT_RECEIVED':
+                        status=str(r.get('status','SOURCE_RECEIPT_MISSING'))
+                        if spec.code=='NBA' and status in ('SOURCE_NETWORK_ERROR','SOURCE_TIMEOUT','NETWORK_ERROR','TIMEOUT'):
+                            source_failures.append(dict(source_url=url,reason=status));continue
+                        raise ParticipantSourceError(status)
+                    if r.get('source_url')!=url or r.get('provider')!=spec.provider or r.get('http_status')!=200 or digest(r['document'])!=r['document_sha256']:
+                        raise ParticipantSourceError('FIXTURE_SOURCE_BINDING_MISMATCH')
+                    require_fresh_source(r)
+                    catalogs.append(archive_catalog(r['document'],provider=spec.provider,season_start_year=year,
+                        competition_code='U' if spec.code=='EUROCUP' else None,
+                        observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc']))
+                except OSError as exc:
+                    if spec.code!='NBA':raise
+                    source_failures.append(dict(source_url=url,reason='SOURCE_NETWORK_ERROR',error_type=type(exc).__name__))
+            if not catalogs:
+                if source_failures:return dict(report,stage=stage,reason='SOURCE_NETWORK_ERROR',source_failures=source_failures)
+                raise ParticipantSourceError('FIXTURE_SOURCE_RECEIPT_MISSING')
             members={t.provider_ids[0][1] for t in self.registry.participants(spec.code,report['season_id'],asof_utc=int(time.time()))}
             games={}
             for catalog in catalogs:
@@ -102,6 +113,7 @@ class UniversalAnalyzeService:
                             all(s=='STATUS_SCHEDULED' for s in scheduled) else None)))
                 return dict(report,stage=stage,reason='FIXTURE_NOT_UNIQUELY_VERIFIED')
             fixture=targets[0];report.update(fixture=fixture,source_catalog_sha256=[c['sha256'] for c in catalogs])
+            if source_failures:report['source_failures']=source_failures
             if fixture['completed'] or fixture['start_ts_utc']<=int(time.time()):
                 return dict(report,stage='TIME',reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED')
             # A scheduled status must be explicit; NBA postponed/delayed entries

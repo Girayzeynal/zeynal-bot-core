@@ -51,6 +51,26 @@ def nba_official_code(name,abbreviation):
     return NBA_ESPN_CODE_VARIANTS.get((normalize_name(name),abbreviation),abbreviation)
 
 
+NBA_COMMAND_ALIASES={
+    'lalakers':'losangeleslakers','lakers':'losangeleslakers',
+    'laclippers':'losangelesclippers','clippers':'losangelesclippers',
+    'gswarriors':'goldenstatewarriors','gsw':'goldenstatewarriors',
+    'goldenstate':'goldenstatewarriors','warriors':'goldenstatewarriors',
+    'nyknicks':'newyorkknicks','knicks':'newyorkknicks',
+    'nola':'neworleanspelicans','pelicans':'neworleanspelicans',
+    'utah':'utahjazz','jazz':'utahjazz','sa':'sanantoniospurs','spurs':'sanantoniospurs',
+    'wsh':'washingtonwizards','wizards':'washingtonwizards','phx':'phoenixsuns','suns':'phoenixsuns',
+    'ny':'newyorkknicks','no':'neworleanspelicans','bkn':'brooklynnets','nets':'brooklynnets',
+    'sixers':'philadelphia76ers','philly':'philadelphia76ers','blazers':'portlandtrailblazers',
+    'mavs':'dallasmavericks','wolves':'minnesotatimberwolves','twolves':'minnesotatimberwolves',
+    'celts':'bostonceltics','celtics':'bostonceltics','heat':'miamiheat','magic':'orlandomagic',
+    'raptors':'torontoraptors','hornets':'charlottehornets','pistons':'detroitpistons',
+    'cavs':'clevelandcavaliers','cavaliers':'clevelandcavaliers','bucks':'milwaukeebucks',
+    'bulls':'chicagobulls','rockets':'houstonrockets','grizz':'memphisgrizzlies',
+    'hawks':'atlantahawks','nuggets':'denvernuggets','pacers':'indianapacers',
+    'thunder':'oklahomacitythunder','kings':'sacramentokings',
+}
+
 def active_alias_names(team,asof_utc):
     """Derive exact code aliases from admitted source identities; no snapshot rewrite."""
     names=[]
@@ -59,6 +79,9 @@ def active_alias_names(team,asof_utc):
             names.append(alias)
             if team.league_id=='NBA' and kind=='SOURCE_abbreviation':
                 names.append(nba_official_code(team.official_name,alias))
+    if team.league_id=='NBA':
+        canonical=normalize_name(team.official_name)
+        names.extend(alias for alias,target in NBA_COMMAND_ALIASES.items() if target==canonical)
     # Club code is the native provider ID in E/U, not an ESPN numeric ID.
     # The calling registry selects only snapshots admitted by the cutoff.
     if team.league_id in ('EUROLEAGUE','EUROCUP') and len(team.provider_ids)==1:

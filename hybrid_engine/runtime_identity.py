@@ -27,6 +27,22 @@ class ObservedAnalysis:
     def __init__(self,base,state,*,research=False):self.base=base;self.state=state;self.research=research
     def __getattr__(self,name):return getattr(self.base,name)
 
+    def mark_telegram_delivery(self,league,*,delivered):
+        """Record only a completed Telegram Bot API send, never a prepared report."""
+        code=str(league).upper()
+        if code not in ('NBA','EUROLEAGUE','EUROCUP') or delivered is not True:return False
+        identity=self.state.get('last_analysis_identity',{}).get(code)
+        if not isinstance(identity,dict):return False
+        identity['actual_telegram_delivery_verified']=True
+        identity['evidence']='TELEGRAM_BOT_API_SEND_ACCEPTED'
+        identity['telegram_delivery_observed_at_utc']=int(time.time())
+        journal=self.state.get('operational_journal')
+        if journal is not None and not self.research:
+            try:journal.observe('last_analysis',dict(league=code,**identity))
+            except (ValueError,OSError,sqlite3.Error):
+                self.state['runtime_identity_capture_status']='OBSERVATION_WRITE_FAILED'
+        return True
+
     async def analyze(self,league,*args,**kwargs):
         try:report=await self.base.analyze(league,*args,**kwargs)
         except Exception as exc:

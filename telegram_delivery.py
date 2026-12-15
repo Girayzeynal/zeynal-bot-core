@@ -121,8 +121,9 @@ async def reply_analysis(update,context,report,service):
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
-    if (context.application.bot_data.get('production_premium_ui_enabled') is True
-            and report.get('status') in ('ANALYSIS_OK', 'ABSTAIN')):
+    if ((report.get('status') == 'ANALYSIS_OK' and isinstance(report.get('snapshot'),dict))
+            or (context.application.bot_data.get('production_premium_ui_enabled') is True
+                and report.get('status') == 'ABSTAIN')):
         from hybrid_engine.universal_premium_ui import present
         timeline_info = '\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
@@ -173,4 +174,10 @@ async def reply_analysis(update,context,report,service):
                 status='TELEGRAM_ACCEPTED' if stamp is not None else 'SERVER_DATE_UNAVAILABLE',
                 telegram_sent_at_utc=stamp,telegram_reply_at_utc=stamp,telegram_ack_at_utc=int(time.time()),
                 telegram_message_id=getattr(sent,'message_id',None)))
+    # Mark delivery only after Telegram's sendMessage call returned successfully.
+    marker=getattr(service,'mark_telegram_delivery',None)
+    if callable(marker):
+        snapshot=report.get('snapshot') or {}
+        league=snapshot.get('league') or report.get('requested_league')
+        if league:marker(league,delivered=True)
     return sent
