@@ -211,6 +211,8 @@ def test_covariance_exposes_sigma_quantiles_and_distribution_matched_market_line
     )
     assert result["dispersion"]["total"]["sigma"] > 0
     assert result["dispersion"]["margin"]["p05"] <= result["dispersion"]["margin"]["p95"]
+    assert set(result["dispersion"]["quarter_margins"]) == {"1Q", "2Q", "3Q", "4Q"}
+    assert set(result["dispersion"]["half_margins"]) == {"1H", "2H"}
     assert result["market_line_comparisons"]["accepted"] == 1
     line = result["market_line_comparisons"]["lines"][0]
     assert line["period"] == "1Q"
