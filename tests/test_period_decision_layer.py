@@ -174,10 +174,13 @@ def test_cross_team_pace_uses_paired_historical_game_totals_and_fails_closed():
 def test_h2h_quarter_matrix_uses_exact_pair_and_excludes_future_games():
     games = []
     for n in range(3):
+        host = 1 if n % 2 == 0 else 2
         games.append({
-            "home_team_id": 1, "away_team_id": 2,
+            "home_team_id": host, "away_team_id": 2 if host == 1 else 1,
             "start_ts_utc": 1000 + n, "canonical_id": f"h2h-{n}",
-            "periods": {"home": [25+n, 24, 26, 23], "away": [23, 25+n, 24, 22]},
+            "periods": {"home": [25+n, 24, 26, 23], "away": [23, 25+n, 24, 22]}
+            if host == 1 else
+            {"home": [23, 25+n, 24, 22], "away": [25+n, 24, 26, 23]},
         })
     games.append({
         "home_team_id": 1, "away_team_id": 2,
@@ -188,7 +191,9 @@ def test_h2h_quarter_matrix_uses_exact_pair_and_excludes_future_games():
     assert result["status"] == "VERIFIED_H2H_HISTORY"
     assert result["n_games"] == 3
     assert len(result["quarters"]) == 4
+    assert result["quarters"][0]["home_points_for"] == pytest.approx(26.0)
     assert result["quarters"][0]["margin_variance"] >= 0
+    assert set(result["halves"]) == {"1H", "2H"}
 
 
 def test_covariance_exposes_sigma_quantiles_and_distribution_matched_market_lines():
