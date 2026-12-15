@@ -143,6 +143,22 @@ class ProviderAccess:
         return {p: ('CONFIGURED_NOT_TESTED' if self._keys.get(p) else 'KEY_NOT_AVAILABLE_IN_TEST_PROCESS')
                 for p in KEYS}
 
+    def credential_diagnostics(self):
+        """Expose accepted secret names and fixed header contracts, never values."""
+        fallback_names={"THE_ODDS_API":("ODDS_API_FALLBACK_KEY","THE_ODDS_API_FALLBACK_KEY"),
+                        "API_BASKETBALL":()}
+        return {provider:dict(
+            accepted_primary_secret_names=list(KEYS[provider]),
+            primary_key_configured=bool(self._keys.get(provider)),
+            request_header=HEADERS[provider],
+            fixed_origin=ORIGINS[provider],
+            accepted_fallback_secret_names=list(fallback_names[provider]),
+            fallback_key_configured=bool(self._fallback_keys.get(provider)),
+            fallback_supported=bool(fallback_names[provider]),
+            fallback_policy=("ONE_APPROVED_ATTEMPT_WITHIN_EXISTING_SHARED_BUDGET"
+                if fallback_names[provider] else "NO_AUTOMATIC_FALLBACK_CONFIGURED"))
+            for provider in KEYS}
+
     def runtime_status(self):
         """Credential-free diagnostics; never probes a provider or raises quota."""
         now=int(self.clock())
