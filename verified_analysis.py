@@ -13,6 +13,7 @@ import re
 import sqlite3
 from pathlib import Path
 from statistics import mean,pstdev
+from math import isfinite
 import time
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
@@ -684,12 +685,38 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
                 turkey_target_date=str(datetime.fromtimestamp(fixture_start_utc,IST).date()))
 
 
+def _has_complete_regulation_periods(game):
+    """Accept only history rows with four finite, non-negative regulation scores per side."""
+    if not isinstance(game,dict):
+        return False
+    periods=game.get('periods')
+    if not isinstance(periods,dict):
+        return False
+    for side in ('home','away'):
+        values=periods.get(side)
+        if not isinstance(values,(list,tuple)) or len(values)<4:
+            return False
+        for value in values[:4]:
+            if type(value) not in (int,float) or not isfinite(value) or value<0:
+                return False
+    return True
+
+
+def _verified_regulation_history(history):
+    """Filter malformed/partial historical games without weakening the four-quarter invariant."""
+    rows=[game for game in history if _has_complete_regulation_periods(game)]
+    return rows,len(history)-len(rows)
+
+
 def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None,fixture_start_utc=None):
+    input_history_count=len(history)
+    history,rejected_period_rows=_verified_regulation_history(history)
     series={}
     for side,tid in [('home',home_id),('away',away_id)]:
         games=[g for g in history if tid in (g['home_team_id'],g['away_team_id'])]
         games=sorted(games,key=lambda g:(g['start_ts_utc'],g['canonical_id']))[-10:]
-        if len(games)<6:raise ValueError('INSUFFICIENT_VERIFIED_HISTORY')
+        if len(games)<6:
+            raise ValueError('INSUFFICIENT_VERIFIED_REGULATION_PERIOD_HISTORY' if rejected_period_rows else 'INSUFFICIENT_VERIFIED_HISTORY')
         pf=[g['periods']['home' if g['home_team_id']==tid else 'away'][:4] for g in games]
         pa=[g['periods']['away' if g['home_team_id']==tid else 'home'][:4] for g in games]
         series[side]=dict(n_games=len(games),game_ids=[g['canonical_id'] for g in games],
@@ -709,6 +736,9 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
         + (rest.get(s,{}).get('score_delta',0.0)/4.0) for q in range(4)] for s in ('home','away')}
     multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,
                                   market_quotes=market_quotes,model_scores=(h,a),fixture_start_utc=fixture_start_utc)
+    multilayer['historical_period_quality']=dict(input_games=input_history_count,
+        accepted_games=len(history),rejected_incomplete_or_invalid_games=rejected_period_rows,
+        policy='FOUR_COMPLETE_REGULATION_PERIODS_PER_HISTORICAL_GAME')
     for side in ('home','away'):
         adjusted=multilayer['injury_rotation'][side]['adjusted_quarters']
         delta=sum(adjusted)-sum(quarters[side])
@@ -1030,6 +1060,9 @@ def render_analysis(p):
     if layer:
         profile=layer['historical_profile'];adjust=layer['injury_rotation'];cov=layer['covariance_simulation']
         lines.append(f"<b>10 MAÇ ÇEYREK MATRİSİ</b> | En net: {profile['clearest_period']} | En riskli: {profile['riskiest_period']}")
+        quality=layer.get('historical_period_quality',{})
+        if quality:
+            lines.append(f"Geçmiş maç periyot veri filtresi: {quality.get('accepted_games',0)}/{quality.get('input_games',0)} kabul | {quality.get('rejected_incomplete_or_invalid_games',0)} eksik/geçersiz kayıt atlandı | {esc(quality.get('policy','FOUR_COMPLETE_REGULATION_PERIODS_PER_HISTORICAL_GAME'))}")
         lines.append(f"1H veri güveni: {profile['first_half_confidence']} (kalibre edilmiş olasılık değildir)")
         lines.append('HAM TARİHSEL EŞLEŞME: son 10 maçın eşleşme matrisi; dinlenme ve oyuncu düzeltmesi uygulanmaz.')
         lines.append('MODEL PERİYOT PROJEKSİYONU: üstteki çeyrek skorları; dinlenme düzeltmesi ve doğrulanmış oyuncu girdisi varsa onun etkisi uygulanır.')
