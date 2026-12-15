@@ -3,6 +3,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from hybrid_engine.production_parity import parse_result_args, render_history, render_result
+from hybrid_engine.universal_premium_ui import _five_card_blocks
+from tests.test_phase90 import FrozenPhiladelphiaAudit
 
 DAY = "2026-12-15"
 START = int(datetime(2026, 12, 15, 3, 0, tzinfo=ZoneInfo("Europe/Istanbul")).timestamp())
@@ -69,3 +71,21 @@ def test_result_shows_quarter_comparison():
 def test_result_fails_closed_for_missing_fixture():
     value=render_result([forecast()],DAY,"Miami Heat","Chicago Bulls")
     assert "bulunamadı" in value.lower()
+
+
+def test_missing_market_keeps_primary_five_card_as_first_message():
+    fixture=FrozenPhiladelphiaAudit("runTest")
+    fixture.setUp()
+    try:
+        import copy
+        snapshot=copy.deepcopy(fixture.p)
+        snapshot["market_snapshot"]=[]
+        prediction=snapshot.setdefault("prediction",{})
+        layer=prediction.setdefault("multilayer",{})
+        layer["market_decision"]={"market_verified":False,"decision":"LEAN — PLAY DEĞİL"}
+        cards=_five_card_blocks(snapshot,"")
+        assert cards[0].startswith("<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>")
+        assert "Beklenen skor:" in cards[0]
+        assert all("📈 <b>PİYASA</b>" not in card for card in cards[:1])
+    finally:
+        fixture.doCleanups()

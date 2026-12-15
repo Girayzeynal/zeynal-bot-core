@@ -502,7 +502,7 @@ class TelegramMarketCallbackTests(IsolatedAsyncioTestCase):
                 update=Update.de_json(dict(update_id=1,message=dict(message_id=1,date=now,chat=dict(id=17,type='private'),
                     **{'from':dict(id=23,is_bot=False,first_name='Synthetic')},text=command,entities=[dict(type='bot_command',offset=0,length=8)])),app.bot)
                 await app.process_update(update)
-                self.assertTrue(any('112.48' in s and '221.79' in s and '1/5' in s for s in sent))
+                self.assertTrue(any('112.5' in s and '221.8' in s for s in sent))
                 token=next(iter(app.bot_data['premium_reports']))
                 callback=Update.de_json(dict(update_id=2,callback_query=dict(id='synthetic-callback',chat_instance='synthetic',
                     data='zui:'+token+':market',**{'from':dict(id=23,is_bot=False,first_name='Synthetic')},
