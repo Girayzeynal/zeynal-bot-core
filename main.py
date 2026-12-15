@@ -14,7 +14,7 @@ from baseline.team_baseline_store import TeamBaselineStore, TeamBaselineBootstra
 from providers.espn_adapter import ESPNAdapter
 from nba_command import nba_command
 from core.league_identity import resolve_league
-from universal_analysis import UniversalAnalyzeService
+from resilient_universal_analysis import ResilientUniversalAnalyzeService
 from telegram_preflight import render_identity_preflight, render_service_preflight
 from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
@@ -515,7 +515,7 @@ def build_app() -> Application:
     )
 
     app.bot_data["baseline_store"] = baseline_store
-    app.bot_data['team_identity_service']=UniversalAnalyzeService()
+    app.bot_data['team_identity_service']=ResilientUniversalAnalyzeService()
     app.bot_data['verified_analysis_service']=production_service()
     # Disabled by default. Research-only output; production=False remains intact.
     if os.getenv('ZEYNAL_HYBRID_NBA_RESEARCH','0')=='1':

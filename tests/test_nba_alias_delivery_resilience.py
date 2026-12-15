@@ -9,7 +9,7 @@ from hybrid_engine.runtime_identity import ObservedAnalysis
 from telegram_delivery import reply_analysis
 from tests.test_universal_analysis import fetcher
 from tests.test_season_archive_audit import NOW
-from universal_analysis import UniversalAnalyzeService
+from resilient_universal_analysis import ResilientUniversalAnalyzeService
 
 
 class NBACommandAliasTests(TestCase):
@@ -33,7 +33,7 @@ class OptionalFixtureSourceResilienceTests(IsolatedAsyncioTestCase):
         def partial(provider,url):
             if 'scoreboard?dates=20261110' in url:raise TimeoutError('synthetic optional partition timeout')
             return base(provider,url)
-        out=await UniversalAnalyzeService(fetcher=partial).preflight('NBA','2026-11-11','SH','Synthetic Bears')
+        out=await ResilientUniversalAnalyzeService(fetcher=partial).preflight('NBA','2026-11-11','SH','Synthetic Bears')
         self.assertEqual(out['status'],'VERIFIED_NBA_FIXTURE')
         self.assertEqual(out['source_failures'][0]['reason'],'SOURCE_NETWORK_ERROR')
 
@@ -42,7 +42,7 @@ class OptionalFixtureSourceResilienceTests(IsolatedAsyncioTestCase):
         def offline(provider,url):
             if 'scoreboard?' in url:raise OSError('synthetic network down')
             return base(provider,url)
-        out=await UniversalAnalyzeService(fetcher=offline).preflight('NBA','2026-11-11','SH','Synthetic Bears')
+        out=await ResilientUniversalAnalyzeService(fetcher=offline).preflight('NBA','2026-11-11','SH','Synthetic Bears')
         self.assertEqual(out['status'],'ABSTAIN')
         self.assertEqual(out['reason'],'SOURCE_NETWORK_ERROR')
         self.assertEqual(out['prospective_records_created'],0)
