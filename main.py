@@ -541,6 +541,10 @@ def build_app() -> Application:
     from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
     app.add_handler(CommandHandler("accuracy", production_accuracy_command))
     app.add_handler(CommandHandler("compare", compare_command))
+    # Register the production read-only archive/result commands on the real app.
+    # This is a handler-only change; no ledger/archive initialization or writes.
+    from hybrid_engine.production_parity import install as install_archive_commands
+    install_archive_commands(app)
     from hybrid_engine.runtime_identity import install as observe_analysis
     observe_analysis(app.bot_data)
     return app
