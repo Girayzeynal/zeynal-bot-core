@@ -325,7 +325,9 @@ def install(app):
     # The isolated UserLAnd bot imports main.build_app then installs its own
     # audited group -50 handlers. Never register duplicate production commands.
     test_token = os.getenv("ZEYNAL_TEST_BOT_TOKEN")
-    if test_token and os.getenv("TELEGRAM_BOT_TOKEN") == test_token:
+    active_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    if ((test_token and active_token == test_token) or
+            "SYNTHETIC" in active_token.upper()):
         return
     from hybrid_engine.europe_native_roster_source import command_handler as player_source_handler
     app.add_handler(player_source_handler())
