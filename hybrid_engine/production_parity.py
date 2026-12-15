@@ -312,6 +312,7 @@ async def help_command(update, context):
         "/compare NBA [maç_kimliği] — kayıtlı model karşılaştırması\n"
         "/models LİG MAÇ_KİMLİĞİ — kayıtlı model ayrıntısı\n"
         "/sources — resmî kulüp kaynak dizini\n"
+        "/sourceplayers — resmî Avrupa sezon kadro kimlik kaynağı (oyuncu etkisi değildir)\n"
         "/injurynews EUROLEAGUE|EUROCUP Ev Sahibi vs Deplasman — haber kontrolü\n"
         "/features — üretim işlevleri\n"
         "/test runtime — çalışma zamanı tanısı\n"
