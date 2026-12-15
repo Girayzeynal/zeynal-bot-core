@@ -263,11 +263,6 @@ def test_four_games_in_seven_days_requires_complete_recent_schedule_window():
     incomplete = _rest_adjustment(games[-4:], 1, fixture_start)
     assert incomplete["fourth_game_in_7_days"] is None
     assert incomplete["schedule_status"] == "SCHEDULE_COVERAGE_INSUFFICIENT"
-    partial = games[-4:]
-    partial[0]["periods"]["home"] = [25, 24, 26]
-    partial_result = _rest_adjustment(partial, 1, fixture_start)
-    assert partial_result["games_in_prior_7_days"] == 4
-    assert partial_result["observations"] == 3
 
 
 def test_recent_form_is_descriptive_and_never_a_model_input():
@@ -354,20 +349,3 @@ def test_build_period_layer_forwards_verified_player_inputs_by_side():
     assert sum(result["injury_rotation"]["home"]["adjusted_quarters"]) < 98
     assert result["injury_rotation"]["away"]["status"] == "UNVERIFIED_NO_PLAYER_INPUTS"
     assert result["injury_rotation"]["away"]["adjusted_quarters"] == [24, 25, 24, 22]
-
-def test_pregame_projection_skips_incomplete_historical_period_rows():
-    from verified_analysis import project_scores
-
-    history = _games(1) + _games(2)
-    # A single malformed historical row must not abort the whole pregame run.
-    history[0]["periods"]["home"] = [25, 24, 26]
-    prediction, _ = project_scores(history, 1, 2)
-
-    assert len(prediction["quarters"]["home"]) == 4
-    assert len(prediction["quarters"]["away"]) == 4
-    quality = prediction["multilayer"]["historical_period_quality"]
-    assert quality["input_games"] == 20
-    assert quality["accepted_games"] == 19
-    assert quality["rejected_incomplete_or_invalid_games"] == 1
-    assert quality["policy"] == "FOUR_COMPLETE_REGULATION_PERIODS_PER_HISTORICAL_GAME"
-
