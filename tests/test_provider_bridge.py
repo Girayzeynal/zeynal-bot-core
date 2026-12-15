@@ -535,3 +535,34 @@ class SharedProviderAccessTests(unittest.TestCase):
         self.assertIs(first.cooldown, second.cooldown)
         self.assertIs(first.calls, second.calls)
         self.assertIs(first.lock, second.lock)
+
+
+class CredentialDiagnosticContractTests(unittest.TestCase):
+    def test_secret_names_headers_and_fallback_policy_are_reported_without_values(self):
+        fallback="SYNTHETIC_FALLBACK_SECRET_DO_NOT_USE"
+        access=ProviderAccess(
+            {"THE_ODDS_API":SECRET,"API_BASKETBALL":SECRET},
+            fallback_keys={"THE_ODDS_API":fallback},getter=FakeProvider(),clock=lambda:NOW)
+        report=access.credential_diagnostics()
+        odds=report["THE_ODDS_API"];basketball=report["API_BASKETBALL"]
+        self.assertEqual(odds["accepted_primary_secret_names"],["ODDS_API_KEY","THE_ODDS_API_KEY"])
+        self.assertEqual(odds["accepted_fallback_secret_names"],["ODDS_API_FALLBACK_KEY","THE_ODDS_API_FALLBACK_KEY"])
+        self.assertEqual(odds["request_header"],"x-api-key")
+        self.assertTrue(odds["fallback_key_configured"])
+        self.assertEqual(basketball["accepted_primary_secret_names"],["API_SPORTS_KEY","API_BASKETBALL_KEY"])
+        self.assertEqual(basketball["request_header"],"x-apisports-key")
+        self.assertFalse(basketball["fallback_supported"])
+        serialized=json.dumps(report)
+        self.assertNotIn(SECRET,serialized)
+        self.assertNotIn(fallback,serialized)
+
+    def test_api_basketball_transport_uses_fixed_apisports_header_and_origin(self):
+        response=Mock();response.read.return_value=b'[]';response.status=200;response.headers={}
+        context=Mock();context.__enter__=Mock(return_value=response);context.__exit__=Mock(return_value=False)
+        opener=Mock();opener.open.return_value=context
+        with patch('hybrid_engine.provider_access.build_opener',return_value=opener):
+            result=get_document('API_BASKETBALL','https://v1.basketball.api-sports.io/leagues',SECRET,timeout=1)
+        request=opener.open.call_args.args[0]
+        self.assertEqual(request.get_header('X-apisports-key'),SECRET)
+        self.assertNotIn(SECRET,request.full_url)
+        self.assertEqual(result['status'],'DOCUMENT_RECEIVED')
