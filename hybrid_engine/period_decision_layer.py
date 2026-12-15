@@ -351,6 +351,16 @@ def _market_line_distribution(samples, quotes):
             prices = _no_vig_pair(payload.get("prices"), ("over", "OVER"),
                                   ("under", "UNDER"))
         summary = _distribution_summary(values)
+        no_vig_probabilities=({labels[0]: prices[0], labels[1]: prices[1]}
+                              if prices else None)
+        fair_odds=({labels[0]: 1.0 / prices[0], labels[1]: 1.0 / prices[1]}
+                   if prices and prices[0] > 0 and prices[1] > 0 else None)
+        raw_prices=payload.get("prices") if isinstance(payload.get("prices"),dict) else {}
+        implied_probabilities={}
+        for side in labels:
+            price=raw_prices.get(side)
+            if type(price) in (int,float) and 1.0 < float(price) <= 1001.0:
+                implied_probabilities[side]=1.0/float(price)
         results.append(dict(
             period=period, market=market, line=float(line),
             source_provider=payload.get("source_provider", "UNKNOWN"),
@@ -361,8 +371,9 @@ def _market_line_distribution(samples, quotes):
             raw_probabilities={labels[0]: over / len(values),
                                "push": push / len(values),
                                labels[1]: under / len(values)},
-            no_vig_probabilities=({labels[0]: prices[0], labels[1]: prices[1]}
-                                  if prices else None),
+            implied_probabilities_with_vig=implied_probabilities or None,
+            no_vig_probabilities=no_vig_probabilities,
+            no_vig_fair_decimal_odds=fair_odds,
             samples=len(values), calibration_status="NOT_CALIBRATED",
             decision="LEAN — PLAY DEĞİL", forecast_changed=False))
     return dict(status="NO_VERIFIED_MARKET_DATA" if not results else "READ_ONLY_LINE_COMPARISON",
