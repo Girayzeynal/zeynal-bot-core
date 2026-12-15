@@ -69,7 +69,7 @@ def team_side(value,snapshot):
     return sides[0] if len(sides)==1 else None
 
 
-def matches(event, snapshot, *, basketball=False, tolerance_seconds=0):
+def matches(event, snapshot, *, basketball=False, tolerance_seconds=0, league_id=None):
     """Match an ordered, same-league fixture; tolerance is explicit and bounded."""
     try:
         if type(tolerance_seconds) is not int or not 0 <= tolerance_seconds <= 900:
@@ -78,13 +78,8 @@ def matches(event, snapshot, *, basketball=False, tolerance_seconds=0):
             h, a = event['teams']['home']['name'], event['teams']['away']['name']
             start = utc(event['date'])
             league = event.get('league')
-            expected_id = snapshot.get('provider_league_id')
-            expected_name = {'NBA': 'nba', 'EUROLEAGUE': 'euroleague',
-                             'EUROCUP': 'eurocup'}.get(snapshot.get('league'))
-            if expected_id is not None:
-                if not isinstance(league, dict) or league.get('id') != expected_id:
-                    return False
-            elif not isinstance(league, dict) or not league.get('name') or name(league['name']) != expected_name:
+            expected_id = league_id if league_id is not None else snapshot.get('provider_league_id')
+            if type(expected_id) is not int or not isinstance(league, dict) or league.get('id') != expected_id:
                 return False
         else:
             h, a = event['home_team'], event['away_team']
@@ -288,8 +283,8 @@ class ProviderBridge:
             from hybrid_engine.provider_diagnostics import fixture_diagnostic
             code=str(exc)
             codes={'NATIVE_EVENT_DISCOVERY_PROOF_REQUIRED','FRESH_EVENT_DISCOVERY_CLOCK_REQUIRED',
-                'AMBIGUOUS_NATIVE_EVENT_DISCOVERY','EXACT_OR_UNIQUE_NBA_PLUS600_MATCH_REQUIRED',
-                'EXPLICIT_NBA_PLUS600_ONLY','REVERSED_NATIVE_EVENT_CONFLICT',
+                'AMBIGUOUS_NATIVE_EVENT_DISCOVERY','EXACT_OR_UNIQUE_NBA_WITHIN_900S_MATCH_REQUIRED',
+                'NBA_EVENT_CLOCK_OUTSIDE_900S','REVERSED_NATIVE_EVENT_CONFLICT',
                 'NATIVE_EVENT_ID_OR_COMPETITION_CONFLICT','EARLIEST_NATIVE_START_ALREADY_REACHED',
                 'OFFICIAL_TEAM_ALIAS_OR_EXACT_START_REQUIRED'}
             return dict(status='EXACT_FIXTURE_MATCH_REQUIRED', observations=[],
@@ -371,11 +366,13 @@ class ProviderBridge:
             return dict(_provider_access_failure(r, 'FIXTURE_QUERY'), **season_info)
         if r['document'].get('errors'):
             return blocked(r,'FIXTURE_QUERY',selection=selection)
-        games = [x for x in r['document'].get('response', []) if matches(x, snapshot, basketball=True)]
+        games = [x for x in r['document'].get('response', [])
+                 if matches(x, snapshot, basketball=True, league_id=lid)]
         if len(games) != 1:
             from hybrid_engine.provider_diagnostics import fixture_diagnostic
             return dict(status='EXACT_FIXTURE_MATCH_REQUIRED', matching_events=len(games),operation='FIXTURE_QUERY',
-                        fixture_diagnostic=fixture_diagnostic(r['document'].get('response',[]),snapshot,basketball=True),
+                        fixture_diagnostic=fixture_diagnostic(r['document'].get('response',[]),snapshot,
+                                                               basketball=True,league_id=lid),
                         source_pin=self._save(r),**season_info)
         g = games[0]
         if (g.get('status', {}).get('short') != 'NS' or g.get('league', {}).get('id') != lid or

@@ -43,6 +43,13 @@ class ProviderDiagnosticTests(unittest.TestCase):
     def test_duplicate_exact_fixture_is_ambiguous(self):
         self.assertEqual(fixture_diagnostic([event(),event()],SNAPSHOT)['reason'],'AMBIGUOUS_EXACT_MATCH')
 
+    def test_exact_plus_offset_is_diagnosed_as_ambiguous(self):
+        exact=event();offset=event()
+        offset['id']='second-event'
+        offset['commence_time']=iso(SNAPSHOT['fixture_start_utc']+900)
+        d=fixture_diagnostic([exact,offset],SNAPSHOT)
+        self.assertEqual(d['reason'],'AMBIGUOUS_EXACT_MATCH')
+
     def test_timezone_offset_and_naive_dates(self):
         e=event();e['commence_time']=e['commence_time'].replace('Z','+00:00')
         self.assertEqual(fixture_diagnostic([e],SNAPSHOT)['reason'],'EXACT_MATCH')
