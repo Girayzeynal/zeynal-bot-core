@@ -1,8 +1,10 @@
 """Read-only history/result Telegram rendering regressions."""
+import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from hybrid_engine.production_parity import parse_result_args, render_history, render_result
+from hybrid_engine.production_parity import parse_result_args, render_history, render_result, history_command, result_command
 from hybrid_engine.universal_premium_ui import _five_card_blocks
 from tests.test_phase90 import FrozenPhiladelphiaAudit
 
@@ -89,3 +91,39 @@ def test_missing_market_keeps_primary_five_card_as_first_message():
     assert cards[0].startswith("<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>")
     assert "Beklenen skor: 108.25 – 103.25" in cards[0]
     assert "📈 <b>PİYASA</b>" not in cards[0]
+
+
+class _CommandMessage:
+    def __init__(self): self.sent=[]
+    async def reply_text(self,value,**kwargs): self.sent.append(value)
+
+
+def test_history_command_uses_fixture_isolated_verified_reader_and_warns_on_rejected_group():
+    message=_CommandMessage()
+    report={"status":"VERIFIED_LIVE_REPORT","query_read_only":True,
+        "forecasts":[forecast(actual=None)],"rejected_fixture_groups":1}
+    class Reader:
+        def read_history(self,league):
+            assert league=="NBA"
+            return report
+    update=SimpleNamespace(effective_message=message)
+    context=SimpleNamespace(application=SimpleNamespace(bot_data={"ledger_reports":Reader()}))
+    asyncio.run(history_command(update,context))
+    assert "108.25–103.25" in message.sent[0]
+    assert "1 maç grubu" in message.sent[0]
+
+
+def test_result_command_uses_fixture_isolated_verified_reader():
+    message=_CommandMessage()
+    report={"status":"VERIFIED_LIVE_REPORT","query_read_only":True,
+        "forecasts":[forecast(actual=None)],"rejected_fixture_groups":0}
+    class Reader:
+        def read_history(self,league):
+            assert league=="NBA"
+            return report
+    update=SimpleNamespace(effective_message=message)
+    context=SimpleNamespace(args=["NBA",DAY,"Boston","Celtics","vs","Washington","Wizards"],
+        application=SimpleNamespace(bot_data={"ledger_reports":Reader()}))
+    asyncio.run(result_command(update,context))
+    assert "108.25 – 103.25" in message.sent[0]
+    assert "DOĞRULANMIŞ SONUÇ YOK" in message.sent[0]

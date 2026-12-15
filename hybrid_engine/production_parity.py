@@ -278,10 +278,24 @@ def render_result(rows, day, home, away, *, fit_count=None, audit_count=None):
     return "\n".join(lines)
 
 
+async def _read_history(context, league="NBA"):
+    """Use per-fixture verification for browsing; aggregate reports stay strict."""
+    reader=_reader(context)
+    read_history=getattr(reader,"read_history",None)
+    if callable(read_history):
+        result=await asyncio.wait_for(asyncio.to_thread(read_history,league),timeout=READ_SECONDS)
+        if not isinstance(result,dict) or result.get("status")!="VERIFIED_LIVE_REPORT" or result.get("query_read_only") is not True:
+            raise ValueError("PRODUCTION_VERIFIED_HISTORY_UNAVAILABLE")
+        return result
+    return await _read(context,league)
+
+
 async def history_command(update, context):
     try:
-        report = await _read(context, "NBA")
+        report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_history, report)
+        if report.get("rejected_fixture_groups"):
+            value += "\nUyarı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar gösterilmedi."
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Mühürlü tahmin arşivi doğrulanamadı; kayıtlar değiştirilmedi."
     await _send(update, value)
@@ -290,8 +304,10 @@ async def history_command(update, context):
 async def result_command(update, context):
     try:
         day, home, away = parse_result_args(context.args)
-        report = await _read(context, "NBA")
+        report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_result, report.get("forecasts") or [], day, home, away)
+        if report.get("rejected_fixture_groups"):
+            value += "\nArşiv uyarısı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar karşılaştırmaya alınmadı."
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Sonuç sorgusu geçersiz veya arşiv doğrulanamadı; tahmin karşılaştırması üretilmedi."
     await _send(update, value)

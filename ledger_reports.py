@@ -45,7 +45,7 @@ class LedgerReports:
             raise ValueError('REPORT_NATIVE_SCORE_CONFLICT')
         return r
 
-    def read(self, league=None, fixture_id=None):
+    def read(self, league=None, fixture_id=None, *, exact_fixture=False):
         code=None if league is None else resolve_league(league).code
         if fixture_id is not None and (not isinstance(fixture_id,str) or not 1<=len(fixture_id)<=128 or any(c.isspace() for c in fixture_id)):
             raise ValueError('REPORT_FIXTURE_ID_REQUIRED')
@@ -60,7 +60,12 @@ class LedgerReports:
                 return dict(status='NO_VERIFIED_LIVE_SCHEMA',groups=[],forecasts=[])
             where=[];args=[]
             if code:where.append('s.league=?');args.append(code)
-            if fixture_id:where.append('(s.fixture_id=? OR EXISTS(SELECT 1 FROM json_each(s.payload,\'$.provider_fixture_ids\') p WHERE p.value=?))');args.extend([fixture_id,fixture_id])
+            if fixture_id:
+                if exact_fixture:
+                    where.append('s.fixture_id=?');args.append(fixture_id)
+                else:
+                    where.append('(s.fixture_id=? OR EXISTS(SELECT 1 FROM json_each(s.payload,\'$.provider_fixture_ids\') p WHERE p.value=?))')
+                    args.extend([fixture_id,fixture_id])
             sql=f'''SELECT s.league,s.fixture_id,s.model_digest,
                 CASE WHEN length(CAST(s.payload AS BLOB))<={MAX_PAYLOAD_BYTES} THEN s.payload END,
                 s.sha256,r.snapshot_sha256,r.completed_utc,
@@ -116,6 +121,53 @@ class LedgerReports:
                 total_mae=sum(map(abs,totals))/len(totals),claim='DESCRIPTIVE_ONLY_NOT_MODEL_SUPERIORITY'))
         return dict(status='VERIFIED_LIVE_REPORT',scope='REGULATION_ONLY',groups=metrics,forecasts=forecasts,
             unique_fixtures=len(identities),pending=sum(r['actual'] is None for r in forecasts),
+            research_backtests_included=False,query_read_only=True)
+
+
+    def read_history(self, league='NBA'):
+        """Browse independently verified fixture groups without weakening seal checks.
+
+        Aggregate performance reports remain all-or-nothing. A history view may
+        show other independently verified fixture groups when one group is
+        malformed; the rejected group is counted and never displayed. Global
+        schema/SQLite failures still abort the read.
+        """
+        code=resolve_league(league).code
+        if not self.path.is_file():
+            return dict(status='ARCHIVE_UNAVAILABLE',forecasts=[],rejected_fixture_groups=0)
+        if self.path.resolve()!=self.path:
+            raise ValueError('REPORT_SYMLINK_REFUSED')
+        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+            db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {'live_analysis_snapshots','live_analysis_commit_receipts','verified_analysis_results'}<=tables:
+                return dict(status='NO_VERIFIED_LIVE_SCHEMA',forecasts=[],rejected_fixture_groups=0)
+            fixtures=[r[0] for r in db.execute(
+                'SELECT DISTINCT fixture_id FROM live_analysis_snapshots WHERE league=? ORDER BY fixture_id LIMIT ?',
+                (code,MAX_ROWS+1)).fetchall()]
+        if len(fixtures)>MAX_ROWS:
+            raise ValueError('REPORT_SCAN_LIMIT')
+        forecasts=[];rejected=0
+        for fixture in fixtures:
+            try:
+                report=self.read(code,fixture,exact_fixture=True)
+                if report.get('status')!='VERIFIED_LIVE_REPORT':
+                    rejected+=1
+                    continue
+                rows=[row for row in report.get('forecasts',[]) if row.get('fixture_id')==fixture]
+                if not rows:
+                    rejected+=1
+                    continue
+                if len(forecasts)+len(rows)>MAX_ROWS:
+                    raise ValueError('REPORT_SCAN_LIMIT')
+                forecasts.extend(rows)
+            except (ValueError,TypeError,KeyError,OverflowError):
+                rejected+=1
+        forecasts.sort(key=lambda row:(row.get('created_utc') or 0,row.get('fixture_id') or ''),reverse=True)
+        return dict(status='VERIFIED_LIVE_REPORT',scope='REGULATION_ONLY',groups=[],forecasts=forecasts,
+            unique_fixtures=len({row['fixture_id'] for row in forecasts}),
+            pending=sum(row.get('actual') is None for row in forecasts),
+            rejected_fixture_groups=rejected,partial_archive=bool(rejected),
             research_backtests_included=False,query_read_only=True)
 
 
