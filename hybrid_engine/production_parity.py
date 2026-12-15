@@ -294,12 +294,42 @@ async def _read_history(context, league="NBA"):
     return result
 
 
+def _history_diagnostic_suffix(report):
+    """Expose bounded reader diagnostics without changing archive records."""
+    lines = []
+    rejected_groups = report.get("rejected_fixture_groups", 0)
+    rejected_models = report.get("rejected_model_records", 0)
+    if type(rejected_groups) is int and rejected_groups > 0:
+        model_text = (f" / {rejected_models} model kaydı" if
+                      type(rejected_models) is int and rejected_models >= 0 else "")
+        lines.append(
+            f"Uyarı: {rejected_groups} maç grubu mühür/kanıt doğrulamasından geçmedi"
+            f"{model_text}; bu kayıtlar gösterilmedi.")
+        codes = report.get("rejected_error_codes")
+        if isinstance(codes, dict) and codes:
+            details = [
+                f"{str(code)[:120]}={count}"
+                for code, count in sorted(codes.items(), key=lambda item: str(item[0]))
+                if type(count) is int and count > 0
+            ][:8]
+            if details:
+                lines.append("Ret kodları: " + ", ".join(details))
+    unconfirmed_records = report.get("unconfirmed_snapshot_records", 0)
+    unconfirmed_groups = report.get("unconfirmed_snapshot_groups", 0)
+    if type(unconfirmed_records) is int and unconfirmed_records > 0:
+        group_text = (f" / {unconfirmed_groups} maç grubu" if
+                      type(unconfirmed_groups) is int and unconfirmed_groups >= 0 else "")
+        lines.append(
+            f"Onaysız snapshot: {unconfirmed_records} kayıt{group_text}; "
+            "mühürlü tahmin olarak dahil edilmedi.")
+    return ("\\n" + "\\n".join(lines)) if lines else ""
+
+
 async def history_command(update, context):
     try:
         report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_history, report)
-        if report.get("rejected_fixture_groups"):
-            value += "\nUyarı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar gösterilmedi."
+        value += _history_diagnostic_suffix(report)
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Mühürlü tahmin arşivi doğrulanamadı; kayıtlar değiştirilmedi."
     await _send(update, value)
@@ -310,7 +340,7 @@ async def result_command(update, context):
         day, home, away = parse_result_args(context.args)
         report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_result, report.get("forecasts") or [], day, home, away)
-        if report.get("rejected_fixture_groups"):
+        value += _history_diagnostic_suffix(report)
             value += "\nArşiv uyarısı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar karşılaştırmaya alınmadı."
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Sonuç sorgusu geçersiz veya arşiv doğrulanamadı; tahmin karşılaştırması üretilmedi."
