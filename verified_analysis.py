@@ -775,8 +775,9 @@ class VerifiedAnalyzeService:
                     return dict(status='ABSTAIN',html='Maç başladı/bitti; kayıtlı snapshot kimlik, SHA-256 veya değişmez commit makbuzundan doğrulanamadı. Yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_UNVERIFIED',
                         preflight=report,requested_league=code)
                 if old is not None:
+                    rendered=render_analysis(old)
                     return dict(status='ABSTAIN',snapshot=old,archived_snapshot=True,new_record=False,
-                        html=render_analysis(old),preflight=report,requested_league=code,
+                        html=rendered,html_parts=split_analysis_html(rendered),preflight=report,requested_league=code,
                         abstain_reason='FIXTURE_ALREADY_STARTED_OR_COMPLETED')
                 return dict(status='ABSTAIN',html=html.escape(render_preflight(report))+'\\nKayıtlı snapshot bulunamadı; yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_NOT_FOUND',
                     preflight=report,requested_league=code)
@@ -784,7 +785,9 @@ class VerifiedAnalyzeService:
             old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
             if old:
                 if int(time.time())>=g['start_ts_utc']:raise ValueError('TIPOFF_BEFORE_CACHED_RESPONSE')
-                return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,html=render_analysis(old))
+                rendered=render_analysis(old)
+                return dict(status='ANALYSIS_OK',snapshot=old,new_record=False,
+                            html=rendered,html_parts=split_analysis_html(rendered))
             snapshot=await asyncio.to_thread(self.identity.participants.load,code,year)
             inputs=list(snapshot['payload']['source_pins'].values())
             if code=='NBA':
@@ -947,7 +950,9 @@ class VerifiedAnalyzeService:
             payload['evidence_diagnostics']['market']['source_summary']=market_evidence.get('diagnostics',{}).get('source_summary',{})
             payload['evidence_diagnostics']['market']['iddaa_status']=market_evidence.get('diagnostics',{}).get('iddaa_status','NOT_CONFIGURED')
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
-            return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
+            rendered=render_analysis(saved)
+            return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,
+                        html=rendered,html_parts=split_analysis_html(rendered))
         except (ValueError,KeyError,TypeError,OSError) as exc:
             return dict(status='ABSTAIN',html='Analiz kaydedilmedi: '+html.escape(str(exc) if isinstance(exc,ValueError) else 'SOURCE_OR_ARCHIVE_ERROR'))
         except sqlite3.Error:
@@ -1082,6 +1087,54 @@ def render_analysis(p):
         f"Model: {esc(p['model_version'])} | SHA {p['model_digest'][:12]}",
         f"Kaynak SHA: {p['source_digest'][:12]} | Kayıt SHA: {digest(p)[:12]}"])
     return '\n'.join(lines)
+
+
+def split_analysis_html(value, limit=3600):
+    """Split rendered HTML on line/word boundaries below Telegram's UTF-16 cap."""
+    if type(limit) is not int or not 256 <= limit <= 4096:
+        raise ValueError("TELEGRAM_SPLIT_LIMIT_INVALID")
+    def units(text):
+        return len(text.encode("utf-16-le")) // 2
+    lines = str(value).split("\\n")
+    parts = []
+    current = ""
+    for line in lines:
+        if units(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            words = line.split(" ")
+            chunk = ""
+            for word in words:
+                candidate = word if not chunk else chunk + " " + word
+                if units(candidate) <= limit:
+                    chunk = candidate
+                else:
+                    if chunk:
+                        parts.append(chunk)
+                    if units(word) > limit:
+                        # A single pathological token is split without dropping data.
+                        start = 0
+                        while start < len(word):
+                            end = start + max(1, limit // 2)
+                            parts.append(word[start:end])
+                            start = end
+                        chunk = ""
+                    else:
+                        chunk = word
+            if chunk:
+                parts.append(chunk)
+            continue
+        candidate = line if not current else current + "\\n" + line
+        if units(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                parts.append(current)
+            current = line
+    if current:
+        parts.append(current)
+    return parts or [""]
 
 
 def production_service():
