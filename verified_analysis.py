@@ -315,13 +315,53 @@ def _configured_official_report_archive():
     return path if path.is_dir() else None
 
 
-def _collect_roster_evidence(target, reviewer):
-    """Read-only NBA roster evidence; status-only records cannot become model inputs."""
+def _collect_roster_evidence(target, reviewer=None):
+    """League-aware, read-only roster evidence; registration is never availability."""
+    league=target.get("league")
+    if league in ("EUROLEAGUE","EUROCUP"):
+        # The native EuroLeague API has a season-registration directory, not a
+        # fixture-time injury/availability feed. Validate the exact official
+        # club/season route without issuing extra requests or consuming the
+        # shared provider quota/cache/cooldown budget.
+        from hybrid_engine.europe_native_roster_source import endpoint as native_roster_endpoint
+        context={k:target.get(k) for k in (
+            "league","season","fixture_id","provider_fixture_ids","fixture_start_utc",
+            "prediction_generated_at_utc","model_digest","home","away")}
+        context["original_snapshot_sha256"]=digest(context)
+        clubs={}
+        for side in ("home","away"):
+            club=(target.get(side) or {}).get("provider_id")
+            try:
+                clubs[side]=dict(status="EXACT_NATIVE_REGISTRATION_ROUTE_CONFIGURED",
+                    endpoint_template=native_roster_endpoint(league,target.get("season"),club))
+            except (TypeError,ValueError):
+                clubs[side]=dict(status="OFFICIAL_CLUB_CODE_UNVERIFIED")
+        return dict(status="ROSTER_SOURCE_CONFIGURED_REGISTRATION_ONLY",
+            fixture_id=target.get("fixture_id"),
+            prediction_generated_at_utc=target.get("prediction_generated_at_utc"),
+            original_snapshot_sha256=context["original_snapshot_sha256"],
+            records=[],player_candidates=[],pre_signals=[],model_input=False,
+            unverified_player_effect=0.0,source_count=0,source_receipts=[],
+            diagnostics=dict(stage="ROSTER_REVIEW",outcome="COMPLETED",
+                source_adapter="EUROLEAGUE_NATIVE_SEASON_REGISTRATION",
+                source_scope="SEASON_REGISTRATION_NOT_MATCH_AVAILABILITY",
+                team_routes=clubs,source_observation="NOT_QUERIED_SHARED_BUDGET_PRESERVED",
+                availability_status="UNVERIFIED_NO_PLAYER_INPUTS",
+                model_input=False,unverified_player_effect=0.0,
+                fixture_id=target.get("fixture_id"),
+                prediction_generated_at_utc=target.get("prediction_generated_at_utc"),
+                original_snapshot_sha256=context["original_snapshot_sha256"]))
+    if league != "NBA":
+        return dict(status="ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE",records=[],
+            player_candidates=[],pre_signals=[],model_input=False,
+            unverified_player_effect=0.0,source_count=0,source_receipts=[],
+            diagnostics=dict(stage="ROSTER_REVIEW",outcome="NOT_CONFIGURED",
+                league=league,availability_status="UNVERIFIED_NO_PLAYER_INPUTS",
+                model_input=False,unverified_player_effect=0.0))
+    if reviewer is None:
+        raise ValueError("NBA_ROSTER_REVIEWER_REQUIRED")
     from hybrid_engine.current_roster import PREFIX, team_key, _NBA_ABBREVIATIONS
     from hybrid_engine.roster_evidence import assess_roster_evidence
-    if target["league"] != "NBA":
-        return dict(status="ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE", records=[],
-                    player_candidates=[], model_input=False, source_count=0)
     context = {k: target[k] for k in (
         "league", "season", "fixture_id", "provider_fixture_ids", "fixture_start_utc",
         "prediction_generated_at_utc", "model_digest", "home", "away")}
