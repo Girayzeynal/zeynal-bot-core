@@ -81,11 +81,13 @@ def _select_clearest_period(signal_noise, risk_variance, riskiest):
     return min(tied, key=lambda i: (risk_variance[i], i)), tied
 
 
-def historical_quarter_matrix(games, home_id, away_id, limit=10):
+def historical_quarter_matrix(games, home_id, away_id, limit=10, asof_utc=None):
     """Return per-team last-N Q1..Q4 for/against and matchup deltas."""
     result = {}
+    eligible = [g for g in games if type(g.get("start_ts_utc")) is int and
+                (type(asof_utc) is not int or g["start_ts_utc"] < asof_utc)]
     for side, team_id in (("home", home_id), ("away", away_id)):
-        rows = [g for g in games if team_id in (g["home_team_id"], g["away_team_id"])]
+        rows = [g for g in eligible if team_id in (g["home_team_id"], g["away_team_id"])]
         rows = sorted(rows, key=lambda g: (g["start_ts_utc"], g["canonical_id"]))[-limit:]
         if len(rows) < 6:
             raise ValueError("INSUFFICIENT_VERIFIED_QUARTER_HISTORY")
@@ -205,9 +207,126 @@ def _cross_team_pace(history):
 
 
 
+def head_to_head_quarter_matrix(games, home_id, away_id, *, asof_utc=None, minimum_games=3):
+    """Exact-pair quarter history; insufficient samples remain explicitly unavailable."""
+    rows = [g for g in games
+            if {g.get("home_team_id"), g.get("away_team_id")} == {home_id, away_id}
+            and type(g.get("start_ts_utc")) is int
+            and (type(asof_utc) is not int or g["start_ts_utc"] < asof_utc)]
+    rows = sorted(rows, key=lambda g: (g["start_ts_utc"], g["canonical_id"]))
+    margins = [[] for _ in range(4)]
+    home_for = [[] for _ in range(4)]
+    away_for = [[] for _ in range(4)]
+    for game in rows:
+        h = _require_periods(game["periods"]["home"][:4])
+        a = _require_periods(game["periods"]["away"][:4])
+        for q in range(4):
+            home_for[q].append(h[q])
+            away_for[q].append(a[q])
+            margins[q].append(h[q] - a[q])
+    if len(rows) < minimum_games:
+        return dict(status="INSUFFICIENT_VERIFIED_H2H_HISTORY", n_games=len(rows),
+                    minimum_games=minimum_games, quarters=[])
+    quarters = []
+    for q, period in enumerate(PERIODS):
+        avg_margin = mean(margins[q])
+        variance = pstdev(margins[q]) ** 2
+        quarters.append(dict(
+            period=period, home_points_for=mean(home_for[q]),
+            away_points_for=mean(away_for[q]), expected_margin=avg_margin,
+            margin_variance=variance, margin_sigma=sqrt(variance),
+            signal_to_noise=abs(avg_margin) / sqrt(max(variance, 1e-9))))
+    return dict(status="VERIFIED_H2H_HISTORY", n_games=len(rows),
+                minimum_games=minimum_games, quarters=quarters)
+
+
+def _distribution_summary(values):
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        return None
+    def quantile(probability):
+        position = (len(ordered) - 1) * probability
+        lower = int(position)
+        upper = min(lower + 1, len(ordered) - 1)
+        fraction = position - lower
+        return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+    return dict(mean=mean(ordered), sigma=pstdev(ordered),
+                p05=quantile(0.05), p50=quantile(0.50), p95=quantile(0.95),
+                samples=len(ordered), calibrated=False)
+
+
+def _market_line_distribution(samples, quotes):
+    """Compare each already-admitted quote with the same simulated paths."""
+    results = []
+    rejected = 0
+    for quote in quotes or ():
+        payload = quote.get("payload") if isinstance(quote, dict) else None
+        if (not isinstance(payload, dict) or
+                quote.get("sha256") != __import__("core.team_identity", fromlist=["digest"]).digest(payload)):
+            rejected += 1
+            continue
+        period = payload.get("period")
+        market = payload.get("market")
+        line = payload.get("line")
+        if (period not in ("FULL", "1H", "2H", "1Q", "2Q", "3Q", "4Q") or
+                market not in ("TOTAL", "HOME", "AWAY", "HOME_HANDICAP", "WINNER") or
+                type(line) not in (int, float)):
+            rejected += 1
+            continue
+        values = []
+        for home, away in samples:
+            if period == "FULL":
+                hs, ass = sum(home), sum(away)
+            elif period == "1H":
+                hs, ass = sum(home[:2]), sum(away[:2])
+            elif period == "2H":
+                hs, ass = sum(home[2:]), sum(away[2:])
+            else:
+                index = int(period[0]) - 1
+                hs, ass = home[index], away[index]
+            if market == "TOTAL":
+                values.append(hs + ass)
+            elif market == "HOME":
+                values.append(hs)
+            elif market == "AWAY":
+                values.append(ass)
+            else:
+                values.append(hs - ass)
+        threshold = -float(line) if market == "HOME_HANDICAP" else (0.0 if market == "WINNER" else float(line))
+        over = sum(value > threshold for value in values)
+        under = sum(value < threshold for value in values)
+        push = len(values) - over - under
+        if market in ("HOME_HANDICAP", "WINNER"):
+            labels = ("home", "away")
+            prices = _no_vig_pair(payload.get("prices"), ("home", "home_cover", "over", "HOME"),
+                                  ("away", "away_cover", "under", "AWAY"))
+        else:
+            labels = ("over", "under")
+            prices = _no_vig_pair(payload.get("prices"), ("over", "OVER"),
+                                  ("under", "UNDER"))
+        summary = _distribution_summary(values)
+        results.append(dict(
+            period=period, market=market, line=float(line),
+            source_provider=payload.get("source_provider", "UNKNOWN"),
+            bookmaker=payload.get("bookmaker", "UNKNOWN"),
+            model_mean=summary["mean"], model_sigma=summary["sigma"],
+            model_p05=summary["p05"], model_p95=summary["p95"],
+            edge_points=summary["mean"] - threshold,
+            raw_probabilities={labels[0]: over / len(values),
+                               "push": push / len(values),
+                               labels[1]: under / len(values)},
+            no_vig_probabilities=({labels[0]: prices[0], labels[1]: prices[1]}
+                                  if prices else None),
+            samples=len(values), calibration_status="NOT_CALIBRATED",
+            decision="LEAN — PLAY DEĞİL", forecast_changed=False))
+    return dict(status="NO_VERIFIED_MARKET_DATA" if not results else "READ_ONLY_LINE_COMPARISON",
+                lines=results, accepted=len(results), rejected=rejected,
+                selection_enabled=False, calibration_status="NOT_CALIBRATED")
+
+
 def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vectors,
                           simulations=10000, seed=20261211, q4_foul_points=0.0,
-                          garbage_time_points=0.0, cross_team_pace_correlation=0.0):
+                          garbage_time_points=0.0, cross_team_pace_correlation=0.0, market_quotes=()):
     """Within-team quarter covariance; cross-team covariance is explicitly zero."""
     h, a = _require_periods(home_quarters), _require_periods(away_quarters)
     if simulations < 100 or simulations > 100000:
@@ -285,7 +404,26 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
         cumulative.append(running)
     assert len(cumulative) == 4
     assert abs(cumulative[-1] - (sum(home_avg) - sum(away_avg))) < 1e-8
+    total_values = [sum(hs) + sum(ass) for hs, ass in samples]
+    margin_values = [sum(hs) - sum(ass) for hs, ass in samples]
+    dispersion = {
+        "total": _distribution_summary(total_values),
+        "margin": _distribution_summary(margin_values),
+        "quarters": {
+            PERIODS[q]: _distribution_summary([hs[q] + ass[q] for hs, ass in samples])
+            for q in range(4)
+        },
+        "halves": {
+            "1H": _distribution_summary([sum(hs[:2]) + sum(ass[:2]) for hs, ass in samples]),
+            "2H": _distribution_summary([sum(hs[2:]) + sum(ass[2:]) for hs, ass in samples]),
+        },
+        "calibration_status": "NOT_CALIBRATED",
+    }
+    market_lines = _market_line_distribution(samples, market_quotes)
     return {
+        "dispersion": dispersion,
+        "market_line_comparisons": market_lines,
+        "coupon_correlation_status": "CROSS_FIXTURE_JOINT_PATHS_UNAVAILABLE",
         "home_quarters": home_avg, "away_quarters": away_avg,
         "home_1h": sum(home_avg[:2]), "away_1h": sum(away_avg[:2]),
         "home_2h": sum(home_avg[2:]), "away_2h": sum(away_avg[2:]),
@@ -402,13 +540,14 @@ def decision_discipline(market_verified, model_market_edge=None, market_status=N
 
 
 
-def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None, market_quotes=None, model_scores=None):
+def build_period_layer(history, home_id, away_id, projected_quarters, player_inputs=None, market_quotes=None, model_scores=None, fixture_start_utc=None):
     """Compose the read-only history, verified player adjustment, simulation and decision layers.
 
     player_inputs is a side-keyed mapping (home/away) of verified player-impact
     records. Missing sides remain neutral and explicitly unverified.
     """
-    profile = historical_quarter_matrix(history, home_id, away_id, limit=10)
+    profile = historical_quarter_matrix(history, home_id, away_id, limit=10, asof_utc=fixture_start_utc)
+    head_to_head = head_to_head_quarter_matrix(history, home_id, away_id, asof_utc=fixture_start_utc)
     player_inputs = player_inputs if isinstance(player_inputs, dict) else {}
     home_adjustment = injury_rotation_adjustment(
         projected_quarters["home"], player_inputs.get("home") or []
@@ -421,7 +560,7 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
         home_adjustment["adjusted_quarters"], away_adjustment["adjusted_quarters"],
         profile["teams"]["home"]["game_vectors"], profile["teams"]["away"]["game_vectors"],
         simulations=10000, seed=20261211,
-        cross_team_pace_correlation=pace_correlation,
+        cross_team_pace_correlation=pace_correlation, market_quotes=market_quotes or (),
     )
     sim["cross_team_pace_observations"] = pace_observations
     sim["cross_team_pace_method"] = pace_method
@@ -434,6 +573,10 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
     market_decision.update(market)
     return {
         "historical_profile": profile,
+        "head_to_head_profile": head_to_head,
+        "context_evidence": {"coach_change": {"status": "VERİ YOK", "score_effect": 0.0},
+                             "venue": {"status": "VERİ YOK", "score_effect": 0.0},
+                             "scenario": {"applied_to_projection": False, "score_effect": 0.0}},
         "injury_rotation": {"home": home_adjustment, "away": away_adjustment},
         "covariance_simulation": sim,
         "market_decision": market_decision,
