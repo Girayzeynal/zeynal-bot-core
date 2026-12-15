@@ -470,9 +470,17 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
             PERIODS[q]: _distribution_summary([hs[q] + ass[q] for hs, ass in samples])
             for q in range(4)
         },
+        "quarter_margins": {
+            PERIODS[q]: _distribution_summary([hs[q] - ass[q] for hs, ass in samples])
+            for q in range(4)
+        },
         "halves": {
             "1H": _distribution_summary([sum(hs[:2]) + sum(ass[:2]) for hs, ass in samples]),
             "2H": _distribution_summary([sum(hs[2:]) + sum(ass[2:]) for hs, ass in samples]),
+        },
+        "half_margins": {
+            "1H": _distribution_summary([sum(hs[:2]) - sum(ass[:2]) for hs, ass in samples]),
+            "2H": _distribution_summary([sum(hs[2:]) - sum(ass[2:]) for hs, ass in samples]),
         },
         "calibration_status": "NOT_CALIBRATED",
     }
