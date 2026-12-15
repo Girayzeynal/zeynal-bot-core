@@ -322,7 +322,7 @@ def _history_diagnostic_suffix(report):
         lines.append(
             f"Onaysız snapshot: {unconfirmed_records} kayıt{group_text}; "
             "mühürlü tahmin olarak dahil edilmedi.")
-    return ("\\n" + "\\n".join(lines)) if lines else ""
+    return ("\n" + "\n".join(lines)) if lines else ""
 
 
 async def history_command(update, context):
