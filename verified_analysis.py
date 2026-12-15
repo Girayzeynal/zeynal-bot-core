@@ -651,9 +651,11 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
     for game in rows:
         day=_et_day(game['start_ts_utc'])
         rest=0 if previous_day is None else max(0,(day-previous_day).days-1)
-        if previous_day is not None:
+        if previous_day is not None and _has_complete_regulation_periods(game):
             side='home' if game['home_team_id']==team_id else 'away'
             samples.append((rest,float(sum(game['periods'][side][:4]))))
+        # Keep every scheduled game in the rest-day chronology even when its
+        # period-score row is incomplete and excluded from scoring estimates.
         previous_day=day
     b2b=[score for rest,score in samples if rest==0]
     rested=[score for rest,score in samples if rest>=1]
@@ -709,6 +711,7 @@ def _verified_regulation_history(history):
 
 
 def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None,fixture_start_utc=None):
+    input_history=history
     input_history_count=len(history)
     history,rejected_period_rows=_verified_regulation_history(history)
     series={}
@@ -729,8 +732,8 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
     a=(series['away']['points_for']+series['home']['points_against'])/2
     rest={}
     if type(fixture_start_utc) is int:
-        rest={'home':_rest_adjustment(history,home_id,fixture_start_utc),
-              'away':_rest_adjustment(history,away_id,fixture_start_utc)}
+        rest={'home':_rest_adjustment(input_history,home_id,fixture_start_utc),
+              'away':_rest_adjustment(input_history,away_id,fixture_start_utc)}
         h+=rest['home']['score_delta'];a+=rest['away']['score_delta']
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         + (rest.get(s,{}).get('score_delta',0.0)/4.0) for q in range(4)] for s in ('home','away')}
