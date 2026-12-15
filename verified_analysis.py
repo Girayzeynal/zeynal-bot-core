@@ -589,9 +589,9 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
     window_start=fixture_start_utc-7*86400
     schedule_rows=[g for g in rows if window_start < g['start_ts_utc'] < fixture_start_utc]
     schedule_coverage_verified=(len(rows)>=10 and rows[-10]['start_ts_utc'] <= window_start)
-    schedule_status=('VERIFIED_4_IN_7' if len(schedule_rows)>=4 else
-                     'VERIFIED_NOT_4_IN_7' if schedule_coverage_verified else
-                     'SCHEDULE_COVERAGE_INSUFFICIENT')
+    schedule_status=('SCHEDULE_COVERAGE_INSUFFICIENT' if not schedule_coverage_verified else
+                     'VERIFIED_4_IN_7' if len(schedule_rows)>=4 else
+                     'VERIFIED_NOT_4_IN_7')
     samples=[]; previous_day=None
     for game in rows:
         day=_et_day(game['start_ts_utc'])
