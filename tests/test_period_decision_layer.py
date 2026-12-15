@@ -263,6 +263,16 @@ def test_four_games_in_seven_days_requires_complete_recent_schedule_window():
     assert incomplete["schedule_status"] == "SCHEDULE_COVERAGE_INSUFFICIENT"
 
 
+def test_recent_form_is_descriptive_and_never_a_model_input():
+    from hybrid_engine.period_decision_layer import recent_form_profile
+    history = _games(1)
+    result = recent_form_profile(history, 1)
+    assert result["status"] == "VERIFIED_LAST_GAMES_DESCRIPTIVE_ONLY"
+    assert result["model_input"] is False
+    assert result["n_games"] == 10
+    assert result["anomaly_status"] in {"NO_3SIGMA_OUTLIER", "POTENTIAL_OUTLIER_REVIEW"}
+
+
 def test_insufficient_history_fails_closed():
     with pytest.raises(ValueError, match="INSUFFICIENT_VERIFIED_QUARTER_HISTORY"):
         historical_quarter_matrix(_games(1)[:5], 1, 2)
