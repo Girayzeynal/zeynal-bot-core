@@ -272,11 +272,12 @@ def recent_form_profile(games, team_id, *, asof_utc=None, limit=10):
                     trend_delta=None, latest_outlier_z=None, anomaly_status="VERİ YOK",
                     model_input=False)
     recent = margins[-5:]
-    baseline = margins[:-1]
+    baseline = margins[-10:-5] if len(margins) >= 10 else margins[:-5]
+    outlier_baseline = margins[:-1]
     recent_mean = mean(recent)
     baseline_mean = mean(baseline)
-    baseline_sigma = pstdev(baseline)
-    latest_z = ((margins[-1] - baseline_mean) / max(baseline_sigma, 1.0))
+    baseline_sigma = pstdev(outlier_baseline)
+    latest_z = ((margins[-1] - mean(outlier_baseline)) / max(baseline_sigma, 1.0))
     anomaly = "POTENTIAL_OUTLIER_REVIEW" if abs(latest_z) >= 3.0 else "NO_3SIGMA_OUTLIER"
     return dict(status="VERIFIED_LAST_GAMES_DESCRIPTIVE_ONLY", n_games=len(margins),
                 recent_margin_mean=recent_mean, baseline_margin_mean=baseline_mean,
