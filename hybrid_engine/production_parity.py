@@ -8,8 +8,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from telegram.ext import CommandHandler
 
@@ -194,6 +197,128 @@ async def runtime_command(update, context):
     await _send(update, json.dumps(report, ensure_ascii=False, indent=2))
 
 
+
+def _tsi(epoch):
+    if type(epoch) is not int or epoch <= 0:
+        return "VERİ YOK"
+    return datetime.fromtimestamp(epoch, ZoneInfo("Europe/Istanbul")).strftime("%d.%m.%Y %H:%M:%S TSİ")
+
+
+def render_history(report, limit=10):
+    """Render committed first forecasts only; the backing reader is query-only."""
+    if report.get("status") != "VERIFIED_LIVE_REPORT" or report.get("query_read_only") is not True:
+        return "Doğrulanmış salt-okunur tahmin arşivi kullanılamıyor."
+    rows = sorted(report.get("forecasts") or [], key=lambda row: (row.get("created_utc") or 0, row.get("fixture_id") or ""), reverse=True)
+    if not rows:
+        return "Mühürlü ilk tahmin kaydı bulunamadı."
+    lines = ["ZEYNAL | MÜHÜRLÜ İLK TAHMİN GEÇMİŞİ"]
+    for row in rows[:limit]:
+        score = row.get("prediction") or []
+        score_text = (f"{score[0]:.2f}–{score[1]:.2f}" if len(score) == 2 else "VERİ YOK")
+        final = row.get("actual")
+        final_text = f"{final[0]}–{final[1]}" if isinstance(final, list) and len(final) == 2 else "FINAL BEKLENİYOR / DOĞRULANMADI"
+        lines.append(
+            f"{_tsi(row.get('created_utc'))} | {row.get('home','?')} – {row.get('away','?')} | "
+            f"İlk tahmin {score_text} | Final {final_text} | SHA-256 {row.get('snapshot_sha256','VERİ YOK')}"
+        )
+    lines.append("Salt-okunur arşiv görünümü · İlk tahmin kayıtları değiştirilmedi.")
+    return "\n".join(lines)
+
+
+def parse_result_args(args):
+    raw = " ".join(args or []).strip()
+    match = re.fullmatch(r"NBA\s+(\d{4}-\d{2}-\d{2})\s+(.+?)\s+vs\s+(.+)", raw, re.IGNORECASE)
+    if not match:
+        raise ValueError("Kullanım: /result NBA YYYY-MM-DD Ev Sahibi vs Deplasman")
+    day, home, away = match.groups()
+    datetime.strptime(day, "%Y-%m-%d")
+    if not home.strip() or not away.strip() or home.strip().casefold() == away.strip().casefold():
+        raise ValueError("Ev sahibi ve deplasman takımları farklı olmalıdır.")
+    return day, home.strip(), away.strip()
+
+
+def render_result(rows, day, home, away, *, fit_count=None, audit_count=None):
+    """Render one immutable earliest forecast and its independently verified result."""
+    from core.league_identity import normalize_name
+    matches = [r for r in rows if
+        datetime.fromtimestamp(r["fixture_start_utc"], ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d") == day
+        and normalize_name(r.get("home", "")) == normalize_name(home)
+        and normalize_name(r.get("away", "")) == normalize_name(away)]
+    if not matches:
+        return "Bu tarih ve eşleşme için doğrulanmış mühürlü ilk tahmin bulunamadı."
+    matches.sort(key=lambda r: (r.get("created_utc") or 0, r.get("prediction_generated_at_utc") or 0))
+    first = matches[0]
+    if len(matches) > 1 and (matches[0].get("created_utc"), matches[0].get("snapshot_sha256")) == (matches[1].get("created_utc"), matches[1].get("snapshot_sha256")):
+        return "Birden fazla eşdeğer arşiv kaydı bulundu; ilk tahmin güvenle tekilleştirilemedi."
+    prediction = first.get("prediction") or []
+    lines = ["ZEYNAL | İLK TAHMİN vs. GERÇEK MAÇ SONUCU",
+        f"NBA | {first.get('home','?')} – {first.get('away','?')}",
+        f"Üretim: {_tsi(first.get('prediction_generated_at_utc'))}",
+        f"İlk arşiv: {_tsi(first.get('created_utc'))}",
+        f"İlk tahmin: {prediction[0]:.2f} – {prediction[1]:.2f}" if len(prediction) == 2 else "İlk tahmin: VERİ YOK",
+        f"SHA-256: {first.get('snapshot_sha256','VERİ YOK')}"]
+    actual = first.get("actual")
+    if not isinstance(actual, list) or len(actual) != 2:
+        lines.append("Gerçek final: BEKLENİYOR / DOĞRULANMIŞ SONUÇ YOK")
+    elif len(prediction) == 2:
+        ph, pa = map(float, prediction); ah, aa = map(float, actual)
+        lines.extend([f"Doğrulanmış final: {ah:.0f} – {aa:.0f}",
+            f"Takım hatası (tahmin − gerçek): Ev {ph-ah:+.2f} | Dep {pa-aa:+.2f}",
+            f"Toplam hata: {ph+pa-ah-aa:+.2f} | Marj hatası: {(ph-pa)-(ah-aa):+.2f}"])
+        predicted = first.get("predicted_quarters") or {}
+        periods = first.get("actual_periods") or {}
+        qh, qa = predicted.get("home") or [], predicted.get("away") or []
+        rh, ra = periods.get("home") or [], periods.get("away") or []
+        for i in range(min(4, len(qh), len(qa), len(rh), len(ra))):
+            lines.append(f"{i+1}Q · Tahmin {float(qh[i]):.2f}–{float(qa[i]):.2f} | Gerçek {rh[i]}–{ra[i]}")
+    fit = str(fit_count) if type(fit_count) is int and fit_count >= 0 else "VERİ YOK"
+    audit = str(audit_count) if type(audit_count) is int and audit_count >= 0 else "VERİ YOK"
+    lines.append(f"Kalibrasyon havuzu: {fit} / 100 fit + {audit} / 100 audit")
+    lines.append("İlk tahmin ve SHA-256 mührü salt-okunur gösterildi; arşiv kaydı değiştirilmedi.")
+    return "\n".join(lines)
+
+
+async def history_command(update, context):
+    try:
+        report = await _read(context, "NBA")
+        value = await asyncio.to_thread(render_history, report)
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
+        value = "Mühürlü tahmin arşivi doğrulanamadı; kayıtlar değiştirilmedi."
+    await _send(update, value)
+
+
+async def result_command(update, context):
+    try:
+        day, home, away = parse_result_args(context.args)
+        report = await _read(context, "NBA")
+        value = await asyncio.to_thread(render_result, report.get("forecasts") or [], day, home, away)
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
+        value = "Sonuç sorgusu geçersiz veya arşiv doğrulanamadı; tahmin karşılaştırması üretilmedi."
+    await _send(update, value)
+
+
+async def help_command(update, context):
+    await _send(update,
+        "ZEYNAL BOT CORE | AKTİF KOMUTLAR\n"
+        "/start — bot durumu ve başlangıç bilgisi\n"
+        "/help — komut ve kullanım listesi\n"
+        "/nba [YYYY-MM-DD] — Türkiye tarihine göre NBA fikstürü\n"
+        "/analyze NBA YYYY-MM-DD Ev Sahibi vs Deplasman — maç analizi\n"
+        "/history — mühürlü ilk tahmin geçmişi (salt-okunur)\n"
+        "/result NBA YYYY-MM-DD Ev Sahibi vs Deplasman — ilk tahmin / doğrulanmış final\n"
+        "/predictions NBA|EUROLEAGUE|EUROCUP [sayfa] — arşiv tahminleri\n"
+        "/results all — üç lig doğrulanmış sonuç raporu\n"
+        "/accuracy all|NBA|EUROLEAGUE|EUROCUP — performans raporu\n"
+        "/compare NBA [maç_kimliği] — kayıtlı model karşılaştırması\n"
+        "/models LİG MAÇ_KİMLİĞİ — kayıtlı model ayrıntısı\n"
+        "/sources — resmî kulüp kaynak dizini\n"
+        "/injurynews EUROLEAGUE|EUROCUP Ev Sahibi vs Deplasman — haber kontrolü\n"
+        "/features — üretim işlevleri\n"
+        "/test runtime — çalışma zamanı tanısı\n"
+        "Sonuç ve tahmin komutları yeni tahmin üretmez; doğrulanmış arşivi okur.")
+
+
+
 def install(app):
     """Attach production-safe commands only, without changing existing /analyze."""
     # The isolated UserLAnd bot imports main.build_app then installs its own
@@ -203,6 +328,9 @@ def install(app):
         return
     from hybrid_engine.europe_native_roster_source import command_handler as player_source_handler
     app.add_handler(player_source_handler())
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("history", history_command))
+    app.add_handler(CommandHandler("result", result_command))
     app.add_handler(CommandHandler("features", features_command))
     app.add_handler(CommandHandler("models", models_command))
     app.add_handler(CommandHandler("predictions", predictions_command))

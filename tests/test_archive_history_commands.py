@@ -1,0 +1,71 @@
+"""Read-only history/result Telegram rendering regressions."""
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from hybrid_engine.production_parity import parse_result_args, render_history, render_result
+
+DAY = "2026-12-15"
+START = int(datetime(2026, 12, 15, 3, 0, tzinfo=ZoneInfo("Europe/Istanbul")).timestamp())
+
+def forecast(**overrides):
+    row = dict(league="NBA", fixture_id="fixture-1", fixture_start_utc=START,
+        created_utc=START-600, prediction_generated_at_utc=START-620,
+        home="Boston Celtics", away="Washington Wizards",
+        prediction=[108.25, 103.25], snapshot_sha256="a"*64, actual=[134,103],
+        predicted_quarters={"home":[27,29,27,24],"away":[25,24,27,24]},
+        actual_periods={"home":[40,31,33,30],"away":[22,25,29,27]})
+    row.update(overrides)
+    return row
+
+def test_parse_result_command():
+    assert parse_result_args(["NBA","2026-12-15","Boston","Celtics","vs","Washington","Wizards"]) == (DAY,"Boston Celtics","Washington Wizards")
+
+def test_parse_result_rejects_wrong_league():
+    try: parse_result_args(["EUROLEAGUE",DAY,"A","vs","B"])
+    except ValueError as exc: assert "Kullanım" in str(exc)
+    else: raise AssertionError("wrong league accepted")
+
+def test_parse_result_rejects_invalid_date():
+    try: parse_result_args(["NBA","2026-02-30","A","vs","B"])
+    except ValueError: pass
+    else: raise AssertionError("invalid date accepted")
+
+def test_parse_result_rejects_same_teams():
+    try: parse_result_args(["NBA",DAY,"Boston","vs","Boston"])
+    except ValueError: pass
+    else: raise AssertionError("same teams accepted")
+
+def test_history_requires_verified_readonly_report():
+    assert "kullanılamıyor" in render_history({"status":"ABSTAIN"}).lower()
+
+def test_history_empty_is_explicit():
+    assert "bulunamadı" in render_history({"status":"VERIFIED_LIVE_REPORT","query_read_only":True,"forecasts":[]}).lower()
+
+def test_history_renders_first_score_and_sha():
+    value=render_history({"status":"VERIFIED_LIVE_REPORT","query_read_only":True,"forecasts":[forecast()]})
+    assert "108.25–103.25" in value and "a"*64 in value
+
+def test_history_renders_verified_final():
+    value=render_history({"status":"VERIFIED_LIVE_REPORT","query_read_only":True,"forecasts":[forecast()]})
+    assert "134–103" in value
+
+def test_result_pending_is_not_fabricated():
+    value=render_result([forecast(actual=None)],DAY,"Boston Celtics","Washington Wizards")
+    assert "DOĞRULANMIŞ SONUÇ YOK" in value and "Toplam hata" not in value
+
+def test_result_shows_immutable_sha_and_generation_clock():
+    value=render_result([forecast()],DAY,"Boston Celtics","Washington Wizards")
+    assert "a"*64 in value and "Üretim:" in value and "İlk arşiv:" in value
+
+def test_result_shows_score_and_errors():
+    value=render_result([forecast()],DAY,"Boston Celtics","Washington Wizards")
+    assert "108.25 – 103.25" in value and "134 – 103" in value
+    assert "Toplam hata: -25.50" in value and "Marj hatası:" in value
+
+def test_result_shows_quarter_comparison():
+    value=render_result([forecast()],DAY,"Boston Celtics","Washington Wizards")
+    assert "1Q · Tahmin 27.00–25.00 | Gerçek 40–22" in value
+
+def test_result_fails_closed_for_missing_fixture():
+    value=render_result([forecast()],DAY,"Miami Heat","Chicago Bulls")
+    assert "bulunamadı" in value.lower()
