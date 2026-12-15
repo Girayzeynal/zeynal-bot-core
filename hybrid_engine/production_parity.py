@@ -279,15 +279,19 @@ def render_result(rows, day, home, away, *, fit_count=None, audit_count=None):
 
 
 async def _read_history(context, league="NBA"):
-    """Use per-fixture verification for browsing; aggregate reports stay strict."""
+    """Read per-fixture verified history without changing aggregate report semantics."""
     reader=_reader(context)
     read_history=getattr(reader,"read_history",None)
-    if callable(read_history):
-        result=await asyncio.wait_for(asyncio.to_thread(read_history,league),timeout=READ_SECONDS)
-        if not isinstance(result,dict) or result.get("status")!="VERIFIED_LIVE_REPORT" or result.get("query_read_only") is not True:
-            raise ValueError("PRODUCTION_VERIFIED_HISTORY_UNAVAILABLE")
-        return result
-    return await _read(context,league)
+    if not callable(read_history):
+        from hybrid_engine.history_reports import read_history as isolated_history_read
+        read_history=isolated_history_read
+        args=(reader,league)
+    else:
+        args=(league,)
+    result=await asyncio.wait_for(asyncio.to_thread(read_history,*args),timeout=READ_SECONDS)
+    if not isinstance(result,dict) or result.get("status")!="VERIFIED_LIVE_REPORT" or result.get("query_read_only") is not True:
+        raise ValueError("PRODUCTION_VERIFIED_HISTORY_UNAVAILABLE")
+    return result
 
 
 async def history_command(update, context):

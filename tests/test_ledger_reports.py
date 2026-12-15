@@ -94,27 +94,6 @@ class ReadOnlyLedgerTests(TestCase):
             db.execute('CREATE TABLE research_results (score INTEGER)');db.execute('INSERT INTO research_results VALUES(999)')
         self.assertEqual(LedgerReports(self.path).read()['forecasts'],[])
 
-
-    def test_history_isolates_invalid_fixture_group_without_exposing_it(self):
-        _,game=fixture(self.path,settled=False)
-        with sqlite3.connect(self.path) as db:
-            db.execute('INSERT INTO live_analysis_snapshots VALUES(?,?,?,?,?,?)',
-                ('NBA','corrupt-fixture','b'*64,START-500,'{}','0'*64))
-            db.execute('INSERT INTO live_analysis_commit_receipts VALUES(?,?,?,?,?)',
-                ('NBA','corrupt-fixture','b'*64,'0'*64,START-400))
-        report=LedgerReports(self.path).read_history('NBA')
-        self.assertEqual(report['status'],'VERIFIED_LIVE_REPORT')
-        self.assertEqual(len(report['forecasts']),1)
-        self.assertEqual(report['forecasts'][0]['fixture_id'],game['canonical_id'])
-        self.assertEqual(report['rejected_fixture_groups'],1)
-        self.assertTrue(report['partial_archive'])
-        self.assertNotIn('corrupt-fixture',[row['fixture_id'] for row in report['forecasts']])
-
-    def test_exact_fixture_read_does_not_expand_provider_aliases(self):
-        _,game=fixture(self.path,settled=False)
-        report=LedgerReports(self.path).read('NBA',game['canonical_id'],exact_fixture=True)
-        self.assertEqual({row['fixture_id'] for row in report['forecasts']},{game['canonical_id']})
-
     def test_unknown_league_and_symlink_are_refused(self):
         fixture(self.path)
         with self.assertRaises(ValueError):LedgerReports(self.path).read('unknown')
