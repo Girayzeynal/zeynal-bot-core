@@ -108,6 +108,47 @@ class ProductionParityTests(unittest.TestCase):
         asyncio.run(parity.injurynews_command(update,ctx))
         self.assertIn("Kullanım:",msg.sent[0])
 
+    def test_history_surfaces_row_rejection_codes_and_unconfirmed_counts(self):
+        from unittest.mock import patch
+        report = {
+            "status": "VERIFIED_LIVE_REPORT", "query_read_only": True,
+            "forecasts": [], "rejected_fixture_groups": 2,
+            "rejected_model_records": 3,
+            "rejected_error_codes": {"LIVE_SNAPSHOT_HASH_MISMATCH": 2,
+                                    "HISTORY_MODEL_ROW_CARDINALITY": 1},
+            "unconfirmed_snapshot_groups": 4,
+            "unconfirmed_snapshot_records": 7,
+        }
+        update, context, msg = fixture(Reader())
+        async def read_history(*args):
+            return report
+        with patch.object(parity, "_read_history", read_history):
+            asyncio.run(parity.history_command(update, context))
+        output = "\\n".join(msg.sent)
+        self.assertIn("2 maç grubu", output)
+        self.assertIn("3 model kaydı", output)
+        self.assertIn("LIVE_SNAPSHOT_HASH_MISMATCH=2", output)
+        self.assertIn("HISTORY_MODEL_ROW_CARDINALITY=1", output)
+        self.assertIn("7 kayıt", output)
+        self.assertIn("4 maç grubu", output)
+
+    def test_history_omits_zero_diagnostic_noise(self):
+        from unittest.mock import patch
+        report = {
+            "status": "VERIFIED_LIVE_REPORT", "query_read_only": True,
+            "forecasts": [], "rejected_fixture_groups": 0,
+            "rejected_model_records": 0, "rejected_error_codes": {},
+            "unconfirmed_snapshot_groups": 0, "unconfirmed_snapshot_records": 0,
+        }
+        update, context, msg = fixture(Reader())
+        async def read_history(*args):
+            return report
+        with patch.object(parity, "_read_history", read_history):
+            asyncio.run(parity.history_command(update, context))
+        output = "\\n".join(msg.sent)
+        self.assertNotIn("Ret kodları:", output)
+        self.assertNotIn("Onaysız snapshot:", output)
+
     def test_registration_is_side_effect_free(self):
         class App:
             def __init__(self): self.handlers = []
