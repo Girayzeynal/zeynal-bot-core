@@ -586,6 +586,12 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
         return dict(rest_days=None,b2b=None,score_delta=0.0,coefficient=0.0,
                     status='REST_HISTORY_UNAVAILABLE',timezone='America/New_York')
     target_rest=max(0,(_et_day(fixture_start_utc)-_et_day(rows[-1]['start_ts_utc'])).days-1)
+    window_start=fixture_start_utc-7*86400
+    schedule_rows=[g for g in rows if window_start < g['start_ts_utc'] < fixture_start_utc]
+    schedule_coverage_verified=(len(rows)>=10 and rows[-10]['start_ts_utc'] <= window_start)
+    schedule_status=('VERIFIED_4_IN_7' if len(schedule_rows)>=4 else
+                     'VERIFIED_NOT_4_IN_7' if schedule_coverage_verified else
+                     'SCHEDULE_COVERAGE_INSUFFICIENT')
     samples=[]; previous_day=None
     for game in rows:
         day=_et_day(game['start_ts_utc'])
@@ -615,6 +621,8 @@ def _rest_adjustment(history, team_id, fixture_start_utc):
     status=('SHRUNK_HISTORICAL_ASSOCIATION_NOT_CAUSAL'
             if coefficient or rest_coefficient else 'REST_EFFECT_NOT_ESTIMABLE')
     return dict(rest_days=target_rest,b2b=target_rest==0,score_delta=delta,
+                games_in_prior_7_days=len(schedule_rows),fourth_game_in_7_days=(len(schedule_rows)>=4 if schedule_coverage_verified else None),
+                schedule_coverage_verified=schedule_coverage_verified,schedule_status=schedule_status,
                 coefficient=coefficient,rest_day_coefficient=rest_coefficient,
                 observations=len(samples),b2b_samples=len(b2b),rested_samples=len(rested),
                 status=status,timezone='America/New_York',
@@ -646,7 +654,7 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
     quarters={s:[(series[s]['quarters_for'][q]+series['away' if s=='home' else 'home']['quarters_against'][q])/2
         + (rest.get(s,{}).get('score_delta',0.0)/4.0) for q in range(4)] for s in ('home','away')}
     multilayer=build_period_layer(history,home_id,away_id,quarters,player_inputs=player_inputs,
-                                  market_quotes=market_quotes,model_scores=(h,a))
+                                  market_quotes=market_quotes,model_scores=(h,a),fixture_start_utc=fixture_start_utc)
     for side in ('home','away'):
         adjusted=multilayer['injury_rotation'][side]['adjusted_quarters']
         delta=sum(adjusted)-sum(quarters[side])
@@ -655,6 +663,18 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
         quarters[side]=list(adjusted)
     halves={s:[sum(quarters[s][:2]),sum(quarters[s][2:])] for s in ('home','away')}
     multilayer['rest_adjustment']=rest or {'status':'REST_FIXTURE_CLOCK_UNAVAILABLE'}
+    multilayer['context_evidence']['verified'] = {
+        'player_inputs': {side: multilayer['injury_rotation'][side]['status'] for side in ('home','away')},
+        'rest_schedule': {side: (rest.get(side,{}).get('schedule_status','VERİ YOK')) for side in ('home','away')},
+        'coach_change': 'VERİ YOK',
+        'venue_neutral_site': 'VERİ YOK',
+    }
+    multilayer['context_evidence']['scenario'] = {
+        'coach_change': {'status':'NOT_SUPPLIED', 'score_effect':0.0},
+        'neutral_site': {'status':'NOT_SUPPLIED', 'score_effect':0.0},
+        'unverified_player_effect': 0.0,
+        'applied_to_projection': False,
+    }
     from hybrid_engine.period_decision_layer import market_consensus
     multilayer['market_decision'].update(market_consensus(
         market_quotes or [],model_total=h+a,model_margin=h-a))
@@ -976,6 +996,24 @@ def render_analysis(p):
         lines.append(f"Deterministik periyot toplamı: {sum(x['quarters']['home']):.2f}-{sum(x['quarters']['away']):.2f}")
         lines.append(f"Kovaryanslı simülasyon: {cov['simulations']:,} | varsayım {cov['covariance_assumption']}")
         lines.append(f"Simülasyon örneklem ortalaması: {sum(cov['home_quarters']):.1f}-{sum(cov['away_quarters']):.1f} | 1H {cov['home_1h']:.1f}-{cov['away_1h']:.1f} | 2H {cov['home_2h']:.1f}-{cov['away_2h']:.1f}")
+        dispersion=cov.get('dispersion',{})
+        for key,label in (('total','TOPLAM'),('margin','PUAN FARKI')):
+            item=dispersion.get(key)
+            if item:
+                lines.append(f"{label} DAĞILIMI: σ {item['sigma']:.2f} | P05–P95 {item['p05']:.1f}–{item['p95']:.1f} | n={item['samples']} | NOT_CALIBRATED")
+        h2h=layer.get('head_to_head_profile',{})
+        lines.append(f"H2H ÇEYREK MATRİSİ: {h2h.get('status','VERİ YOK')} | maç {h2h.get('n_games',0)}")
+        for row in h2h.get('quarters',[]):
+            lines.append(f"{row['period']} H2H: {row['home_points_for']:.1f}-{row['away_points_for']:.1f} | fark {row['expected_margin']:+.1f} | σ {row['margin_sigma']:.2f} | S/G {row['signal_to_noise']:.3f}")
+        for side,label in (('home','Ev'),('away','Dep')):
+            item=rest.get(side,{})
+            lines.append(f"{label} fikstür yoğunluğu: son 7 günde {item.get('games_in_prior_7_days','VERİ YOK')} maç | 4/7 {item.get('schedule_status','VERİ YOK')}")
+        lines.append(f"Kupon korelasyonu: {cov.get('coupon_correlation_status','VERİ YOK')} | farklı maç ortak yolları olmadan bağımsızlık varsayımı yapılmadı.")
+        for item in cov.get('market_line_comparisons',{}).get('lines',[]):
+            probs=item['raw_probabilities']
+            lines.append(f"PİYASA {item['period']} {item['market']} {item['line']:+g}: model {item['model_mean']:.2f} | σ {item['model_sigma']:.2f} | P05–P95 {item['model_p05']:.1f}–{item['model_p95']:.1f} | ham dağılım {probs} | no-vig {item['no_vig_probabilities'] or 'VERİ YOK'} | NOT_CALIBRATED")
+        context=layer.get('context_evidence',{})
+        lines.append(f"BAĞLAM: koç değişimi {context.get('verified',{}).get('coach_change','VERİ YOK')} | saha/nötr saha {context.get('verified',{}).get('venue_neutral_site','VERİ YOK')} | doğrulanmamış oyuncu etkisi 0.0 | senaryo projeksiyona uygulanmadı.")
         lines.append('Kümülatif fark Δ1→Δ2→Δ3→Δ4: '+' → '.join(f"{v:+.1f}" for v in cov['cumulative_margin']))
         lines.append('Senaryolar: '+' | '.join(f"{k} {v}" for k,v in sorted(cov['scenario_counts'].items())))
         lines.append(f"Piyasa: {layer['market_decision']['market_status']} | {layer['market_decision']['decision']}")
