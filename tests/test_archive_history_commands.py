@@ -74,18 +74,18 @@ def test_result_fails_closed_for_missing_fixture():
 
 
 def test_missing_market_keeps_primary_five_card_as_first_message():
-    fixture=FrozenPhiladelphiaAudit("runTest")
-    fixture.setUp()
-    try:
-        import copy
-        snapshot=copy.deepcopy(fixture.p)
-        snapshot["market_snapshot"]=[]
-        prediction=snapshot.setdefault("prediction",{})
-        layer=prediction.setdefault("multilayer",{})
-        layer["market_decision"]={"market_verified":False,"decision":"LEAN — PLAY DEĞİL"}
-        cards=_five_card_blocks(snapshot,"")
-        assert cards[0].startswith("<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>")
-        assert "Beklenen skor:" in cards[0]
-        assert all("📈 <b>PİYASA</b>" not in card for card in cards[:1])
-    finally:
-        fixture.doCleanups()
+    snapshot={
+        "league":"NBA","home":{"official_name":"Boston Celtics"},
+        "away":{"official_name":"Washington Wizards"},"market_snapshot":[],
+        "prediction":{
+            "home":108.25,"away":103.25,"total":211.5,"margin":5.0,
+            "quarters":{"home":[27.0,29.0,27.0,25.25],"away":[25.0,25.0,27.0,26.25]},
+            "halves":{"home":[56.0,52.25],"away":[50.0,53.25]},
+            "multilayer":{"market_decision":{"market_verified":False,"decision":"LEAN — PLAY DEĞİL"}}
+        },
+        "calibration_status":"NOT_CALIBRATED"
+    }
+    cards=_five_card_blocks(snapshot,"")
+    assert cards[0].startswith("<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>")
+    assert "Beklenen skor: 108.25 – 103.25" in cards[0]
+    assert "📈 <b>PİYASA</b>" not in cards[0]

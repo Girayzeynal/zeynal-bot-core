@@ -307,6 +307,7 @@ def install_isolated_services(app,archive,data_directory,*,chat_id,transport=Non
                 cache_report(cache,token,entry)
                 response['html_parts']=[summary]
                 response['reply_markup']=keyboard(token)
+                response['presentation_version']='ISOLATED_AUDITED_V1'
                 return response
         class Reports:
             def __init__(self):self.live=LedgerReports(nba_service.ledger.path);self.frozen=ResearchReports(results)
