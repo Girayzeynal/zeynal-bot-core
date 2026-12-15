@@ -267,6 +267,16 @@ class OddsParserTests(unittest.TestCase):
         e = event(); e['home_team'], e['away_team'] = e['away_team'], e['home_team']
         self.assertFalse(matches(e, SNAPSHOT, tolerance_seconds=900))
 
+    def test_basketball_matches_require_explicit_league_identity(self):
+        e = dict(date=iso(SNAPSHOT['fixture_start_utc']),
+                 teams=dict(home=dict(name=SNAPSHOT['home']['official_name']),
+                            away=dict(name=SNAPSHOT['away']['official_name'])))
+        self.assertFalse(matches(e, SNAPSHOT, basketball=True, tolerance_seconds=900))
+        e['league'] = dict(name='NBA')
+        self.assertTrue(matches(e, SNAPSHOT, basketball=True, tolerance_seconds=900))
+        e['league'] = dict(name='EuroLeague')
+        self.assertFalse(matches(e, SNAPSHOT, basketball=True, tolerance_seconds=900))
+
     def test_stale_future_missing_clock_and_invalid_prices_rejected(self):
         for value in [iso(NOW-301), iso(NOW+1), 'not-a-clock']:
             e = priced_event(); e['bookmakers'][0]['markets'][0]['last_update'] = value
