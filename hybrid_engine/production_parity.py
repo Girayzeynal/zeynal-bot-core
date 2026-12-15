@@ -341,7 +341,7 @@ async def result_command(update, context):
         report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_result, report.get("forecasts") or [], day, home, away)
         value += _history_diagnostic_suffix(report)
-            value += "\nArşiv uyarısı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar karşılaştırmaya alınmadı."
+
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Sonuç sorgusu geçersiz veya arşiv doğrulanamadı; tahmin karşılaştırması üretilmedi."
     await _send(update, value)
