@@ -253,6 +253,38 @@ def head_to_head_quarter_matrix(games, home_id, away_id, *, asof_utc=None, minim
                 minimum_games=minimum_games, quarters=quarters, halves=halves)
 
 
+def recent_form_profile(games, team_id, *, asof_utc=None, limit=10):
+    """Describe verified recent scoring form; never feeds score adjustments."""
+    rows = [g for g in games
+            if team_id in (g.get("home_team_id"), g.get("away_team_id"))
+            and type(g.get("start_ts_utc")) is int
+            and (type(asof_utc) is not int or g["start_ts_utc"] < asof_utc)]
+    rows = sorted(rows, key=lambda g: (g["start_ts_utc"], g["canonical_id"]))[-limit:]
+    margins = []
+    for game in rows:
+        is_home = game["home_team_id"] == team_id
+        own = _require_periods(game["periods"]["home" if is_home else "away"])
+        opponent = _require_periods(game["periods"]["away" if is_home else "home"])
+        margins.append(sum(own) - sum(opponent))
+    if len(margins) < 6:
+        return dict(status="INSUFFICIENT_VERIFIED_FORM_HISTORY", n_games=len(margins),
+                    recent_margin_mean=None, baseline_margin_mean=None,
+                    trend_delta=None, latest_outlier_z=None, anomaly_status="VERİ YOK",
+                    model_input=False)
+    recent = margins[-5:]
+    baseline = margins[:-1]
+    recent_mean = mean(recent)
+    baseline_mean = mean(baseline)
+    baseline_sigma = pstdev(baseline)
+    latest_z = ((margins[-1] - baseline_mean) / max(baseline_sigma, 1.0))
+    anomaly = "POTENTIAL_OUTLIER_REVIEW" if abs(latest_z) >= 3.0 else "NO_3SIGMA_OUTLIER"
+    return dict(status="VERIFIED_LAST_GAMES_DESCRIPTIVE_ONLY", n_games=len(margins),
+                recent_margin_mean=recent_mean, baseline_margin_mean=baseline_mean,
+                trend_delta=recent_mean - baseline_mean,
+                latest_outlier_z=latest_z, anomaly_status=anomaly,
+                model_input=False, calibration_status="NOT_CALIBRATED")
+
+
 def _distribution_summary(values):
     ordered = sorted(float(value) for value in values)
     if not ordered:
@@ -561,6 +593,10 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
     """
     profile = historical_quarter_matrix(history, home_id, away_id, limit=10, asof_utc=fixture_start_utc)
     head_to_head = head_to_head_quarter_matrix(history, home_id, away_id, asof_utc=fixture_start_utc)
+    form_profile = {
+        "home": recent_form_profile(history, home_id, asof_utc=fixture_start_utc),
+        "away": recent_form_profile(history, away_id, asof_utc=fixture_start_utc),
+    }
     player_inputs = player_inputs if isinstance(player_inputs, dict) else {}
     home_adjustment = injury_rotation_adjustment(
         projected_quarters["home"], player_inputs.get("home") or []
@@ -587,6 +623,7 @@ def build_period_layer(history, home_id, away_id, projected_quarters, player_inp
     return {
         "historical_profile": profile,
         "head_to_head_profile": head_to_head,
+        "recent_form_profile": form_profile,
         "context_evidence": {"coach_change": {"status": "VERİ YOK", "score_effect": 0.0},
                              "venue": {"status": "VERİ YOK", "score_effect": 0.0},
                              "scenario": {"applied_to_projection": False, "score_effect": 0.0}},
