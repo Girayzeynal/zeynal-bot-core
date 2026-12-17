@@ -496,7 +496,8 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
         from tests.test_season_archive_audit import NOW
         payload = self._payload_with_identity()
         with tempfile.TemporaryDirectory() as folder, patch("live_analysis_ledger.time.time", return_value=NOW):
-            ledger = LiveAnalysisLedger(folder + "/identity.sqlite")
+            from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
+            ledger = IdentityGuardedLiveAnalysisLedger(folder + "/identity.sqlite")
             saved, created = ledger.commit(payload)
             self.assertTrue(created)
             conflicting = dict(payload)
