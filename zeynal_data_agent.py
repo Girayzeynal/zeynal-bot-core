@@ -8,6 +8,7 @@ This is an input/coverage contract, not the V3.4.1 prediction engine.
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from typing import Any
 
 from core.team_identity import digest
@@ -149,13 +150,13 @@ def build_v341_evidence(
     # The existing production history contract supplies period scores, but does
     # not establish pace/ORtg/DRtg. Keep this evidence package unready for any
     # V3.4.1 model requiring those inputs.
-    return {
+    result = {
         "schema": FORMAT,
         "fixture": {
             "league": fixture.get("league"),
             "season": fixture.get("season"),
             "fixture_id": fixture_id,
-            "date_utc": fixture.get("date_utc") or fixture.get("start_ts_utc"),
+            "date_utc": fixture.get("date_utc") or datetime.fromtimestamp(start, timezone.utc).isoformat(),
             "home_team_id": home_id,
             "away_team_id": away_id,
             "fixture_start_utc": start,
@@ -164,8 +165,9 @@ def build_v341_evidence(
         "roster": {
             "home_verified_players": verified_players["home"],
             "away_verified_players": verified_players["away"],
-            "home_verified": verified_players["home"] > 0,
-            "away_verified": verified_players["away"] > 0,
+            "home_has_verified_player_observation": verified_players["home"] > 0,
+            "away_has_verified_player_observation": verified_players["away"] > 0,
+            "status": "PARTIAL_VERIFIED_PLAYER_OBSERVATIONS" if any(verified_players.values()) else "UNVERIFIED",
             "player_inputs_eligible": assessment.get("eligible") is True,
             "player_inputs_affect_model": assessment.get("eligible") is True,
         },
@@ -179,8 +181,6 @@ def build_v341_evidence(
                  and type(q["payload"].get("observed_at_utc")) is int),
                 default=None,
             ),
-            # Market line values remain in their native, fixture-bound quote
-            # records; do not flatten incompatible markets into one number.
             "quotes": quotes,
         },
         "evidence": {
@@ -195,12 +195,7 @@ def build_v341_evidence(
         "model_status": "NOT_READY" if missing else "READY_FOR_V341_MODEL_VALIDATION",
         "calibration_status": "NOT_CALIBRATED",
         "prediction_generated_at_utc": prediction_generated_at_utc,
-        "input_sha256": None,
-    } | {"input_sha256": digest({
-        "schema": FORMAT,
-        "fixture_id": fixture_id,
-        "prediction_generated_at_utc": prediction_generated_at_utc,
-        "source_hashes": sorted(set(source_hashes)),
-        "home_game_ids": [row["fixture_id"] for row in home["last_10_games"]],
-        "away_game_ids": [row["fixture_id"] for row in away["last_10_games"]],
-    })}
+    }
+    # Hash the complete contract, excluding only its own hash field.
+    result["input_sha256"] = digest(result)
+    return result
