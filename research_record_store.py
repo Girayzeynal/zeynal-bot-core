@@ -35,6 +35,33 @@ def validate_record(kind,payload,created_at):
     else:
         if type(payload.get('model_version')) is not str or not payload['model_version'].strip():
             raise ValueError('MODEL_VERSION_REQUIRED')
+        identity = payload.get('prediction_identity')
+        if identity is not None:
+            if type(identity) is not dict:
+                raise ValueError('PREDICTION_IDENTITY_INVALID')
+            engine = identity.get('prediction_engine')
+            model_id = identity.get('model_id')
+            identity_status = identity.get('identity_status')
+            if (type(engine) is not str or not engine.strip()
+                    or identity.get('model_version') != payload.get('model_version')
+                    or identity.get('model_digest') != payload.get('model_digest')
+                    or (model_id is not None and (type(model_id) is not str or not model_id.strip()))
+                    or identity_status not in ('IDENTITY_VERIFIED', 'IDENTITY_UNVERIFIED')):
+                raise ValueError('PREDICTION_IDENTITY_INVALID')
+            if ((model_id is None and identity_status != 'IDENTITY_UNVERIFIED')
+                    or (model_id is not None and identity_status != 'IDENTITY_VERIFIED')):
+                raise ValueError('PREDICTION_IDENTITY_STATUS_CONFLICT')
+        v341_status = payload.get('v341_publication_status')
+        if v341_status is not None:
+            if v341_status not in ('NOT_READY', 'READY_FOR_V341_MODEL_VALIDATION', 'READY', 'ABSTAIN'):
+                raise ValueError('V341_PUBLICATION_STATUS_INVALID')
+            evidence = payload.get('v341_evidence')
+            if v341_status == 'READY' and (
+                    type(evidence) is not dict
+                    or evidence.get('model_status') != 'READY'
+                    or evidence.get('model_validation_status') != 'VERIFIED'
+                    or not evidence.get('model_validation_receipt_sha256')):
+                raise ValueError('V341_READY_WITHOUT_VALIDATION_RECEIPT')
         cutoff=payload.get('cutoff_utc')
         if type(cutoff) is not int or not 0<cutoff<start: raise ValueError('PREMATCH_INFORMATION_CUTOFF_REQUIRED')
         if kind==BACKTEST_SIMULATION:
