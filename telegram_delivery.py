@@ -212,7 +212,9 @@ async def reply_analysis(update,context,report,service):
             snapshot_sha256=current_snapshot_sha,
             prediction_identity=current_identity,
             v341_publication_status=current_v341_status,
-            v341_input_sha256=evidence.get('input_sha256'),
+            v341_model_input_sha256=evidence.get('model_input_sha256'),
+            v341_evidence_input_sha256=evidence.get('evidence_input_sha256') or evidence.get('input_sha256'),
+            v341_input_sha256=evidence.get('input_sha256'),  # Legacy journal compatibility.
             v341_evidence_payload_sha256=evidence.get('evidence_payload_sha256'),
             update_id=getattr(update,'update_id',None),
             part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),

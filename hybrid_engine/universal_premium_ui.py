@@ -520,8 +520,9 @@ def _sections(snapshot, timeline_info):
              + "Model kimliği: " + html.escape(str(identity.get("model_id") or "TANIMLI DEĞİL")) + "\n"
              + "Kimlik doğrulaması: " + html.escape(str(identity.get("identity_status") or "LEGACY_IDENTITY")) + "\n"
              + "V3.4.1 yayın durumu: " + html.escape(str(snapshot.get("v341_publication_status") or v341.get("model_status") or "NOT_READY")) + "\n"
-             + "V3.4.1 input SHA-256: " + html.escape(str(v341.get("input_sha256") or "VERİ YOK")) + "\n"
-             + "V3.4.1 evidence SHA-256: " + html.escape(str(v341.get("evidence_payload_sha256") or "VERİ YOK")) + "\n"
+             + "V3.4.1 model input SHA-256: " + html.escape(str(v341.get("model_input_sha256") or "TANIMLI DEĞİL · ADAPTER MODEL GİRDİSİNİ SUNMUYOR")) + "\n"
+             + "V3.4.1 evidence input SHA-256: " + html.escape(str(v341.get("evidence_input_sha256") or v341.get("input_sha256") or "VERİ YOK")) + "\n"
+             + "V3.4.1 evidence payload SHA-256: " + html.escape(str(v341.get("evidence_payload_sha256") or "VERİ YOK")) + "\n"
              + timeline_info)
     return {
         "period": _periods(snapshot),

@@ -196,13 +196,21 @@ def build_v341_evidence(
         "calibration_status": "NOT_CALIBRATED",
         "prediction_generated_at_utc": prediction_generated_at_utc,
     }
-    # The input fingerprint excludes only the generation clock. Source observation
-    # clocks remain part of the evidence because they determine point-in-time
-    # admission and freshness; the full evidence hash binds every field below.
-    input_payload = {
+    # This adapter publishes evidence, not the production prediction engine's
+    # final feature vector. Do not label an evidence fingerprint as a model-input
+    # fingerprint: the latter remains unavailable until the engine exposes it.
+    result["model_input_sha256"] = None
+    result["model_input_status"] = "NOT_EXPOSED_BY_EVIDENCE_ADAPTER"
+
+    # Evidence clocks remain bound: they determine point-in-time admission and
+    # freshness. The generation clock is excluded from the evidence-input hash.
+    evidence_input_payload = {
         key: value for key, value in result.items()
         if key != "prediction_generated_at_utc"
     }
-    result["input_sha256"] = digest(input_payload)
+    evidence_input_sha256 = digest(evidence_input_payload)
+    result["evidence_input_sha256"] = evidence_input_sha256
+    # Backward-compatible alias. This is an evidence-input hash, NOT a model-input hash.
+    result["input_sha256"] = evidence_input_sha256
     result["evidence_payload_sha256"] = digest(result)
     return result

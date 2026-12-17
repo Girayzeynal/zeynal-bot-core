@@ -70,13 +70,38 @@ class V341EvidenceAgentTests(unittest.TestCase):
 
         input_payload = {
             key: value for key, value in result.items()
-            if key not in ("prediction_generated_at_utc", "input_sha256", "evidence_payload_sha256")
+            if key not in (
+                "prediction_generated_at_utc",
+                "evidence_input_sha256",
+                "input_sha256",
+                "evidence_payload_sha256",
+            )
         }
-        self.assertEqual(digest(input_payload), result["input_sha256"])
+        self.assertEqual(digest(input_payload), result["evidence_input_sha256"])
+        self.assertEqual(result["input_sha256"], result["evidence_input_sha256"])
+        self.assertIsNone(result["model_input_sha256"])
+        self.assertEqual(
+            result["model_input_status"], "NOT_EXPOSED_BY_EVIDENCE_ADAPTER"
+        )
 
         evidence_payload = dict(result)
         expected_payload_hash = evidence_payload.pop("evidence_payload_sha256")
         self.assertEqual(digest(evidence_payload), expected_payload_hash)
+
+    def test_evidence_clock_is_bound_but_not_claimed_as_model_input(self):
+        first = self.build(market_evidence={
+            "status": "VERIFIED",
+            "quotes": [{"payload": {"price": 2.0, "observed_at_utc": 3900}}],
+        })
+        later_observation = self.build(market_evidence={
+            "status": "VERIFIED",
+            "quotes": [{"payload": {"price": 2.0, "observed_at_utc": 3901}}],
+        })
+        self.assertNotEqual(
+            first["evidence_input_sha256"], later_observation["evidence_input_sha256"]
+        )
+        self.assertIsNone(first["model_input_sha256"])
+        self.assertIsNone(later_observation["model_input_sha256"])
 
     def test_model_input_change_changes_both_hashes(self):
         result = self.build()
