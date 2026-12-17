@@ -303,10 +303,12 @@ def install_display(state,assessments):
             if context is None:return response
             assessment_verified=False
             try:
-                record=await asyncio.wait_for(asyncio.to_thread(assessments.latest,context),timeout=10)
+                latest=getattr(assessments,'latest',None)
+                if callable(latest):
+                    record=await asyncio.wait_for(asyncio.to_thread(latest,context),timeout=10)
+                    assessment_verified=record is not None
                 value=await asyncio.wait_for(asyncio.to_thread(assessments.render,context),timeout=10)
-                assessment_verified=record is not None
-            except (ValueError,KeyError,TypeError,OSError,TimeoutError):
+            except (AttributeError,ValueError,KeyError,TypeError,OSError,TimeoutError):
                 value='Güncel araştırma değerlendirmesi doğrulanamadı; ilk tahmin korunuyor.'
             prefix=html.escape(value)+'\n\n'
             result=dict(response)
