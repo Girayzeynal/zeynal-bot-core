@@ -487,8 +487,10 @@ class TelegramMarketCallbackTests(IsolatedAsyncioTestCase):
                     @staticmethod
                     def builder():return Application.builder().base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal))
                 with patch.object(main,'Application',Local),patch.object(main,'Faz23Engine',lambda:engine(str(root/'faz23.sqlite'))):app=main.build_app()
+            ledger=LiveAnalysisLedger(root/'nba.sqlite')
+            archived_snapshot,_=ledger.commit(p)
             service=SimpleNamespace(assets=fixture.assets,prepared=PreparedBayes(fixture.assets/p['prepared_asset']['file'],trusted_sha256=p['prepared_artifact_sha256']),
-                ledger=LiveAnalysisLedger(root/'nba.sqlite'),analyze=AsyncMock(return_value=dict(status='ANALYSIS_OK',snapshot=p,new_record=False,
+                ledger=ledger,analyze=AsyncMock(return_value=dict(status='ANALYSIS_OK',snapshot=archived_snapshot,new_record=False,
                     html='ARŞİV',html_parts=['<b>TAHMİN ARALIKLARI</b>','<b>PERİYOT ANALİZİ</b>',
                                          '<b>PİYASA KARŞILAŞTIRMASI</b>','<b>MODEL DENETİMİ</b>'])))
             archive=FrozenArchive(ROOT/'docs/prospective/euroleague-20261112')
