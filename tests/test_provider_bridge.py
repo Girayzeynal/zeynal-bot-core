@@ -438,10 +438,12 @@ class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
                         return Application.builder().base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal))
                 with patch.object(main, 'Application', Local), patch.object(main, 'Faz23Engine', lambda:engine(str(root/'faz23.sqlite'))):
                     app = main.build_app()
+            ledger = LiveAnalysisLedger(root/'nba.sqlite')
+            archived_snapshot, _ = ledger.commit(snap)
             service = SimpleNamespace(assets=audit.assets,
                 prepared=PreparedBayes(audit.assets/snap['prepared_asset']['file'], trusted_sha256=snap['prepared_artifact_sha256']),
-                ledger=LiveAnalysisLedger(root/'nba.sqlite'),
-                analyze=AsyncMock(return_value=dict(status='ANALYSIS_OK', snapshot=snap, new_record=False, html='ARŞİV',
+                ledger=ledger,
+                analyze=AsyncMock(return_value=dict(status='ANALYSIS_OK', snapshot=archived_snapshot, new_record=False, html='ARŞİV',
                     html_parts=['<b>TAHMİN ARALIKLARI</b>', '<b>PERİYOT ANALİZİ</b>', '<b>PİYASA KARŞILAŞTIRMASI</b>', '<b>MODEL DENETİMİ</b>'])))
             fake = FakeProvider()
             access = ProviderAccess({'THE_ODDS_API':SECRET,'API_BASKETBALL':SECRET}, getter=fake, clock=lambda:NOW)
