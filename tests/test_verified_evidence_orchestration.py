@@ -524,7 +524,7 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "TIMELINE_FULL_SNAPSHOT_MISMATCH"):
                 timeline({"snapshot": changed}, SimpleNamespace(ledger=ledger), NOW + 1)
 
-    def test_v341_publication_gate_requires_validation_receipt_for_ready(self):
+    def test_v341_publication_gate_fails_closed_without_independent_verifier(self):
         from verified_analysis import _prediction_identity, _v341_publication_status
         self.assertEqual(_v341_publication_status({"model_status": "NOT_READY"}), "NOT_READY")
         self.assertEqual(
