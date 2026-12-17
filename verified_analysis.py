@@ -57,8 +57,11 @@ def _v341_publication_status(evidence):
         return "NOT_READY"
     if status == "READY_FOR_V341_MODEL_VALIDATION":
         return "READY_FOR_V341_MODEL_VALIDATION"
+    receipt = evidence.get("model_validation_receipt_sha256")
+    valid_receipt = (type(receipt) is str and len(receipt) == 64
+                     and all(char in "0123456789abcdef" for char in receipt))
     if (status == "READY" and evidence.get("model_validation_status") == "VERIFIED"
-            and evidence.get("model_validation_receipt_sha256")):
+            and valid_receipt):
         return "READY"
     return "ABSTAIN"
 
