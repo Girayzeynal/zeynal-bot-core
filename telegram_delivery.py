@@ -124,6 +124,12 @@ async def reply_analysis(update,context,report,service):
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
+    snapshot_for_delivery=report.get('snapshot')
+    if isinstance(snapshot_for_delivery,dict):
+        snapshot_sha=(times or {}).get('snapshot_sha256')
+        if (not snapshot_sha or (times or {}).get('commit_receipt_verified') is not True
+                or digest(snapshot_for_delivery) != snapshot_sha):
+            raise ValueError('TELEGRAM_SNAPSHOT_COMMIT_NOT_VERIFIED')
     if (not report.get('presentation_version') and
             ((report.get('status') == 'ANALYSIS_OK' and isinstance(report.get('snapshot'),dict))
              or (context.application.bot_data.get('production_premium_ui_enabled') is True
