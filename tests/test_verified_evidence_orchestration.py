@@ -536,7 +536,7 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
             _v341_publication_status({
                 "model_status": "READY",
                 "model_validation_status": "VERIFIED",
-                "model_validation_receipt_sha256": "not-a-sha",
+                "model_validation_receipt_sha256": "a" * 64,
             }),
             "ABSTAIN",
         )
@@ -545,7 +545,7 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
         self.assertIsNone(identity["model_id"])
         self.assertEqual(identity["identity_status"], "IDENTITY_UNVERIFIED")
 
-    def test_v341_ready_requires_sha256_validation_receipt(self):
+    def test_v341_ready_is_rejected_until_independent_verifier_exists(self):
         from research_record_store import validate_record, LIVE_PREMATCH_PREDICTION
         from tests.test_release_integration import live_payload
         from tests.test_season_archive_audit import NOW
@@ -554,7 +554,7 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
         payload["v341_evidence"] = {
             "model_status": "READY",
             "model_validation_status": "VERIFIED",
-            "model_validation_receipt_sha256": "x" * 64,
+            "model_validation_receipt_sha256": "a" * 64,
         }
-        with self.assertRaisesRegex(ValueError, "V341_READY_WITHOUT_VALIDATION_RECEIPT"):
+        with self.assertRaisesRegex(ValueError, "V341_READY_VERIFIER_UNAVAILABLE"):
             validate_record(LIVE_PREMATCH_PREDICTION, payload, NOW)
