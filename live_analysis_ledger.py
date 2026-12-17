@@ -100,7 +100,12 @@ class LiveAnalysisLedger:
             if type(deadline) is not int or not now<deadline<=p['fixture_start_utc']:raise ValueError('TIPOFF_BEFORE_ATOMIC_COMMIT')
             old=db.execute('SELECT payload,sha256 FROM live_analysis_snapshots WHERE league=? AND fixture_id=? AND model_digest=?',
                 (p['league'],p['fixture_id'],p['model_digest'])).fetchone()
-            if old:p=self._decode(*old,expected=(p['league'],p['fixture_id'],p['model_digest']))
+            if old:
+                archived=self._decode(*old,expected=(p['league'],p['fixture_id'],p['model_digest']))
+                if (p.get('prediction_identity') != archived.get('prediction_identity')
+                        or p.get('v341_publication_status') != archived.get('v341_publication_status')):
+                    raise ValueError('LIVE_SNAPSHOT_IDENTITY_CONFLICT')
+                p=archived
             else:
                 p.update(created_at_utc=now,cutoff_utc=now)
                 validate_record(LIVE_PREMATCH_PREDICTION,p,now)
