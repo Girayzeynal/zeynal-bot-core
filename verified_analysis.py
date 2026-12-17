@@ -873,6 +873,22 @@ class VerifiedAnalyzeService:
                 away_team_id=report['away']['provider_id'])
             prediction,series=await asyncio.to_thread(project_scores,games,report['home']['provider_id'],
                 report['away']['provider_id'],player_assessment['players'],market_evidence.get('quotes',[]),g['start_ts_utc'])
+            # V3.4.1 evidence adapter consumes only the already verified history
+            # and receipts collected by this service; it performs no network I/O.
+            from zeynal_data_agent import build_v341_evidence
+            evidence_pins = sorted(
+                {digest(p): p for p in (list(inputs) + list(_receipts.get() or []))}.values(),
+                key=digest,
+            )
+            v341_evidence = build_v341_evidence(
+                fixture=dict(g, league=code, season=report['season_id']),
+                games=games,
+                source_pins=evidence_pins,
+                roster_evidence=roster_evidence,
+                market_evidence=market_evidence,
+                player_assessment=player_assessment,
+                prediction_generated_at_utc=prediction_generated_at_utc,
+            )
             # Fresh authoritative fixture recheck before the short SQLite transaction.
             for key in list(self.cache):
                 if '/scoreboard?' in key[1] or key[1].endswith('/games'):
@@ -890,6 +906,7 @@ class VerifiedAnalyzeService:
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
+                v341_evidence=v341_evidence,
                 market_snapshot=market_evidence.get('quotes',[]),market_evidence_status=market_evidence.get('status','VERİ YOK'),
                 roster_evidence=roster_evidence,
                 evidence_diagnostics=dict(
