@@ -63,10 +63,27 @@ class DeliveryJournal:
 
 def timeline(report,service,now):
     if 'timeline' in report:
-        # Caller-supplied timeline metadata is not a durable ledger receipt.
         supplied=dict(report['timeline'],response_prepared_at_utc=now)
-        supplied['snapshot_sha256']=None
         supplied['commit_receipt_verified']=False
+        supplied['snapshot_integrity_verified']=False
+        supplied['archive_packet_verified']=False
+        # Immutable NBA replay has its own packet + snapshot proof. It is not
+        # represented as a live SQLite commit receipt.
+        if report.get('status') == 'NBA_ARCHIVE_REPLAY_OK':
+            snapshot=report.get('snapshot')
+            from hybrid_engine.nba_replay import PACKET_SHA256
+            if (not isinstance(snapshot,dict)
+                    or report.get('packet_sha256') != PACKET_SHA256
+                    or report.get('snapshot_sha256') != digest(snapshot)
+                    or supplied.get('snapshot_sha256') != digest(snapshot)):
+                raise ValueError('TIMELINE_REPLAY_ARCHIVE_PROOF_CONFLICT')
+            supplied['snapshot_sha256']=digest(snapshot)
+            supplied['snapshot_integrity_verified']=True
+            supplied['archive_packet_verified']=True
+            supplied['archive_packet_sha256']=PACKET_SHA256
+            supplied['provenance']='VERIFIED_NBA_ARCHIVE_REPLAY'
+        else:
+            supplied['snapshot_sha256']=None
         return supplied
     p=report.get('snapshot')
     if p is None:return None
@@ -101,6 +118,8 @@ def timeline(report,service,now):
         archive_published_at_utc=archived,tipoff_utc=p.get('fixture_start_utc'),telegram_reply_at_utc=None,
         response_prepared_at_utc=now,telegram_sent_at_utc=None,
         snapshot_sha256=snapshot_sha,commit_receipt_verified=snapshot_sha is not None,
+        snapshot_integrity_verified=snapshot_sha is not None,archive_packet_verified=False,
+        provenance='LIVE_LEDGER_COMMIT' if snapshot_sha is not None else 'UNVERIFIED',
         reused_forecast=report.get('new_record') is False)
 
 
@@ -125,11 +144,17 @@ async def reply_analysis(update,context,report,service):
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
     snapshot_for_delivery=report.get('snapshot')
-    if isinstance(snapshot_for_delivery,dict):
+    if isinstance(snapshot_for_delivery,dict) and report.get('status') == 'ANALYSIS_OK':
         snapshot_sha=(times or {}).get('snapshot_sha256')
         if (not snapshot_sha or (times or {}).get('commit_receipt_verified') is not True
                 or digest(snapshot_for_delivery) != snapshot_sha):
             raise ValueError('TELEGRAM_SNAPSHOT_COMMIT_NOT_VERIFIED')
+    elif isinstance(snapshot_for_delivery,dict) and report.get('status') == 'NBA_ARCHIVE_REPLAY_OK':
+        snapshot_sha=(times or {}).get('snapshot_sha256')
+        if ((times or {}).get('archive_packet_verified') is not True
+                or (times or {}).get('snapshot_integrity_verified') is not True
+                or digest(snapshot_for_delivery) != snapshot_sha):
+            raise ValueError('TELEGRAM_REPLAY_ARCHIVE_PROOF_NOT_VERIFIED')
     if (not report.get('presentation_version') and
             ((report.get('status') == 'ANALYSIS_OK' and isinstance(report.get('snapshot'),dict))
              or (context.application.bot_data.get('production_premium_ui_enabled') is True
@@ -138,8 +163,9 @@ async def reply_analysis(update,context,report,service):
         timeline_info = '\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
-            'Arşiv SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('commit_receipt_verified') is True else 'VERİ YOK · commit makbuzu doğrulanmadı'),
-            'Arşiv commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else 'DOĞRULANMADI'),
+            'Snapshot SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('snapshot_integrity_verified') is True else 'DOĞRULANMADI'),
+            'Canlı commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
+            'Arşiv paket SHA-256: ' + (str(times.get('archive_packet_sha256')) if times.get('archive_packet_verified') is True else 'UYGULANMAZ'),
             'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
         ]) if times is not None else 'Zaman çizelgesi: doğrulanmış kayıt yok.'
         chat = getattr(update, 'effective_chat', None)
