@@ -80,13 +80,10 @@ class V341EvidenceAgentTests(unittest.TestCase):
 
     def test_model_input_change_changes_both_hashes(self):
         result = self.build()
+        self.games[0]["periods"]["home"][0] += 1
         changed = self.build()
-        changed["teams"]["home"]["quarter_points_for"]["q1"] += 1
-        input_payload = {
-            key: value for key, value in changed.items()
-            if key not in ("prediction_generated_at_utc", "input_sha256", "evidence_payload_sha256")
-        }
-        self.assertNotEqual(digest(input_payload), result["input_sha256"])
+        self.assertNotEqual(changed["input_sha256"], result["input_sha256"])
+        self.assertNotEqual(changed["evidence_payload_sha256"], result["evidence_payload_sha256"])
 
     def test_does_not_invent_advanced_metrics(self):
         result = self.build()
