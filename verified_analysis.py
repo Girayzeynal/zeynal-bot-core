@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from core.league_identity import resolve_league
 from live_analysis_ledger import LiveAnalysisLedger
+from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
 from prematch_monte_carlo import PrematchMonteCarloEngine,PrematchSimulationInput
 from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
@@ -1092,7 +1093,7 @@ def production_service():
         return VerifiedAnalyzeService(None,release_sha=sha,configuration_error='RELEASE_SHA_NOT_CONFIGURED')
     def existing_ledger():
         if os.path.ismount('/data') and Path('/data') in p.parents and p.resolve()==p and p.is_file():
-            return LiveAnalysisLedger(p,require_legacy=True)
+            return IdentityGuardedLiveAnalysisLedger(p,require_legacy=True)
         return None
     # /nba and startup stay available during a transient database lock; analysis
     # retries this factory and still refuses to send an unarchived prediction.
