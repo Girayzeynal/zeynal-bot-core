@@ -156,19 +156,26 @@ async def reply_analysis(update,context,report,service):
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
         part_key=key+':part:'+str(i) if journal else None
         request_pin=digest(getattr(update.message,'text',''))
+        snapshot=report.get('snapshot') or {}
+        evidence=snapshot.get('v341_evidence') or {}
+        current_snapshot_sha=(times or {}).get('snapshot_sha256')
+        current_identity=snapshot.get('prediction_identity')
+        current_v341_status=snapshot.get('v341_publication_status')
         prior=await asyncio.to_thread(journal.get,part_key+':result') if journal else None
         if prior:
             if prior.get('request_sha256')!=request_pin:raise ValueError('DELIVERY_UPDATE_ID_CONFLICT')
+            if (prior.get('snapshot_sha256') != current_snapshot_sha
+                    or prior.get('prediction_identity') != current_identity
+                    or prior.get('v341_publication_status') != current_v341_status):
+                raise ValueError('DELIVERY_SNAPSHOT_IDENTITY_CONFLICT')
             if prior['status']!='TELEGRAM_ACCEPTED':raise ValueError('PRIOR_DELIVERY_UNCONFIRMED_NEW_USER_COMMAND_REQUIRED')
             from types import SimpleNamespace
             sent=SimpleNamespace(date=datetime.fromtimestamp(prior['telegram_sent_at_utc'],timezone.utc),message_id=prior['telegram_message_id'])
             continue
-        snapshot=report.get('snapshot') or {}
-        evidence=snapshot.get('v341_evidence') or {}
         event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,
-            snapshot_sha256=(times or {}).get('snapshot_sha256'),
-            prediction_identity=snapshot.get('prediction_identity'),
-            v341_publication_status=snapshot.get('v341_publication_status'),
+            snapshot_sha256=current_snapshot_sha,
+            prediction_identity=current_identity,
+            v341_publication_status=current_v341_status,
             v341_input_sha256=evidence.get('input_sha256'),
             v341_evidence_payload_sha256=evidence.get('evidence_payload_sha256'),
             update_id=getattr(update,'update_id',None),
