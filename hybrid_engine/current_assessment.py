@@ -306,6 +306,10 @@ def install_display(state,assessments):
                 value='Güncel araştırma değerlendirmesi doğrulanamadı; ilk tahmin korunuyor.'
             prefix=html.escape(value)+'\n\n'
             result=dict(response)
+            # A successful assessment render is a read-only view bound to the
+            # original snapshot digest; it is not a new live forecast commit.
+            result['current_assessment_readonly']=True
+            result['current_assessment_snapshot_sha256']=digest(context)
             parts=list(response.get('html_parts') or [response['html']])
             if len((prefix+parts[0]).encode('utf-16-le'))//2<=3500:parts[0]=prefix+parts[0]
             else:parts.insert(0,prefix)
