@@ -1,6 +1,7 @@
 import unittest
 
 from zeynal_data_agent import FORMAT, build_v341_evidence
+from core.team_identity import digest
 
 
 def _game(cid, start, home, away, home_q, away_q):
@@ -60,6 +61,13 @@ class V341EvidenceAgentTests(unittest.TestCase):
         self.assertEqual(result["model_status"], "NOT_READY")
         self.assertIn("home.pace", result["evidence"]["missing_fields"])
         self.assertEqual(result["calibration_status"], "NOT_CALIBRATED")
+
+    def test_input_hash_covers_full_evidence_payload(self):
+        result = self.build()
+        expected = result.pop("input_sha256")
+        self.assertEqual(digest(result), expected)
+        result["teams"]["home"]["quarter_points_for"]["q1"] += 1
+        self.assertNotEqual(digest(result), expected)
 
     def test_does_not_invent_advanced_metrics(self):
         result = self.build()
