@@ -144,7 +144,10 @@ async def reply_analysis(update,context,report,service):
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
     snapshot_for_delivery=report.get('snapshot')
-    if isinstance(snapshot_for_delivery,dict) and report.get('status') == 'ANALYSIS_OK':
+    if isinstance(snapshot_for_delivery,dict) and report.get('current_assessment_readonly') is True:
+        if digest(snapshot_for_delivery) != report.get('current_assessment_snapshot_sha256'):
+            raise ValueError('TELEGRAM_ASSESSMENT_SNAPSHOT_MISMATCH')
+    elif isinstance(snapshot_for_delivery,dict) and report.get('status') == 'ANALYSIS_OK':
         snapshot_sha=(times or {}).get('snapshot_sha256')
         if (not snapshot_sha or (times or {}).get('commit_receipt_verified') is not True
                 or digest(snapshot_for_delivery) != snapshot_sha):
@@ -164,6 +167,7 @@ async def reply_analysis(update,context,report,service):
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
             'Snapshot SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('snapshot_integrity_verified') is True else 'DOĞRULANMADI'),
+            'Arşiv commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
             'Canlı commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
             'Arşiv paket SHA-256: ' + (str(times.get('archive_packet_sha256')) if times.get('archive_packet_verified') is True else 'UYGULANMAZ'),
             'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
