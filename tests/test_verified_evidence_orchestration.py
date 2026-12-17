@@ -475,3 +475,87 @@ class CachedEspnMarketEndToEndTests(unittest.TestCase):
         self.assertFalse(result["quotes"][0]["payload"]["closing_time_verified"])
         self.assertEqual(result["diagnostics"]["provider_failures"][0]["http_status"], 401)
         self.assertEqual(result["diagnostics"]["espn_market_quote_count"], 1)
+
+
+class PredictionIdentityIntegrityTests(unittest.TestCase):
+    def _payload_with_identity(self):
+        from tests.test_release_integration import live_payload
+        payload = live_payload()
+        payload["prediction_identity"] = dict(
+            prediction_engine="VERIFIED_ANALYSIS_PROJECT_SCORES",
+            model_id=None,
+            model_version=payload["model_version"],
+            model_digest=payload["model_digest"],
+            identity_status="IDENTITY_UNVERIFIED",
+            identity_reason="STABLE_MODEL_ID_NOT_DEFINED",
+        )
+        payload["v341_publication_status"] = "NOT_READY"
+        return payload
+
+    def test_ledger_rejects_identity_conflict_for_existing_idempotency_key(self):
+        from tests.test_season_archive_audit import NOW
+        payload = self._payload_with_identity()
+        with tempfile.TemporaryDirectory() as folder, patch("live_analysis_ledger.time.time", return_value=NOW):
+            from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
+            ledger = IdentityGuardedLiveAnalysisLedger(folder + "/identity.sqlite")
+            saved, created = ledger.commit(payload)
+            self.assertTrue(created)
+            conflicting = dict(payload)
+            conflicting["prediction_identity"] = dict(
+                payload["prediction_identity"],
+                prediction_engine="UNVERIFIED_DIFFERENT_ENGINE",
+            )
+            with self.assertRaisesRegex(ValueError, "LIVE_SNAPSHOT_IDENTITY_CONFLICT"):
+                ledger.commit(conflicting)
+            self.assertEqual(ledger.get(saved["league"], saved["fixture_id"], saved["model_digest"]),
+                             saved)
+
+    def test_telegram_timeline_rejects_changed_full_snapshot(self):
+        from types import SimpleNamespace
+        from tests.test_season_archive_audit import NOW
+        from telegram_delivery import timeline
+        payload = self._payload_with_identity()
+        with tempfile.TemporaryDirectory() as folder, patch("live_analysis_ledger.time.time", return_value=NOW):
+            ledger = LiveAnalysisLedger(folder + "/timeline.sqlite")
+            saved, _ = ledger.commit(payload)
+            valid = timeline({"snapshot": saved}, SimpleNamespace(ledger=ledger), NOW + 1)
+            self.assertEqual(valid["snapshot_sha256"], digest(saved))
+            changed = dict(saved)
+            changed["prediction"] = dict(saved["prediction"], home=saved["prediction"]["home"] + 1)
+            with self.assertRaisesRegex(ValueError, "TIMELINE_FULL_SNAPSHOT_MISMATCH"):
+                timeline({"snapshot": changed}, SimpleNamespace(ledger=ledger), NOW + 1)
+
+    def test_v341_publication_gate_fails_closed_without_independent_verifier(self):
+        from verified_analysis import _prediction_identity, _v341_publication_status
+        self.assertEqual(_v341_publication_status({"model_status": "NOT_READY"}), "NOT_READY")
+        self.assertEqual(
+            _v341_publication_status({"model_status": "READY_FOR_V341_MODEL_VALIDATION"}),
+            "READY_FOR_V341_MODEL_VALIDATION",
+        )
+        self.assertEqual(_v341_publication_status({"model_status": "UNKNOWN"}), "ABSTAIN")
+        self.assertEqual(
+            _v341_publication_status({
+                "model_status": "READY",
+                "model_validation_status": "VERIFIED",
+                "model_validation_receipt_sha256": "a" * 64,
+            }),
+            "ABSTAIN",
+        )
+        identity = _prediction_identity()
+        self.assertEqual(identity["prediction_engine"], "VERIFIED_ANALYSIS_PROJECT_SCORES")
+        self.assertIsNone(identity["model_id"])
+        self.assertEqual(identity["identity_status"], "IDENTITY_UNVERIFIED")
+
+    def test_v341_ready_is_rejected_until_independent_verifier_exists(self):
+        from research_record_store import validate_record, LIVE_PREMATCH_PREDICTION
+        from tests.test_release_integration import live_payload
+        from tests.test_season_archive_audit import NOW
+        payload = live_payload()
+        payload["v341_publication_status"] = "READY"
+        payload["v341_evidence"] = {
+            "model_status": "READY",
+            "model_validation_status": "VERIFIED",
+            "model_validation_receipt_sha256": "a" * 64,
+        }
+        with self.assertRaisesRegex(ValueError, "V341_READY_VERIFIER_UNAVAILABLE"):
+            validate_record(LIVE_PREMATCH_PREDICTION, payload, NOW)

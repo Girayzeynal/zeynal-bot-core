@@ -273,7 +273,23 @@ class CycleTests(IsolatedAsyncioTestCase):
         install_display(state,assessor)
         out=await state['verified_analysis_service'].analyze('NBA','day','A','B')
         self.assertIn('GÜNCEL',out['html']);self.assertIs(out['snapshot'],response['snapshot'])
+        self.assertNotIn('current_assessment_readonly',out)
         self.assertEqual(response['html'],'Original');assessor.render.assert_called_once_with(response['snapshot'])
+
+    async def test_readonly_delivery_requires_a_verified_existing_assessment(self):
+        response=dict(status='ANALYSIS_OK',snapshot=dict(fixture_id='original'),html='Original',html_parts=['Original'])
+        base=SimpleNamespace(analyze=AsyncMock(return_value=response),ledger=object())
+        assessor=SimpleNamespace(
+            latest=Mock(return_value={'assessment_id':'verified-existing-record'}),
+            render=Mock(return_value='GÜNCEL ARAŞTIRMA DEĞERLENDİRMESİ'),
+        )
+        state=dict(verified_analysis_service=base)
+        install_display(state,assessor)
+        out=await state['verified_analysis_service'].analyze('NBA','day','A','B')
+        self.assertTrue(out['current_assessment_readonly'])
+        self.assertEqual(out['current_assessment_snapshot_sha256'],digest(response['snapshot']))
+        assessor.latest.assert_called_once_with(response['snapshot'])
+        assessor.render.assert_called_once_with(response['snapshot'])
 
 
 class TelegramRevisionTests(IsolatedAsyncioTestCase):

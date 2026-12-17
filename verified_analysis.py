@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from core.league_identity import resolve_league
 from live_analysis_ledger import LiveAnalysisLedger
+from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
 from prematch_monte_carlo import PrematchMonteCarloEngine,PrematchSimulationInput
 from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
@@ -33,6 +34,35 @@ MODEL_VERSION='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
 MODEL_DIGEST=digest({f:hashlib.sha256((Path(__file__).parent / f).read_bytes()).hexdigest()
     for f in ('verified_analysis.py','verified_history.py','prematch_monte_carlo.py',
         'hybrid_engine/period_decision_layer.py','hybrid_engine/player_inputs.py','hybrid_engine/player_minutes.py')})
+PREDICTION_ENGINE = "VERIFIED_ANALYSIS_PROJECT_SCORES"
+
+
+def _prediction_identity():
+    # model_id is intentionally unassigned: this source tree defines a version
+    # label and pipeline digest, but no separate stable model artifact ID.
+    return dict(
+        prediction_engine=PREDICTION_ENGINE,
+        model_id=None,
+        model_version=MODEL_VERSION,
+        model_digest=MODEL_DIGEST,
+        identity_status="IDENTITY_UNVERIFIED",
+        identity_reason="STABLE_MODEL_ID_NOT_DEFINED",
+    )
+
+
+def _v341_publication_status(evidence):
+    if not isinstance(evidence, dict):
+        return "ABSTAIN"
+    status = evidence.get("model_status")
+    if status == "NOT_READY":
+        return "NOT_READY"
+    if status == "READY_FOR_V341_MODEL_VALIDATION":
+        return "READY_FOR_V341_MODEL_VALIDATION"
+    # No independent V3.4.1 model-validation receipt verifier exists in
+    # this source tree. A self-reported status/hash must never unlock READY.
+    return "ABSTAIN"
+
+
 _receipts=ContextVar('analysis_receipts',default=None)
 
 
@@ -904,6 +934,8 @@ class VerifiedAnalyzeService:
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],scope='REGULATION_ONLY',
                 record_deadline_utc=g['start_ts_utc']-300,prediction_generated_at_utc=prediction_generated_at_utc,
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,release_sha=self.release_sha,
+                prediction_identity=_prediction_identity(),
+                v341_publication_status=_v341_publication_status(v341_evidence),
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
                 v341_evidence=v341_evidence,
@@ -1061,7 +1093,7 @@ def production_service():
         return VerifiedAnalyzeService(None,release_sha=sha,configuration_error='RELEASE_SHA_NOT_CONFIGURED')
     def existing_ledger():
         if os.path.ismount('/data') and Path('/data') in p.parents and p.resolve()==p and p.is_file():
-            return LiveAnalysisLedger(p,require_legacy=True)
+            return IdentityGuardedLiveAnalysisLedger(p,require_legacy=True)
         return None
     # /nba and startup stay available during a transient database lock; analysis
     # retries this factory and still refuses to send an unarchived prediction.

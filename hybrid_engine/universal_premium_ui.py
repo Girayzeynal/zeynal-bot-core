@@ -502,6 +502,8 @@ def _sections(snapshot, timeline_info):
     diagnostics = snapshot.get("evidence_diagnostics") or {}
     model_sources = diagnostics.get("model_sources") or {}
     evidence_sources = diagnostics.get("sources") or {}
+    identity = snapshot.get("prediction_identity") or {}
+    v341 = snapshot.get("v341_evidence") or {}
     audit = ("🛡 <b>MODEL / KAYNAK</b>\n"
              f"Lig: {html.escape(league)}\nModel: {html.escape(model)}\n"
              f"Model SHA: {html.escape(model_digest)}\nFixture sağlayıcısı: {html.escape(source)}\n"
@@ -514,6 +516,13 @@ def _sections(snapshot, timeline_info):
              + "\nModel güveni: NOT_CALIBRATED · 100 fit + 100 ayrık audit tamamlanmadan güven endeksi üretilmez.\n"
              + "Risk görünümü: periyot varyansı ve P05–P95 dağılım genişliği ham tanı metrikleridir; kalibre risk olasılığı değildir.\n"
              + "Yalnızca doğrulanmış V1/V3 kapsamı etkinleştirilir.\n"
+             + "Tahmin motoru: " + html.escape(str(identity.get("prediction_engine") or "IDENTITY_UNVERIFIED")) + "\n"
+             + "Model kimliği: " + html.escape(str(identity.get("model_id") or "TANIMLI DEĞİL")) + "\n"
+             + "Kimlik doğrulaması: " + html.escape(str(identity.get("identity_status") or "LEGACY_IDENTITY")) + "\n"
+             + "V3.4.1 yayın durumu: " + html.escape(str(snapshot.get("v341_publication_status") or v341.get("model_status") or "NOT_READY")) + "\n"
+             + "V3.4.1 model input SHA-256: " + html.escape(str(v341.get("model_input_sha256") or "TANIMLI DEĞİL · ADAPTER MODEL GİRDİSİNİ SUNMUYOR")) + "\n"
+             + "V3.4.1 evidence input SHA-256: " + html.escape(str(v341.get("evidence_input_sha256") or v341.get("input_sha256") or "VERİ YOK")) + "\n"
+             + "V3.4.1 evidence payload SHA-256: " + html.escape(str(v341.get("evidence_payload_sha256") or "VERİ YOK")) + "\n"
              + timeline_info)
     return {
         "period": _periods(snapshot),
@@ -685,6 +694,12 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         card5.append("Skor etkisi: 0.0 · model_input=False; doğrulanmış oyuncu girdisi uygulanmadı ("+html.escape(reason)+").")
     else:
         card5.append("Skor etkisi: VERİ YOK · kayıtlı ham/revize periyot farkı bulunmuyor.")
+    identity=snapshot.get("prediction_identity") or {}
+    v341=snapshot.get("v341_evidence") or {}
+    card5.append("Tahmin motoru: "+html.escape(str(identity.get("prediction_engine") or "IDENTITY_UNVERIFIED")))
+    card5.append("Model kimliği: "+html.escape(str(identity.get("model_id") or "TANIMLI DEĞİL"))
+        +" · "+html.escape(str(identity.get("identity_status") or "LEGACY_IDENTITY")))
+    card5.append("V3.4.1 yayın durumu: "+html.escape(str(snapshot.get("v341_publication_status") or v341.get("model_status") or "NOT_READY")))
     card5.append("Kalibrasyon: "+html.escape(str(snapshot.get("calibration_status") or "NOT_CALIBRATED")))
     evidence=(snapshot.get("evidence_diagnostics") or {}).get("sources") or {}
     source_count=evidence.get("source_count")

@@ -62,12 +62,53 @@ class V341EvidenceAgentTests(unittest.TestCase):
         self.assertIn("home.pace", result["evidence"]["missing_fields"])
         self.assertEqual(result["calibration_status"], "NOT_CALIBRATED")
 
-    def test_input_hash_covers_full_evidence_payload(self):
+    def test_input_hash_excludes_generation_clock_and_payload_hash_covers_it(self):
         result = self.build()
-        expected = result.pop("input_sha256")
-        self.assertEqual(digest(result), expected)
-        result["teams"]["home"]["quarter_points_for"]["q1"] += 1
-        self.assertNotEqual(digest(result), expected)
+        later = self.build(prediction_generated_at_utc=4001)
+        self.assertEqual(result["input_sha256"], later["input_sha256"])
+        self.assertNotEqual(result["evidence_payload_sha256"], later["evidence_payload_sha256"])
+
+        input_payload = {
+            key: value for key, value in result.items()
+            if key not in (
+                "prediction_generated_at_utc",
+                "evidence_input_sha256",
+                "input_sha256",
+                "evidence_payload_sha256",
+            )
+        }
+        self.assertEqual(digest(input_payload), result["evidence_input_sha256"])
+        self.assertEqual(result["input_sha256"], result["evidence_input_sha256"])
+        self.assertIsNone(result["model_input_sha256"])
+        self.assertEqual(
+            result["model_input_status"], "NOT_EXPOSED_BY_EVIDENCE_ADAPTER"
+        )
+
+        evidence_payload = dict(result)
+        expected_payload_hash = evidence_payload.pop("evidence_payload_sha256")
+        self.assertEqual(digest(evidence_payload), expected_payload_hash)
+
+    def test_evidence_clock_is_bound_but_not_claimed_as_model_input(self):
+        first = self.build(market_evidence={
+            "status": "VERIFIED",
+            "quotes": [{"payload": {"price": 2.0, "observed_at_utc": 3900}}],
+        })
+        later_observation = self.build(market_evidence={
+            "status": "VERIFIED",
+            "quotes": [{"payload": {"price": 2.0, "observed_at_utc": 3901}}],
+        })
+        self.assertNotEqual(
+            first["evidence_input_sha256"], later_observation["evidence_input_sha256"]
+        )
+        self.assertIsNone(first["model_input_sha256"])
+        self.assertIsNone(later_observation["model_input_sha256"])
+
+    def test_model_input_change_changes_both_hashes(self):
+        result = self.build()
+        self.games[0]["periods"]["home"][0] += 1
+        changed = self.build()
+        self.assertNotEqual(changed["input_sha256"], result["input_sha256"])
+        self.assertNotEqual(changed["evidence_payload_sha256"], result["evidence_payload_sha256"])
 
     def test_does_not_invent_advanced_metrics(self):
         result = self.build()

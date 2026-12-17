@@ -301,11 +301,22 @@ def install_display(state,assessments):
                     if context is None and entry:context=entry.get('europe_context')
                 except (AttributeError,IndexError,TypeError):pass
             if context is None:return response
-            try:value=await asyncio.wait_for(asyncio.to_thread(assessments.render,context),timeout=10)
-            except (ValueError,KeyError,TypeError,OSError,TimeoutError):
+            assessment_verified=False
+            try:
+                latest=getattr(assessments,'latest',None)
+                if callable(latest):
+                    record=await asyncio.wait_for(asyncio.to_thread(latest,context),timeout=10)
+                    assessment_verified=record is not None
+                value=await asyncio.wait_for(asyncio.to_thread(assessments.render,context),timeout=10)
+            except (AttributeError,ValueError,KeyError,TypeError,OSError,TimeoutError):
                 value='Güncel araştırma değerlendirmesi doğrulanamadı; ilk tahmin korunuyor.'
             prefix=html.escape(value)+'\n\n'
             result=dict(response)
+            # Only a separately pinned existing assessment may use the
+            # read-only delivery path; this is never a live ledger receipt.
+            if assessment_verified:
+                result['current_assessment_readonly']=True
+                result['current_assessment_snapshot_sha256']=digest(context)
             parts=list(response.get('html_parts') or [response['html']])
             if len((prefix+parts[0]).encode('utf-16-le'))//2<=3500:parts[0]=prefix+parts[0]
             else:parts.insert(0,prefix)

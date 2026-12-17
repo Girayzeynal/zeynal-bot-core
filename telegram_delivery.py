@@ -63,10 +63,27 @@ class DeliveryJournal:
 
 def timeline(report,service,now):
     if 'timeline' in report:
-        # Caller-supplied timeline metadata is not a durable ledger receipt.
         supplied=dict(report['timeline'],response_prepared_at_utc=now)
-        supplied['snapshot_sha256']=None
         supplied['commit_receipt_verified']=False
+        supplied['snapshot_integrity_verified']=False
+        supplied['archive_packet_verified']=False
+        # Immutable NBA replay has its own packet + snapshot proof. It is not
+        # represented as a live SQLite commit receipt.
+        if report.get('status') == 'NBA_ARCHIVE_REPLAY_OK':
+            snapshot=report.get('snapshot')
+            from hybrid_engine.nba_replay import PACKET_SHA256
+            if (not isinstance(snapshot,dict)
+                    or report.get('packet_sha256') != PACKET_SHA256
+                    or report.get('snapshot_sha256') != digest(snapshot)
+                    or supplied.get('snapshot_sha256') != digest(snapshot)):
+                raise ValueError('TIMELINE_REPLAY_ARCHIVE_PROOF_CONFLICT')
+            supplied['snapshot_sha256']=digest(snapshot)
+            supplied['snapshot_integrity_verified']=True
+            supplied['archive_packet_verified']=True
+            supplied['archive_packet_sha256']=PACKET_SHA256
+            supplied['provenance']='VERIFIED_NBA_ARCHIVE_REPLAY'
+        else:
+            supplied['snapshot_sha256']=None
         return supplied
     p=report.get('snapshot')
     if p is None:return None
@@ -84,8 +101,11 @@ def timeline(report,service,now):
             archived_payload=json.loads(row[0])
             if digest(archived_payload)!=row[1] or row[1]!=row[2]:
                 raise ValueError('TIMELINE_COMMIT_PROOF_CONFLICT')
+            if digest(p) != row[1]:
+                raise ValueError('TIMELINE_FULL_SNAPSHOT_MISMATCH')
             if any(archived_payload.get(k)!=p.get(k) for k in
-                   ('league','fixture_id','model_digest','created_at_utc','fixture_start_utc')):
+                   ('league','fixture_id','model_digest','created_at_utc','fixture_start_utc',
+                    'prediction_identity','v341_evidence','v341_publication_status')):
                 raise ValueError('TIMELINE_FIXTURE_OR_ARCHIVE_IDENTITY_CONFLICT')
             archived=row[3]
             snapshot_sha=row[1]
@@ -98,6 +118,8 @@ def timeline(report,service,now):
         archive_published_at_utc=archived,tipoff_utc=p.get('fixture_start_utc'),telegram_reply_at_utc=None,
         response_prepared_at_utc=now,telegram_sent_at_utc=None,
         snapshot_sha256=snapshot_sha,commit_receipt_verified=snapshot_sha is not None,
+        snapshot_integrity_verified=snapshot_sha is not None,archive_packet_verified=False,
+        provenance='LIVE_LEDGER_COMMIT' if snapshot_sha is not None else 'UNVERIFIED',
         reused_forecast=report.get('new_record') is False)
 
 
@@ -121,6 +143,21 @@ async def reply_analysis(update,context,report,service):
     p=report.get('snapshot',{}).get('prediction',{})
     if 'quarters' in p:assert_projection(p)
     times=await asyncio.to_thread(timeline,report,service,now)
+    snapshot_for_delivery=report.get('snapshot')
+    if isinstance(snapshot_for_delivery,dict) and report.get('current_assessment_readonly') is True:
+        if digest(snapshot_for_delivery) != report.get('current_assessment_snapshot_sha256'):
+            raise ValueError('TELEGRAM_ASSESSMENT_SNAPSHOT_MISMATCH')
+    elif isinstance(snapshot_for_delivery,dict) and report.get('status') == 'ANALYSIS_OK':
+        snapshot_sha=(times or {}).get('snapshot_sha256')
+        if (not snapshot_sha or (times or {}).get('commit_receipt_verified') is not True
+                or digest(snapshot_for_delivery) != snapshot_sha):
+            raise ValueError('TELEGRAM_SNAPSHOT_COMMIT_NOT_VERIFIED')
+    elif isinstance(snapshot_for_delivery,dict) and report.get('status') == 'NBA_ARCHIVE_REPLAY_OK':
+        snapshot_sha=(times or {}).get('snapshot_sha256')
+        if ((times or {}).get('archive_packet_verified') is not True
+                or (times or {}).get('snapshot_integrity_verified') is not True
+                or digest(snapshot_for_delivery) != snapshot_sha):
+            raise ValueError('TELEGRAM_REPLAY_ARCHIVE_PROOF_NOT_VERIFIED')
     if (not report.get('presentation_version') and
             ((report.get('status') == 'ANALYSIS_OK' and isinstance(report.get('snapshot'),dict))
              or (context.application.bot_data.get('production_premium_ui_enabled') is True
@@ -129,8 +166,10 @@ async def reply_analysis(update,context,report,service):
         timeline_info = '\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
-            'Arşiv SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('commit_receipt_verified') is True else 'VERİ YOK · commit makbuzu doğrulanmadı'),
-            'Arşiv commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else 'DOĞRULANMADI'),
+            'Snapshot SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('snapshot_integrity_verified') is True else 'DOĞRULANMADI'),
+            'Arşiv commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
+            'Canlı commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
+            'Arşiv paket SHA-256: ' + (str(times.get('archive_packet_sha256')) if times.get('archive_packet_verified') is True else 'UYGULANMAZ'),
             'Yanıt hazırlandı: ' + tsi(times['response_prepared_at_utc']),
         ]) if times is not None else 'Zaman çizelgesi: doğrulanmış kayıt yok.'
         chat = getattr(update, 'effective_chat', None)
@@ -153,15 +192,33 @@ async def reply_analysis(update,context,report,service):
         if len(text.encode('utf-16-le'))//2>4096:raise ValueError('TELEGRAM_MESSAGE_BUDGET')
         part_key=key+':part:'+str(i) if journal else None
         request_pin=digest(getattr(update.message,'text',''))
+        snapshot=report.get('snapshot') or {}
+        evidence=snapshot.get('v341_evidence') or {}
+        current_snapshot_sha=(times or {}).get('snapshot_sha256')
+        current_identity=snapshot.get('prediction_identity')
+        current_v341_status=snapshot.get('v341_publication_status')
         prior=await asyncio.to_thread(journal.get,part_key+':result') if journal else None
         if prior:
             if prior.get('request_sha256')!=request_pin:raise ValueError('DELIVERY_UPDATE_ID_CONFLICT')
+            if (prior.get('snapshot_sha256') != current_snapshot_sha
+                    or prior.get('prediction_identity') != current_identity
+                    or prior.get('v341_publication_status') != current_v341_status):
+                raise ValueError('DELIVERY_SNAPSHOT_IDENTITY_CONFLICT')
             if prior['status']!='TELEGRAM_ACCEPTED':raise ValueError('PRIOR_DELIVERY_UNCONFIRMED_NEW_USER_COMMAND_REQUIRED')
             from types import SimpleNamespace
             sent=SimpleNamespace(date=datetime.fromtimestamp(prior['telegram_sent_at_utc'],timezone.utc),message_id=prior['telegram_message_id'])
             continue
-        event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
-            part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
+        event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,
+            snapshot_sha256=current_snapshot_sha,
+            prediction_identity=current_identity,
+            v341_publication_status=current_v341_status,
+            v341_model_input_sha256=evidence.get('model_input_sha256'),
+            v341_evidence_input_sha256=evidence.get('evidence_input_sha256') or evidence.get('input_sha256'),
+            v341_input_sha256=evidence.get('input_sha256'),  # Legacy journal compatibility.
+            v341_evidence_payload_sha256=evidence.get('evidence_payload_sha256'),
+            update_id=getattr(update,'update_id',None),
+            part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),
+            attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
         try:sent=await update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
             reply_markup=report.get('reply_markup') if i==0 else None)
