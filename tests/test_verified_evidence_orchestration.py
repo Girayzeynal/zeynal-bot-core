@@ -523,3 +523,38 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
             changed["prediction"] = dict(saved["prediction"], home=saved["prediction"]["home"] + 1)
             with self.assertRaisesRegex(ValueError, "TIMELINE_FULL_SNAPSHOT_MISMATCH"):
                 timeline({"snapshot": changed}, SimpleNamespace(ledger=ledger), NOW + 1)
+
+    def test_v341_publication_gate_requires_validation_receipt_for_ready(self):
+        from verified_analysis import _prediction_identity, _v341_publication_status
+        self.assertEqual(_v341_publication_status({"model_status": "NOT_READY"}), "NOT_READY")
+        self.assertEqual(
+            _v341_publication_status({"model_status": "READY_FOR_V341_MODEL_VALIDATION"}),
+            "READY_FOR_V341_MODEL_VALIDATION",
+        )
+        self.assertEqual(_v341_publication_status({"model_status": "UNKNOWN"}), "ABSTAIN")
+        self.assertEqual(
+            _v341_publication_status({
+                "model_status": "READY",
+                "model_validation_status": "VERIFIED",
+                "model_validation_receipt_sha256": "not-a-sha",
+            }),
+            "ABSTAIN",
+        )
+        identity = _prediction_identity()
+        self.assertEqual(identity["prediction_engine"], "VERIFIED_ANALYSIS_PROJECT_SCORES")
+        self.assertIsNone(identity["model_id"])
+        self.assertEqual(identity["identity_status"], "IDENTITY_UNVERIFIED")
+
+    def test_v341_ready_requires_sha256_validation_receipt(self):
+        from research_record_store import validate_record, LIVE_PREMATCH_PREDICTION
+        from tests.test_release_integration import live_payload
+        from tests.test_season_archive_audit import NOW
+        payload = live_payload()
+        payload["v341_publication_status"] = "READY"
+        payload["v341_evidence"] = {
+            "model_status": "READY",
+            "model_validation_status": "VERIFIED",
+            "model_validation_receipt_sha256": "x" * 64,
+        }
+        with self.assertRaisesRegex(ValueError, "V341_READY_WITHOUT_VALIDATION_RECEIPT"):
+            validate_record(LIVE_PREMATCH_PREDICTION, payload, NOW)
