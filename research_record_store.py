@@ -55,16 +55,11 @@ def validate_record(kind,payload,created_at):
         if v341_status is not None:
             if v341_status not in ('NOT_READY', 'READY_FOR_V341_MODEL_VALIDATION', 'READY', 'ABSTAIN'):
                 raise ValueError('V341_PUBLICATION_STATUS_INVALID')
-            evidence = payload.get('v341_evidence')
-            receipt = evidence.get('model_validation_receipt_sha256') if type(evidence) is dict else None
-            valid_receipt = (type(receipt) is str and len(receipt) == 64
-                             and all(char in '0123456789abcdef' for char in receipt))
-            if v341_status == 'READY' and (
-                    type(evidence) is not dict
-                    or evidence.get('model_status') != 'READY'
-                    or evidence.get('model_validation_status') != 'VERIFIED'
-                    or not valid_receipt):
-                raise ValueError('V341_READY_WITHOUT_VALIDATION_RECEIPT')
+            if v341_status == 'READY':
+                # A digest-shaped string is not proof of model validation. Until
+                # an independent verifier is wired into this record boundary,
+                # V3.4.1 READY is deliberately unavailable.
+                raise ValueError('V341_READY_VERIFIER_UNAVAILABLE')
         cutoff=payload.get('cutoff_utc')
         if type(cutoff) is not int or not 0<cutoff<start: raise ValueError('PREMATCH_INFORMATION_CUTOFF_REQUIRED')
         if kind==BACKTEST_SIMULATION:
