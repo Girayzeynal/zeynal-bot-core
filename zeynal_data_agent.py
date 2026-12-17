@@ -196,6 +196,13 @@ def build_v341_evidence(
         "calibration_status": "NOT_CALIBRATED",
         "prediction_generated_at_utc": prediction_generated_at_utc,
     }
-    # Hash the complete contract, excluding only its own hash field.
-    result["input_sha256"] = digest(result)
+    # The input fingerprint excludes only the generation clock. Source observation
+    # clocks remain part of the evidence because they determine point-in-time
+    # admission and freshness; the full evidence hash binds every field below.
+    input_payload = {
+        key: value for key, value in result.items()
+        if key != "prediction_generated_at_utc"
+    }
+    result["input_sha256"] = digest(input_payload)
+    result["evidence_payload_sha256"] = digest(result)
     return result
