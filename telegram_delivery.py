@@ -84,8 +84,11 @@ def timeline(report,service,now):
             archived_payload=json.loads(row[0])
             if digest(archived_payload)!=row[1] or row[1]!=row[2]:
                 raise ValueError('TIMELINE_COMMIT_PROOF_CONFLICT')
+            if digest(p) != row[1]:
+                raise ValueError('TIMELINE_FULL_SNAPSHOT_MISMATCH')
             if any(archived_payload.get(k)!=p.get(k) for k in
-                   ('league','fixture_id','model_digest','created_at_utc','fixture_start_utc')):
+                   ('league','fixture_id','model_digest','created_at_utc','fixture_start_utc',
+                    'prediction_identity','v341_evidence','v341_publication_status')):
                 raise ValueError('TIMELINE_FIXTURE_OR_ARCHIVE_IDENTITY_CONFLICT')
             archived=row[3]
             snapshot_sha=row[1]
@@ -160,8 +163,17 @@ async def reply_analysis(update,context,report,service):
             from types import SimpleNamespace
             sent=SimpleNamespace(date=datetime.fromtimestamp(prior['telegram_sent_at_utc'],timezone.utc),message_id=prior['telegram_message_id'])
             continue
-        event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,update_id=getattr(update,'update_id',None),
-            part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
+        snapshot=report.get('snapshot') or {}
+        evidence=snapshot.get('v341_evidence') or {}
+        event=dict(record_type='TELEGRAM_ANALYSIS_DELIVERY',timeline=times,
+            snapshot_sha256=(times or {}).get('snapshot_sha256'),
+            prediction_identity=snapshot.get('prediction_identity'),
+            v341_publication_status=snapshot.get('v341_publication_status'),
+            v341_input_sha256=evidence.get('input_sha256'),
+            v341_evidence_payload_sha256=evidence.get('evidence_payload_sha256'),
+            update_id=getattr(update,'update_id',None),
+            part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),
+            attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
         try:sent=await update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
             reply_markup=report.get('reply_markup') if i==0 else None)
