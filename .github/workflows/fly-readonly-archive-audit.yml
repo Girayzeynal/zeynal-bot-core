@@ -184,7 +184,7 @@ jobs:
             flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- sh -lc "tail -80 /tmp/zeynal-readonly-audit.log" || true
             exit 1
           fi
-          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- rm -f /tmp/zeynal-readonly-audit.py /tmp/zeynal-readonly-audit.log /tmp/zeynal-readonly-audit-report.json
+          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 30 -- cat /tmp/zeynal-readonly-audit-report.json | tee /tmp/audit-report.json
           python3 - <<'PY'
           import json
           report=json.load(open('/tmp/audit-report.json'))
@@ -198,4 +198,4 @@ jobs:
           assert not report.get('sqlite_integrity_failures'), 'SQLite integrity failures detected'
           assert report.get('nba_live_ledger_found') is True, 'NBA live ledger not found'
           PY
-          flyctl machine exec 830932f77d2598 "rm" "-f" "/tmp/zeynal-readonly-audit.py" "/tmp/zeynal-readonly-audit.log" "/tmp/zeynal-readonly-audit-report.json" --app zeynal-bot-core --timeout 20
+          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- rm -f /tmp/zeynal-readonly-audit.py /tmp/zeynal-readonly-audit.log /tmp/zeynal-readonly-audit-report.json
