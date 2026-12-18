@@ -185,7 +185,7 @@ jobs:
           [[ "$REMOTE_SCRIPT_B64" =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "Invalid remote payload encoding" >&2; exit 48; }
           printf '%s' "$REMOTE_SCRIPT_B64" | base64 -d | sh -n
           REMOTE_COMMAND="sh -lc 'printf %s $REMOTE_SCRIPT_B64 | base64 -d | sh'"
-          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 1200 -- "$REMOTE_COMMAND" | tee /tmp/audit-report.json
+          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- "$REMOTE_COMMAND" | tee /tmp/audit-report.json
           python3 - <<'PY'
           import json
           report=json.load(open('/tmp/audit-report.json'))
