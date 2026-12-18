@@ -835,6 +835,9 @@ class VerifiedAnalyzeService:
                 competition=resolve_league(code).competition_code
                 url=_europe_catalog_url(code,year)
                 r=await asyncio.to_thread(checked_fetch,self.fetch,'EUROLEAGUE_LIVE',url)
+                # This pinned catalog is consumed by project_scores; register its receipt
+                # before freezing model_input_pins so provenance matches actual inputs.
+                inputs.append({k:v for k,v in r.items() if k!='document'})
                 cat=archive_catalog(r['document'],provider='EUROLEAGUE_LIVE',season_start_year=year,
                     competition_code=competition,observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
