@@ -374,6 +374,8 @@ def _sections(snapshot, timeline_info):
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
                    + " | piyasa sonucu: " + html.escape(market_result)
+                   + (" | sağlayıcı durumu: " + html.escape(str(market_diag.get("provider_status") or "NOT_RECORDED"))
+                      if "provider_status" in market_diag else "")
                    + (" | mevcut adım hatası: " + html.escape(str(current_error)) if current_error else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
                       if market_result in failure_states and type(market_diag.get("http_status")) is int else "")

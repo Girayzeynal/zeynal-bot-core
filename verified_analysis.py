@@ -198,6 +198,30 @@ def _market_window_clock_views(window):
     return result
 
 
+_PROVIDER_FAILURE_STATES = frozenset({
+    "AUTHENTICATION_FAILED", "ACCESS_OR_PLAN_DENIED", "RATE_LIMITED",
+    "PROVIDER_COOLDOWN", "PROVIDER_NETWORK_OR_RESPONSE_ERROR",
+    "KEY_NOT_AVAILABLE_IN_TEST_PROCESS", "PROVIDER_QUOTA_EXHAUSTED",
+    "LOCAL_DAILY_REQUEST_BUDGET",
+})
+
+
+def _provider_failure_records(provider_name, provider_diagnostic):
+    """Normalize provider failures without inferring an unrecorded fallback state."""
+    if not isinstance(provider_diagnostic, dict):
+        return []
+    status = provider_diagnostic.get("status")
+    if status not in _PROVIDER_FAILURE_STATES:
+        return []
+    return [dict(
+        provider=provider_name,
+        status=status,
+        error_code=(provider_diagnostic.get("error_codes") or [None])[0] or status,
+        http_status=provider_diagnostic.get("http_status"),
+        auth_fallback_status=provider_diagnostic.get("auth_fallback_status") or "NOT_RECORDED",
+    )]
+
+
 def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
     """Collect current provider quotes plus already-cached ESPN observations; no new ESPN request."""
     from hybrid_engine.provider_access import shared_provider_access
@@ -261,11 +285,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
             odds_failure=provider_rows.get("THE_ODDS_API") or {}
             odds_status=odds_failure.get("status")
             odds_error=(odds_failure.get("error_codes") or [None])[0] or odds_status
-            provider_failures=([dict(provider="THE_ODDS_API",status=odds_status,
-                error_code=odds_error,http_status=odds_failure.get("http_status"))]
-                if odds_status in {"AUTHENTICATION_FAILED","ACCESS_OR_PLAN_DENIED","RATE_LIMITED",
-                    "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
-                    "PROVIDER_QUOTA_EXHAUSTED","LOCAL_DAILY_REQUEST_BUDGET"} else [])
+            provider_failures=_provider_failure_records("THE_ODDS_API", odds_failure)
             return dict(status="VERIFIED_PREMATCH_QUOTES" if fallback_quotes else
                         (odds_status or report.get("status", "MARKET_EVIDENCE_UNAVAILABLE")),
                         quotes=fallback_quotes, rejected=espn_rejected, source_pin=None,
@@ -279,7 +299,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                             provider_status=odds_status,error_code=None if fallback_quotes else odds_error,
                             provider_failures=provider_failures,
                             http_status=odds_failure.get("http_status"),
-                            auth_fallback_status=odds_failure.get("auth_fallback_status")))
+                            auth_fallback_status=odds_failure.get("auth_fallback_status") or "NOT_RECORDED"))
         saved = bridge.read_receipt(pin)
         if digest(saved) != pin or saved.get("fixture_id") != target["fixture_id"]:
             raise ValueError("MARKET_REPORT_FIXTURE_OR_HASH_CONFLICT")
@@ -306,6 +326,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
             fixture_conflict=bool(fixture_diag and fixture_diag.get("reason") in
                 ("ONLY_REVERSED_PAIR_FOUND","AMBIGUOUS_EXACT_MATCH","MATCHING_TEAMS_DIFFERENT_START")))
         provider_status=provider.get("status")
+        provider_failures=_provider_failure_records("THE_ODDS_API", provider)
         provider_error=(provider.get("error_codes") or [None])[0] or (
             provider_status if provider_status in {
                 "AUTHENTICATION_FAILED","ACCESS_OR_PLAN_DENIED","RATE_LIMITED",
@@ -314,8 +335,9 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                 "LOCAL_DAILY_REQUEST_BUDGET"} else None)
         diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
             provider_status=provider_status,
+            provider_failures=provider_failures,
             error_code=provider_error,http_status=provider.get("http_status"),
-            auth_fallback_status=provider.get("auth_fallback_status"),
+            auth_fallback_status=provider.get("auth_fallback_status") or "NOT_RECORDED",
             fixture_reason=(fixture_diag or {}).get("reason"),
             fixture_diagnostic=fixture_diag,
             discovery_window=provider.get("discovery_window"),
@@ -959,6 +981,7 @@ class VerifiedAnalyzeService:
                         fixture_reason=market_evidence.get('diagnostics',{}).get('fixture_reason'),
                         fixture_diagnostic=market_evidence.get('diagnostics',{}).get('fixture_diagnostic'),
                         provider_status=market_evidence.get('diagnostics',{}).get('provider_status'),
+                        auth_fallback_status=(market_evidence.get('diagnostics',{}).get('auth_fallback_status') or 'NOT_RECORDED'),
                         discovery_window=market_evidence.get('diagnostics',{}).get('discovery_window'),
                         fixture_clock=market_evidence.get('diagnostics',{}).get('fixture_clock',{}),
                         market_state=market_evidence.get('diagnostics',{}).get('market_state',{}),

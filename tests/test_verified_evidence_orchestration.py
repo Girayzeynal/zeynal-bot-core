@@ -118,7 +118,7 @@ class MarketEvidenceAdmissionTests(unittest.TestCase):
         self.assertIsNone(result["diagnostics"]["error_code"])
         self.assertEqual(result["diagnostics"]["provider_failures"],[{
             "provider":"THE_ODDS_API","status":"AUTHENTICATION_FAILED",
-            "error_code":"AUTHENTICATION_FAILED","http_status":401}])
+            "error_code":"AUTHENTICATION_FAILED","http_status":401,"auth_fallback_status":"NOT_RECORDED"}])
 
 class RosterEvidenceOrchestrationTests(unittest.TestCase):
     def test_two_source_status_without_minutes_or_rotation_stays_out_of_model(self):
