@@ -551,5 +551,70 @@ class RosterTeamLabelTests(unittest.TestCase):
         self.assertFalse(packet["model_input"])
 
 
+class ProviderFailureFallbackDiagnosticsTests(unittest.TestCase):
+    def test_provider_failure_keeps_unrecorded_fallback_distinct_from_not_configured(self):
+        from verified_analysis import _provider_failure_records
+        rows = _provider_failure_records("THE_ODDS_API", {
+            "status": "AUTHENTICATION_FAILED",
+            "error_codes": ["AUTHENTICATION_FAILED"],
+            "http_status": 401,
+        })
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["auth_fallback_status"], "NOT_RECORDED")
+        self.assertEqual(rows[0]["http_status"], 401)
+
+    def test_explicit_fallback_state_is_preserved(self):
+        from verified_analysis import _provider_failure_records
+        rows = _provider_failure_records("THE_ODDS_API", {
+            "status": "AUTHENTICATION_FAILED",
+            "error_codes": ["AUTHENTICATION_FAILED"],
+            "http_status": 401,
+            "auth_fallback_status": "NO_APPROVED_FALLBACK_CONFIGURED",
+        })
+        self.assertEqual(rows[0]["auth_fallback_status"], "NO_APPROVED_FALLBACK_CONFIGURED")
+
+    def test_non_failure_provider_status_does_not_create_failure_row(self):
+        from verified_analysis import _provider_failure_records
+        self.assertEqual(_provider_failure_records("THE_ODDS_API", {
+            "status": "OK",
+            "http_status": 200,
+        }), [])
+
+    def test_verified_espn_evidence_and_odds_provider_failure_render_as_separate_states(self):
+        snapshot = PremiumEvidenceMaturityPresentationTests()._snapshot()
+        market = snapshot["evidence_diagnostics"]["market"]
+        market.update(
+            status="VERIFIED_PREMATCH_QUOTES",
+            provider_status="AUTHENTICATION_FAILED",
+            http_status=None,
+            auth_fallback_status="NOT_RECORDED",
+            provider_failures=[{
+                "provider": "THE_ODDS_API",
+                "status": "AUTHENTICATION_FAILED",
+                "error_code": "AUTHENTICATION_FAILED",
+                "http_status": 401,
+                "auth_fallback_status": "NOT_RECORDED",
+            }],
+            source_summary={"status": "SINGLE_SOURCE_UNCONFIRMED", "source_count": 1, "sources": ["ESPN"]},
+        )
+        snapshot["market_snapshot"] = [
+            {"payload": {"source_provider": "ESPN", "period": "FULL", "market": "TOTAL", "line": 208.5}}
+        ]
+        rendered = _sections(snapshot, "test")["market"]
+        self.assertIn("piyasa sonucu: VERIFIED_PREMATCH_QUOTES", rendered)
+        self.assertIn("sağlayıcı durumu: AUTHENTICATION_FAILED", rendered)
+        self.assertIn("THE_ODDS_API: AUTHENTICATION_FAILED (HTTP 401)", rendered)
+        self.assertIn("Kimlik doğrulama yedeği: NOT_RECORDED", rendered)
+        self.assertIn("Piyasa: TEK KAYNAK", rendered)
+
+    def test_legacy_snapshot_without_fallback_field_is_not_retroactively_relabelled(self):
+        snapshot = PremiumEvidenceMaturityPresentationTests()._snapshot()
+        market = snapshot["evidence_diagnostics"]["market"]
+        market.update(status="AUTHENTICATION_FAILED", provider_status="AUTHENTICATION_FAILED", http_status=401)
+        market.pop("auth_fallback_status", None)
+        rendered = _sections(snapshot, "test")["market"]
+        self.assertNotIn("Kimlik doğrulama yedeği:", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()
