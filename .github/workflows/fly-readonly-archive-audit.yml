@@ -153,7 +153,8 @@ jobs:
           set -euo pipefail
           ENCODED_AUDIT="$(printf '%s' "$AUDIT_SCRIPT" | base64 -w0)"
           REMOTE_SCRIPT="if pgrep -f '[p]ython3 -B /tmp/zeynal-readonly-audit.py' >/tmp/zeynal-previous-audit-process.txt; then echo PREVIOUS_AUDIT_STILL_RUNNING; cat /tmp/zeynal-previous-audit-process.txt; exit 42; fi; if test -f /tmp/zeynal-readonly-audit-report.json; then echo PREVIOUS_AUDIT_REPORT_PRESENT; cat /tmp/zeynal-readonly-audit-report.json; exit 43; fi; rm -f /tmp/zeynal-readonly-audit.log /tmp/zeynal-readonly-audit.py; printf '%s' '$ENCODED_AUDIT' | base64 -d > /tmp/zeynal-readonly-audit.py && chmod 600 /tmp/zeynal-readonly-audit.py && (nohup python3 -B /tmp/zeynal-readonly-audit.py > /tmp/zeynal-readonly-audit.log 2>&1 </dev/null & echo AUDIT_PID=\$!)"
-          start_output="$(flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 30 -- sh -lc "$REMOTE_SCRIPT")"
+          REMOTE_COMMAND="sh -lc $(printf '%q' "$REMOTE_SCRIPT")"
+          start_output="$(flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 30 -- "$REMOTE_COMMAND")"
           echo "$start_output"
           AUDIT_PID="$(sed -n 's/.*AUDIT_PID=//p' <<<"$start_output" | tail -1)"
           [[ "$AUDIT_PID" =~ ^[0-9]+$ ]] || { echo "Could not capture detached audit PID" >&2; exit 1; }
@@ -167,24 +168,25 @@ jobs:
           set -euo pipefail
           completed=false
           for attempt in $(seq 1 48); do
-            status="$(flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- sh -lc "if test -f /tmp/zeynal-readonly-audit-report.json; then echo DONE; elif kill -0 $AUDIT_PID 2>/dev/null; then echo RUNNING; else echo STOPPED; fi")"
+            REMOTE_COMMAND="sh -lc 'if test -f /tmp/zeynal-readonly-audit-report.json; then echo DONE; elif kill -0 $AUDIT_PID 2>/dev/null; then echo RUNNING; else echo STOPPED; fi'"
+            status="$(flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- "$REMOTE_COMMAND")"
             if grep -q DONE <<<"$status"; then
               completed=true
               break
             fi
             if grep -q STOPPED <<<"$status"; then
               echo "Detached audit process stopped before writing its report" >&2
-              flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- sh -lc "tail -100 /tmp/zeynal-readonly-audit.log" || true
+              flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- "tail -100 /tmp/zeynal-readonly-audit.log" || true
               exit 1
             fi
             sleep 10
           done
           if [[ "$completed" != true ]]; then
             echo "READ_ONLY_AUDIT_TIMEOUT: detached audit did not finish within 8 minutes" >&2
-            flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- sh -lc "tail -80 /tmp/zeynal-readonly-audit.log" || true
+            flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- "tail -80 /tmp/zeynal-readonly-audit.log" || true
             exit 1
           fi
-          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 30 -- cat /tmp/zeynal-readonly-audit-report.json | tee /tmp/audit-report.json
+          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 30 -- "cat /tmp/zeynal-readonly-audit-report.json" | tee /tmp/audit-report.json
           python3 - <<'PY'
           import json
           report=json.load(open('/tmp/audit-report.json'))
@@ -198,4 +200,4 @@ jobs:
           assert not report.get('sqlite_integrity_failures'), 'SQLite integrity failures detected'
           assert report.get('nba_live_ledger_found') is True, 'NBA live ledger not found'
           PY
-          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- rm -f /tmp/zeynal-readonly-audit.py /tmp/zeynal-readonly-audit.log /tmp/zeynal-readonly-audit-report.json
+          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 20 -- "rm -f /tmp/zeynal-readonly-audit.py /tmp/zeynal-readonly-audit.log /tmp/zeynal-readonly-audit-report.json"
