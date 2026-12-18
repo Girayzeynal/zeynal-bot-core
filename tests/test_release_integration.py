@@ -199,8 +199,23 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         self.assertIn('Tempo, kadro',r['html']);self.assertNotIn('48 dk',r['html'])
         p=r['snapshot']['prediction'];self.assertAlmostEqual(sum(p['quarters']['home']),p['home'])
         self.assertTrue(all(c.args[0]=='EUROLEAGUE_LIVE' for c in fetch.call_args_list))
+        model_sources=r['snapshot']['evidence_diagnostics']['model_sources']
+        self.assertIn('EUROLEAGUE_LIVE',model_sources['sources'])
+        self.assertTrue(any(pin.get('provider')=='EUROLEAGUE_LIVE' for pin in r['snapshot']['input_clocks']))
         again=await s.analyze('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertEqual(r['snapshot'],again['snapshot']);self.assertFalse(again['new_record'])
+
+    async def test_eurocup_history_source_receipt_is_counted_as_model_input(self):
+        fetch=fetcher('EUROCUP');s=VerifiedAnalyzeService(self.ledger,fetch)
+        r=await s.analyze('EUROCUP','2026-11-11','Partizan Belgrade','Baskonia')
+        self.assertEqual(r['status'],'ANALYSIS_OK',r.get('html'))
+        model_sources=r['snapshot']['evidence_diagnostics']['model_sources']
+        self.assertIn('EUROLEAGUE_LIVE',model_sources['sources'])
+        self.assertTrue(any(pin.get('provider')=='EUROLEAGUE_LIVE' and
+                            '/competitions/U/seasons/U2026/games' in pin.get('source_url','')
+                            for pin in r['snapshot']['input_clocks']))
+        self.assertTrue(any('/competitions/U/seasons/U2026/games' in c.args[1]
+                            for c in fetch.call_args_list))
 
     async def test_nba_native_schedule_summary_and_10000_simulations(self):
         s=VerifiedAnalyzeService(self.ledger,nba_fetcher())
