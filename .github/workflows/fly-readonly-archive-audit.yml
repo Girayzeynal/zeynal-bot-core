@@ -179,7 +179,12 @@ jobs:
           REMOTE
           )"
           REMOTE_SCRIPT="${REMOTE_SCRIPT/__ENCODED_AUDIT__/$ENCODED_AUDIT}"
-          REMOTE_COMMAND="sh -lc $(printf '%q' "$REMOTE_SCRIPT")"
+          # Encode the complete remote script. Only base64 characters cross the
+          # flyctl command boundary; no nested shell quoting or interpolated quotes.
+          REMOTE_SCRIPT_B64="$(printf '%s' "$REMOTE_SCRIPT" | base64 -w0)"
+          [[ "$REMOTE_SCRIPT_B64" =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "Invalid remote payload encoding" >&2; exit 48; }
+          printf '%s' "$REMOTE_SCRIPT_B64" | base64 -d | sh -n
+          REMOTE_COMMAND="sh -lc 'printf %s $REMOTE_SCRIPT_B64 | base64 -d | sh'"
           flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 1200 -- "$REMOTE_COMMAND" | tee /tmp/audit-report.json
           python3 - <<'PY'
           import json
