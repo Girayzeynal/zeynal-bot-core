@@ -11,9 +11,14 @@ on:
         description: "Type DEPLOY to update the existing machine (brief outage possible)"
         required: true
         default: "CHECK_ONLY"
+      expected_release_sha:
+        description: "Required for DEPLOY: exact 40-character main release SHA"
+        required: false
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: zeynal-fly-single-machine
@@ -52,6 +57,28 @@ jobs:
             # may pass the regression-gated existing-machine deployment path.
             test "$(git log -1 --format=%s)" = "ZEYNAL_PRODUCTION_RELEASE_20261119"
           fi
+      - name: Require exact release SHA and successful regression gate for manual deploy
+        if: ${{ github.event_name == 'workflow_dispatch' && env.ZEYNAL_DEPLOY_MODE == 'DEPLOY' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RELEASE_SHA: ${{ inputs.expected_release_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "A valid expected_release_sha is required for manual DEPLOY" >&2
+            exit 1
+          }
+          test "$EXPECTED_RELEASE_SHA" = "$ZEYNAL_RELEASE_COMMIT"
+          test "$(git log -1 --format=%s)" = "ZEYNAL_PRODUCTION_RELEASE_20261119"
+          git fetch origin main
+          test "$(git rev-parse origin/main)" = "$EXPECTED_RELEASE_SHA"
+          RUN_COUNT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$EXPECTED_RELEASE_SHA&branch=main&status=success&per_page=100" --jq '[.workflow_runs[] | select(.name == "Python regression tests" and .event == "push" and .conclusion == "success")] | length')"
+          test "$RUN_COUNT" -ge 1 || {
+            echo "No successful Python regression tests run found for the exact release SHA" >&2
+            exit 1
+          }
+          echo "Manual DEPLOY release SHA, main head, release marker and exact-SHA regression gate verified."
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Verify exact app, machine and volume before changing anything
         env:
