@@ -152,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           ENCODED_AUDIT="$(printf '%s' "$AUDIT_SCRIPT" | base64 -w0)"
-          REMOTE_COMMAND="sh -lc 'printf %s $ENCODED_AUDIT | base64 -d > /tmp/zeynal-readonly-audit.py && chmod 600 /tmp/zeynal-readonly-audit.py && (nohup python3 -B /tmp/zeynal-readonly-audit.py > /tmp/zeynal-readonly-audit.log 2>&1 </dev/null & echo AUDIT_PID=\$!)'"
+          REMOTE_COMMAND="sh -lc 'rm -f /tmp/zeynal-readonly-audit-report.json /tmp/zeynal-readonly-audit.log /tmp/zeynal-readonly-audit.py && printf %s $ENCODED_AUDIT | base64 -d > /tmp/zeynal-readonly-audit.py && chmod 600 /tmp/zeynal-readonly-audit.py && (nohup python3 -B /tmp/zeynal-readonly-audit.py > /tmp/zeynal-readonly-audit.log 2>&1 </dev/null & echo AUDIT_PID=\$!)'"
           start_output="$(flyctl machine exec 830932f77d2598 "$REMOTE_COMMAND" --app zeynal-bot-core --timeout 30)"
           echo "$start_output"
           AUDIT_PID="$(sed -n 's/.*AUDIT_PID=//p' <<<"$start_output" | tail -1)"
