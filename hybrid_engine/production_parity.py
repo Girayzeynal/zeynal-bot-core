@@ -134,7 +134,15 @@ async def results_command(update, context):
 
 async def accuracy_command(update, context):
     """Route /accuracy all; preserve existing /accuracy <league> handler."""
-    if [v.lower() for v in (context.args or [])] != ["all"]:
+    args = context.args or []
+    if [v.lower() for v in args] == ["all"]:
+        pass
+    elif len(args) <= 1 and (not args or args[0].upper() in SUPPORTED):
+        from hybrid_engine.ledger_report_diagnostics import accuracy_command as diagnostic_accuracy
+        league = args[0].upper() if args else None
+        await diagnostic_accuracy(update, context, league)
+        return
+    else:
         from ledger_reports import accuracy_command as legacy_accuracy
         await legacy_accuracy(update, context)
         return
