@@ -1,0 +1,137 @@
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "fly_readonly_archive_audit.py"
+MANIFEST_REL = Path("v3-compact/incoming/zeynal-fly-shadow.KdK85L/package/manifest.json")
+
+
+class FlyReadonlyArchiveAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "data"
+        self.root.mkdir()
+        self.script = Path(self.tmp.name) / "audit.py"
+        source = SCRIPT.read_text(encoding="utf-8")
+        source = source.replace("root=Path('/data')", f"root=Path({str(self.root)!r})", 1)
+        self.script.write_text(source, encoding="utf-8")
+        self.run_key = f"{time.time_ns()}-{len(os.listdir('/tmp'))}"
+
+    def write_manifest(self, entries):
+        path = self.root / MANIFEST_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"files": entries}), encoding="utf-8")
+        return path
+
+    def add_reference(self, rel, data):
+        target = self.root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return {"path": rel, "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest()}
+
+    def run_audit(self):
+        return subprocess.run(
+            [sys.executable, str(self.script), self.run_key],
+            text=True, capture_output=True, check=False, timeout=20,
+        )
+
+    def test_valid_manifest_and_sqlite_pass(self):
+        ref = self.add_reference("payload.bin", b"verified payload")
+        self.write_manifest([ref])
+        db = self.root / "ledger.sqlite"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = next(line for line in result.stdout.splitlines()
+                       if line.startswith("AUDIT_RESULT_JSON:"))
+        summary = json.loads(payload.split(":", 1)[1])
+        self.assertTrue(summary["sqlite_audit_complete"])
+        self.assertTrue(summary["all_production_sqlite_files_unchanged"])
+        self.assertTrue(summary["v3_manifest_references_verified"])
+
+    def test_corrupt_sqlite_fails_closed(self):
+        ref = self.add_reference("payload.bin", b"ok")
+        self.write_manifest([ref])
+        (self.root / "broken.sqlite").write_bytes(b"not a sqlite database")
+
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        payload = next(line for line in result.stdout.splitlines()
+                       if line.startswith("AUDIT_RESULT_JSON:"))
+        summary = json.loads(payload.split(":", 1)[1])
+        self.assertFalse(summary["sqlite_audit_complete"])
+        self.assertFalse(summary["all_production_sqlite_files_unchanged"])
+        self.assertGreater(summary["sqlite_audit_failures"], 0)
+
+    def test_oversize_sqlite_is_not_reported_as_complete(self):
+        ref = self.add_reference("payload.bin", b"ok")
+        self.write_manifest([ref])
+        source = self.script.read_text(encoding="utf-8")
+        source = source.replace(
+            "if path.stat().st_size>1073741824:",
+            "if path.stat().st_size>1:", 1,
+        )
+        self.script.write_text(source, encoding="utf-8")
+        (self.root / "large.sqlite").write_bytes(b"xx")
+
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        payload = next(line for line in result.stdout.splitlines()
+                       if line.startswith("AUDIT_RESULT_JSON:"))
+        summary = json.loads(payload.split(":", 1)[1])
+        self.assertFalse(summary["sqlite_audit_complete"])
+        self.assertFalse(summary["all_production_sqlite_files_unchanged"])
+        self.assertGreater(summary["sqlite_audit_failures"], 0)
+
+    def test_manifest_traversal_rejected(self):
+        self.write_manifest([{
+            "path": "../outside.bin", "bytes": 1,
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+        }])
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("V3_MANIFEST_REFERENCE_PATH_TRAVERSAL", result.stderr)
+
+    def test_manifest_symlink_rejected(self):
+        outside = Path(self.tmp.name) / "outside.bin"
+        outside.write_bytes(b"x")
+        link = self.root / "linked.bin"
+        link.symlink_to(outside)
+        self.write_manifest([{
+            "path": "linked.bin", "bytes": 1,
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+        }])
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("V3_MANIFEST_REFERENCE_SYMLINK_REJECTED", result.stderr)
+
+    def test_existing_run_report_is_preserved(self):
+        ref = self.add_reference("payload.bin", b"ok")
+        self.write_manifest([ref])
+        report = Path(f"/tmp/zeynal-readonly-audit-report-{self.run_key}.json")
+        report.write_text("preserve-me", encoding="utf-8")
+        self.addCleanup(lambda: report.unlink(missing_ok=True))
+
+        result = self.run_audit()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report.read_text(encoding="utf-8"), "preserve-me")
+        self.assertIn("AUDIT_REPORT_ALREADY_EXISTS_FOR_THIS_RUN_REFUSING_TO_OVERWRITE",
+                      result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
