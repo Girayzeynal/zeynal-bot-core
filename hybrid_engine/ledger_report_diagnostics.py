@@ -16,6 +16,7 @@ from core.team_identity import digest
 from hybrid_engine.ledger_result_probe import (
     classify_result, tally, verdict_row,
 )
+from hybrid_engine.ledger_shape_diag import shape_key
 from live_analysis_ledger import LiveAnalysisLedger
 
 LOG = logging.getLogger(__name__)
@@ -102,6 +103,8 @@ def _empty_league():
         "result_failure_locations": {},
         "result_mismatch_fields": {},
         "result_probe_failures": {},
+        "result_identity_reasons": {},
+        "quarter_shapes": {},
     }
 
 
@@ -232,6 +235,16 @@ def cohort_inventory(service):
                 item["invalid_snapshot_records"] += 1
                 continue
 
+            # Diagnostic-only count after snapshot validation; never changes verdict.
+            shape = shape_key(
+                forecast.get("model_version"),
+                forecast.get("prediction", {}).get("quarters")
+                if isinstance(forecast.get("prediction"), dict) else None,
+            )
+            item["quarter_shapes"][shape] = (
+                item["quarter_shapes"].get(shape, 0) + 1
+            )
+
             if outcome_size is not None and outcome_size > MAX_PAYLOAD_BYTES:
                 verdict = (
                     "invalid", "REPORT_PAYLOAD_LIMIT",
@@ -270,6 +283,7 @@ def cohort_inventory(service):
         }
         item["result_mismatch_fields"] = dict(aggregate["fields"])
         item["result_probe_failures"] = dict(aggregate["probe_failures"])
+        item["result_identity_reasons"] = dict(aggregate["identity"])
 
     return dict(
         status="READ_ONLY_COHORT_INVENTORY",
@@ -341,6 +355,25 @@ async def accuracy_command(update, context, league=None):
                         f"{fixtures['verified_only']}/"
                         f"{fixtures['mixed']}"
                     )
+                    if row["quarter_shapes"]:
+                        top_shapes = sorted(
+                            row["quarter_shapes"].items(),
+                            key=lambda pair: (-pair[1], pair[0]),
+                        )[:3]
+                        parts.append(
+                            name + " çeyrek şekilleri: " + ", ".join(
+                                f"{label}={count}" for label, count in top_shapes)
+                        )
+                    if row["result_identity_reasons"]:
+                        top_identity = sorted(
+                            row["result_identity_reasons"].items(),
+                            key=lambda pair: (-pair[1], pair[0]),
+                        )[:3]
+                        parts.append(
+                            name + " kimlik teşhisi: " + ", ".join(
+                                f"{label}={count}"
+                                for label, count in top_identity)
+                        )
                     if row["result_invalid_reasons"]:
                         top = sorted(
                             row["result_invalid_reasons"].items(),

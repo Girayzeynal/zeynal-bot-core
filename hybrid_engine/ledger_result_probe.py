@@ -8,6 +8,8 @@ import json
 import os
 from collections import Counter
 
+from hybrid_engine.ledger_shape_diag import identity_diff
+
 
 def _namespace(service):
     method = service._result
@@ -52,10 +54,18 @@ def _native_games(service, raw, forecast):
         game for game in fixtures
         if game["canonical_id"] == forecast["fixture_id"]
     ]
-    return record, fixtures, matches
+    league = record["league"]
+    context = {
+        "provider": "ESPN" if is_nba else "EUROLEAGUE_LIVE",
+        "league": "NBA" if is_nba else (
+            "EuroCup" if options["competition_code"] == "U" else "EuroLeague"
+        ),
+        "season_start_year": int(forecast["season"].split("/")[0]),
+    }
+    return record, fixtures, matches, context
 
 
-def _why_final_required(matches, fixtures):
+def _why_final_required(matches, fixtures, forecast, identity_context):
     detail = {
         "total_matches": len(matches),
         "eligible": sum(
@@ -67,6 +77,9 @@ def _why_final_required(matches, fixtures):
             payload_fixtures=len(fixtures),
             payload_completed=sum(1 for game in fixtures if game["completed"]),
         )
+        label, identity_detail = identity_diff(
+            fixtures, forecast, identity_context)
+        detail["identity"] = {"label": label, **identity_detail}
         return "NO_FIXTURE_MATCH", detail
     if len(matches) != 1:
         return "ARCHIVE_REPLAY_DIVERGENCE", detail
@@ -115,9 +128,11 @@ def _explain(service, raw, forecast, exc):
         return code, {}
 
     try:
-        record, fixtures, matches = _native_games(service, raw, forecast)
+        record, fixtures, matches, identity_context = _native_games(
+            service, raw, forecast)
         if code == "REPORT_NATIVE_FINAL_REQUIRED":
-            reason, detail = _why_final_required(matches, fixtures)
+            reason, detail = _why_final_required(
+                matches, fixtures, forecast, identity_context)
             return f"{code}/{reason}", detail
 
         eligible = [
@@ -173,6 +188,7 @@ def tally(rows):
             "where": {},
             "fields": Counter(),
             "probe_failures": Counter(),
+            "identity": Counter(),
             "exceptions": Counter(),
             "fixtures": {
                 "total": 0, "verified_only": 0, "invalid_only": 0,
@@ -189,6 +205,9 @@ def tally(rows):
             entry["fields"].update(detail.get("fields") or [])
             if detail.get("probe_failed"):
                 entry["probe_failures"][detail["probe_failed"]] += 1
+            identity = detail.get("identity") or {}
+            if identity.get("label"):
+                entry["identity"][identity["label"]] += 1
             if detail.get("exc"):
                 entry["exceptions"][detail["exc"]] += 1
         else:
@@ -247,6 +266,13 @@ def render(summary, *, max_reasons=8, max_locations=3):
                 "  probe hataları: " + ", ".join(
                     f"{name} {count}"
                     for name, count in entry["probe_failures"].most_common(3)
+                )
+            )
+        if entry["identity"]:
+            lines.append(
+                "  kimlik teşhisi: " + ", ".join(
+                    f"{label} {count}"
+                    for label, count in entry["identity"].most_common(3)
                 )
             )
     return lines
