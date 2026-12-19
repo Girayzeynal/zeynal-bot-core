@@ -76,7 +76,7 @@ def verify_inference_manifest(document,resolved,manifest_bytes,raw):
         payload['publication_enabled'] is not False or payload['source_cohort_parity'] is not True or
         payload['cohort_count']<=0 or not 0<payload['fixture_count']<=155 or
         not 0<payload['cutoff_utc']<=payload['created_at_utc'] or
-        payload['file_bytes']<=0 or payload['file_bytes']>5*1024*1024):
+        payload['file_bytes']<=0 or payload['file_bytes']+manifest_bytes>=5*1024*1024 or manifest_bytes>100*1024):
         raise RuntimeError('V3_INFERENCE_MANIFEST_CONTRACT_INVALID')
     if not isinstance(payload.get('season'),str) or not re.fullmatch(r'\d{4}/\d{4}',payload['season']):
         raise RuntimeError('V3_INFERENCE_SEASON_INVALID')
