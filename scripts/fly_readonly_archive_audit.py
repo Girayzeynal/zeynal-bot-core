@@ -60,7 +60,13 @@ def verify_manifest():
                 walk(value)
     walk(document)
     if not refs:
-        raise RuntimeError('V3_MANIFEST_NO_VERIFIABLE_FILE_REFERENCES')
+        # The production V3 manifest is an integrity envelope, not the legacy
+        # {"files": [{"path", "bytes", "sha256"}]} index expected by this walker.
+        # Do not infer file paths from aggregate file_bytes/file_sha256 or science_pins.
+        return {'status':'NOT_VERIFIED_SCHEMA_MISMATCH','path':str(manifest_rel),
+                'bytes':manifest_bytes,'sha256':hashlib.sha256(raw).hexdigest(),
+                'reference_count':0,'referenced_bytes':0,
+                'reason':'MANIFEST_HAS_NO_EXPLICIT_PATH_SIZE_SHA256_REFERENCES'}
     if len(refs)>manifest_max_refs:
         raise RuntimeError('V3_MANIFEST_REFERENCE_COUNT_LIMIT_EXCEEDED')
     verified=[]; total_bytes=0
@@ -100,6 +106,17 @@ def verify_manifest():
             'verified_references':verified}
 try:
     manifest_report=verify_manifest()
+    if manifest_report.get('status')=='NOT_VERIFIED_SCHEMA_MISMATCH':
+        # Report the unverified state explicitly and stop before claiming that
+        # archive references or any SQLite files were audited.
+        result={'status':'NOT_VERIFIED_SCHEMA_MISMATCH','root':'/data',
+                'v3_manifest':manifest_report,'v3_manifest_references_verified':False,
+                'sqlite_audit_complete':False,'production_data_modified':False}
+        tmp=report.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(result,ensure_ascii=False,sort_keys=True),encoding='utf-8')
+        tmp.replace(report)
+        print('AUDIT_RESULT_JSON:'+json.dumps(result,ensure_ascii=False,sort_keys=True))
+        sys.exit(2)
     files=[]; dbs=[]; archives=[]; count=0
     for path in root.rglob('*'):
         if path.is_symlink() or not path.is_file():
