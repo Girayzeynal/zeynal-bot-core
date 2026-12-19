@@ -78,6 +78,9 @@ class ReadOnlyLedgerTests(TestCase):
         self.assertEqual(row['matching_receipts'],1)
         self.assertEqual(row['missing_receipts'],1)
         self.assertEqual(row['verified_finals'],1)
+        self.assertEqual(row['result_predictions']['verified'],1)
+        self.assertEqual(row['result_fixtures']['verified_only'],1)
+        self.assertEqual(row['result_predictions']['invalid'],0)
         self.assertTrue(report['query_read_only'])
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(),before)
 
