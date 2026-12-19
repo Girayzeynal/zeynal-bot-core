@@ -148,10 +148,14 @@ def cohort_inventory(service):
                 query_read_only=True,
             )
 
-        sql = """
-            SELECT s.league,s.fixture_id,s.model_digest,s.payload,s.sha256,
-                   r.snapshot_sha256,r.completed_utc,o.payload,o.sha256,
-                   length(CAST(s.payload AS BLOB)),
+        sql = f"""
+            SELECT s.league,s.fixture_id,s.model_digest,
+                   CASE WHEN length(CAST(s.payload AS BLOB)) <= {MAX_PAYLOAD_BYTES}
+                        THEN s.payload END,
+                   s.sha256,r.snapshot_sha256,r.completed_utc,
+                   CASE WHEN length(CAST(o.payload AS BLOB)) <= {MAX_PAYLOAD_BYTES}
+                        THEN o.payload END,
+                   o.sha256,length(CAST(s.payload AS BLOB)),
                    length(CAST(o.payload AS BLOB))
             FROM live_analysis_snapshots s
             LEFT JOIN live_analysis_commit_receipts r
