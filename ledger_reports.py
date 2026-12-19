@@ -372,10 +372,13 @@ async def _reply(update,context,league,fixture,renderer):
     service=context.application.bot_data['ledger_reports']
     try:
         report=await asyncio.to_thread(service.read,league,fixture)
-        if report.get("status") != "VERIFIED_LIVE_REPORT":
-            status = report.get("status")
-            code = "REPORT_ARCHIVE_UNAVAILABLE" if status == "ARCHIVE_UNAVAILABLE" else "REPORT_SCHEMA_UNAVAILABLE"
-            raise ValueError(code)
+        status = report.get("status")
+        # Preserve supported read-only adapters (for example NBA replay reports)
+        # that expose rows and their own renderer without a live-ledger status.
+        if status == "ARCHIVE_UNAVAILABLE":
+            raise ValueError("REPORT_ARCHIVE_UNAVAILABLE")
+        if status == "NO_VERIFIED_LIVE_SCHEMA":
+            raise ValueError("REPORT_SCHEMA_UNAVAILABLE")
         text=getattr(service,renderer.__name__,renderer)(report)
     except (ValueError,KeyError,TypeError,sqlite3.Error,OSError,RuntimeError) as exc:
         code, stage = _report_failure(exc)
