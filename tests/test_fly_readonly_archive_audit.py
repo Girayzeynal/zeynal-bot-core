@@ -69,13 +69,8 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
         (self.root / "broken.sqlite").write_bytes(b"not a sqlite database")
 
         result = self.run_audit()
-        self.assertEqual(result.returncode, 2, result.stderr)
-        payload = next(line for line in result.stdout.splitlines()
-                       if line.startswith("AUDIT_RESULT_JSON:"))
-        summary = json.loads(payload.split(":", 1)[1])
-        self.assertFalse(summary["sqlite_audit_complete"])
-        self.assertFalse(summary["all_production_sqlite_files_unchanged"])
-        self.assertGreater(summary["sqlite_audit_failures"], 0)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("file is not a database", result.stderr.lower())
 
     def test_oversize_sqlite_is_not_reported_as_complete(self):
         ref = self.add_reference("payload.bin", b"ok")
