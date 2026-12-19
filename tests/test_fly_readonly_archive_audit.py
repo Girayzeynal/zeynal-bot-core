@@ -94,6 +94,7 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
             "source_ledger_sha256": pin, "source_pins_sha256": pin,
             "source_scope": "test",
         }
+        payload.pop("source_scope")
         self.write_manifest_document({
             "hmac_sha256": pin, "payload": payload, "sha256": pin,
         })
@@ -110,7 +111,7 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
         self.assertFalse(summary["sqlite_audit_complete"])
         self.assertEqual(
             summary["v3_manifest"]["reason"],
-            "MANIFEST_HAS_NO_EXPLICIT_PATH_SIZE_SHA256_REFERENCES",
+            "INFERENCE_PAYLOAD_KEYS_MISMATCH",
         )
         self.assertNotIn("RuntimeError", result.stderr)
         report = Path(f"/tmp/zeynal-readonly-audit-report-{self.run_key}.json")
