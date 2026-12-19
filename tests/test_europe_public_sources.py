@@ -162,7 +162,9 @@ class SourceHubUnitTests(unittest.TestCase):
             self.assertIn("BASKETLOGY",body)
             self.assertEqual(details["verified_player_records"],[])
             self.assertFalse(details["public_news_model_input"])
-            self.assertEqual(details["public_news_source_inventory"]["source_count"],5)
+            # Three editorial indexes plus the one selected, independently
+            # observed EuroLeague club pilot page. Capacity is not coverage.
+            self.assertEqual(details["public_news_source_inventory"]["source_count"],4)
             self.assertEqual(details["public_news_source_inventory"]["status"],"SOURCE_INVENTORY_ONLY")
             self.assertFalse(details["forecast_changed"])
         finally:
