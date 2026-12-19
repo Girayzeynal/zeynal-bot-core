@@ -1,4 +1,4 @@
-import hashlib,json,os,re,sqlite3,sys,tempfile,traceback
+import hashlib,hmac,json,os,re,sqlite3,sys,tempfile,traceback
 from pathlib import Path
 
 root=Path('/data')
@@ -20,6 +20,130 @@ manifest_rel=Path('v3-compact/incoming/zeynal-fly-shadow.KdK85L/package/manifest
 manifest_max_bytes=1048576
 manifest_max_refs=30000
 manifest_max_total_bytes=10737418240
+inference_payload_keys=frozenset((
+    'format','league','season','cutoff_utc','created_at_utc','science_pins',
+    'native_source_verified_on_compiler','provider_queries','publication_enabled',
+    'audit_count','native_pin_count','audit_sha256','source_pins_sha256',
+    'calibration_labels_sha256','cohort_sha256','cohort_count','source_cohort_parity',
+    'source_ledger_sha256','model_sha256','historical_snapshot_sha256',
+    'historical_audit_sha256','source_scope','file_sha256','file_bytes',
+    'fixture_count','fixtures_sha256','calibration_sha256'))
+inference_science_names=frozenset((
+    'nba_dynamic.py','adaptive_models.py','data.py','availability.py','boxes.py',
+    'distributions.py','intervals.py','time_policy.py','compact_v3_adapter.py'))
+inference_hash_fields=(
+    'audit_sha256','source_pins_sha256','calibration_labels_sha256','cohort_sha256',
+    'source_ledger_sha256','model_sha256','historical_snapshot_sha256',
+    'historical_audit_sha256','file_sha256','fixtures_sha256','calibration_sha256')
+def schema_mismatch(path,manifest_bytes,raw,reason,missing=(),unexpected=()):
+    return {'status':'NOT_VERIFIED_SCHEMA_MISMATCH','path':str(manifest_rel),
+            'bytes':manifest_bytes,'sha256':hashlib.sha256(raw).hexdigest(),
+            'reference_count':0,'referenced_bytes':0,'reason':reason,
+            'missing_fields':sorted(missing),'unexpected_fields':sorted(unexpected)}
+def verify_inference_manifest(document,resolved,manifest_bytes,raw):
+    if set(document)!={'payload','sha256','hmac_sha256'}:
+        return schema_mismatch(resolved,manifest_bytes,raw,'INFERENCE_WRAPPER_KEYS_MISMATCH',
+            {'payload','sha256','hmac_sha256'}-set(document),set(document)-{'payload','sha256','hmac_sha256'})
+    payload=document.get('payload')
+    if not isinstance(payload,dict):
+        return schema_mismatch(resolved,manifest_bytes,raw,'INFERENCE_PAYLOAD_NOT_OBJECT')
+    missing=inference_payload_keys-set(payload); unexpected=set(payload)-inference_payload_keys
+    if missing or unexpected:
+        return schema_mismatch(resolved,manifest_bytes,raw,'INFERENCE_PAYLOAD_KEYS_MISMATCH',missing,unexpected)
+    if payload.get('format')!='NBA_V3_INFERENCE_ONLY_V1' or payload.get('league')!='NBA':
+        return schema_mismatch(resolved,manifest_bytes,raw,'INFERENCE_FORMAT_OR_LEAGUE_MISMATCH')
+    science=payload.get('science_pins')
+    if not isinstance(science,dict) or set(science)!=inference_science_names:
+        missing_science=inference_science_names-set(science) if isinstance(science,dict) else inference_science_names
+        extra_science=set(science)-inference_science_names if isinstance(science,dict) else set()
+        return schema_mismatch(resolved,manifest_bytes,raw,'INFERENCE_SCIENCE_PINS_SCHEMA_MISMATCH',missing_science,extra_science)
+    for name,value in science.items():
+        if not isinstance(value,str) or not re.fullmatch(r'[0-9a-f]{64}',value):
+            raise RuntimeError('V3_INFERENCE_SCIENCE_PIN_INVALID')
+    for name in inference_hash_fields:
+        if not isinstance(payload.get(name),str) or not re.fullmatch(r'[0-9a-f]{64}',payload[name]):
+            raise RuntimeError('V3_INFERENCE_HASH_FIELD_INVALID')
+    for name in ('cutoff_utc','created_at_utc','provider_queries','audit_count',
+                 'native_pin_count','cohort_count','file_bytes','fixture_count'):
+        value=payload.get(name)
+        if not isinstance(value,int) or isinstance(value,bool):
+            raise RuntimeError('V3_INFERENCE_INTEGER_FIELD_INVALID')
+    for name in ('native_source_verified_on_compiler','publication_enabled','source_cohort_parity'):
+        if type(payload.get(name)) is not bool:
+            raise RuntimeError('V3_INFERENCE_BOOLEAN_FIELD_INVALID')
+    if (payload['audit_count']!=155 or payload['native_pin_count']!=4399 or
+        payload['provider_queries']!=0 or payload['native_source_verified_on_compiler'] is not True or
+        payload['publication_enabled'] is not False or payload['source_cohort_parity'] is not True or
+        payload['cohort_count']<=0 or not 0<payload['fixture_count']<=155 or
+        not 0<payload['cutoff_utc']<=payload['created_at_utc'] or
+        payload['file_bytes']<=0 or payload['file_bytes']>5*1024*1024):
+        raise RuntimeError('V3_INFERENCE_MANIFEST_CONTRACT_INVALID')
+    if not isinstance(payload.get('season'),str) or not re.fullmatch(r'\d{4}/\d{4}',payload['season']):
+        raise RuntimeError('V3_INFERENCE_SEASON_INVALID')
+    if payload.get('source_scope')!='COMPILER_VERIFIED_COMPONENT_GENERATIONS':
+        raise RuntimeError('V3_INFERENCE_SOURCE_SCOPE_INVALID')
+    for name in ('sha256','hmac_sha256'):
+        if not isinstance(document.get(name),str) or not re.fullmatch(r'[0-9a-f]{64}',document[name]):
+            raise RuntimeError('V3_INFERENCE_WRAPPER_DIGEST_INVALID')
+    canonical=json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8')
+    if hashlib.sha256(canonical).hexdigest()!=document['sha256']:
+        raise RuntimeError('V3_INFERENCE_PAYLOAD_SHA256_MISMATCH')
+    sqlite_path=resolved.parent/'generation.sqlite'
+    if sqlite_path.is_symlink() or not sqlite_path.is_file():
+        raise RuntimeError('V3_INFERENCE_SQLITE_MISSING_OR_SYMLINK')
+    if root.resolve() not in sqlite_path.resolve(strict=True).parents:
+        raise RuntimeError('V3_INFERENCE_SQLITE_OUTSIDE_DATA_ROOT')
+    actual_size=sqlite_path.stat().st_size
+    if actual_size!=payload['file_bytes']:
+        raise RuntimeError('V3_INFERENCE_SQLITE_SIZE_MISMATCH')
+    actual_sha=digest(sqlite_path)
+    if actual_sha!=payload['file_sha256']:
+        raise RuntimeError('V3_INFERENCE_SQLITE_SHA256_MISMATCH')
+    uri=sqlite_path.resolve().as_uri()+'?mode=ro'
+    conn=sqlite3.connect(uri,uri=True,timeout=2.0)
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        if conn.execute('PRAGMA integrity_check').fetchall()!=[('ok',)]:
+            raise RuntimeError('V3_INFERENCE_SQLITE_INTEGRITY_FAILURE')
+        tables={row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        expected={'model_artifacts','fixture_inputs','calibration_state'}
+        if tables!=expected:
+            raise RuntimeError('V3_INFERENCE_SQLITE_TABLE_SCHEMA_MISMATCH')
+        for table in expected:
+            columns=conn.execute('PRAGMA table_info('+table+')').fetchall()
+            if [(c[1],c[2],c[5]) for c in columns]!=[('k','TEXT',1),('body','BLOB',0),('sha256','TEXT',0)]:
+                raise RuntimeError('V3_INFERENCE_SQLITE_COLUMN_SCHEMA_MISMATCH')
+        counts={table:conn.execute('SELECT count(*) FROM '+table).fetchone()[0] for table in expected}
+        if counts['model_artifacts']!=1 or counts['calibration_state']!=1 or counts['fixture_inputs']!=payload['fixture_count']:
+            raise RuntimeError('V3_INFERENCE_SQLITE_CARDINALITY_MISMATCH')
+    finally:
+        conn.close()
+    # HMAC key material is never emitted. Verify when the upload or admitted key is present.
+    key_candidates=(resolved.parent.parent/'key.upload',root/'v3-compact'/'.manifest.key')
+    hmac_status='NOT_CHECKED_KEY_UNAVAILABLE'
+    for key_path in key_candidates:
+        if key_path.is_symlink():
+            raise RuntimeError('V3_INFERENCE_HMAC_KEY_SYMLINK')
+        if not key_path.is_file():
+            continue
+        st=key_path.stat()
+        if st.st_size!=32 or st.st_mode&0o077:
+            raise RuntimeError('V3_INFERENCE_HMAC_KEY_PERMISSIONS_OR_SIZE')
+        key=key_path.read_bytes()
+        if len(key)!=32:
+            raise RuntimeError('V3_INFERENCE_HMAC_KEY_SIZE')
+        expected_hmac=hmac.new(key,canonical,hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_hmac,document['hmac_sha256']):
+            raise RuntimeError('V3_INFERENCE_HMAC_MISMATCH')
+        hmac_status='VERIFIED'
+        break
+    rel=sqlite_path.relative_to(root)
+    return {'status':'VERIFIED_V3_INFERENCE_MANIFEST','path':str(manifest_rel),
+            'bytes':manifest_bytes,'sha256':hashlib.sha256(raw).hexdigest(),
+            'payload_sha256':document['sha256'],'hmac_status':hmac_status,
+            'reference_count':1,'referenced_bytes':actual_size,
+            'verified_references':[{'path':str(rel),'bytes':actual_size,'sha256':actual_sha}],
+            'sqlite_integrity':'ok','sqlite_table_count':3,'fixture_count':counts['fixture_inputs']}
 def verify_manifest():
     candidate=root/manifest_rel
     cursor=root
@@ -40,6 +164,8 @@ def verify_manifest():
         raise RuntimeError('V3_MANIFEST_INVALID_UTF8_OR_JSON') from exc
     if not isinstance(document,(dict,list)):
         raise RuntimeError('V3_MANIFEST_TOP_LEVEL_TYPE_UNSUPPORTED')
+    if isinstance(document,dict) and ('payload' in document or 'hmac_sha256' in document):
+        return verify_inference_manifest(document,resolved,manifest_bytes,raw)
     path_keys=('path','relative_path','file','filename','archive_path')
     digest_keys=('sha256',)
     size_keys=('bytes','size_bytes','size')
