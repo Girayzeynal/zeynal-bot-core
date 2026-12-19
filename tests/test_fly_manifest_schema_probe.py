@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.fly_manifest_schema_probe import summarize_document
+from scripts.fly_manifest_schema_probe import summarize_document, summarize_node
 
 
 class ManifestSchemaProbeTests(unittest.TestCase):
@@ -38,6 +38,27 @@ class ManifestSchemaProbeTests(unittest.TestCase):
         )
         self.assertNotIn("secret/path", repr(summary))
         self.assertNotIn("private-value", repr(summary))
+
+    def test_nested_payload_schema_reports_structure_without_values(self):
+        payload = {
+            "artifacts": [{"relative_path": "private/archive.bin", "sha256": "secret-hash", "bytes": 42}],
+            "metadata": {"format": "private-format", "version": 3},
+        }
+        summary = summarize_node(payload)
+        rendered = repr(summary)
+        self.assertEqual(summary["type"], "object")
+        self.assertNotIn("private/archive.bin", rendered)
+        self.assertNotIn("secret-hash", rendered)
+        self.assertNotIn("private-format", rendered)
+        self.assertIn("relative_path", rendered)
+        self.assertIn("artifacts", rendered)
+
+    def test_nested_schema_respects_node_budget(self):
+        budget = {"nodes": 0, "truncated": False}
+        summary = summarize_node({"a": {"b": {"c": "value"}}}, budget=budget)
+        self.assertEqual(summary["type"], "object")
+        self.assertGreater(budget["nodes"], 0)
+        self.assertFalse(budget["truncated"])
 
 
 if __name__ == "__main__":
