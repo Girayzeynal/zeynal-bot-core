@@ -260,9 +260,23 @@ class NativeResultProbeTests(TestCase):
         self.assertEqual(
             result["predictions"]["invalid"]["REPORT_NATIVE_SCORE_CONFLICT"], 1)
         self.assertEqual(result["fixtures"]["mixed"], 1)
+        self.assertEqual(result["fixtures"]["with_verified"], 0)
         self.assertEqual(result["fields"]["final_scores"], 1)
         self.assertIn("REPORT_NATIVE_SCORE_CONFLICT", "\n".join(
             render_result_summary({"NBA": result})))
+
+    def test_verified_and_invalid_sibling_counts_fixture_as_verified(self):
+        rows = [
+            verdict_row("NBA", "fixture-C", (
+                "verified", "OK", {},
+            )),
+            verdict_row("NBA", "fixture-C", (
+                "invalid", "UNCODED_TypeError", {"at": "ledger.py:_result:42"},
+            )),
+        ]
+        result = tally(rows)["NBA"]
+        self.assertEqual(result["fixtures"]["mixed"], 1)
+        self.assertEqual(result["fixtures"]["with_verified"], 1)
 
     def test_fixture_aggregation_is_independent_of_row_order(self):
         rows = [
