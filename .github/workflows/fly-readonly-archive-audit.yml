@@ -88,12 +88,12 @@ jobs:
           # Only this short, bounded command crosses the Fly Machines exec API.
           # The audit source is fetched from the exact workflow commit and verified
           # against the runner-computed SHA-256 before execution.
-          REMOTE_COMMAND="sh -lc 'set -eu; command -v curl >/dev/null; command -v sha256sum >/dev/null; command -v python3 >/dev/null; p=/tmp/zeynal-readonly-audit.py; u=$REMOTE_URL; h=$SCRIPT_SHA256; curl -fLsS --retry 2 --max-time 30 \"\\$u\" -o \"\\$p\"; printf \"%s  %s\\\\n\" \"\\$h\" \"\\$p\" | sha256sum -c -; chmod 600 \"\\$p\"; set +e; python3 -B \"\\$p\"; rc=\\$?; if test -f /tmp/zeynal-readonly-audit-report.json; then cat /tmp/zeynal-readonly-audit-report.json; fi; exit \"\\$rc\"'"
+          REMOTE_COMMAND="sh -lc 'set -eu; command -v curl >/dev/null; command -v sha256sum >/dev/null; command -v python3 >/dev/null; p=/tmp/zeynal-readonly-audit.py; u=$REMOTE_URL; h=$SCRIPT_SHA256; curl -fLsS --retry 2 --max-time 30 \"\$u\" -o \"\$p\"; printf \"%s  %s\\n\" \"\$h\" \"\$p\" | sha256sum -c -; chmod 600 \"\$p\"; set +e; python3 -B \"\$p\"; rc=\$?; if test -f /tmp/zeynal-readonly-audit-report.json; then cat /tmp/zeynal-readonly-audit-report.json; fi; exit \"\$rc\"'"
           if (( ${#REMOTE_COMMAND} > 2048 )); then
             echo "REMOTE_EXEC_COMMAND_EXCEEDS_2048_BYTES; refusing Fly exec" >&2
             exit 52
           fi
-          printf 'REMOTE_EXEC_COMMAND_BYTES=%s\\n' "${#REMOTE_COMMAND}"
+          printf 'REMOTE_EXEC_COMMAND_BYTES=%s\n' "${#REMOTE_COMMAND}"
           flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- "$REMOTE_COMMAND" | tee /tmp/audit-report.json
 
           python3 - <<'PY'
