@@ -14,6 +14,9 @@ from unittest.mock import AsyncMock, patch
 from core.team_identity import digest
 from ledger_reports import LedgerReports, accuracy_command, compare_command, render_accuracy, render_compare
 from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inventory
+from hybrid_engine.ledger_result_probe import (
+    classify_result, render as render_result_summary, tally, verdict_row,
+)
 from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
 from live_analysis_ledger import LiveAnalysisLedger
 from prediction_ledger import PredictionLedger, PredictionRecord
