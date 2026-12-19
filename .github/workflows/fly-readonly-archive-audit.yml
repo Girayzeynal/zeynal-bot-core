@@ -81,6 +81,8 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           AUDIT_SOURCE_SHA: ${{ github.sha }}
+          AUDIT_RUN_ID: ${{ github.run_id }}
+          AUDIT_RUN_ATTEMPT: ${{ github.run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
@@ -95,17 +97,33 @@ jobs:
           # Only this short, bounded command crosses the Fly Machines exec API.
           # The audit source is fetched from the exact workflow commit and verified
           # against the runner-computed SHA-256 before execution.
-          REMOTE_COMMAND="sh -lc 'set -eu; command -v curl >/dev/null; command -v sha256sum >/dev/null; command -v python3 >/dev/null; p=/tmp/zeynal-readonly-audit.py; u=$REMOTE_URL; h=$SCRIPT_SHA256; curl -fLsS --retry 2 --max-time 30 \"\$u\" -o \"\$p\"; printf \"%s  %s\\n\" \"\$h\" \"\$p\" | sha256sum -c -; chmod 600 \"\$p\"; python3 -B \"\$p\"'"
+          [[ "$AUDIT_RUN_ID" =~ ^[0-9]{1,20}$ && "$AUDIT_RUN_ATTEMPT" =~ ^[0-9]{1,10}$ ]] || { echo "Invalid audit run identity" >&2; exit 53; }
+          REMOTE_COMMAND="sh -lc 'set -eu; command -v curl >/dev/null; command -v sha256sum >/dev/null; command -v python3 >/dev/null; p=/tmp/zeynal-readonly-audit.py; u=$REMOTE_URL; h=$SCRIPT_SHA256; r=$AUDIT_RUN_ID-$AUDIT_RUN_ATTEMPT; curl -fLsS --retry 2 --max-time 30 \"\$u\" -o \"\$p\"; printf \"%s  %s\\n\" \"\$h\" \"\$p\" | sha256sum -c - >&2; chmod 600 \"\$p\"; set +e; python3 -B \"\$p\" \"\$r\"; rc=\$?; set -e; printf \"AUDIT_REMOTE_EXIT_CODE=%s\\n\" \"\$rc\"; exit 0'"
           if (( ${#REMOTE_COMMAND} > 2048 )); then
             echo "REMOTE_EXEC_COMMAND_EXCEEDS_2048_BYTES; refusing Fly exec" >&2
             exit 52
           fi
           printf 'REMOTE_EXEC_COMMAND_BYTES=%s\n' "${#REMOTE_COMMAND}"
-          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- "$REMOTE_COMMAND" | tee /tmp/audit-report.json
+          flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- "$REMOTE_COMMAND" | tee /tmp/audit-remote-output.txt
 
           python3 - <<'PY'
           import json
-          report=json.load(open('/tmp/audit-report.json'))
+          from pathlib import Path
+          lines=Path('/tmp/audit-remote-output.txt').read_text(encoding='utf-8').splitlines()
+          exit_prefix='AUDIT_REMOTE_EXIT_CODE='
+          result_prefix='AUDIT_RESULT_JSON:'
+          exits=[line[len(exit_prefix):] for line in lines if line.startswith(exit_prefix)]
+          results=[line[len(result_prefix):] for line in lines if line.startswith(result_prefix)]
+          if len(exits)!=1 or not exits[0].isdigit():
+              raise SystemExit('REMOTE_AUDIT_EXIT_MARKER_MISSING_OR_AMBIGUOUS; refusing to parse output')
+          remote_exit=int(exits[0])
+          if remote_exit!=0:
+              if len(results)==1:
+                  print('REMOTE_AUDIT_FAILURE_SUMMARY:',results[0])
+              raise SystemExit(f'REMOTE_AUDIT_FAILED_EXIT_CODE_{remote_exit}')
+          if len(results)!=1:
+              raise SystemExit('REMOTE_AUDIT_JSON_MISSING_OR_AMBIGUOUS')
+          report=json.loads(results[0])
           summary={k:report.get(k) for k in (
             'status','files_scanned','archive_file_count','sqlite_database_count',
             'v3_manifest','nba_live_ledger_found','telegram_delivery_journal_found',
