@@ -64,6 +64,49 @@ def summarize_document(document):
     return summary
 
 
+def summarize_node(value, depth=0, budget=None):
+    """Return a bounded structural schema; never include scalar values."""
+    if budget is None:
+        budget = {"nodes": 0, "truncated": False}
+    budget["nodes"] += 1
+    if budget["nodes"] > 1000:
+        budget["truncated"] = True
+        return {"type": type_name(value), "truncated": True}
+    result = {"type": type_name(value)}
+    if depth >= 8:
+        if isinstance(value, (dict, list)):
+            result["children_truncated"] = True
+            budget["truncated"] = True
+        return result
+    if isinstance(value, dict):
+        keys = sorted(value.keys(), key=lambda item: str(item))
+        result["key_count"] = len(keys)
+        result["keys"] = []
+        for key in keys[:MAX_KEYS]:
+            result["keys"].append({
+                "key": key,
+                "schema": summarize_node(value[key], depth + 1, budget),
+            })
+        if len(keys) > MAX_KEYS:
+            result["keys_truncated"] = True
+            budget["truncated"] = True
+    elif isinstance(value, list):
+        counts = {}
+        for item in value:
+            kind = type_name(item)
+            counts[kind] = counts.get(kind, 0) + 1
+        result["item_count"] = len(value)
+        result["item_type_counts"] = counts
+        result["item_schema_samples"] = [
+            summarize_node(item, depth + 1, budget)
+            for item in value[:MAX_LIST_SAMPLES]
+        ]
+        if len(value) > MAX_LIST_SAMPLES:
+            result["samples_truncated"] = True
+            budget["truncated"] = True
+    return result
+
+
 def main():
     candidate = ROOT / RELATIVE_MANIFEST
     cursor = ROOT
@@ -81,12 +124,16 @@ def main():
     document = json.loads(raw.decode("utf-8"))
     if not isinstance(document, (dict, list)):
         raise RuntimeError("MANIFEST_TOP_LEVEL_TYPE_UNSUPPORTED")
+    schema_budget = {"nodes": 0, "truncated": False}
+    payload_schema = summarize_node(document.get("payload"), budget=schema_budget) if isinstance(document, dict) and "payload" in document else None
     result = {
         "status": "MANIFEST_SCHEMA_SUMMARY",
         "path": str(RELATIVE_MANIFEST),
         "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
         **summarize_document(document),
+        "payload_schema": payload_schema,
+        "payload_schema_truncated": schema_budget["truncated"],
         "manifest_values_emitted": False,
         "production_data_modified": False,
     }
