@@ -32,6 +32,12 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
         path.write_text(json.dumps({"files": entries}), encoding="utf-8")
         return path
 
+    def write_manifest_document(self, document):
+        path = self.root / MANIFEST_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
     def add_reference(self, rel, data):
         target = self.root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -64,6 +70,55 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
         self.assertTrue(summary["sqlite_audit_complete"])
         self.assertTrue(summary["all_production_sqlite_files_unchanged"])
         self.assertTrue(summary["v3_manifest_references_verified"])
+
+    def test_v3_manifest_schema_mismatch_is_reported_not_raised(self):
+        pin = "0" * 64
+        science_names = (
+            "adaptive_models.py", "availability.py", "boxes.py",
+            "compact_v3_adapter.py", "data.py", "distributions.py",
+            "intervals.py", "nba_dynamic.py", "time_policy.py",
+        )
+        payload = {
+            "audit_count": 0, "audit_sha256": pin,
+            "calibration_labels_sha256": pin, "calibration_sha256": pin,
+            "cohort_count": 0, "cohort_sha256": pin, "created_at_utc": 1,
+            "cutoff_utc": 1, "file_bytes": 1, "file_sha256": pin,
+            "fixture_count": 0, "fixtures_sha256": pin, "format": "V3",
+            "historical_audit_sha256": pin, "historical_snapshot_sha256": pin,
+            "league": "NBA", "model_sha256": pin, "native_pin_count": 0,
+            "native_source_verified_on_compiler": False, "provider_queries": 0,
+            "publication_enabled": False,
+            "science_pins": {name: pin for name in science_names},
+            "season": "2026/27", "source_cohort_parity": False,
+            "source_ledger_sha256": pin, "source_pins_sha256": pin,
+            "source_scope": "test",
+        }
+        self.write_manifest_document({
+            "hmac_sha256": pin, "payload": payload, "sha256": pin,
+        })
+
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        line = next(
+            line for line in result.stdout.splitlines()
+            if line.startswith("AUDIT_RESULT_JSON:")
+        )
+        summary = json.loads(line.split(":", 1)[1])
+        self.assertEqual(summary["status"], "NOT_VERIFIED_SCHEMA_MISMATCH")
+        self.assertFalse(summary["v3_manifest_references_verified"])
+        self.assertFalse(summary["sqlite_audit_complete"])
+        self.assertEqual(
+            summary["v3_manifest"]["reason"],
+            "MANIFEST_HAS_NO_EXPLICIT_PATH_SIZE_SHA256_REFERENCES",
+        )
+        self.assertNotIn("RuntimeError", result.stderr)
+        report = Path(f"/tmp/zeynal-readonly-audit-report-{self.run_key}.json")
+        self.addCleanup(lambda: report.unlink(missing_ok=True))
+        self.assertTrue(report.is_file())
+        self.assertEqual(
+            json.loads(report.read_text(encoding="utf-8"))["status"],
+            "NOT_VERIFIED_SCHEMA_MISMATCH",
+        )
 
     def test_corrupt_sqlite_fails_closed(self):
         ref = self.add_reference("payload.bin", b"ok")
