@@ -17,6 +17,9 @@ from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inven
 from hybrid_engine.ledger_result_probe import (
     classify_result, render as render_result_summary, tally, verdict_row,
 )
+from hybrid_engine.ledger_shape_diag import (
+    identity_diff, quarters_shape, shape_key,
+)
 from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
 from live_analysis_ledger import LiveAnalysisLedger
 from prediction_ledger import PredictionLedger, PredictionRecord
@@ -81,6 +84,9 @@ class ReadOnlyLedgerTests(TestCase):
         self.assertEqual(row['result_predictions']['verified'],1)
         self.assertEqual(row['result_fixtures']['verified_only'],1)
         self.assertEqual(row['result_predictions']['invalid'],0)
+        self.assertEqual(
+            row["quarter_shapes"], {"SYNTHETIC_V0|None": 1}
+        )
         self.assertTrue(report['query_read_only'])
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(),before)
 
@@ -227,6 +233,89 @@ class NativeResultProbeTests(TestCase):
             event["date"] = "2026-10-26T23:00:00Z"
         verdict = self._classify_mutation(mutate)
         self.assertEqual(verdict[1], "REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH")
+
+    def test_no_fixture_match_reports_canonical_identity_difference(self):
+        def mutate(record):
+            event = record["source_fixture"][0]
+            event["date"] = "2026-10-26T23:00:00Z"
+        verdict = self._classify_mutation(mutate)
+        self.assertEqual(
+            verdict[1],
+            "REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH",
+        )
+        self.assertEqual(
+            verdict[2]["identity"]["label"],
+            "DIFFERS_start_ts_utc",
+        )
+        self.assertEqual(
+            verdict[2]["identity"]["provider_id_candidates"], 1,
+        )
+
+    def test_shape_labels_are_bounded_and_do_not_expose_values(self):
+        self.assertEqual(
+            quarters_shape({"home": [1, 2, 3, 4], "away": [5, 6, 7, 8]}),
+            "dict:home_away(list[4]:flat,list[4]:flat)",
+        )
+        self.assertEqual(
+            shape_key("V3", [[1, 2], [3, 4]]),
+            "V3|list[2x2]",
+        )
+        self.assertEqual(
+            shape_key("V3", list(range(20))),
+            "V3|list[20]:flat:truncated",
+        )
+
+    def test_identity_diff_checks_all_candidates_and_strict_types(self):
+        forecast = {
+            "provider_fixture_ids": ["EU2026_1"],
+            "fixture_start_utc": 100,
+            "home": {"provider_id": "H"},
+            "away": {"provider_id": "A"},
+        }
+        context = {
+            "provider": "EUROLEAGUE_LIVE",
+            "league": "EuroLeague",
+            "season_start_year": 2026,
+        }
+        fixtures = [
+            {
+                "provider_fixture_ids": ["EU2026_1"],
+                "provider": "EUROLEAGUE_LIVE",
+                "league": "EuroLeague",
+                "season_start_year": 2026,
+                "start_ts_utc": 101,
+                "home_team_id": "H",
+                "away_team_id": "A",
+            },
+            {
+                "provider_fixture_ids": ["EU2026_1"],
+                "provider": "EUROLEAGUE_LIVE",
+                "league": "EuroLeague",
+                "season_start_year": 2026,
+                "start_ts_utc": 100,
+                "home_team_id": "H",
+                "away_team_id": "A",
+            },
+        ]
+        label, detail = identity_diff(fixtures, forecast, context)
+        self.assertEqual(label, "COMPARED_FIELDS_EQUAL_UNEXPLAINED")
+        self.assertEqual(detail["provider_id_candidates"], 2)
+        self.assertEqual(detail["candidates_differing"], {"start_ts_utc": 1})
+        fixtures[1]["start_ts_utc"] = "100"
+        label, detail = identity_diff(fixtures, forecast, context)
+        self.assertEqual(label, "TYPE_MISMATCH_start_ts_utc")
+
+    def test_identity_diff_rejects_duplicate_provider_ids_without_raising(self):
+        label, detail = identity_diff(
+            [], {"provider_fixture_ids": ["x", "x"]},
+            {"provider": "P", "league": "L", "season_start_year": 2026},
+        )
+        self.assertEqual(label, "EMPTY_PAYLOAD")
+        label, detail = identity_diff(
+            [{}], {"provider_fixture_ids": ["x", "x"]},
+            {"provider": "P", "league": "L", "season_start_year": 2026},
+        )
+        self.assertEqual(label, "FORECAST_PROVIDER_IDS_MALFORMED")
 
     def test_real_archive_catalog_identifies_native_score_conflict(self):
         def mutate(record):
