@@ -82,7 +82,7 @@ class ReadOnlyLedgerTests(TestCase):
         code,stage=report_failure(ValueError('COMMIT_PROOF_CONFLICT'))
         self.assertEqual(code,'REPORT_COMMIT_PROOF_CONFLICT')
         self.assertEqual(stage,'commit_receipt_validation')
-        code,stage=_report_failure(ValueError('NATIVE_SCORE_CONFLICT'))
+        code,stage=report_failure(ValueError('NATIVE_SCORE_CONFLICT'))
         self.assertEqual(code,'REPORT_NATIVE_SCORE_CONFLICT')
         self.assertEqual(stage,'native_final_validation')
         code,stage=report_failure(sqlite3.OperationalError('SECRET_DATABASE_PATH'))
