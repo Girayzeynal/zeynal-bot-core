@@ -354,6 +354,19 @@ class NativeResultProbeTests(TestCase):
         self.assertIn("REPORT_NATIVE_SCORE_CONFLICT", "\n".join(
             render_result_summary({"NBA": result})))
 
+    def test_identity_labels_are_rendered_as_bounded_counts(self):
+        rows = [
+            verdict_row("EUROLEAGUE", "fixture-X", (
+                "invalid", "REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH",
+                {"identity": {"label": "DIFFERS_start_ts_utc",
+                              "provider_id_candidates": 2}},
+            )),
+        ]
+        summary = tally(rows)
+        rendered = "\n".join(render_result_summary(summary))
+        self.assertIn("kimlik teşhisi: DIFFERS_start_ts_utc 1", rendered)
+        self.assertNotIn("fixture-X", rendered)
+
     def test_verified_and_invalid_sibling_counts_fixture_as_verified(self):
         rows = [
             verdict_row("NBA", "fixture-C", (

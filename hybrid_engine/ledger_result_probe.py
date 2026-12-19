@@ -268,4 +268,11 @@ def render(summary, *, max_reasons=8, max_locations=3):
                     for name, count in entry["probe_failures"].most_common(3)
                 )
             )
+        if entry["identity"]:
+            lines.append(
+                "  kimlik teşhisi: " + ", ".join(
+                    f"{label} {count}"
+                    for label, count in entry["identity"].most_common(3)
+                )
+            )
     return lines
