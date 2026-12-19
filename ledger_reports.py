@@ -235,6 +235,31 @@ class LedgerReports:
                     if receipt_pin != pin or not forecast["created_at_utc"] <= completed < deadline_utc:
                         item["receipt_conflicts"] += 1
                         continue
+                    if forecast.get("scope") != "REGULATION_ONLY":
+                        raise ValueError("REPORT_FORECAST_SCOPE")
+                    if league == "NBA":
+                        ids = forecast["provider_fixture_ids"]
+                        identity = dict(
+                            provider="ESPN", league="NBA",
+                            season_start_year=int(forecast["season"].split("/")[0]),
+                            start_ts_utc=forecast["fixture_start_utc"],
+                            home_team_id=forecast["home"]["provider_id"],
+                            away_team_id=forecast["away"]["provider_id"],
+                        )
+                        if digest(identity) != fixture or not ids or any(
+                            not isinstance(value, str) or not value.isascii() or not value.isdigit()
+                            for value in ids
+                        ):
+                            raise ValueError("REPORT_NATIVE_FIXTURE_IDENTITY")
+                    generated = forecast.get("prediction_generated_at_utc")
+                    if generated is not None and (
+                        type(generated) is not int or not 0 < generated <= forecast["created_at_utc"]
+                    ):
+                        raise ValueError("REPORT_GENERATION_AFTER_SNAPSHOT")
+                    scores = [forecast["prediction"][side] for side in ("home", "away")]
+                    if not all(type(value) in (int, float) and math.isfinite(value) and value >= 0
+                               for value in scores):
+                        raise ValueError("REPORT_SCORE_REQUIRED")
                     item["matching_receipts"] += 1
                 except (ValueError, KeyError, TypeError, sqlite3.Error):
                     item["receipt_conflicts"] += 1
