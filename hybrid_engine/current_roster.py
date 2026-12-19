@@ -631,10 +631,15 @@ class CurrentRosterReview:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
                     base['official_http_status']=self.last_source_failure['http_status']
-                    if stage=='INDEX_FETCH' and self.last_source_failure['http_status']==403:
-                        base['official_code']='ROSTER_INDEX_HTTP_403_ACCESS_DENIED'
-                        base.setdefault('index_failure',dict(stage='INDEX_FETCH',http_status=403,
-                            fallback='NO_VERIFIED_FALLBACK_USED'))
+                    if stage=='INDEX_FETCH' and self.last_source_failure['http_status'] in (401,403):
+                        status=self.last_source_failure['http_status']
+                        base['official_code']=(
+                            'ROSTER_INDEX_HTTP_401_AUTHENTICATION_FAILED' if status==401 else
+                            'ROSTER_INDEX_HTTP_403_ACCESS_DENIED')
+                        base.setdefault('index_failure',dict(
+                            stage='INDEX_FETCH',http_status=status,
+                            fallback=('NOT_ATTEMPTED_NON_403' if status==401 else
+                                      'NO_VERIFIED_FALLBACK_USED')))
                 base['warnings'].append('OFFICIAL_REPORT_UNAVAILABLE_OR_UNVERIFIED')
             now = int(self.clock()); base['observed_at_utc'] = now
             base['valid_until_utc'] = min([context['fixture_start_utc'], now+TTL]+
