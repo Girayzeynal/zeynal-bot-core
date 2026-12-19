@@ -3,6 +3,17 @@ from pathlib import Path
 
 root=Path('/data')
 report=Path('/tmp/zeynal-readonly-audit-report.json')
+previous=Path('/tmp/zeynal-readonly-audit-report.previous-reviewed.json')
+if report.exists():
+    try:
+        prior=json.loads(report.read_text(encoding='utf-8'))
+    except Exception as exc:
+        raise RuntimeError('EXISTING_AUDIT_REPORT_INVALID_REFUSING_TO_OVERWRITE') from exc
+    if prior.get('status')!='READ_ONLY_AUDIT_FINISHED':
+        raise RuntimeError('EXISTING_AUDIT_REPORT_NOT_COMPLETED_REFUSING_TO_OVERWRITE')
+    if previous.exists():
+        raise RuntimeError('PREVIOUS_REVIEWED_REPORT_ALREADY_EXISTS_REFUSING_TO_OVERWRITE')
+    report.replace(previous)
 def digest(path):
     h=hashlib.sha256()
     with path.open('rb') as stream:
