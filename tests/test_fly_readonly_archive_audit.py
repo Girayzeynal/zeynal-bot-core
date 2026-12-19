@@ -201,6 +201,15 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
                          str(MANIFEST_REL.parent / "generation.sqlite"))
         self.assertEqual(manifest["sqlite_integrity"], "ok")
 
+    def test_v3_inference_manifest_rejects_generation_file_pin_mismatch(self):
+        self.write_inference_package()
+        db_path = self.root / MANIFEST_REL.parent / "generation.sqlite"
+        with db_path.open("ab") as stream:
+            stream.write(b"tamper")
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("V3_INFERENCE_SQLITE_SIZE_MISMATCH", result.stderr)
+
     def test_v3_inference_manifest_missing_field_reports_schema_mismatch(self):
         self.write_inference_package()
         path = self.root / MANIFEST_REL
