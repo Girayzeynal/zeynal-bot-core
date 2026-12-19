@@ -162,11 +162,11 @@ try:
     tmp.replace(report)
     print(json.dumps({'status':result['status'],'files_scanned':count,
         'archive_file_count':len(archives),'sqlite_database_count':len(db_reports),
-        'v3_manifest_path':manifest_report['path'],
-        'v3_manifest_reference_count':manifest_report['reference_count'],
+        'v3_manifest':{k:manifest_report[k] for k in ('path','bytes','sha256','reference_count','referenced_bytes')},
         'v3_manifest_references_verified':True,
         'nba_live_ledger_found':ledger,'telegram_delivery_journal_found':journal,
-        'sqlite_integrity_failures':len(bad),'all_production_sqlite_files_unchanged':unchanged}))
+        'sqlite_integrity_failures':len(bad),'all_production_sqlite_files_unchanged':unchanged,
+        'device_verification':'NOT_RUN_IN_THIS_PASS'}))
     if bad or not ledger:
         sys.exit(2)
 except Exception as exc:
