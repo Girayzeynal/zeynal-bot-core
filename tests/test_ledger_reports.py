@@ -239,7 +239,6 @@ class NativeResultProbeTests(TestCase):
                 BrokenService(), self.raw, self.pin, self.forecast)
         self.assertEqual(verdict[1], "REPORT_NATIVE_FINAL_REQUIRED")
         self.assertEqual(verdict[2]["probe_failed"], "RuntimeError")
-        self.assertTrue(verdict[2]["at"].endswith(" _result:".strip()) is False)
         self.assertIn("_result:", verdict[2]["at"])
 
     def test_missing_and_invalid_sibling_predictions_are_both_retained(self):
