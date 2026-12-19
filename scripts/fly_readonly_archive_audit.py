@@ -2,18 +2,12 @@ import hashlib,json,os,re,sqlite3,sys,tempfile,traceback
 from pathlib import Path
 
 root=Path('/data')
-report=Path('/tmp/zeynal-readonly-audit-report.json')
-previous=Path('/tmp/zeynal-readonly-audit-report.previous-reviewed.json')
+if len(sys.argv)!=2 or not re.fullmatch(r'[0-9]{1,20}-[0-9]{1,10}',sys.argv[1]):
+    raise SystemExit('INVALID_AUDIT_RUN_KEY_REFUSING_TO_RUN')
+run_key=sys.argv[1]
+report=Path(f'/tmp/zeynal-readonly-audit-report-{run_key}.json')
 if report.exists():
-    try:
-        prior=json.loads(report.read_text(encoding='utf-8'))
-    except Exception as exc:
-        raise RuntimeError('EXISTING_AUDIT_REPORT_INVALID_REFUSING_TO_OVERWRITE') from exc
-    if prior.get('status')!='READ_ONLY_AUDIT_FINISHED':
-        raise RuntimeError('EXISTING_AUDIT_REPORT_NOT_COMPLETED_REFUSING_TO_OVERWRITE')
-    if previous.exists():
-        raise RuntimeError('PREVIOUS_REVIEWED_REPORT_ALREADY_EXISTS_REFUSING_TO_OVERWRITE')
-    report.replace(previous)
+    raise RuntimeError('AUDIT_REPORT_ALREADY_EXISTS_FOR_THIS_RUN_REFUSING_TO_OVERWRITE')
 def digest(path):
     h=hashlib.sha256()
     with path.open('rb') as stream:
@@ -160,13 +154,13 @@ try:
     tmp=report.with_suffix('.json.tmp')
     tmp.write_text(json.dumps(result,ensure_ascii=False,sort_keys=True),encoding='utf-8')
     tmp.replace(report)
-    print(json.dumps({'status':result['status'],'files_scanned':count,
+    print('AUDIT_RESULT_JSON:'+json.dumps({'status':result['status'],'files_scanned':count,
         'archive_file_count':len(archives),'sqlite_database_count':len(db_reports),
         'v3_manifest':{k:manifest_report[k] for k in ('path','bytes','sha256','reference_count','referenced_bytes')},
         'v3_manifest_references_verified':True,
         'nba_live_ledger_found':ledger,'telegram_delivery_journal_found':journal,
         'sqlite_integrity_failures':len(bad),'all_production_sqlite_files_unchanged':unchanged,
-        'device_verification':'NOT_RUN_IN_THIS_PASS'}))
+        'device_verification':'NOT_RUN_IN_THIS_PASS'},ensure_ascii=False,sort_keys=True))
     if bad or not ledger:
         sys.exit(2)
 except Exception as exc:
