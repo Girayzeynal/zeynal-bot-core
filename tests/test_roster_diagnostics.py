@@ -132,7 +132,7 @@ class RosterDiagnosticTests(TestCase):
         self.assertEqual(result['official_http_status'],403)
         self.assertEqual(result['official_code'],'ROSTER_INDEX_HTTP_403_ACCESS_DENIED')
         self.assertIn('https://www.nba.com/players/injury-report',calls)
-        self.assertEqual(result['index_failure']['fallback'],'NO_VERIFIED_FALLBACK_USED')
+        self.assertEqual(result['index_failure']['fallback'],'OFFICIAL_SEASON_INDEX_AND_NBA_COM_INDEX_HTTP_403')
 
     def test_pdf_failure_is_distinguished_from_index_failure(self):
         self.fake.fail.add(f.PDF_URL); r=self.service.review(self.context)
