@@ -103,6 +103,7 @@ def summarize_node(value, depth=0, budget=None):
         ]
         if len(value) > MAX_LIST_SAMPLES:
             result["samples_truncated"] = True
+            budget["truncated"] = True
     return result
 
 
