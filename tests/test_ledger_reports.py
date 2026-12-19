@@ -154,3 +154,117 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
         self.assertNotIn('SECRET_MUST_NOT_APPEAR',reply.call_args.args[0])
         self.assertIn('REPORT_SQLITE_READ_FAILED',reply.call_args.args[0])
         self.assertIn('Aşama: archive_read',reply.call_args.args[0])
+
+
+
+class NativeResultProbeTests(TestCase):
+    """Exercise the classifier against the real archive_catalog implementation."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "probe.sqlite"
+        fixture(self.path)
+        self.service = LedgerReports(self.path)
+        with sqlite3.connect(self.path) as db:
+            self.raw, self.pin = db.execute(
+                "SELECT payload,sha256 FROM verified_analysis_results "
+                "WHERE league='NBA'"
+            ).fetchone()
+            snapshot_raw, snapshot_pin, league, fixture_id, model = db.execute(
+                "SELECT payload,sha256,league,fixture_id,model_digest "
+                "FROM live_analysis_snapshots WHERE league='NBA'"
+            ).fetchone()
+        self.forecast = LiveAnalysisLedger._decode(
+            snapshot_raw, snapshot_pin,
+            expected=(league, fixture_id, model),
+        )
+
+    def _classify_mutation(self, mutate):
+        record = json.loads(self.raw)
+        mutate(record)
+        record["source_fixture_sha256"] = digest(record["source_fixture"])
+        raw = json.dumps(record, separators=(",", ":"), sort_keys=True)
+        with patch("time.time", return_value=NOW):
+            return classify_result(
+                self.service, raw, digest(record), self.forecast)
+
+    def test_real_archive_catalog_accepts_native_final(self):
+        with patch("time.time", return_value=NOW):
+            verdict = classify_result(
+                self.service, self.raw, self.pin, self.forecast)
+        self.assertEqual(verdict[0], "verified")
+        self.assertEqual(verdict[1], "OK")
+
+    def test_real_archive_catalog_explains_non_completed_fixture(self):
+        def mutate(record):
+            event = record["source_fixture"][0]
+            for status in (
+                event["status"]["type"],
+                event["competitions"][0]["status"]["type"],
+            ):
+                status.update(state="pre", completed=False, name="STATUS_SCHEDULED")
+        verdict = self._classify_mutation(mutate)
+        self.assertEqual(verdict[1], "REPORT_NATIVE_FINAL_REQUIRED/NOT_COMPLETED")
+
+    def test_real_archive_catalog_explains_missing_periods(self):
+        def mutate(record):
+            event = record["source_fixture"][0]
+            for competitor in event["competitions"][0]["competitors"]:
+                competitor["linescores"] = None
+        verdict = self._classify_mutation(mutate)
+        self.assertEqual(verdict[1], "REPORT_NATIVE_FINAL_REQUIRED/NO_PERIODS")
+
+    def test_real_archive_catalog_explains_canonical_fixture_mismatch(self):
+        def mutate(record):
+            event = record["source_fixture"][0]
+            event["date"] = "2026-10-26T23:00:00Z"
+        verdict = self._classify_mutation(mutate)
+        self.assertEqual(verdict[1], "REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH")
+
+    def test_real_archive_catalog_identifies_native_score_conflict(self):
+        def mutate(record):
+            record["final_with_ot"][0] += 1
+        verdict = self._classify_mutation(mutate)
+        self.assertEqual(verdict[1], "REPORT_NATIVE_SCORE_CONFLICT")
+        self.assertIn("final_scores", verdict[2]["fields"])
+
+    def test_probe_failure_preserves_original_result_verdict_and_location(self):
+        class BrokenService:
+            def _result(self, raw, pin, forecast):
+                raise ValueError("REPORT_NATIVE_FINAL_REQUIRED")
+
+        with patch(__name__ + ".archive_catalog", side_effect=RuntimeError("probe")):
+            verdict = classify_result(
+                BrokenService(), self.raw, self.pin, self.forecast)
+        self.assertEqual(verdict[1], "REPORT_NATIVE_FINAL_REQUIRED")
+        self.assertEqual(verdict[2]["probe_failed"], "RuntimeError")
+        self.assertTrue(verdict[2]["at"].endswith(" _result:".strip()) is False)
+        self.assertIn("_result:", verdict[2]["at"])
+
+    def test_missing_and_invalid_sibling_predictions_are_both_retained(self):
+        rows = [
+            verdict_row("NBA", "fixture-A", ("missing", "NO_RESULT_ROW", {})),
+            verdict_row("NBA", "fixture-A", (
+                "invalid", "REPORT_NATIVE_SCORE_CONFLICT",
+                {"fields": ["final_scores"], "at": "ledger.py:_result:42"},
+            )),
+        ]
+        result = tally(rows)["NBA"]
+        self.assertEqual(result["predictions"]["missing"], 1)
+        self.assertEqual(
+            result["predictions"]["invalid"]["REPORT_NATIVE_SCORE_CONFLICT"], 1)
+        self.assertEqual(result["fixtures"]["mixed"], 1)
+        self.assertEqual(result["fields"]["final_scores"], 1)
+        self.assertIn("REPORT_NATIVE_SCORE_CONFLICT", "\n".join(
+            render_result_summary({"NBA": result})))
+
+    def test_fixture_aggregation_is_independent_of_row_order(self):
+        rows = [
+            verdict_row("NBA", "fixture-B", ("missing", "NO_RESULT_ROW", {})),
+            verdict_row("NBA", "fixture-B", ("invalid", "UNCODED_TypeError", {})),
+        ]
+        forward = tally(rows)["NBA"]["fixtures"]
+        reverse = tally(list(reversed(rows)))["NBA"]["fixtures"]
+        self.assertEqual(forward, reverse)
+        self.assertEqual(forward["mixed"], 1)
