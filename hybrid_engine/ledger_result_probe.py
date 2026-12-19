@@ -176,7 +176,7 @@ def tally(rows):
             "exceptions": Counter(),
             "fixtures": {
                 "total": 0, "verified_only": 0, "invalid_only": 0,
-                "missing_only": 0, "mixed": 0,
+                "missing_only": 0, "mixed": 0, "with_verified": 0,
             },
         })
 
@@ -199,6 +199,8 @@ def tally(rows):
     for (league, _fixture_id), categories in fixture_categories.items():
         counts = output[league]["fixtures"]
         counts["total"] += 1
+        if "verified" in categories:
+            counts["with_verified"] += 1
         if len(categories) > 1:
             counts["mixed"] += 1
         elif categories == {"verified"}:
