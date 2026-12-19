@@ -189,6 +189,7 @@ class LedgerReports:
             return dict(status="ARCHIVE_UNAVAILABLE", leagues=empty, query_read_only=True)
         if self.path.resolve() != self.path:
             raise ValueError("REPORT_SYMLINK_REFUSED")
+        scanned = 0
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True, timeout=.2)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
@@ -211,44 +212,44 @@ class LedgerReports:
                 ORDER BY s.league,s.fixture_id,s.model_digest
                 LIMIT ?
             """
-            rows = db.execute(sql, (MAX_ROWS + 1,)).fetchall()
-        if len(rows) > MAX_ROWS:
-            raise ValueError("REPORT_SCAN_LIMIT")
-        for row in rows:
-            (league, fixture, model, raw, pin, receipt_pin, completed,
-             outcome, outcome_pin, size, outcome_size) = row
-            if league not in empty:
-                continue
-            item = empty[league]
-            item["total_forecasts"] += 1
-            if size is None or size > MAX_PAYLOAD_BYTES or (outcome_size or 0) > MAX_PAYLOAD_BYTES:
-                item["invalid_snapshot_records"] += 1
-                continue
-            if receipt_pin is None:
-                item["missing_receipts"] += 1
-                continue
-            try:
-                forecast = LiveAnalysisLedger._decode(raw, pin, expected=(league, fixture, model))
-                deadline = forecast.get("record_deadline_utc", forecast["fixture_start_utc"])
-                if receipt_pin != pin or not forecast["created_at_utc"] <= completed < deadline:
-                    item["receipt_conflicts"] += 1
+            for row in db.execute(sql, (MAX_ROWS + 1,)):
+                scanned += 1
+                if scanned > MAX_ROWS:
+                    raise ValueError("REPORT_SCAN_LIMIT")
+                (league, fixture, model, raw, pin, receipt_pin, completed,
+                 outcome, outcome_pin, size, outcome_size) = row
+                if league not in empty:
                     continue
-                item["matching_receipts"] += 1
-            except (ValueError, KeyError, TypeError, sqlite3.Error):
-                item["receipt_conflicts"] += 1
-                item["invalid_snapshot_records"] += 1
-                continue
-            if outcome is None:
-                continue
-            try:
-                result = self._result(outcome, outcome_pin, forecast)
-                if result["observed_at_utc"] <= forecast["fixture_start_utc"]:
-                    raise ValueError("REPORT_FINAL_BEFORE_TIPOFF")
-                item["verified_finals"] += 1
-            except (ValueError, KeyError, TypeError, sqlite3.Error, OSError, RuntimeError):
-                item["invalid_final_records"] += 1
+                item = empty[league]
+                item["total_forecasts"] += 1
+                if size is None or size > MAX_PAYLOAD_BYTES or (outcome_size or 0) > MAX_PAYLOAD_BYTES:
+                    item["invalid_snapshot_records"] += 1
+                    continue
+                if receipt_pin is None:
+                    item["missing_receipts"] += 1
+                    continue
+                try:
+                    forecast = LiveAnalysisLedger._decode(raw, pin, expected=(league, fixture, model))
+                    deadline_utc = forecast.get("record_deadline_utc", forecast["fixture_start_utc"])
+                    if receipt_pin != pin or not forecast["created_at_utc"] <= completed < deadline_utc:
+                        item["receipt_conflicts"] += 1
+                        continue
+                    item["matching_receipts"] += 1
+                except (ValueError, KeyError, TypeError, sqlite3.Error):
+                    item["receipt_conflicts"] += 1
+                    item["invalid_snapshot_records"] += 1
+                    continue
+                if outcome is None:
+                    continue
+                try:
+                    result = self._result(outcome, outcome_pin, forecast)
+                    if result["observed_at_utc"] <= forecast["fixture_start_utc"]:
+                        raise ValueError("REPORT_FINAL_BEFORE_TIPOFF")
+                    item["verified_finals"] += 1
+                except (ValueError, KeyError, TypeError, sqlite3.Error, OSError, RuntimeError):
+                    item["invalid_final_records"] += 1
         return dict(status="READ_ONLY_COHORT_INVENTORY", leagues=empty,
-                    scanned_forecasts=len(rows), query_read_only=True)
+                    scanned_forecasts=scanned, query_read_only=True)
 
 
 def render_accuracy(report):
@@ -340,6 +341,10 @@ async def _reply(update,context,league,fixture,renderer):
     service=context.application.bot_data['ledger_reports']
     try:
         report=await asyncio.to_thread(service.read,league,fixture)
+        if report.get("status") != "VERIFIED_LIVE_REPORT":
+            status = report.get("status")
+            code = "REPORT_ARCHIVE_UNAVAILABLE" if status == "ARCHIVE_UNAVAILABLE" else "REPORT_SCHEMA_UNAVAILABLE"
+            raise ValueError(code)
         text=getattr(service,renderer.__name__,renderer)(report)
     except (ValueError,KeyError,TypeError,sqlite3.Error,OSError,RuntimeError) as exc:
         code, stage = _report_failure(exc)
