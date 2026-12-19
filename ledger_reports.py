@@ -190,6 +190,7 @@ class LedgerReports:
         if self.path.resolve() != self.path:
             raise ValueError("REPORT_SYMLINK_REFUSED")
         scanned = 0
+        verified_final_fixtures = {name: set() for name in empty}
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True, timeout=.2)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
@@ -245,7 +246,9 @@ class LedgerReports:
                     result = self._result(outcome, outcome_pin, forecast)
                     if result["observed_at_utc"] <= forecast["fixture_start_utc"]:
                         raise ValueError("REPORT_FINAL_BEFORE_TIPOFF")
-                    item["verified_finals"] += 1
+                    if fixture not in verified_final_fixtures[league]:
+                        verified_final_fixtures[league].add(fixture)
+                        item["verified_finals"] += 1
                 except (ValueError, KeyError, TypeError, sqlite3.Error, OSError, RuntimeError):
                     item["invalid_final_records"] += 1
         return dict(status="READ_ONLY_COHORT_INVENTORY", leagues=empty,
