@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 from core.team_identity import digest
 from ledger_reports import LedgerReports, accuracy_command, compare_command, render_accuracy, render_compare
+from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inventory
+from hybrid_engine.production_parity import accuracy_command as production_accuracy_command
 from live_analysis_ledger import LiveAnalysisLedger
 from prediction_ledger import PredictionLedger, PredictionRecord
 from season_archive_inventory import archive_catalog
@@ -59,6 +61,33 @@ class ReadOnlyLedgerTests(TestCase):
         service=LedgerReports(self.path)
         for _ in range(3):self.assertEqual(service.read('NBA')['groups'][0]['n'],1)
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(),before)
+
+    def test_read_only_cohort_inventory_counts_missing_receipts_with_left_join(self):
+        fixture(self.path, models=2)
+        with sqlite3.connect(self.path) as db:
+            db.execute('DROP TRIGGER live_receipt_no_delete')
+            db.execute("DELETE FROM live_analysis_commit_receipts WHERE model_digest=?", ('0'*64,))
+        before=hashlib.sha256(self.path.read_bytes()).hexdigest()
+        report=cohort_inventory(LedgerReports(self.path))
+        row=report['leagues']['NBA']
+        self.assertEqual(report['status'],'READ_ONLY_COHORT_INVENTORY')
+        self.assertEqual(row['total_forecasts'],2)
+        self.assertEqual(row['matching_receipts'],1)
+        self.assertEqual(row['missing_receipts'],1)
+        self.assertEqual(row['verified_finals'],1)
+        self.assertTrue(report['query_read_only'])
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(),before)
+
+    def test_safe_error_codes_preserve_validation_category_without_exception_text(self):
+        code,stage=report_failure(ValueError('COMMIT_PROOF_CONFLICT'))
+        self.assertEqual(code,'REPORT_COMMIT_PROOF_CONFLICT')
+        self.assertEqual(stage,'commit_receipt_validation')
+        code,stage=report_failure(ValueError('NATIVE_SCORE_CONFLICT'))
+        self.assertEqual(code,'REPORT_NATIVE_SCORE_CONFLICT')
+        self.assertEqual(stage,'native_final_validation')
+        code,stage=report_failure(sqlite3.OperationalError('SECRET_DATABASE_PATH'))
+        self.assertEqual(code,'REPORT_SQLITE_READ_FAILED')
+        self.assertNotIn('SECRET',code)
 
     def test_pending_forecasts_have_no_fabricated_accuracy(self):
         fixture(self.path,settled=False);r=LedgerReports(self.path).read('NBA')
@@ -121,5 +150,7 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
         self.assertIn('Kullanım',reply.call_args.args[0])
         service=SimpleNamespace(read=lambda *args:(_ for _ in ()).throw(sqlite3.OperationalError('SECRET_MUST_NOT_APPEAR')))
         ctx=SimpleNamespace(args=[],application=SimpleNamespace(bot_data={'ledger_reports':service}))
-        await accuracy_command(update,ctx)
+        await production_accuracy_command(update,ctx)
         self.assertNotIn('SECRET_MUST_NOT_APPEAR',reply.call_args.args[0])
+        self.assertIn('REPORT_SQLITE_READ_FAILED',reply.call_args.args[0])
+        self.assertIn('Aşama: archive_read',reply.call_args.args[0])
