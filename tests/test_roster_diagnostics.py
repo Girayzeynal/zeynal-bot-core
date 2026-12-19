@@ -100,6 +100,40 @@ class RosterDiagnosticTests(TestCase):
         self.assertEqual(r['official_code'],'ROSTER_SOURCE_UNAVAILABLE')
         self.assertEqual(len(r['records']),1)
 
+    def test_index_401_has_distinct_code_and_never_uses_403_fallback(self):
+        index=season_index('2026/2027')
+        calls=[]
+        def getter(url,*,deadline):
+            calls.append(url)
+            if url==index:
+                return dict(status='SOURCE_HTTP_ERROR',http_status=401,retry_after=600)
+            return self.fake(url,deadline=deadline)
+        service=CurrentRosterReview(self.root/'review-401',getter=getter,
+            extractor=lambda path,deadline:f.extraction(),clock=lambda:self.fake.now)
+        result=service.review(self.context)
+        self.assertEqual(result['official_stage'],'INDEX_FETCH')
+        self.assertEqual(result['official_http_status'],401)
+        self.assertEqual(result['official_code'],'ROSTER_INDEX_HTTP_401_AUTHENTICATION_FAILED')
+        self.assertEqual(result['index_failure']['fallback'],'NOT_ATTEMPTED_NON_403')
+        self.assertNotIn('https://www.nba.com/players/injury-report',calls)
+
+    def test_index_403_keeps_http_status_and_code_separate_and_uses_only_403_fallback(self):
+        index=season_index('2026/2027')
+        calls=[]
+        def getter(url,*,deadline):
+            calls.append(url)
+            if url==index:
+                return dict(status='SOURCE_HTTP_ERROR',http_status=403,retry_after=600)
+            return self.fake(url,deadline=deadline)
+        service=CurrentRosterReview(self.root/'review-403',getter=getter,
+            extractor=lambda path,deadline:f.extraction(),clock=lambda:self.fake.now)
+        result=service.review(self.context)
+        self.assertEqual(result['official_stage'],'INDEX_FETCH')
+        self.assertEqual(result['official_http_status'],403)
+        self.assertEqual(result['official_code'],'ROSTER_INDEX_HTTP_403_ACCESS_DENIED')
+        self.assertIn('https://www.nba.com/players/injury-report',calls)
+        self.assertEqual(result['index_failure']['fallback'],'OFFICIAL_SEASON_INDEX_AND_NBA_COM_INDEX_HTTP_403')
+
     def test_pdf_failure_is_distinguished_from_index_failure(self):
         self.fake.fail.add(f.PDF_URL); r=self.service.review(self.context)
         self.assertEqual(r['official_stage'],'PDF_FETCH'); self.assertEqual(r['official_http_status'],429)

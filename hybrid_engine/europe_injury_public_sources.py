@@ -59,33 +59,67 @@ KNOWN_ALIASES={
     "realmadrid":"euroleague_real_madrid",
 }
 
+# One league-scoped alias policy. EuroLeague aliases are explicitly curated;
+# EuroCup intentionally has no aliases until an official season source
+# supplies independently verifiable alias evidence.
+EUROLEAGUE_DISPLAY_ALIASES={
+    "panathinaikos":"euroleague_panathinaikos_athens",
+    "zalgiris":"euroleague_zalgiris",
+    "fenerbahce":"euroleague_fenerbahce_istanbul",
+    "baskonia":"euroleague_baskonia_vitoria_gasteiz",
+    "asvel":"euroleague_ldlc_asvel_villeurbanne",
+    "barcelona":"euroleague_fc_barcelona",
+    "bayern":"euroleague_fc_bayern_munich",
+    "besiktas":"euroleague_besiktas_istanbul",
+    "dubai":"euroleague_dubai_basketball",
+    "maccabitelaviv":"euroleague_maccabi_tel_aviv",
+    "milano":"euroleague_ea7_emporio_armani_milan",
+    "olympiacos":"euroleague_olympiacos",
+    "paris":"euroleague_paris_basketball",
+    "partizan":"euroleague_partizan_belgrade",
+    "realmadrid":"euroleague_real_madrid",
+    "valencia":"euroleague_valencia_basket",
+    "virtus":"euroleague_virtus_bologna",
+    "hapoeltelaviv":"euroleague_hapoel_tel_aviv",
+    "crvenazvezda":"euroleague_crvena_zvezda_belgrade",
+    "anadoluefes":"euroleague_anadolu_efes_istanbul",
+}
+LEAGUE_ALIASES={
+    "EUROLEAGUE":{**KNOWN_ALIASES,**EUROLEAGUE_DISPLAY_ALIASES},
+    "EUROCUP":{},
+}
+
 
 def sources_for(ctx):
-    """Relevant clubs by canonical identity and explicit sponsor aliases.
+    """Select only canonical identities backed by the six observed pilot pages.
 
-    The 82-entry directory is the team registry, NOT an injury source.
-    EuroLeague additionally reviews three editorial indexes; EuroCup gets
-    its exact two official club indexes, never EuroLeague-specific articles.
+    The 82-entry directory is a season membership inventory, not permission
+    to fetch 82 club pages. Only the two independently observed pilot pages
+    per league are eligible; the remaining 76 URLs stay unconnected.
+    EuroLeague additionally reviews three editorial indexes.
     """
     league=ctx.get("league") if isinstance(ctx,dict) else None
     if league not in ("EUROLEAGUE","EUROCUP"):
         return []
     rows=([dict(name=name,url=url,kind="SECONDARY_EDITORIAL")
            for name,url in SITE_URLS] if league=="EUROLEAGUE" else [])
-    from hybrid_engine.official_all_82_club_batch import load_all_82
-    clubs=[c for c in load_all_82() if c["league"]==league]
-    by_name={name_key(c["official_team_name"]):c for c in clubs}
+    # Only the six independently observed pilot pages are eligible for
+    # network probing. The other 76 URLs in the 82-club inventory are
+    # unverified candidates and must never be auto-promoted into news sources.
+    from hybrid_engine.official_club_sources import registry as observed_pilot_registry
+    clubs=[c for c in observed_pilot_registry() if c["league"]==league]
+    by_name={name_key(c["name"]):c for c in clubs}
     by_key={c["club_key"]:c for c in clubs}
     selected=set()
     for side in ("home","away"):
         name=name_key(ctx.get(side,{}).get("official_name"))
         club=by_name.get(name)
         if club is None and league=="EUROLEAGUE":
-            key=KNOWN_ALIASES.get(name)
+            key=LEAGUE_ALIASES.get(league,{}).get(name)
             club=by_key.get(key) if key else None
         if club is not None:
             selected.add(club["club_key"])
-    rows.extend(dict(name=c["club_key"],url=c["official_news_entry_url"],
+    rows.extend(dict(name=c["club_key"],url=c["source_url"],
                      kind="OFFICIAL_CLUB_INDEX") for c in clubs
                 if c["club_key"] in selected)
     return rows
@@ -102,36 +136,9 @@ def _official_team_key(league, name):
              if c["league"]==league and name_key(c["official_team_name"])==key}
     if len(matches)==1:
         return next(iter(matches))
-    if league=="EUROLEAGUE":
-        aliases=dict(KNOWN_ALIASES)
-        # Only curated aliases that unambiguously identify a club.
-        aliases.update({
-            "panathinaikos":"euroleague_panathinaikos_athens",
-            "zalgiris":"euroleague_zalgiris",
-            "fenerbahce":"euroleague_fenerbahce_istanbul",
-            "baskonia":"euroleague_baskonia_vitoria_gasteiz",
-            "asvel":"euroleague_ldlc_asvel_villeurbanne",
-            "barcelona":"euroleague_fc_barcelona",
-            "bayern":"euroleague_fc_bayern_munich",
-            "besiktas":"euroleague_besiktas_istanbul",
-            "dubai":"euroleague_dubai_basketball",
-            "fenerbahce":"euroleague_fenerbahce_istanbul",
-            "maccabitelaviv":"euroleague_maccabi_tel_aviv",
-            "milano":"euroleague_ea7_emporio_armani_milan",
-            "olympiacos":"euroleague_olympiacos",
-            "paris":"euroleague_paris_basketball",
-            "partizan":"euroleague_partizan_belgrade",
-            "realmadrid":"euroleague_real_madrid",
-            "valencia":"euroleague_valencia_basket",
-            "virtus":"euroleague_virtus_bologna",
-            "hapoeltelaviv":"euroleague_hapoel_tel_aviv",
-            "crvenazvezda":"euroleague_crvena_zvezda_belgrade",
-            "anadoluefes":"euroleague_anadolu_efes_istanbul",
-        })
-        candidate=aliases.get(key)
-        known={c["club_key"] for c in load_all_82() if c["league"]==league}
-        return candidate if candidate in known else None
-    return None
+    candidate=LEAGUE_ALIASES.get(league,{}).get(key)
+    known={c["club_key"] for c in load_all_82() if c["league"]==league}
+    return candidate if candidate in known else None
 
 
 def _article_matches_index_competition(source_url, candidate_url):

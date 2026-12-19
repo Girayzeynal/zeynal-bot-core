@@ -2,7 +2,7 @@
 import unittest
 from hybrid_engine.europe_injury_public_sources import (
     _page_candidates, review_current_team_news, render, sources_for,
-    _official_team_key,
+    _official_team_key, sources_for,
 )
 
 ROBOTS=b"User-agent: *\nAllow: /\n"
@@ -120,13 +120,12 @@ class LeagueTeamScopeTests(unittest.TestCase):
         report=review_current_team_news(
             "EUROLEAGUE","Zalgiris Kaunas","Panathinaikos AKTOR Athens",
             requester=fake_transport,now=1795179600)
-        self.assertEqual(set(report["selected_team_keys"]),{
-            "euroleague_zalgiris","euroleague_panathinaikos_athens"})
+        self.assertEqual(report["selected_team_keys"],["euroleague_zalgiris"])
         self.assertTrue(all(x["model_input"] is False for x in report["sources"]))
         screen=render(report)
         self.assertIn("Maodo Lo",screen)
         self.assertIn("İLGİLİ KULÜP HABER ADAYI",screen)
-        self.assertIn("Panathinaikos Athens",screen)
+        self.assertNotIn("Panathinaikos Athens",screen)
         self.assertNotIn("Rolands Smits",screen)
         self.assertNotIn("Iffe Lundberg",screen)
         self.assertNotIn("/en/injuries/nba/",screen)
@@ -157,6 +156,25 @@ class LeagueTeamScopeTests(unittest.TestCase):
                          "euroleague_zalgiris")
         self.assertIsNone(_official_team_key("EUROLEAGUE","Unknown Athens"))
         self.assertIsNone(_official_team_key("EUROCUP","Panathinaikos"))
+
+    def test_eurocup_news_selection_uses_only_two_observed_pilot_pages(self):
+        specs=sources_for(dict(league="EUROCUP",
+            home=dict(official_name="TOFAŞ Bursa"),
+            away=dict(official_name="Cedevita Olimpija Ljubljana")))
+        self.assertEqual({x["name"] for x in specs},{
+            "eurocup_tofas","eurocup_cedevita_olimpija"})
+        self.assertEqual(len(specs),2)
+        self.assertTrue(all(x["kind"]=="OFFICIAL_CLUB_INDEX" for x in specs))
+
+    def test_unverified_eurocup_club_urls_are_never_auto_selected(self):
+        for home,away in (("Bosna BH Telecom Sarajevo","Maxima Roma"),
+                          ("Roma Basketball","Bourg-en-Bresse")):
+            with self.subTest(home=home,away=away):
+                self.assertEqual(sources_for(dict(league="EUROCUP",
+                    home=dict(official_name=home),
+                    away=dict(official_name=away))),[])
+        self.assertIsNone(_official_team_key("EUROCUP","Tofas"))
+        self.assertIsNone(_official_team_key("EUROCUP","Bosna"))
 
 if __name__=="__main__":
     unittest.main()

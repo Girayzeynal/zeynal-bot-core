@@ -6,7 +6,7 @@ import json
 import unittest
 
 from hybrid_engine.europe_injury_public_sources import (
-    PublicEuroInjuryNewsHub,sources_for,probe,render)
+    PublicEuroInjuryNewsHub,sources_for,probe,render,_official_team_key)
 from hybrid_engine.europe_injury_article_source import (
     observe_article,text_candidates)
 from tests.test_europe_roster_evidence_wiring import CTX,TIME
@@ -28,12 +28,15 @@ def transport(url,*,mime,limit):
 
 
 class RealArticleCodeContractTests(unittest.TestCase):
-    def test_sponsor_name_alias_matches_official_club_keys(self):
+    def test_euroleague_alias_identity_is_preserved_but_unverified_page_is_not_selected(self):
+        self.assertEqual(_official_team_key("EUROLEAGUE","Panathinaikos AKTOR Athens"),
+                         "euroleague_panathinaikos_athens")
+        self.assertEqual(_official_team_key("EUROLEAGUE","Panathinaikos"),
+                         "euroleague_panathinaikos_athens")
         sources=sources_for(CTX)
         clubs=[s["name"] for s in sources if s["kind"]=="OFFICIAL_CLUB_INDEX"]
-        self.assertEqual(set(clubs),
-            {"euroleague_zalgiris","euroleague_panathinaikos_athens"})
-        self.assertEqual(len(sources),5)
+        self.assertEqual(clubs,["euroleague_zalgiris"])
+        self.assertEqual(len(sources),4)
 
     def test_unknown_name_never_guessed_by_city(self):
         ctx=dict(CTX,home=dict(official_name="Athens Unknown"),
