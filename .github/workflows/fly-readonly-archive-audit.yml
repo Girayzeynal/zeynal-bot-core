@@ -26,6 +26,13 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Validate standalone audit source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/fly_readonly_archive_audit.py
+          test -s scripts/fly_readonly_archive_audit.py
+
       - name: Set up flyctl
         uses: superfly/flyctl-actions/setup-flyctl@master
 
