@@ -61,20 +61,24 @@ KNOWN_ALIASES={
 
 
 def sources_for(ctx):
-    """Relevant clubs by canonical identity and explicit sponsor aliases.
+    """Select only canonical identities backed by the six observed pilot pages.
 
-    The 82-entry directory is the team registry, NOT an injury source.
-    EuroLeague additionally reviews three editorial indexes; EuroCup gets
-    its exact two official club indexes, never EuroLeague-specific articles.
+    The 82-entry directory is a season membership inventory, not permission
+    to fetch 82 club pages. Only the two independently observed pilot pages
+    per league are eligible; the remaining 76 URLs stay unconnected.
+    EuroLeague additionally reviews three editorial indexes.
     """
     league=ctx.get("league") if isinstance(ctx,dict) else None
     if league not in ("EUROLEAGUE","EUROCUP"):
         return []
     rows=([dict(name=name,url=url,kind="SECONDARY_EDITORIAL")
            for name,url in SITE_URLS] if league=="EUROLEAGUE" else [])
-    from hybrid_engine.official_all_82_club_batch import load_all_82
-    clubs=[c for c in load_all_82() if c["league"]==league]
-    by_name={name_key(c["official_team_name"]):c for c in clubs}
+    # Only the six independently observed pilot pages are eligible for
+    # network probing. The other 76 URLs in the 82-club inventory are
+    # unverified candidates and must never be auto-promoted into news sources.
+    from hybrid_engine.official_club_sources import registry as observed_pilot_registry
+    clubs=[c for c in observed_pilot_registry() if c["league"]==league]
+    by_name={name_key(c["name"]):c for c in clubs}
     by_key={c["club_key"]:c for c in clubs}
     selected=set()
     for side in ("home","away"):
@@ -85,7 +89,7 @@ def sources_for(ctx):
             club=by_key.get(key) if key else None
         if club is not None:
             selected.add(club["club_key"])
-    rows.extend(dict(name=c["club_key"],url=c["official_news_entry_url"],
+    rows.extend(dict(name=c["club_key"],url=c["source_url"],
                      kind="OFFICIAL_CLUB_INDEX") for c in clubs
                 if c["club_key"] in selected)
     return rows
