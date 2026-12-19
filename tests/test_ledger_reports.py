@@ -85,7 +85,7 @@ class ReadOnlyLedgerTests(TestCase):
         self.assertEqual(row['result_fixtures']['verified_only'],1)
         self.assertEqual(row['result_predictions']['invalid'],0)
         self.assertEqual(
-            row["quarter_shapes"], {"SYNTHETIC_V0|None": 1}
+            row["quarter_shapes"], {"SYNTHETIC_V1|None": 1}
         )
         self.assertTrue(report['query_read_only'])
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(),before)
