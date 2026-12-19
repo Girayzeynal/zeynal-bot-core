@@ -70,11 +70,14 @@ def cohort_inventory(service):
     """Bounded mode=ro LEFT JOIN cohort inventory; never writes or repairs."""
     from pathlib import Path
 
-    path = Path(service.path).absolute()
+    raw_path = getattr(service, "path", None)
     empty = {name: dict(total_forecasts=0, matching_receipts=0,
                         missing_receipts=0, receipt_conflicts=0,
                         verified_finals=0, invalid_snapshot_records=0,
                         invalid_final_records=0) for name in LEAGUES}
+    if raw_path is None:
+        return dict(status="ARCHIVE_UNAVAILABLE", leagues=empty, query_read_only=True)
+    path = Path(raw_path).absolute()
     if not path.is_file():
         return dict(status="ARCHIVE_UNAVAILABLE", leagues=empty, query_read_only=True)
     if path.resolve() != path:
