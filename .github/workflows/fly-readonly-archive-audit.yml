@@ -130,7 +130,7 @@ jobs:
                     raise RuntimeError('V3_MANIFEST_REFERENCE_COUNT_LIMIT_EXCEEDED')
                 verified=[]; total_bytes=0
                 for rel_value,sha_value,size_value in refs:
-                    if not isinstance(rel_value,str) or not rel_value or '\\\\' in rel_value:
+                    if not isinstance(rel_value,str) or not rel_value or chr(92) in rel_value:
                         raise RuntimeError('V3_MANIFEST_REFERENCE_PATH_INVALID')
                     rel=Path(rel_value)
                     if rel.is_absolute() or any(part in ('','.', '..') for part in rel.parts):
