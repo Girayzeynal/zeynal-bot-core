@@ -229,12 +229,17 @@ class LedgerReports:
                 if receipt_pin is None:
                     item["missing_receipts"] += 1
                     continue
+                deadline_utc = None
                 try:
-                    forecast = LiveAnalysisLedger._decode(raw, pin, expected=(league, fixture, model))
-                    deadline_utc = forecast.get("record_deadline_utc", forecast["fixture_start_utc"])
-                    if receipt_pin != pin or not forecast["created_at_utc"] <= completed < deadline_utc:
+                    if receipt_pin != pin or completed is None:
                         item["receipt_conflicts"] += 1
                         continue
+                    forecast = LiveAnalysisLedger._decode(raw, pin, expected=(league, fixture, model))
+                    deadline_utc = forecast.get("record_deadline_utc", forecast["fixture_start_utc"])
+                    if not forecast["created_at_utc"] <= completed < deadline_utc:
+                        item["receipt_conflicts"] += 1
+                        continue
+                    item["matching_receipts"] += 1
                     if forecast.get("scope") != "REGULATION_ONLY":
                         raise ValueError("REPORT_FORECAST_SCOPE")
                     if league == "NBA":
@@ -260,9 +265,7 @@ class LedgerReports:
                     if not all(type(value) in (int, float) and math.isfinite(value) and value >= 0
                                for value in scores):
                         raise ValueError("REPORT_SCORE_REQUIRED")
-                    item["matching_receipts"] += 1
                 except (ValueError, KeyError, TypeError, sqlite3.Error):
-                    item["receipt_conflicts"] += 1
                     item["invalid_snapshot_records"] += 1
                     continue
                 if outcome is None:
