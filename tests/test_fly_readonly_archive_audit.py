@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -119,6 +120,102 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
             json.loads(report.read_text(encoding="utf-8"))["status"],
             "NOT_VERIFIED_SCHEMA_MISMATCH",
         )
+
+    def write_inference_package(self):
+        package = self.root / MANIFEST_REL.parent
+        package.mkdir(parents=True, exist_ok=True)
+        db_path = package / "generation.sqlite"
+        conn = sqlite3.connect(db_path)
+        for table in ("model_artifacts", "fixture_inputs", "calibration_state"):
+            conn.execute(
+                f"CREATE TABLE {table}(k TEXT PRIMARY KEY, body BLOB NOT NULL, sha256 TEXT NOT NULL) WITHOUT ROWID"
+            )
+            body = b"{}"
+            conn.execute(f"INSERT INTO {table} VALUES(?,?,?)",
+                         ("one", body, hashlib.sha256(body).hexdigest()))
+        conn.commit()
+        conn.close()
+        pin = "a" * 64
+        science_names = (
+            "nba_dynamic.py", "adaptive_models.py", "data.py", "availability.py",
+            "boxes.py", "distributions.py", "intervals.py", "time_policy.py",
+            "compact_v3_adapter.py",
+        )
+        now = int(time.time())
+        payload = {
+            "format": "NBA_V3_INFERENCE_ONLY_V1", "league": "NBA",
+            "season": "2026/2027", "cutoff_utc": now - 1, "created_at_utc": now,
+            "science_pins": {name: pin for name in science_names},
+            "native_source_verified_on_compiler": True, "provider_queries": 0,
+            "publication_enabled": False, "audit_count": 155, "native_pin_count": 4399,
+            "audit_sha256": pin, "source_pins_sha256": pin,
+            "calibration_labels_sha256": pin, "cohort_sha256": pin, "cohort_count": 100,
+            "source_cohort_parity": True, "source_ledger_sha256": pin,
+            "model_sha256": pin, "historical_snapshot_sha256": pin,
+            "historical_audit_sha256": pin, "source_scope": "COMPILER_VERIFIED_COMPONENT_GENERATIONS",
+            "file_sha256": hashlib.sha256(db_path.read_bytes()).hexdigest(),
+            "file_bytes": db_path.stat().st_size, "fixture_count": 1,
+            "fixtures_sha256": pin, "calibration_sha256": pin,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode("utf-8")
+        key = b"k" * 32
+        wrapper = {
+            "payload": payload,
+            "sha256": hashlib.sha256(canonical).hexdigest(),
+            "hmac_sha256": hmac.new(key, canonical, hashlib.sha256).hexdigest(),
+        }
+        manifest_path = package / "manifest.json"
+        manifest_path.write_bytes(json.dumps(
+            wrapper, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8"))
+        key_path = package.parent / "key.upload"
+        key_path.write_bytes(key)
+        key_path.chmod(0o600)
+        return manifest_path
+
+    def test_v3_inference_manifest_matches_compiler_contract(self):
+        self.write_inference_package()
+        db = self.root / "ledger.sqlite"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE live_analysis_snapshots (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE live_analysis_commit_receipts (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE verified_analysis_results (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line = next(line for line in result.stdout.splitlines()
+                    if line.startswith("AUDIT_RESULT_JSON:"))
+        summary = json.loads(line.split(":", 1)[1])
+        self.assertTrue(summary["v3_manifest_references_verified"])
+        report = Path(f"/tmp/zeynal-readonly-audit-report-{self.run_key}.json")
+        self.addCleanup(lambda: report.unlink(missing_ok=True))
+        full = json.loads(report.read_text(encoding="utf-8"))
+        manifest = full["v3_manifest"]
+        self.assertEqual(manifest["status"], "VERIFIED_V3_INFERENCE_MANIFEST")
+        self.assertEqual(manifest["hmac_status"], "VERIFIED")
+        self.assertEqual(manifest["reference_count"], 1)
+        self.assertEqual(manifest["verified_references"][0]["path"],
+                         str(MANIFEST_REL.parent / "generation.sqlite"))
+        self.assertEqual(manifest["sqlite_integrity"], "ok")
+
+    def test_v3_inference_manifest_missing_field_reports_schema_mismatch(self):
+        self.write_inference_package()
+        path = self.root / MANIFEST_REL
+        wrapper = json.loads(path.read_text(encoding="utf-8"))
+        del wrapper["payload"]["source_scope"]
+        path.write_text(json.dumps(wrapper), encoding="utf-8")
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        line = next(line for line in result.stdout.splitlines()
+                    if line.startswith("AUDIT_RESULT_JSON:"))
+        summary = json.loads(line.split(":", 1)[1])
+        self.assertEqual(summary["status"], "NOT_VERIFIED_SCHEMA_MISMATCH")
+        self.assertFalse(summary["v3_manifest_references_verified"])
+        self.assertEqual(summary["v3_manifest"]["reason"],
+                         "INFERENCE_PAYLOAD_KEYS_MISMATCH")
 
     def test_corrupt_sqlite_fails_closed(self):
         ref = self.add_reference("payload.bin", b"ok")
