@@ -10,12 +10,11 @@ import os
 import re
 import sqlite3
 import time
-from collections import Counter
 from contextlib import closing
 
 from core.team_identity import digest
 from hybrid_engine.ledger_result_probe import (
-    classify_result, render as render_result_summary, tally, verdict_row,
+    classify_result, tally, verdict_row,
 )
 from live_analysis_ledger import LiveAnalysisLedger
 
