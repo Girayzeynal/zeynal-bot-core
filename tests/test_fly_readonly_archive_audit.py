@@ -50,7 +50,9 @@ class FlyReadonlyArchiveAuditTests(unittest.TestCase):
         self.write_manifest([ref])
         db = self.root / "ledger.sqlite"
         conn = sqlite3.connect(db)
-        conn.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE live_analysis_snapshots (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE live_analysis_commit_receipts (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE verified_analysis_results (id INTEGER PRIMARY KEY)")
         conn.commit()
         conn.close()
 
