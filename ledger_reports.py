@@ -371,9 +371,9 @@ async def _reply(update,context,league,fixture,renderer):
                             f"eksik makbuz {row['missing_receipts']}, "
                             f"doğrulanmış final {row['verified_finals']}"
                         )
-                    text += "\\nSalt-okunur kohort: " + " | ".join(parts)
+                    text += "\nSalt-okunur kohort: " + " | ".join(parts)
             except (ValueError, KeyError, TypeError, sqlite3.Error, OSError, RuntimeError):
-                text += "\\nSalt-okunur kohort özeti: REPORT_INVENTORY_UNAVAILABLE"
+                text += "\nSalt-okunur kohort özeti: REPORT_INVENTORY_UNAVAILABLE"
     # Plain-text reports can contain several model groups. Telegram's limit is
     # UTF-16 units rather than Python character count; never silently truncate.
     from hybrid_engine.predictions_command import split_plain
