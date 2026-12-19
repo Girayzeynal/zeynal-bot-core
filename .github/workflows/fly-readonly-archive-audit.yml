@@ -7,6 +7,14 @@ on:
         description: "Exact ZEYNAL_RELEASE_SHA expected on the existing production machine"
         required: true
         type: string
+      audit_mode:
+        description: "Full archive audit or value-free V3 manifest schema probe"
+        required: true
+        type: choice
+        options:
+          - full_audit
+          - manifest_schema_probe
+        default: full_audit
 
 permissions:
   contents: read
@@ -30,8 +38,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile scripts/fly_readonly_archive_audit.py
+          python3 -m py_compile scripts/fly_readonly_archive_audit.py scripts/fly_manifest_schema_probe.py
           test -s scripts/fly_readonly_archive_audit.py
+          test -s scripts/fly_manifest_schema_probe.py
 
       - name: Set up flyctl
         uses: superfly/flyctl-actions/setup-flyctl@master
@@ -83,13 +92,18 @@ jobs:
           AUDIT_SOURCE_SHA: ${{ github.sha }}
           AUDIT_RUN_ID: ${{ github.run_id }}
           AUDIT_RUN_ATTEMPT: ${{ github.run_attempt }}
+          AUDIT_MODE: ${{ inputs.audit_mode }}
         shell: bash
         run: |
           set -euo pipefail
           test -n "$FLY_API_TOKEN"
           [[ "$AUDIT_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid audit source SHA" >&2; exit 51; }
 
-          SCRIPT_PATH="scripts/fly_readonly_archive_audit.py"
+          case "$AUDIT_MODE" in
+            full_audit) SCRIPT_PATH="scripts/fly_readonly_archive_audit.py" ;;
+            manifest_schema_probe) SCRIPT_PATH="scripts/fly_manifest_schema_probe.py" ;;
+            *) echo "Invalid audit_mode; refusing remote execution" >&2; exit 54 ;;
+          esac
           test -s "$SCRIPT_PATH"
           SCRIPT_SHA256="$(sha256sum "$SCRIPT_PATH" | awk '{print $1}')"
           REMOTE_URL="https://raw.githubusercontent.com/Girayzeynal/zeynal-bot-core/$AUDIT_SOURCE_SHA/$SCRIPT_PATH"
@@ -98,7 +112,7 @@ jobs:
           # The audit source is fetched from the exact workflow commit and verified
           # against the runner-computed SHA-256 before execution.
           [[ "$AUDIT_RUN_ID" =~ ^[0-9]{1,20}$ && "$AUDIT_RUN_ATTEMPT" =~ ^[0-9]{1,10}$ ]] || { echo "Invalid audit run identity" >&2; exit 53; }
-          REMOTE_COMMAND="sh -lc 'set -eu; command -v curl >/dev/null; command -v sha256sum >/dev/null; command -v python3 >/dev/null; p=/tmp/zeynal-readonly-audit.py; u=$REMOTE_URL; h=$SCRIPT_SHA256; r=$AUDIT_RUN_ID-$AUDIT_RUN_ATTEMPT; curl -fLsS --retry 2 --max-time 30 \"\$u\" -o \"\$p\"; printf \"%s  %s\\n\" \"\$h\" \"\$p\" | sha256sum -c - >&2; chmod 600 \"\$p\"; set +e; python3 -B \"\$p\" \"\$r\"; rc=\$?; set -e; printf \"AUDIT_REMOTE_EXIT_CODE=%s\\n\" \"\$rc\"; exit 0'"
+          REMOTE_COMMAND="sh -lc 'set -eu; command -v curl >/dev/null; command -v sha256sum >/dev/null; command -v python3 >/dev/null; p=/tmp/zeynal-readonly-audit.py; u=$REMOTE_URL; h=$SCRIPT_SHA256; r=$AUDIT_RUN_ID-$AUDIT_RUN_ATTEMPT; m=$AUDIT_MODE; curl -fLsS --retry 2 --max-time 30 \\"\$u\\" -o \\"\$p\\"; printf \\"%s  %s\\\\n\\" \\"\$h\\" \\"\$p\\" | sha256sum -c - >&2; chmod 600 \\"\$p\\"; set +e; if [ \\"\$m\\" = manifest_schema_probe ]; then python3 -B \\"\$p\\"; else python3 -B \\"\$p\\" \\"\$r\\"; fi; rc=\$?; set -e; printf \\"AUDIT_REMOTE_EXIT_CODE=%s\\\\n\\" \\"\$rc\\"; exit 0'"
           if (( ${#REMOTE_COMMAND} > 2048 )); then
             echo "REMOTE_EXEC_COMMAND_EXCEEDS_2048_BYTES; refusing Fly exec" >&2
             exit 52
@@ -107,20 +121,26 @@ jobs:
           flyctl machine exec 830932f77d2598 --app zeynal-bot-core --timeout 600 -- "$REMOTE_COMMAND" | tee /tmp/audit-remote-output.txt
 
           python3 - <<'PY'
-          import json
+          import json,os
           from pathlib import Path
           lines=Path('/tmp/audit-remote-output.txt').read_text(encoding='utf-8').splitlines()
           exit_prefix='AUDIT_REMOTE_EXIT_CODE='
-          result_prefix='AUDIT_RESULT_JSON:'
           exits=[line[len(exit_prefix):] for line in lines if line.startswith(exit_prefix)]
-          results=[line[len(result_prefix):] for line in lines if line.startswith(result_prefix)]
           if len(exits)!=1 or not exits[0].isdigit():
               raise SystemExit('REMOTE_AUDIT_EXIT_MARKER_MISSING_OR_AMBIGUOUS; refusing to parse output')
-          remote_exit=int(exits[0])
-          if remote_exit!=0:
-              if len(results)==1:
-                  print('REMOTE_AUDIT_FAILURE_SUMMARY:',results[0])
-              raise SystemExit(f'REMOTE_AUDIT_FAILED_EXIT_CODE_{remote_exit}')
+          if int(exits[0])!=0:
+              raise SystemExit(f'REMOTE_AUDIT_FAILED_EXIT_CODE_{exits[0]}')
+          if os.environ['AUDIT_MODE']=='manifest_schema_probe':
+              prefix='MANIFEST_SCHEMA_PROBE_JSON:'
+              results=[line[len(prefix):] for line in lines if line.startswith(prefix)]
+              if len(results)!=1:
+                  raise SystemExit('MANIFEST_SCHEMA_PROBE_RESULT_MISSING_OR_AMBIGUOUS')
+              report=json.loads(results[0])
+              assert report.get('status')=='MANIFEST_SCHEMA_SUMMARY', 'Manifest schema probe did not finish'
+              print('MANIFEST_SCHEMA_SUMMARY:',json.dumps(report,ensure_ascii=False,sort_keys=True))
+              raise SystemExit(0)
+          prefix='AUDIT_RESULT_JSON:'
+          results=[line[len(prefix):] for line in lines if line.startswith(prefix)]
           if len(results)!=1:
               raise SystemExit('REMOTE_AUDIT_JSON_MISSING_OR_AMBIGUOUS')
           report=json.loads(results[0])
