@@ -260,9 +260,8 @@ def cohort_inventory(service):
             "invalid": sum(predictions["invalid"].values()),
         }
         item["result_fixtures"] = dict(fixtures)
-        # Compatibility field: fixtures with at least one verified prediction.
-        item["verified_finals"] = (
-            fixtures["verified_only"] + fixtures["mixed"])
+        # Compatibility field: count only fixtures containing a verified record.
+        item["verified_finals"] = fixtures["with_verified"]
         item["invalid_final_records"] = sum(predictions["invalid"].values())
         item["missing_final_records"] = predictions["missing"]
         item["result_invalid_reasons"] = dict(predictions["invalid"])
