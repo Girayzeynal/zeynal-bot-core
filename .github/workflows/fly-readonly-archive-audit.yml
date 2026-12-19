@@ -127,13 +127,15 @@ jobs:
           summary={k:report.get(k) for k in (
             'status','files_scanned','archive_file_count','sqlite_database_count',
             'v3_manifest','nba_live_ledger_found','telegram_delivery_journal_found',
-            'sqlite_integrity_failures','all_production_sqlite_files_unchanged',
-            'device_verification')}
+            'sqlite_integrity_failures','sqlite_audit_failures','sqlite_audit_complete',
+            'all_production_sqlite_files_unchanged','device_verification')}
           print('AUDIT_SUMMARY:',json.dumps(summary,ensure_ascii=False,sort_keys=True))
           assert report.get('status')=='READ_ONLY_AUDIT_FINISHED', 'Read-only audit did not finish'
           assert report.get('all_production_sqlite_files_unchanged') is True, 'Production SQLite state changed'
           assert report.get('v3_manifest',{}).get('reference_count',0)>0, 'V3 manifest references were not verified'
           assert report.get('v3_manifest_references_verified') is True, 'Manifest references were not all verified'
+          assert report.get('sqlite_audit_complete') is True, 'SQLite audit incomplete or one or more databases were skipped'
+          assert not report.get('sqlite_audit_failures'), 'SQLite audit failures or skipped databases detected'
           assert not report.get('sqlite_integrity_failures'), 'SQLite integrity failures detected'
           assert report.get('nba_live_ledger_found') is True, 'NBA live ledger not found'
           PY
