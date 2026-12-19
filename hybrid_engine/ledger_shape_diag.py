@@ -182,7 +182,9 @@ def _identity_diff(fixtures, forecast, context):
 
     best_types, best_values = min(
         per_candidate,
-        key=lambda pair: (len(pair[0]) + len(pair[1]), pair[0], pair[1]),
+        key=lambda pair: (
+            len(pair[0]) + len(pair[1]), len(pair[1]), pair[0], pair[1]
+        ),
     )
     if best_types:
         return "TYPE_MISMATCH_" + "_".join(best_types), detail
