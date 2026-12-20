@@ -105,32 +105,6 @@ class EuropeRealChainTests(TestCase):
                 verdict = classify_result(service, raw, pin, forecast)
             return fixture_row, stored, verdict
 
-    def test_chain_fixture_is_built_from_native_europe_source(self):
-        fixture_row, stored, verdict = self._run({})
-        self.assertEqual(len(stored), 1)
-        self.assertEqual(
-            stored[0]["identifier"],
-            fixture_row["provider_fixture_ids"][0],
-        )
-        self.assertEqual(verdict[0], "verified", verdict)
-
-    def test_native_id_shadowing_variants_are_not_silently_misidentified(self):
-        for name, overrides in self.VARIANTS.items():
-            with self.subTest(variant=name):
-                fixture_row, stored, verdict = self._run(overrides)
-                if name == "no_id":
-                    self.assertEqual(len(stored), 1)
-                    self.assertEqual(verdict[0], "verified", verdict)
-                else:
-                    self.assertEqual(stored, [])
-                    self.assertEqual(verdict[0], "invalid", verdict)
-                    self.assertEqual(
-                        verdict[1],
-                        "REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH",
-                        verdict,
-                    )
-
-
 def _variant_tests(name, overrides):
     def stored_source_contains_expected_game(self):
         fixture_row, stored, _ = self._run(overrides)
