@@ -18,6 +18,7 @@ from live_analysis_ledger import LiveAnalysisLedger
 from prediction_ledger import PredictionLedger,PredictionRecord,OutcomeRecord
 from verified_analysis import VerifiedAnalyzeService,project_scores,MODEL_DIGEST,_europe_catalog_url
 from verified_history import nba_history
+from providers.season_participants import ParticipantSourceError
 from season_archive_inventory import archive_catalog
 from tests.test_season_archive_audit import nba,euro,NOW
 from tests.test_universal_analysis import fetcher,games,response
@@ -216,6 +217,29 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
                             for pin in r['snapshot']['input_clocks']))
         self.assertTrue(any('/competitions/U/seasons/U2026/games' in c.args[1]
                             for c in fetch.call_args_list))
+
+    async def test_nba_history_source_failures_keep_safe_stage_side_and_event_context(self):
+        def schedule_failure(provider,url):
+            return dict(status='SOURCE_NETWORK_ERROR',transport_error_type='ConnectTimeout')
+        with self.assertRaises(ParticipantSourceError) as schedule_error:
+            nba_history(schedule_failure,'1',2026,NOW,team_side='HOME')
+        self.assertEqual(schedule_error.exception.diagnostics,dict(
+            error_code='SOURCE_NETWORK_ERROR',stage='NBA_HISTORY_SCHEDULE',
+            provider='ESPN',team_side='HOME',transport_error_type='ConnectTimeout'))
+
+        source=nba_fetcher()
+        def summary_failure(provider,url):
+            if '/summary?' in url:
+                return dict(status='SOURCE_NETWORK_ERROR',transport_error_type='ReadTimeout')
+            return source(provider,url)
+        with self.assertRaises(ParticipantSourceError) as summary_error:
+            nba_history(summary_failure,'1',2026,NOW,team_side='AWAY')
+        diagnostic=summary_error.exception.diagnostics
+        self.assertEqual(diagnostic['stage'],'NBA_HISTORY_SUMMARY')
+        self.assertEqual(diagnostic['provider'],'ESPN')
+        self.assertEqual(diagnostic['team_side'],'AWAY')
+        self.assertEqual(diagnostic['transport_error_type'],'ReadTimeout')
+        self.assertTrue(diagnostic['event_id'].isascii() and diagnostic['event_id'].isdigit())
 
     async def test_nba_native_schedule_summary_and_10000_simulations(self):
         s=VerifiedAnalyzeService(self.ledger,nba_fetcher())
