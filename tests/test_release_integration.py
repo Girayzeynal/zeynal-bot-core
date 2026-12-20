@@ -241,6 +241,26 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         self.assertEqual(diagnostic['transport_error_type'],'ReadTimeout')
         self.assertTrue(diagnostic['event_id'].isascii() and diagnostic['event_id'].isdigit())
 
+    async def test_nba_network_abstain_returns_stage_and_does_not_commit_prediction(self):
+        transport=Mock(return_value=dict(status='SOURCE_NETWORK_ERROR',
+            transport_error_type='ConnectTimeout'))
+        service=VerifiedAnalyzeService(self.ledger,transport)
+        report=dict(status='VERIFIED_NBA_FIXTURE',league='NBA',season_id='2026/2027',
+            fixture=dict(canonical_id='CANONICAL',start_ts_utc=NOW+3600,
+                         provider_fixture_ids=['401123456']),
+            home=dict(provider_id='1'),away=dict(provider_id='2'))
+        service.identity.preflight=AsyncMock(return_value=report)
+        service.identity.participants.load=Mock(return_value=dict(payload=dict(source_pins={})))
+        result=await service.analyze('NBA','2026-11-11','Synthetic Home','Synthetic Away')
+        self.assertEqual(result['status'],'ABSTAIN')
+        self.assertEqual(result['reason'],'SOURCE_NETWORK_ERROR')
+        self.assertEqual(result['failure'],dict(error_code='SOURCE_NETWORK_ERROR',
+            stage='NBA_HISTORY_SCHEDULE',provider='ESPN',team_side='HOME',
+            transport_error_type='ConnectTimeout'))
+        self.assertNotIn('snapshot',result)
+        self.assertFalse(result.get('new_record',False))
+        self.assertEqual(self.ledger.integrity()['snapshots'],0)
+
     async def test_nba_native_schedule_summary_and_10000_simulations(self):
         s=VerifiedAnalyzeService(self.ledger,nba_fetcher())
         r=await s.analyze('NBA','2026-11-11','SH','Synthetic Bears')
