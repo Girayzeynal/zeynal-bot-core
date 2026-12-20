@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 import inspect
+import json
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -162,3 +163,78 @@ class LiveAnalysisReconcileRollbackTests(TestCase):
     def test_snapshot_scan_is_ordered_by_rowid(self):
         source = " ".join(inspect.getsource(LiveAnalysisLedger.reconcile).split())
         self.assertIn("ORDER BY s.rowid", source)
+
+
+    def test_snapshot_scan_uses_rowid_order_under_reverse_unordered_selects(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "reconcile-order.sqlite"
+            ledger, catalog, _ = _prepared_ledger(path)
+
+            query = (
+                "SELECT s.payload,s.sha256 FROM live_analysis_snapshots s "
+                "JOIN live_analysis_commit_receipts r "
+                "USING(league,fixture_id,model_digest)"
+            )
+            with sqlite3.connect(path) as db:
+                db.execute("PRAGMA reverse_unordered_selects=ON")
+                unordered = [
+                    json.loads(row[0])["fixture_id"]
+                    for row in db.execute(query).fetchall()
+                ]
+                expected = [
+                    json.loads(row[0])["fixture_id"]
+                    for row in db.execute(query + " ORDER BY s.rowid").fetchall()
+                ]
+                self.assertEqual(len(expected), 2)
+                self.assertNotEqual(
+                    unordered,
+                    expected,
+                    "TEST_PRECONDITION_FAILED: unordered scan did not differ "
+                    "from explicit rowid order",
+                )
+                db.executescript(
+                    """
+                    CREATE TABLE result_insert_order (
+                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                        fixture_id TEXT NOT NULL
+                    );
+                    CREATE TRIGGER capture_result_insert_order
+                    AFTER INSERT ON verified_analysis_results
+                    BEGIN
+                        INSERT INTO result_insert_order(fixture_id)
+                        VALUES (NEW.fixture_id);
+                    END;
+                    """
+                )
+
+            original_connect = sqlite3.connect
+
+            def reverse_unordered_connect(*args, **kwargs):
+                db = original_connect(*args, **kwargs)
+                db.execute("PRAGMA reverse_unordered_selects=ON")
+                return db
+
+            with patch(
+                "live_analysis_ledger.sqlite3.connect",
+                side_effect=reverse_unordered_connect,
+            ):
+                with patch("time.time", return_value=NOW):
+                    inserted = ledger.reconcile(
+                        catalog, trusted_sha256=catalog["sha256"]
+                    )
+
+            self.assertEqual(inserted, 2)
+            with sqlite3.connect(path) as db:
+                actual = [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT fixture_id FROM result_insert_order "
+                        "ORDER BY sequence"
+                    ).fetchall()
+                ]
+
+            self.assertEqual(
+                actual,
+                expected,
+                "reconcile did not process committed snapshots in rowid order",
+            )
