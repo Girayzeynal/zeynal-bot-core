@@ -26,7 +26,6 @@ from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 from universal_analysis import UniversalAnalyzeService,render_preflight,require_fresh_source
 from verified_history import checked_fetch,nba_history
-from providers.season_participants import ParticipantSourceError
 from hybrid_engine.period_decision_layer import build_period_layer
 
 
