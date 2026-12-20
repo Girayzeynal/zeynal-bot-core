@@ -49,6 +49,8 @@ jobs:
           python -c "import sqlite3; print(sqlite3.sqlite_version)"
       - name: Run focused reconcile rollback contract
         run: pytest -q tests/test_live_analysis_reconcile.py
+        env:
+          PYTHONPATH: .
         continue-on-error: true
       - name: Run regression tests
         run: python -m pytest -q
