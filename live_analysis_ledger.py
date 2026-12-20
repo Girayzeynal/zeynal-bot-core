@@ -148,8 +148,6 @@ class LiveAnalysisLedger:
                         for candidate in (item.get('id'), item.get('identifier'))
                     )
                 ]
-                if not r['source_fixture']:
-                    raise ValueError('RESULT_SOURCE_FIXTURE_MISSING')
                 r['source_fixture_sha256']=digest(r['source_fixture'])
                 old=db.execute('SELECT payload,sha256 FROM verified_analysis_results WHERE league=? AND fixture_id=? AND scope=?',
                     (p['league'],p['fixture_id'],r['scope'])).fetchone()
