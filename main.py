@@ -19,6 +19,7 @@ from telegram_preflight import render_identity_preflight, render_service_preflig
 from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
+from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure
 
 from faz13_engine import Faz13Engine, PrematchRequest
 from faz22_engine import Faz22Engine
@@ -140,17 +141,39 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     release_service=context.application.bot_data.get('verified_analysis_service')
     if release_service is not None:
+        diagnostic_token=begin_analysis_diagnostics()
         try:
             report=await release_service.analyze(league,date_str,home,away)
         except Exception as exc:
+            failures=finish_analysis_diagnostics(diagnostic_token)
             logger.error('Analysis service failed: %s',type(exc).__name__)
-            await update.message.reply_text('Analiz hizmeti kullanılamıyor veya süre aşıldı. Arşiv durumu doğrulanamadı.')
+            detail=render_failure(failures[-1]) if failures else None
+            message='Analiz hizmeti kullanılamıyor veya süre aşıldı. Arşiv durumu doğrulanamadı.'
+            if detail:
+                message+='\nTanı: '+detail
+                context.application.bot_data.setdefault('last_analysis_failure',{})[league.upper()]=dict(
+                    failures[-1],observed_at_utc=int(datetime.now(timezone.utc).timestamp()))
+            await update.message.reply_text(message)
             return
+        failures=finish_analysis_diagnostics(diagnostic_token)
         report = dict(report, requested_league=league.upper())
+        if failures:
+            failure=dict(report.get('failure') or {})
+            failure.update(failures[-1])
+            report['failure']=failure
+            detail=render_failure(failures[-1])
+            if detail and report.get('status')=='ABSTAIN':
+                report['html']=(report.get('html') or 'Analiz kaydedilmedi.')+'\\n'+html.escape('ESPN tanısı: '+detail)
+            context.application.bot_data.setdefault('last_analysis_failure',{})[league.upper()]=dict(
+                failures[-1],observed_at_utc=int(datetime.now(timezone.utc).timestamp()))
+        else:
+            context.application.bot_data.setdefault('last_analysis_failure',{}).pop(league.upper(),None)
         # The production service returns structured preflight state; render its
         # UTC/TSI diagnostic at the Telegram boundary without touching model pins.
         if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
             report["html"] = html.escape(render_service_preflight(report, date_str))
+            if failures:
+                report["html"] += '\\n'+html.escape('ESPN tanısı: '+render_failure(failures[-1]))
         await reply_analysis(update,context,report,release_service)
         return
     try:
@@ -516,7 +539,11 @@ def build_app() -> Application:
 
     app.bot_data["baseline_store"] = baseline_store
     app.bot_data['team_identity_service']=ResilientUniversalAnalyzeService()
-    app.bot_data['verified_analysis_service']=production_service()
+    analysis_service=production_service()
+    # Observe only failed ESPN transport receipts. Successful receipts and the
+    # verified service's cache/admission/model path remain byte-for-byte intact.
+    analysis_service.transport=wrap_transport(analysis_service.transport)
+    app.bot_data['verified_analysis_service']=analysis_service
     # Disabled by default. Research-only output; production=False remains intact.
     if os.getenv('ZEYNAL_HYBRID_NBA_RESEARCH','0')=='1':
         from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService
