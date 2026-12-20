@@ -122,8 +122,7 @@ class LiveAnalysisLedger:
             db.execute('BEGIN IMMEDIATE')
             snapshots=db.execute(
                 'SELECT s.payload,s.sha256 FROM live_analysis_snapshots s '
-                'JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest) '
-                'ORDER BY s.rowid'
+                'JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest)'
             ).fetchall()
             for raw,pin in snapshots:
                 p=self._decode(raw,pin);self._confirm_existing_receipt(db,p);g=games.get(p['fixture_id'])
