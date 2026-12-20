@@ -1,10 +1,10 @@
 """Opt-in, bounded retrospective source collection; no scheduler or SQLite.
-import re
 
 One ESPN request per date replaces unsupported range queries. Failures remain
 unknown coverage, never zero-game dates. Local artifacts are insert-only JSON.
 """
 import argparse
+import re
 from datetime import datetime, timezone
 import hashlib
 import json
