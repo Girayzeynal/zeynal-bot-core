@@ -23,6 +23,29 @@ def _label(value):
     return value if type(value) is str and re.fullmatch('[A-Za-z0-9_.:-]{1,200}',value) else None
 
 
+def _failure(value):
+    """Expose only allowlisted, bounded diagnostics; never source URLs or messages."""
+    if not isinstance(value,dict):
+        return None
+    result={}
+    for key in ('stage','provider','team_side','error_code','transport_error_type'):
+        item=value.get(key)
+        if key=='provider':
+            if item in ('ESPN','EUROLEAGUE_LIVE'):result[key]=item
+        elif key=='team_side':
+            if item in ('HOME','AWAY'):result[key]=item
+        elif key=='transport_error_type':
+            if type(item) is str and re.fullmatch('[A-Za-z][A-Za-z0-9]{0,63}',item):result[key]=item
+        elif key=='stage':
+            if type(item) is str and re.fullmatch('[A-Z0-9_]{1,48}',item):result[key]=item
+        elif key=='error_code':
+            if type(item) is str and re.fullmatch('[A-Z0-9_]{1,80}',item):result[key]=item
+    event_id=value.get('event_id')
+    if type(event_id) is str and event_id.isascii() and event_id.isdigit():
+        result['event_id']=event_id
+    return result or None
+
+
 class ObservedAnalysis:
     def __init__(self,base,state,*,research=False):self.base=base;self.state=state;self.research=research
     def __getattr__(self,name):return getattr(self.base,name)
@@ -81,13 +104,24 @@ class ObservedAnalysis:
                         matches.add((version_value,digest_value,fixture_value))
             if len(matches)==1:
                 version,model,fixture=next(iter(matches))
+        failure=_failure(report.get('failure'))
+        reason=report.get('reason') or (report.get('preflight') or {}).get('reason')
+        if not reason and failure:
+            reason=failure.get('error_code')
         identity=dict(
             observed_at_utc=int(time.time()),service_class=_class(self.base),status=_label(report.get('status')),
             model_version=_label(version),model_digest=_pin(model,64),snapshot_sha256=_pin(pin,64),
-            reason=_label(report.get('reason') or (report.get('preflight') or {}).get('reason')),
-            fixture_id=fixture,
+            reason=_label(reason),failure=failure,fixture_id=fixture,
             new_record=report.get('new_record') is True,
             evidence='LAST_REPORT_RETURNED_TO_HANDLER_NOT_TELEGRAM_DELIVERY',actual_telegram_delivery_verified=False)
+        failures=self.state.setdefault('last_analysis_failure',{})
+        if not isinstance(failures,dict):
+            failures={}
+            self.state['last_analysis_failure']=failures
+        if failure:
+            failures[code]=dict(failure,observed_at_utc=identity['observed_at_utc'])
+        else:
+            failures.pop(code,None)
         presented=report.get('presented_model')
         if isinstance(presented,dict) and _pin(presented.get('projection_sha256'),64):
             stamp=presented.get('generated_at_utc')
