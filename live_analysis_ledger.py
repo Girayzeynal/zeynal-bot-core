@@ -140,13 +140,14 @@ class LiveAnalysisLedger:
                 if type(native) is not list:
                     raise ValueError('RESULT_SOURCE_FIXTURE_PAYLOAD_INVALID')
                 ids = {str(value) for value in g['provider_fixture_ids']}
+                # Match the same native identity field used by archive_catalog:
+                # ESPN fixtures are keyed by event.id; EuroLeague by identifier.
+                provider_id_key = 'id' if c['provider'] == 'ESPN' else 'identifier'
                 r['source_fixture'] = [
                     item for item in native
                     if isinstance(item, dict)
-                    and any(
-                        candidate is not None and str(candidate) in ids
-                        for candidate in (item.get('id'), item.get('identifier'))
-                    )
+                    and item.get(provider_id_key) is not None
+                    and str(item[provider_id_key]) in ids
                 ]
                 if not r['source_fixture']:
                     raise ValueError('RESULT_SOURCE_FIXTURE_MISSING')
