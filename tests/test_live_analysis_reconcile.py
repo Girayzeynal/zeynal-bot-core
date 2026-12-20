@@ -9,10 +9,12 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from ledger_reports import LedgerReports
 from live_analysis_ledger import LiveAnalysisLedger
+from hybrid_engine.ledger_result_probe import classify_result
 from season_archive_inventory import archive_catalog
 from tests.test_release_integration import live_payload, MODEL_DIGEST
-from tests.test_season_archive_audit import euro, NOW, START
+from tests.test_season_archive_audit import euro, nba, NOW, START
 
 
 def _utc(timestamp):
@@ -81,7 +83,88 @@ def _prepared_ledger(path):
     return ledger, catalog, truncated
 
 
+def _prepared_espn_ledger(path):
+    target = nba("401000123")
+    decoy = nba("401000124")
+    decoy["identifier"] = "401000123"
+    decoy["date"] = _utc(START + 86400)
+    decoy["competitions"][0]["competitors"][0]["team"]["id"] = "3"
+    decoy["competitions"][0]["competitors"][1]["team"]["id"] = "4"
+    document = {"events": [target, decoy]}
+
+    with patch("time.time", return_value=NOW):
+        catalog = archive_catalog(
+            document,
+            provider="ESPN",
+            season_start_year=2026,
+            observed_at_utc=NOW - 1,
+            ingested_at_utc=NOW,
+        )
+
+    fixture = next(
+        item for item in catalog["payload"]["fixtures"]
+        if "401000123" in item["provider_fixture_ids"]
+    )
+    ledger = LiveAnalysisLedger(path)
+    payload = live_payload(START)
+    payload.update(
+        league="NBA",
+        season="2026/2027",
+        fixture_id=fixture["canonical_id"],
+        scope="REGULATION_ONLY",
+        model_digest=MODEL_DIGEST,
+        model_version="SYNTHETIC_ESPN_ID_TEST",
+        provider_fixture_ids=list(fixture["provider_fixture_ids"]),
+        fixture_start_utc=fixture["start_ts_utc"],
+        input_clocks=[
+            {
+                "observed_at_utc": START - 102,
+                "ingested_at_utc": START - 101,
+            }
+        ],
+    )
+    payload["home"].update(provider_id=fixture["home_team_id"])
+    payload["away"].update(provider_id=fixture["away_team_id"])
+    with patch("time.time", return_value=START - 100):
+        _, created = ledger.commit(payload)
+    if not created:
+        raise AssertionError("TEST_FIXTURE_SNAPSHOT_NOT_CREATED")
+    with patch("time.time", return_value=NOW):
+        ledger.reconcile(catalog, trusted_sha256=catalog["sha256"])
+    return ledger, catalog, fixture
+
+
 class LiveAnalysisReconcileRollbackTests(TestCase):
+    def test_espn_uses_event_id_and_ignores_identifier_collision(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "reconcile-espn-id.sqlite"
+            ledger, catalog, fixture = _prepared_espn_ledger(path)
+            service = LedgerReports(path)
+            with sqlite3.connect(path) as db:
+                raw, pin = db.execute(
+                    "SELECT payload, sha256 FROM verified_analysis_results "
+                    "WHERE league='NBA'"
+                ).fetchone()
+                snapshot_raw, snapshot_pin, league, fixture_id, model = db.execute(
+                    "SELECT payload, sha256, league, fixture_id, model_digest "
+                    "FROM live_analysis_snapshots WHERE league='NBA'"
+                ).fetchone()
+
+            forecast = LiveAnalysisLedger._decode(
+                snapshot_raw,
+                snapshot_pin,
+                expected=(league, fixture_id, model),
+            )
+            result = json.loads(raw)
+            self.assertEqual(len(result["source_fixture"]), 1)
+            self.assertEqual(
+                result["source_fixture"][0]["id"],
+                fixture["provider_fixture_ids"][0],
+            )
+            with patch("time.time", return_value=NOW):
+                verdict = classify_result(service, raw, pin, forecast)
+            self.assertEqual(verdict[0], "verified", verdict)
+
     def test_missing_source_fixture_rolls_back_prior_result_insert(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "reconcile-rollback.sqlite"
