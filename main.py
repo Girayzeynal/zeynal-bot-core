@@ -163,7 +163,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             report['failure']=failure
             detail=render_failure(failures[-1])
             if detail and report.get('status')=='ABSTAIN':
-                report['html']=(report.get('html') or 'Analiz kaydedilmedi.')+'\\n'+html.escape('ESPN tanısı: '+detail)
+                report['html']=(report.get('html') or 'Analiz kaydedilmedi.')+'\n'+html.escape('ESPN tanısı: '+detail)
             context.application.bot_data.setdefault('last_analysis_failure',{})[league.upper()]=dict(
                 failures[-1],observed_at_utc=int(datetime.now(timezone.utc).timestamp()))
         else:
@@ -173,7 +173,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
             report["html"] = html.escape(render_service_preflight(report, date_str))
             if failures:
-                report["html"] += '\\n'+html.escape('ESPN tanısı: '+render_failure(failures[-1]))
+                report["html"] += '\n'+html.escape('ESPN tanısı: '+render_failure(failures[-1]))
         await reply_analysis(update,context,report,release_service)
         return
     try:
