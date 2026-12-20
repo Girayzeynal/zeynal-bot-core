@@ -1,4 +1,5 @@
 """Opt-in, bounded retrospective source collection; no scheduler or SQLite.
+import re
 
 One ESPN request per date replaces unsupported range queries. Failures remain
 unknown coverage, never zero-game dates. Local artifacts are insert-only JSON.
@@ -46,8 +47,11 @@ def fetch_document(provider, url):
             return dict(receipt, status='DOCUMENT_RECEIVED', document=document,
                 observed_at_utc=observed, ingested_at_utc=int(time.time()),
                 body_sha256=hashlib.sha256(body).hexdigest(), document_sha256=document_pin)
-    except requests.RequestException:
-        return dict(receipt, status='SOURCE_NETWORK_ERROR')
+    except requests.RequestException as exc:
+        error_type=type(exc).__name__
+        if type(error_type) is not str or not re.fullmatch(r'[A-Za-z][A-Za-z0-9]{0,63}',error_type):
+            error_type='RequestException'
+        return dict(receipt,status='SOURCE_NETWORK_ERROR',transport_error_type=error_type)
 
 
 def _plan(dates, euroleague, year):
