@@ -65,7 +65,7 @@ def _prepared_ledger(path):
         )
         payload["home"].update(provider_id=fixture["home_team_id"])
         payload["away"].update(provider_id=fixture["away_team_id"])
-        with patch("time.time", return_value=START - 100):
+        with patch("time.time", return_value=fixture["start_ts_utc"] - 100):
             _, created = ledger.commit(payload)
         if not created:
             raise AssertionError("TEST_FIXTURE_SNAPSHOT_NOT_CREATED")
