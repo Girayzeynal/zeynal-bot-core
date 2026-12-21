@@ -16,7 +16,7 @@ from hybrid_engine.europe_live import EuropeanService
 from hybrid_engine.europe_premium_ui import projection
 from hybrid_engine.provider_access import ProviderAccess
 from hybrid_engine.provider_bridge import ProviderBridge,SPORTS
-from hybrid_engine.europe_source_probe import fetch,_COOLDOWN
+from hybrid_engine.europe_source_probe import fetch,_COOLDOWN,wait_for_host_cooldown
 from tests.test_europe_integration import Source
 from tests.test_season_archive_audit import NOW
 
@@ -180,3 +180,29 @@ class EuropeanCooldownTests(TestCase):
             second=fetch('https://www.euroleaguebasketball.net/en/eurocup/news/','EUROCUP',deadline=deadline)
         self.assertEqual(first['http_status'],429);self.assertEqual(second['status'],'SOURCE_COOLDOWN')
         self.assertEqual(getter.call_count,1)
+
+
+class EuropeanAuditRetryAfterTests(TestCase):
+    def test_waits_for_shared_host_retry_after_when_deadline_allows(self):
+        _COOLDOWN.clear();self.addCleanup(_COOLDOWN.clear)
+        _COOLDOWN['euroleaguebasketball.net']=110
+        clock={'mono':0.0}
+        def sleep(seconds): clock['mono']+=seconds
+        with patch('hybrid_engine.europe_source_probe.time.time',return_value=100), \
+             patch('hybrid_engine.europe_source_probe.time.monotonic',side_effect=lambda:clock['mono']), \
+             patch('hybrid_engine.europe_source_probe.time.sleep',side_effect=sleep) as sleeper:
+            ok=wait_for_host_cooldown('https://www.eurocupbasketball.net/en/eurocup/news/',
+                                      deadline=20.0)
+        self.assertTrue(ok)
+        sleeper.assert_called_once_with(10)
+
+    def test_does_not_sleep_past_bounded_audit_deadline(self):
+        _COOLDOWN.clear();self.addCleanup(_COOLDOWN.clear)
+        _COOLDOWN['euroleaguebasketball.net']=400
+        with patch('hybrid_engine.europe_source_probe.time.time',return_value=100), \
+             patch('hybrid_engine.europe_source_probe.time.monotonic',return_value=0.0), \
+             patch('hybrid_engine.europe_source_probe.time.sleep') as sleeper:
+            ok=wait_for_host_cooldown('https://www.euroleaguebasketball.net/en/euroleague/injury-report/',
+                                      deadline=30.0)
+        self.assertFalse(ok)
+        sleeper.assert_not_called()
