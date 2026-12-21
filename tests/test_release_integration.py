@@ -192,7 +192,7 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         source=fetcher()
         service=VerifiedAnalyzeService(self.ledger,source)
         self.assertIsInstance(service.identity,ResilientUniversalAnalyzeService)
-        self.assertIs(service.identity.fetcher,service.fetch)
+        self.assertEqual(service.identity.fetcher,service.fetch)
 
     async def test_euroleague_produces_scores_without_espn_or_fabricated_pace(self):
         fetch=fetcher();s=VerifiedAnalyzeService(self.ledger,fetch)
