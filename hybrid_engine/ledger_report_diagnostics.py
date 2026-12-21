@@ -155,7 +155,6 @@ def cohort_inventory(service):
 
     scanned = 0
     result_rows = {name: [] for name in LEAGUES}
-    seen_result_keys = set()
     inventory_rows = 0
     with closing(sqlite3.connect(
         path.as_uri() + "?mode=ro", uri=True, timeout=.2
@@ -282,14 +281,11 @@ def cohort_inventory(service):
             else:
                 verdict = classify_result(
                     service, outcome, outcome_pin, forecast)
-            result_key = (league, fixture, "REGULATION_ONLY")
-            if outcome is not None and result_key not in seen_result_keys:
-                seen_result_keys.add(result_key)
-                result_rows[league].append(
-                    verdict_row(league, fixture, verdict))
-            elif outcome is None:
-                result_rows[league].append(
-                    verdict_row(league, fixture, verdict))
+            # Classify once per forecast/model, even when several models
+            # share the same fixture-level native final. tally() aggregates
+            # prediction records and unique fixtures independently.
+            result_rows[league].append(
+                verdict_row(league, fixture, verdict))
 
         # Count receipts and results independently of snapshots. These bounded
         # scans expose orphan rows and avoid multiplying one final by each model.
