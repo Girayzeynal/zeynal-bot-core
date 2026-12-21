@@ -265,8 +265,9 @@ class LedgerIntegrityRegressionTests(TestCase):
         self.assertTrue(report["query_read_only"])
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
 
-    def test_result_inventory_counts_one_result_once_for_multiple_snapshots(self):
-        # fixture() creates two forecasts for one fixture and one shared final.
+    def test_shared_final_is_classified_once_per_model_but_counted_once_per_fixture(self):
+        # Two model forecasts share one native final; each prediction must be
+        # classified while fixture/result-row inventory remains deduplicated.
         self.ledger, _ = fixture(self.path.parent / "multi-snapshot.sqlite", models=2)
         path = self.path.parent / "multi-snapshot.sqlite"
         before = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -275,8 +276,9 @@ class LedgerIntegrityRegressionTests(TestCase):
         self.assertEqual(row["total_forecasts"], 2)
         self.assertEqual(row["matching_receipts"], 2)
         self.assertEqual(row["result_rows"], 1)
-        self.assertEqual(row["result_predictions"]["verified"], 1)
+        self.assertEqual(row["result_predictions"]["verified"], 2)
         self.assertEqual(row["result_fixtures"]["verified_only"], 1)
+        self.assertTrue(report["query_read_only"])
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
 
