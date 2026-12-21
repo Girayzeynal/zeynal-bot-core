@@ -316,8 +316,10 @@ def cohort_inventory(service):
     )
 
 
-def _runtime_accuracy_reader(reader):
-    """Use the operational reader for league accuracy without changing other commands."""
+def _runtime_accuracy_reader(reader, league):
+    """Use the operational reader only for Europe; preserve the pinned NBA reader."""
+    if league not in ("EUROLEAGUE", "EUROCUP"):
+        return reader
     from hybrid_engine.runtime_reports import RuntimeLedgerReports
     if isinstance(reader, RuntimeLedgerReports):
         return reader
@@ -338,7 +340,7 @@ async def accuracy_command(update, context, league=None):
 
     try:
         from ledger_reports import render_accuracy
-        report_reader = _runtime_accuracy_reader(reader)
+        report_reader = _runtime_accuracy_reader(reader, league)
         read_kwargs = {}
         try:
             if "tolerate_legacy_empty_source" in inspect.signature(report_reader.read).parameters:
