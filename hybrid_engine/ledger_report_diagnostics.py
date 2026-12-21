@@ -4,6 +4,7 @@ This module deliberately lives outside ledger_reports.py: challenger protocol
 source pins include that legacy module and must remain byte-for-byte stable.
 """
 import asyncio
+import inspect
 import logging
 import math
 import os
@@ -23,6 +24,28 @@ LOG = logging.getLogger(__name__)
 MAX_ROWS = 1000
 MAX_PAYLOAD_BYTES = 512 * 1024
 LEAGUES = ("NBA", "EUROLEAGUE", "EUROCUP")
+
+
+def coverage_note(report):
+    """Disclose opt-in legacy rows without presenting them as verified finals."""
+    if not isinstance(report, dict):
+        return ""
+    counts = report.get("native_final_unverified")
+    if not isinstance(counts, dict):
+        return ""
+    safe = {
+        league: count for league, count in counts.items()
+        if league in LEAGUES and type(count) is int and count > 0
+    }
+    if not safe:
+        return ""
+    total = sum(safe.values())
+    detail = ", ".join(f"{league} {count}" for league, count in sorted(safe.items()))
+    return (
+        f"Kapsam notu: {total} tahmin kaydının yerel kaynak doğrulaması yapılamadı "
+        f"(eski boş kaynak kaydı: {detail}). Bu kayıtlar metriklere dahil edilmedi "
+        "ve doğrulanmış sayılmadı."
+    )
 
 
 def _last_frame(exc):
@@ -306,8 +329,14 @@ async def accuracy_command(update, context, league=None):
 
     try:
         from ledger_reports import render_accuracy
+        read_kwargs = {}
+        try:
+            if "tolerate_legacy_empty_source" in inspect.signature(reader.read).parameters:
+                read_kwargs["tolerate_legacy_empty_source"] = True
+        except (TypeError, ValueError):
+            pass
         report = await asyncio.wait_for(
-            asyncio.to_thread(reader.read, league, None), timeout=12)
+            asyncio.to_thread(reader.read, league, None, **read_kwargs), timeout=12)
         while isinstance(report, dict) and isinstance(report.get("report"), dict):
             report = report["report"]
         status = report.get("status") if isinstance(report, dict) else None
@@ -316,6 +345,9 @@ async def accuracy_command(update, context, league=None):
         if status == "NO_VERIFIED_LIVE_SCHEMA":
             raise ValueError("REPORT_SCHEMA_UNAVAILABLE")
         value = render_accuracy(report)
+        note = coverage_note(report)
+        if note:
+            value += "\\n" + note
     except (
         ValueError, KeyError, TypeError, sqlite3.Error, OSError,
         asyncio.TimeoutError, RuntimeError,
