@@ -187,6 +187,13 @@ class ReleaseCommandTests(IsolatedAsyncioTestCase):
         self.tmp=TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.ledger=LiveAnalysisLedger(Path(self.tmp.name)/'live.sqlite')
 
+    async def test_verified_analysis_uses_resilient_preflight_on_shared_transport(self):
+        from resilient_universal_analysis import ResilientUniversalAnalyzeService
+        source=fetcher()
+        service=VerifiedAnalyzeService(self.ledger,source)
+        self.assertIsInstance(service.identity,ResilientUniversalAnalyzeService)
+        self.assertEqual(service.identity.fetcher,service.fetch)
+
     async def test_euroleague_produces_scores_without_espn_or_fabricated_pace(self):
         fetch=fetcher();s=VerifiedAnalyzeService(self.ledger,fetch)
         r=await s.analyze('EUROLEAGUE','2026-11-11','Paris Basketball','Fenerbahçe Beko')

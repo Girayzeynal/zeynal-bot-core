@@ -37,6 +37,16 @@ class OptionalFixtureSourceResilienceTests(IsolatedAsyncioTestCase):
         self.assertEqual(out['status'],'VERIFIED_NBA_FIXTURE')
         self.assertEqual(out['source_failures'][0]['reason'],'SOURCE_NETWORK_ERROR')
 
+    async def test_network_error_receipt_on_one_nba_partition_keeps_verified_fixture(self):
+        base=fetcher('NBA')
+        def partial(provider,url):
+            if 'scoreboard?dates=20261110' in url:
+                return dict(provider=provider,source_url=url,status='SOURCE_NETWORK_ERROR')
+            return base(provider,url)
+        out=await ResilientUniversalAnalyzeService(fetcher=partial).preflight('NBA','2026-11-11','SH','Synthetic Bears')
+        self.assertEqual(out['status'],'VERIFIED_NBA_FIXTURE')
+        self.assertEqual(out['source_failures'][0]['reason'],'SOURCE_NETWORK_ERROR')
+
     async def test_all_nba_scoreboard_partitions_offline_fail_closed(self):
         base=fetcher('NBA')
         def offline(provider,url):
