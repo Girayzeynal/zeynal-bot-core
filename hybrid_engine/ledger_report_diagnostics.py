@@ -316,6 +316,15 @@ def cohort_inventory(service):
     )
 
 
+def _runtime_accuracy_reader(reader):
+    """Use the operational reader for league accuracy without changing other commands."""
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    if isinstance(reader, RuntimeLedgerReports):
+        return reader
+    path = getattr(reader, "path", None)
+    return RuntimeLedgerReports(path) if path is not None else reader
+
+
 async def accuracy_command(update, context, league=None):
     """Accuracy reply wrapper with safe failure telemetry and separate inventory."""
     reader = context.application.bot_data.get("ledger_reports")
@@ -329,14 +338,15 @@ async def accuracy_command(update, context, league=None):
 
     try:
         from ledger_reports import render_accuracy
+        report_reader = _runtime_accuracy_reader(reader)
         read_kwargs = {}
         try:
-            if "tolerate_legacy_empty_source" in inspect.signature(reader.read).parameters:
+            if "tolerate_legacy_empty_source" in inspect.signature(report_reader.read).parameters:
                 read_kwargs["tolerate_legacy_empty_source"] = True
         except (TypeError, ValueError):
             pass
         report = await asyncio.wait_for(
-            asyncio.to_thread(reader.read, league, None, **read_kwargs), timeout=12)
+            asyncio.to_thread(report_reader.read, league, None, **read_kwargs), timeout=12)
         while isinstance(report, dict) and isinstance(report.get("report"), dict):
             report = report["report"]
         status = report.get("status") if isinstance(report, dict) else None
