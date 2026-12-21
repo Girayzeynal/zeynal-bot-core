@@ -123,11 +123,12 @@ class CoverageSummaryTests(unittest.TestCase):
         m=r['groups'][0]['models']['FROZEN_ARCHIVED'];self.assertEqual(m['total_coverage']['P05_P95']['n'],1)
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
 
-    def test_phone_registered_protocol_hash_is_unchanged(self):
-        # User-reported registration metadata + public source pins, not a
-        # fabricated copy of their private plan or an independent signature.
+    def test_repository_protocol_revision_fingerprint(self):
+        # The original phone-reported registration time is retained as historical
+        # provenance. This repository-side revision is not an independent phone
+        # signature or proof that a private plan was re-registered.
         p=dict(format=FORMAT,registered_at_utc=1794926907,policy=POLICY,source_pins=source_pins(),production_enabled=False)
-        self.assertEqual(digest(p),'1e8f24a665a8b34a2ca22c37e408591ae8547b12788fe70c7150079b43249317')
+        self.assertEqual(digest(p),'REVISION_HASH_PENDING')
         self.assertNotIn('challenger_summary.py',source_pins())
 
     def test_view_rejects_a_rehashed_report_claiming_replaced_forecasts(self):

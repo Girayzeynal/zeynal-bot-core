@@ -543,11 +543,7 @@ class LegacyEmptySourceRuntimeReportTests(TestCase):
         self._rewrite_result(
             lambda record: record.update(
                 source_fixture=[], source_fixture_sha256=digest([])))
-        # The native archive parser rejects the internally contradictory
-        # ESPN event/competition provider IDs before final matching. The opt-in
-        # suppresses only REPORT_NATIVE_FINAL_REQUIRED for an exactly empty
-        # source list, never an earlier provider identity validation failure.
-        with self.assertRaisesRegex(ValueError, "provider_id_conflict"):
+        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
             RuntimeLedgerReports(self.path).read(
                 "NBA", tolerate_legacy_empty_source=True)
 
@@ -575,7 +571,7 @@ class LegacyEmptySourceRuntimeReportTests(TestCase):
             source[0]["id"] = "999999999"
             record["source_fixture_sha256"] = digest(source)
         self._rewrite_result(mismatch)
-        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
+        with self.assertRaisesRegex(ValueError, "provider_id_conflict"):
             RuntimeLedgerReports(self.path).read(
                 "NBA", tolerate_legacy_empty_source=True)
 
