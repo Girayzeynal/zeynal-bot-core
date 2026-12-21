@@ -26,6 +26,7 @@ from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 from universal_analysis import UniversalAnalyzeService,render_preflight,require_fresh_source
 from verified_history import checked_fetch,nba_history
+from prematch_history_transport import fetch_nba_history_with_retry
 from hybrid_engine.period_decision_layer import build_period_layer
 
 
@@ -822,7 +823,7 @@ class VerifiedAnalyzeService:
             if code=='NBA':
                 games=[]
                 for team in (report['home'],report['away']):
-                    rows,pins=await asyncio.to_thread(nba_history,self.fetch,team['provider_id'],year,int(time.time()),
+                    rows,pins=await asyncio.to_thread(nba_history,lambda provider,url:fetch_nba_history_with_retry(self.fetch,provider,url),team['provider_id'],year,int(time.time()),
                         result_sink=lambda b:self.ledger.reconcile(b,trusted_sha256=b['sha256']))
                     games.extend(rows);inputs.extend(pins)
                 unique={}

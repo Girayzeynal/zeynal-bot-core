@@ -1,57 +1,49 @@
 import pytest
 
-import verified_history
-from core.team_identity import digest
+from prematch_history_transport import fetch_nba_history_with_retry
 from providers.season_participants import ParticipantSourceError
+from verified_history import checked_fetch
+
+URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/1/schedule?season=2027&seasontype=2"
 
 
-def _receipt(url):
-    document = {"ok": True}
-    return {"status": "DOCUMENT_RECEIVED", "provider": "ESPN", "source_url": url,
-            "http_status": 200, "document": document, "document_sha256": digest(document),
-            "observed_at_utc": 100, "ingested_at_utc": 100}
-
-
-def test_checked_fetch_retries_one_transient_espn_network_failure(monkeypatch):
-    url = "https://site.api.espn.com/history"
+def test_transient_espn_history_network_failure_retries_once(monkeypatch):
+    monkeypatch.setattr("prematch_history_transport.time.sleep", lambda _: None)
     calls = []
-    monkeypatch.setattr(verified_history.time, "sleep", lambda _: None)
-    monkeypatch.setattr(verified_history, "require_fresh_source", lambda _: None)
-
-    def fetcher(provider, requested_url):
-        calls.append((provider, requested_url))
-        if len(calls) == 1:
-            return {"status": "SOURCE_NETWORK_ERROR"}
-        return _receipt(requested_url)
-
-    result = verified_history.checked_fetch(fetcher, "ESPN", url)
-    assert result["status"] == "DOCUMENT_RECEIVED"
-    assert calls == [("ESPN", url), ("ESPN", url)]
-
-
-def test_checked_fetch_fails_closed_after_one_espn_retry(monkeypatch):
-    url = "https://site.api.espn.com/history"
-    calls = []
-    monkeypatch.setattr(verified_history.time, "sleep", lambda _: None)
-
-    def fetcher(provider, requested_url):
-        calls.append((provider, requested_url))
-        return {"status": "SOURCE_NETWORK_ERROR"}
-
-    with pytest.raises(ParticipantSourceError, match="SOURCE_NETWORK_ERROR"):
-        verified_history.checked_fetch(fetcher, "ESPN", url)
+    good = {"status": "DOCUMENT_RECEIVED"}
+    def fetch(provider, url):
+        calls.append((provider, url))
+        return {"status": "SOURCE_NETWORK_ERROR"} if len(calls) == 1 else good
+    assert fetch_nba_history_with_retry(fetch, "ESPN", URL) is good
     assert len(calls) == 2
 
 
-def test_checked_fetch_does_not_retry_non_network_failure(monkeypatch):
-    url = "https://site.api.espn.com/history"
+def test_persistent_network_failure_retries_once_then_checked_fetch_fails_closed(monkeypatch):
+    monkeypatch.setattr("prematch_history_transport.time.sleep", lambda _: None)
     calls = []
-    monkeypatch.setattr(verified_history.time, "sleep", lambda _: None)
+    def fetch(provider, url):
+        calls.append((provider, url))
+        return {"status": "SOURCE_NETWORK_ERROR"}
+    with pytest.raises(ParticipantSourceError):
+        checked_fetch(lambda p, u: fetch_nba_history_with_retry(fetch, p, u), "ESPN", URL)
+    assert len(calls) == 2
 
-    def fetcher(provider, requested_url):
-        calls.append((provider, requested_url))
-        return {"status": "SOURCE_RATE_LIMITED"}
 
-    with pytest.raises(ParticipantSourceError, match="SOURCE_RATE_LIMITED"):
-        verified_history.checked_fetch(fetcher, "ESPN", url)
+def test_non_network_failure_is_not_retried(monkeypatch):
+    monkeypatch.setattr("prematch_history_transport.time.sleep", lambda _: None)
+    calls = []
+    def fetch(provider, url):
+        calls.append((provider, url))
+        return {"status": "HTTP_ERROR"}
+    assert fetch_nba_history_with_retry(fetch, "ESPN", URL)["status"] == "HTTP_ERROR"
+    assert len(calls) == 1
+
+
+def test_non_history_espn_endpoint_is_not_retried(monkeypatch):
+    monkeypatch.setattr("prematch_history_transport.time.sleep", lambda _: None)
+    calls = []
+    def fetch(provider, url):
+        calls.append(url)
+        return {"status": "SOURCE_NETWORK_ERROR"}
+    fetch_nba_history_with_retry(fetch, "ESPN", "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261221")
     assert len(calls) == 1
