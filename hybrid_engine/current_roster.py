@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 from core.league_identity import normalize_name
@@ -145,32 +146,55 @@ def allowed_url(url):
 
 
 def native_get(url, *, deadline):
-    """Free fixed public origins; no keys, redirects, unbounded body or retries."""
+    """Bounded public NBA source access with transparent UA and same-publisher redirects."""
     import requests
     if not allowed_url(url):
         raise ValueError('ROSTER_SOURCE_URL_REFUSED')
     began = int(time.time())
-    remaining = deadline-time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError('ROSTER_REQUEST_BUDGET')
+    current_url = url
+    headers = {
+        'User-Agent': 'ZeynalBot/1.0 (+https://github.com/Girayzeynal/zeynal-bot-core)',
+        'Accept': 'text/html,application/pdf,application/json;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.8',
+        'Referer': 'https://www.nba.com/',
+    }
     try:
-        with requests.get(url, timeout=(min(2, remaining), min(4, remaining)),
-                          stream=True, allow_redirects=False) as response:
-            if response.status_code != 200:
-                retry = response.headers.get('Retry-After', '')
-                return dict(url=url, status='SOURCE_HTTP_ERROR', http_status=response.status_code,
-                            retry_after=min(3600, int(retry)) if retry.isascii() and retry.isdigit() else 300)
-            chunks = bytearray()
-            for block in response.iter_content(65536):
-                chunks.extend(block)
-                if len(chunks) > MAX_BYTES or time.monotonic() > deadline:
-                    raise ValueError('ROSTER_SOURCE_BUDGET')
+        for redirect_count in range(4):
+            if not allowed_url(current_url):
+                return dict(url=url, status='SOURCE_REDIRECT_REFUSED')
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('ROSTER_REQUEST_BUDGET')
+            with requests.get(current_url, headers=headers,
+                              timeout=(min(2, remaining), min(4, remaining)),
+                              stream=True, allow_redirects=False) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get('Location')
+                    if not location:
+                        return dict(url=url, status='SOURCE_HTTP_ERROR',
+                                    http_status=response.status_code, retry_after=300)
+                    next_url = urljoin(current_url, location)
+                    if not allowed_url(next_url):
+                        return dict(url=url, status='SOURCE_REDIRECT_REFUSED',
+                                    http_status=response.status_code)
+                    current_url = next_url
+                    continue
+                if response.status_code != 200:
+                    retry = response.headers.get('Retry-After', '')
+                    return dict(url=url, status='SOURCE_HTTP_ERROR', http_status=response.status_code,
+                                retry_after=min(3600, int(retry)) if retry.isascii() and retry.isdigit() else 300)
+                chunks = bytearray()
+                for block in response.iter_content(65536):
+                    chunks.extend(block)
+                    if len(chunks) > MAX_BYTES or time.monotonic() > deadline:
+                        raise ValueError('ROSTER_SOURCE_BUDGET')
+                body = bytes(chunks)
+                completed = int(time.time())
+                return dict(url=url, status='RECEIVED', started_at_utc=began, observed_at_utc=completed,
+                            body_sha256=hashlib.sha256(body).hexdigest(), body=body)
+        return dict(url=url, status='SOURCE_REDIRECT_LIMIT')
     except requests.RequestException:
         return dict(url=url, status='SOURCE_UNAVAILABLE')
-    completed = int(time.time())
-    body = bytes(chunks)
-    return dict(url=url, status='RECEIVED', started_at_utc=began, observed_at_utc=completed,
-                body_sha256=hashlib.sha256(body).hexdigest(), body=body)
 
 
 class Links(HTMLParser):
