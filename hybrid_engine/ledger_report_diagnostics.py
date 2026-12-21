@@ -347,7 +347,7 @@ async def accuracy_command(update, context, league=None):
         value = render_accuracy(report)
         note = coverage_note(report)
         if note:
-            value += "\\n" + note
+            value += "\n" + note
     except (
         ValueError, KeyError, TypeError, sqlite3.Error, OSError,
         asyncio.TimeoutError, RuntimeError,
