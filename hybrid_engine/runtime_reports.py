@@ -180,7 +180,7 @@ class RuntimeLedgerReports(LedgerReports):
                 try:
                     result = self._result(outcome, outcome_pin, p)
                 except ValueError as exc:
-                    if not (tolerate_legacy_empty_source and _is_legacy_empty_source(exc, outcome)):
+                    if not (tolerate_legacy_empty_source and league in ('EUROLEAGUE', 'EUROCUP') and _is_legacy_empty_source(exc, outcome)):
                         raise
                     item['result_status'] = 'LEGACY_EMPTY_SOURCE_UNVERIFIED'
                     unverified[league] += 1
