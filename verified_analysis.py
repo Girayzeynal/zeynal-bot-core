@@ -726,7 +726,8 @@ class VerifiedAnalyzeService:
         self.ledger_factory=ledger_factory
         self.configuration_error=configuration_error
         self.cache_sizes={}
-        self.identity=UniversalAnalyzeService(fetcher=self.fetch)
+        from resilient_universal_analysis import ResilientUniversalAnalyzeService
+        self.identity=ResilientUniversalAnalyzeService(fetcher=self.fetch)
         self._roster_evidence_tmp=TemporaryDirectory(prefix='zeynal-roster-evidence-')
         self._market_evidence_tmp=TemporaryDirectory(prefix='zeynal-market-evidence-')
         from hybrid_engine.iddaa_bulletin import Bulletin
