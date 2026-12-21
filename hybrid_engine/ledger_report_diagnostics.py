@@ -372,6 +372,36 @@ def cohort_inventory(service):
     )
 
 
+def _success_inventory_note(inventory, league):
+    """Render a bounded, non-authoritative inventory beside a successful Europe report."""
+    if not isinstance(inventory, dict) or inventory.get("status") != "READ_ONLY_COHORT_INVENTORY":
+        return "Salt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
+    if league not in ("EUROLEAGUE", "EUROCUP"):
+        return ""
+    row = inventory.get("leagues", {}).get(league)
+    if not isinstance(row, dict):
+        return "Salt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
+    predictions = row.get("result_predictions", {})
+    invalid = row.get("result_invalid_reasons", {})
+    top = sorted(
+        ((key, count) for key, count in invalid.items()
+         if isinstance(key, str) and type(count) is int and count > 0),
+        key=lambda pair: (-pair[1], pair[0]),
+    )[:3]
+    reasons = ", ".join(f"{key}={count}" for key, count in top) or "yok"
+    return (
+        f"Salt-okunur kohort ({league}; karar/MAE girdisi değildir): "
+        f"tahmin={row.get('total_forecasts', 0)}, "
+        f"makbuz eksik={row.get('missing_receipts', 0)}, "
+        f"sonuç satırı={row.get('result_rows', 0)}, "
+        f"final doğrulanmış={predictions.get('verified', 0)}, "
+        f"eksik={predictions.get('missing', 0)}, "
+        f"geçersiz={predictions.get('invalid', 0)}, "
+        f"yetim sonuç={row.get('orphan_result_rows', 0)}; "
+        f"geçersiz nedenleri: {reasons}"
+    )
+
+
 def _runtime_accuracy_reader(reader, league):
     """Use the operational reader only for Europe; preserve the pinned NBA reader."""
     if league not in ("EUROLEAGUE", "EUROCUP"):
@@ -416,6 +446,16 @@ async def accuracy_command(update, context, league=None):
         note = coverage_note(report)
         if note:
             value += "\n" + note
+        if league in ("EUROLEAGUE", "EUROCUP"):
+            try:
+                inventory = await asyncio.wait_for(
+                    asyncio.to_thread(cohort_inventory, report_reader), timeout=4)
+                value += "\n" + _success_inventory_note(inventory, league)
+            except (
+                ValueError, KeyError, TypeError, sqlite3.Error, OSError,
+                RuntimeError, asyncio.TimeoutError,
+            ):
+                value += "\nSalt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
     except (
         ValueError, KeyError, TypeError, sqlite3.Error, OSError,
         asyncio.TimeoutError, RuntimeError,

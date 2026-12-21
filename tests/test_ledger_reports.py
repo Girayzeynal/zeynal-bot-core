@@ -13,7 +13,9 @@ from unittest.mock import AsyncMock, patch
 
 from core.team_identity import digest
 from ledger_reports import LedgerReports, accuracy_command, compare_command, render_accuracy, render_compare
-from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inventory
+from hybrid_engine.ledger_report_diagnostics import (
+    report_failure, cohort_inventory, accuracy_command as diagnostic_accuracy_command,
+)
 from hybrid_engine.runtime_reports import RuntimeLedgerReports, _is_legacy_empty_source
 from hybrid_engine.ledger_result_probe import (
     classify_result, render as render_result_summary, tally, verdict_row,
@@ -156,6 +158,22 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
             await accuracy_command(update,SimpleNamespace(args=['NBA'],application=app))
             await compare_command(update,SimpleNamespace(args=['NBA','401000123'],application=app))
             self.assertIn('MAE',reply.call_args_list[0].args[0]);self.assertIn('Tek kayıtlı model',reply.call_args_list[1].args[0])
+
+    async def test_europe_success_runs_bounded_read_only_inventory(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic-europe-report.sqlite"
+            fixture(path)
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            reader = RuntimeLedgerReports(path)
+            reply = AsyncMock()
+            update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply))
+            app = SimpleNamespace(bot_data={"ledger_reports": reader})
+            context = SimpleNamespace(application=app)
+            await diagnostic_accuracy_command(update, context, league="EUROLEAGUE")
+            rendered = "\n".join(call.args[0] for call in reply.call_args_list)
+            self.assertIn("Salt-okunur kohort (EUROLEAGUE", rendered)
+            self.assertIn("karar/MAE girdisi değildir", rendered)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
     async def test_usage_and_invalid_data_do_not_expose_exception_details(self):
         reply=AsyncMock();update=SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply))
