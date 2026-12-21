@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 from core.team_identity import digest
 from ledger_reports import LedgerReports, accuracy_command, compare_command, render_accuracy, render_compare
 from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inventory
+from hybrid_engine.runtime_reports import RuntimeLedgerReports
 from hybrid_engine.ledger_result_probe import (
     classify_result, render as render_result_summary, tally, verdict_row,
 )
@@ -389,3 +390,91 @@ class NativeResultProbeTests(TestCase):
         reverse = tally(list(reversed(rows)))["NBA"]["fixtures"]
         self.assertEqual(forward, reverse)
         self.assertEqual(forward["mixed"], 1)
+
+
+
+class LegacyEmptySourceRuntimeReportTests(TestCase):
+    """Opt-in disclosure is narrow; every other native-result failure stays fatal."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "legacy-empty-source.sqlite"
+        fixture(self.path)
+
+    def _rewrite_result(self, mutate, *, replace_pin=True):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER analysis_result_no_update")
+            rowid, raw = db.execute(
+                "SELECT rowid,payload FROM verified_analysis_results LIMIT 1"
+            ).fetchone()
+            record = json.loads(raw)
+            mutate(record)
+            encoded = json.dumps(record, separators=(",", ":"), sort_keys=True)
+            pin = digest(record) if replace_pin else "incorrect-result-pin"
+            db.execute(
+                "UPDATE verified_analysis_results SET payload=?,sha256=? WHERE rowid=?",
+                (encoded, pin, rowid),
+            )
+
+    def test_default_reader_remains_fail_closed_for_empty_source(self):
+        self._rewrite_result(
+            lambda record: record.update(
+                source_fixture=[], source_fixture_sha256=digest([])))
+        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
+            RuntimeLedgerReports(self.path).read("NBA")
+
+    def test_opt_in_excludes_and_discloses_empty_source_without_counting_pending(self):
+        self._rewrite_result(
+            lambda record: record.update(
+                source_fixture=[], source_fixture_sha256=digest([])))
+        report = RuntimeLedgerReports(self.path).read(
+            "NBA", tolerate_legacy_empty_source=True)
+        self.assertEqual(report["native_final_unverified"], {"NBA": 1})
+        self.assertEqual(report["groups"], [])
+        self.assertEqual(report["pending"], 0)
+        self.assertIsNone(report["forecasts"][0]["actual"])
+        self.assertEqual(
+            report["forecasts"][0]["result_status"],
+            "LEGACY_EMPTY_SOURCE_UNVERIFIED",
+        )
+
+    def test_nonempty_unmatched_native_source_is_not_suppressed(self):
+        def mismatch(record):
+            source = record["source_fixture"]
+            source[0]["id"] = "999999999"
+            record["source_fixture_sha256"] = digest(source)
+        self._rewrite_result(mismatch)
+        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_wrong_result_pin_is_not_suppressed(self):
+        self._rewrite_result(
+            lambda record: record.update(
+                source_fixture=[], source_fixture_sha256=digest([])),
+            replace_pin=False,
+        )
+        with self.assertRaisesRegex(ValueError, "REPORT_RESULT_PIN_OR_SCOPE"):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_malformed_result_json_is_not_suppressed(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER analysis_result_no_update")
+            db.execute(
+                "UPDATE verified_analysis_results SET payload=?,sha256=?",
+                ("{malformed", "not-a-valid-record-pin"),
+            )
+        with self.assertRaises(ValueError):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_clean_result_output_schema_is_unchanged_by_default(self):
+        base = RuntimeLedgerReports(self.path).read("NBA")
+        self.assertNotIn("native_final_unverified", base)
+        opted_in = RuntimeLedgerReports(self.path).read(
+            "NBA", tolerate_legacy_empty_source=True)
+        self.assertEqual(opted_in["native_final_unverified"], {})
+        self.assertEqual(base["groups"], opted_in["groups"])
+        self.assertEqual(base["pending"], opted_in["pending"])
