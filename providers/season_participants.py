@@ -10,7 +10,24 @@ from season_archive_collect import fetch_document
 
 
 class ParticipantSourceError(ValueError):
-    pass
+    """Bounded source failure metadata; never retains URLs or exception text."""
+    def __init__(self, code, *, stage=None, provider=None, team_side=None,
+                 event_id=None, transport_error_type=None):
+        super().__init__(code)
+        diagnostics={}
+        if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,80}',code):
+            diagnostics['error_code']=code
+        if type(stage) is str and re.fullmatch(r'[A-Z0-9_]{1,48}',stage):
+            diagnostics['stage']=stage
+        if provider in ('ESPN','EUROLEAGUE_LIVE'):
+            diagnostics['provider']=provider
+        if team_side in ('HOME','AWAY'):
+            diagnostics['team_side']=team_side
+        if type(event_id) is str and event_id.isascii() and event_id.isdigit():
+            diagnostics['event_id']=event_id
+        if type(transport_error_type) is str and re.fullmatch(r'[A-Za-z][A-Za-z0-9]{0,63}',transport_error_type):
+            diagnostics['transport_error_type']=transport_error_type
+        self.diagnostics=diagnostics
 
 
 def _need(test,reason):
@@ -162,7 +179,10 @@ class SeasonParticipantProvider:
         urls=participant_urls(spec.code,year);documents={}
         for name,url in urls.items():
             r=self.fetcher(spec.provider,url)
-            if r.get('status')!='DOCUMENT_RECEIVED': raise ParticipantSourceError(r.get('status','SOURCE_RECEIPT_MISSING'))
+            if r.get('status')!='DOCUMENT_RECEIVED':
+                raise ParticipantSourceError(r.get('status','SOURCE_RECEIPT_MISSING'),
+                    stage='PARTICIPANT_'+name.upper(),provider=spec.provider,
+                    transport_error_type=r.get('transport_error_type'))
             documents[name]=r
         try:
             try: result=parse_participants(spec.code,year,documents)

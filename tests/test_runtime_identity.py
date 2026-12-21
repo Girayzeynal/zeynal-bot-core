@@ -33,6 +33,23 @@ class RuntimeIdentityTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):await proxy.analyze('NBA')
         self.assertEqual(json.dumps(state),before)
 
+    async def test_abstain_failure_metadata_is_exposed_without_source_urls(self):
+        report=dict(status='ABSTAIN',reason='SOURCE_NETWORK_ERROR',
+            failure=dict(stage='NBA_HISTORY_SUMMARY',provider='ESPN',team_side='AWAY',
+                event_id='401234567',error_code='SOURCE_NETWORK_ERROR',
+                transport_error_type='ReadTimeout',source_url='https://secret.invalid/token'))
+        base=SimpleNamespace(analyze=AsyncMock(return_value=report));state={}
+        await ObservedAnalysis(base,state).analyze('NBA')
+        observed=describe(state)
+        self.assertEqual(observed['last_analysis']['NBA']['reason'],'SOURCE_NETWORK_ERROR')
+        self.assertEqual(observed['last_analysis']['NBA']['failure'],dict(
+            stage='NBA_HISTORY_SUMMARY',provider='ESPN',team_side='AWAY',
+            event_id='401234567',error_code='SOURCE_NETWORK_ERROR',
+            transport_error_type='ReadTimeout'))
+        self.assertEqual(observed['last_analysis_failure']['NBA']['stage'],'NBA_HISTORY_SUMMARY')
+        self.assertNotIn('source_url',json.dumps(observed))
+        self.assertNotIn('secret.invalid',json.dumps(observed))
+
     async def test_bad_optional_metadata_cannot_prevent_original_response(self):
         report=dict(status='FROZEN_REPLAY_OK',snapshot={'models':None});base=SimpleNamespace(analyze=AsyncMock(return_value=report));state={}
         result=await ObservedAnalysis(base,state).analyze('NBA')

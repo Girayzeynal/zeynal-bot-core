@@ -1,5 +1,6 @@
 """Synthetic bounded collection and local publication, never production."""
 from concurrent.futures import ThreadPoolExecutor
+import asyncio
 from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
@@ -12,6 +13,7 @@ import errno
 
 from season_archive_collect import collect_archives, publish_collection, validate_collection, fetch_document, main
 from season_archive_inventory import _hash
+from analysis_failure_diagnostics import (begin_analysis_diagnostics, finish_analysis_diagnostics, capture_failure, wrap_transport, render_failure)
 from tests.test_season_archive_audit import nba, euro, NOW
 
 
@@ -168,7 +170,10 @@ class ArchiveCollectionTests(TestCase):
             with patch('requests.get',return_value=response),self.subTest(expected=expected):
                 self.assertEqual(fetch_document('ESPN','https://example.invalid/test')['status'],expected)
         with patch('requests.get',side_effect=requests.Timeout) as get:
-            self.assertEqual(fetch_document('ESPN','https://example.invalid/test')['status'],'SOURCE_NETWORK_ERROR')
+            failure=fetch_document('ESPN','https://example.invalid/test')
+            self.assertEqual(failure['status'],'SOURCE_NETWORK_ERROR')
+            self.assertEqual(failure['transport_error_type'],'Timeout')
+            self.assertNotIn('offline',json.dumps(failure))
             get.assert_called_once()
 
     def test_disk_full_before_atomic_link_leaves_no_completed_artifact(self):
@@ -184,3 +189,54 @@ class ArchiveCollectionTests(TestCase):
         response.iter_content.return_value=iter([b'{}'])
         with patch('requests.get',return_value=response),patch('season_archive_collect.time.monotonic',side_effect=[0,16]):
             self.assertEqual(fetch_document('ESPN','https://example.invalid/test')['status'],'SOURCE_TOTAL_TIMEOUT')
+
+
+
+class RequestScopedFailureDiagnosticTests(TestCase):
+    def test_stage_classification_and_redaction(self):
+        token=begin_analysis_diagnostics()
+        try:
+            capture_failure("ESPN",
+                "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/1610612747/schedule?season=2027&api_key=SECRET",
+                {"status":"SOURCE_NETWORK_ERROR","transport_error_type":"Timeout","source_url":"SECRET"})
+            rows=finish_analysis_diagnostics(token)
+        except Exception:
+            finish_analysis_diagnostics(token)
+            raise
+        self.assertEqual(rows,[{"provider":"ESPN","stage":"TEAM_SCHEDULE",
+            "error_code":"SOURCE_NETWORK_ERROR","transport_error_type":"Timeout"}])
+        rendered=render_failure(rows[0])
+        self.assertIn("TEAM_SCHEDULE",rendered)
+        self.assertNotIn("SECRET",json.dumps(rows)+rendered)
+        self.assertNotIn("site.api",json.dumps(rows)+rendered)
+
+    def test_successful_receipt_is_not_recorded_or_changed(self):
+        receipt={"status":"DOCUMENT_RECEIVED","provider":"ESPN","document":{"events":[]}}
+        token=begin_analysis_diagnostics()
+        try:
+            got=wrap_transport(lambda provider,url:receipt)("ESPN","https://site.api.espn.com/scoreboard")
+            rows=finish_analysis_diagnostics(token)
+        except Exception:
+            finish_analysis_diagnostics(token)
+            raise
+        self.assertIs(got,receipt)
+        self.assertEqual(rows,[])
+
+    def test_context_isolation_across_concurrent_to_thread_calls(self):
+        async def one(url,code):
+            token=begin_analysis_diagnostics()
+            try:
+                await asyncio.to_thread(capture_failure,"ESPN",url,{"status":code})
+                return finish_analysis_diagnostics(token)
+            except Exception:
+                finish_analysis_diagnostics(token)
+                raise
+        async def run():
+            return await asyncio.gather(
+                one("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=123","SOURCE_NETWORK_ERROR"),
+                one("https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/1/schedule?season=2027","SOURCE_ACCESS_DENIED"))
+        a,b=asyncio.run(run())
+        self.assertEqual(a[0]["stage"],"GAME_SUMMARY")
+        self.assertEqual(a[0]["error_code"],"SOURCE_NETWORK_ERROR")
+        self.assertEqual(b[0]["stage"],"TEAM_SCHEDULE")
+        self.assertEqual(b[0]["error_code"],"SOURCE_ACCESS_DENIED")

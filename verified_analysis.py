@@ -821,9 +821,10 @@ class VerifiedAnalyzeService:
             inputs=list(snapshot['payload']['source_pins'].values())
             if code=='NBA':
                 games=[]
-                for team in (report['home'],report['away']):
+                for side,team in zip(('HOME','AWAY'),(report['home'],report['away'])):
                     rows,pins=await asyncio.to_thread(nba_history,self.fetch,team['provider_id'],year,int(time.time()),
-                        result_sink=lambda b:self.ledger.reconcile(b,trusted_sha256=b['sha256']))
+                        result_sink=lambda b:self.ledger.reconcile(b,trusted_sha256=b['sha256']),
+                        team_side=side)
                     games.extend(rows);inputs.extend(pins)
                 unique={}
                 for row in games:
@@ -1004,9 +1005,16 @@ class VerifiedAnalyzeService:
             saved,created=await asyncio.to_thread(self.ledger.commit,payload)
             return dict(status='ANALYSIS_OK',snapshot=saved,new_record=created,html=render_analysis(saved))
         except (ValueError,KeyError,TypeError,OSError) as exc:
-            return dict(status='ABSTAIN',html='Analiz kaydedilmedi: '+html.escape(str(exc) if isinstance(exc,ValueError) else 'SOURCE_OR_ARCHIVE_ERROR'))
+            failure=getattr(exc,'diagnostics',None)
+            if not isinstance(failure,dict) or not failure:
+                failure=dict(stage='ANALYSIS',error_code=_diagnostic_error_code(exc))
+            reason=failure.get('error_code') or _diagnostic_error_code(exc)
+            return dict(status='ABSTAIN',reason=reason,failure=failure,
+                html='Analiz kaydedilmedi: '+html.escape(str(exc) if isinstance(exc,ValueError) else 'SOURCE_OR_ARCHIVE_ERROR'))
         except sqlite3.Error:
-            return dict(status='ABSTAIN',html='Analiz kaydedilmedi: ARCHIVE_LOCKED_OR_UNAVAILABLE')
+            failure=dict(stage='ARCHIVE',error_code='ARCHIVE_LOCKED_OR_UNAVAILABLE')
+            return dict(status='ABSTAIN',reason=failure['error_code'],failure=failure,
+                html='Analiz kaydedilmedi: ARCHIVE_LOCKED_OR_UNAVAILABLE')
         finally:_receipts.reset(token)
 
 
