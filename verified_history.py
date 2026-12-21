@@ -10,6 +10,11 @@ from providers.season_participants import ParticipantSourceError
 
 def checked_fetch(fetcher,provider,url,*,failure_context=None):
     r=fetcher(provider,url)
+    # ESPN history is a required prematch input. A transient transport failure
+    # gets one bounded retry; HTTP/schema/identity failures remain fail-closed.
+    if provider=='ESPN' and isinstance(r,dict) and r.get('status')=='SOURCE_NETWORK_ERROR':
+        time.sleep(0.2)
+        r=fetcher(provider,url)
     try:
         if r.get('status')!='DOCUMENT_RECEIVED':
             raise ParticipantSourceError(r.get('status','SOURCE_RECEIPT_INVALID'))
