@@ -57,7 +57,13 @@ class ResilientUniversalAnalyzeService(UniversalAnalyzeService):
                     if spec.code!='NBA': raise
                     source_failures.append(dict(provider=spec.provider,source_url=url,reason='SOURCE_NETWORK_ERROR'))
                     continue
-                if r.get('status')!='DOCUMENT_RECEIVED': raise ParticipantSourceError(r.get('status','SOURCE_RECEIPT_MISSING'))
+                receipt_status=r.get('status')
+                if receipt_status in ('SOURCE_NETWORK_ERROR','SOURCE_TOTAL_TIMEOUT'):
+                    if spec.code!='NBA':
+                        raise OSError(receipt_status)
+                    source_failures.append(dict(provider=spec.provider,source_url=url,reason=receipt_status))
+                    continue
+                if receipt_status!='DOCUMENT_RECEIVED': raise ParticipantSourceError(receipt_status or 'SOURCE_RECEIPT_MISSING')
                 if r.get('source_url')!=url or r.get('provider')!=spec.provider or r.get('http_status')!=200 or digest(r['document'])!=r['document_sha256']:
                     raise ParticipantSourceError('FIXTURE_SOURCE_BINDING_MISMATCH')
                 require_fresh_source(r)
