@@ -393,6 +393,24 @@ class NativeResultProbeTests(TestCase):
 
 
 
+class RuntimeAccuracyReaderSelectionTests(TestCase):
+    def test_production_ledger_reader_is_wrapped_by_runtime_report_reader(self):
+        from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sqlite"
+            selected = _runtime_accuracy_reader(SimpleNamespace(path=path))
+            self.assertIsInstance(selected, RuntimeLedgerReports)
+            self.assertEqual(selected.path, path)
+
+    def test_existing_runtime_reader_is_reused(self):
+        from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        with TemporaryDirectory() as tmp:
+            reader = RuntimeLedgerReports(Path(tmp) / "report.sqlite")
+            self.assertIs(_runtime_accuracy_reader(reader), reader)
+
+
 class LegacyEmptySourceRuntimeReportTests(TestCase):
     """Opt-in disclosure is narrow; every other native-result failure stays fatal."""
 
