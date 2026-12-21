@@ -1,5 +1,6 @@
 """Read live archives without holding SQLite transactions during source validation."""
 import asyncio
+import json
 from collections import defaultdict
 from contextlib import closing
 import math
@@ -17,6 +18,17 @@ from live_analysis_ledger import LiveAnalysisLedger
 
 MAX_READ_BYTES = 48 * 1024 * 1024
 REPORT_ERRORS = (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RuntimeError)
+
+
+def _is_legacy_empty_source(exc, outcome):
+    """Recognize only the legacy empty-source signature; never mask other failures."""
+    if not (exc.args and exc.args[0] == 'REPORT_NATIVE_FINAL_REQUIRED'):
+        return False
+    try:
+        payload = json.loads(outcome)
+        return isinstance(payload, dict) and payload.get('source_fixture') == []
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def failure(exc):
@@ -109,7 +121,7 @@ class RuntimeLedgerReports(LedgerReports):
                 rows.append(row)
             return rows
 
-    def read(self, league=None, fixture_id=None, *, fit=None, archived_by=None, settled_only=False, summarize=True, include_release=False, include_shadow=False, include_probability=False):
+    def read(self, league=None, fixture_id=None, *, fit=None, archived_by=None, settled_only=False, summarize=True, include_release=False, include_shadow=False, include_probability=False, tolerate_legacy_empty_source=False):
         code = resolve_league(league).code if league is not None else None
         if fixture_id is not None and (not isinstance(fixture_id,str) or not 1<=len(fixture_id)<=128 or any(c.isspace() for c in fixture_id)):
             raise ValueError('REPORT_FIXTURE_ID_REQUIRED')
@@ -122,6 +134,7 @@ class RuntimeLedgerReports(LedgerReports):
             return dict(status='NO_VERIFIED_LIVE_SCHEMA', groups=[], forecasts=[])
         # Closing the read transaction releases its lock before hashing or parsing.
         forecasts, cohorts, fixtures = [], defaultdict(list), set()
+        unverified = defaultdict(int)
         for league, fixture, model, raw, pin, receipt, completed, outcome, outcome_pin, _, _ in rows:
             p = LiveAnalysisLedger._decode(raw, pin, expected=(league,fixture,model))
             if pin != receipt or not p['created_at_utc'] <= completed < p.get('record_deadline_utc',p['fixture_start_utc']):
@@ -164,13 +177,20 @@ class RuntimeLedgerReports(LedgerReports):
             if include_probability:
                 item['probability_candidate']=p['prediction'].get('probability_candidate')
             if outcome is not None:
-                result = self._result(outcome, outcome_pin, p)
-                if result['observed_at_utc'] <= start:
-                    raise ValueError('REPORT_FINAL_BEFORE_TIPOFF')
-                item.update(actual=result['actual'], actual_periods=result['periods'], final_with_ot=result['final_with_ot'],
-                            label_available_utc=result['ingested_at_utc'])
-                if summarize:
-                    cohorts[(league,p['season'],model,p['model_version'])].append(item)
+                try:
+                    result = self._result(outcome, outcome_pin, p)
+                except ValueError as exc:
+                    if not (tolerate_legacy_empty_source and _is_legacy_empty_source(exc, outcome)):
+                        raise
+                    item['result_status'] = 'LEGACY_EMPTY_SOURCE_UNVERIFIED'
+                    unverified[league] += 1
+                else:
+                    if result['observed_at_utc'] <= start:
+                        raise ValueError('REPORT_FINAL_BEFORE_TIPOFF')
+                    item.update(actual=result['actual'], actual_periods=result['periods'], final_with_ot=result['final_with_ot'],
+                                label_available_utc=result['ingested_at_utc'])
+                    if summarize:
+                        cohorts[(league,p['season'],model,p['model_version'])].append(item)
             forecasts.append(item)
             fixtures.add((league,fixture))
         groups = []
@@ -181,7 +201,10 @@ class RuntimeLedgerReports(LedgerReports):
                 team_rmse=detail['team_scores']['rmse'], total_mae=detail['total']['mae'],
                 claim='DESCRIPTIVE_ONLY_NOT_MODEL_SUPERIORITY'))
         return dict(status='VERIFIED_LIVE_REPORT', scope='REGULATION_ONLY', groups=groups, forecasts=forecasts,
-            unique_fixtures=len(fixtures), pending=sum(r['actual'] is None for r in forecasts),
+            unique_fixtures=len(fixtures), pending=sum(r['actual'] is None and
+                r.get('result_status') != 'LEGACY_EMPTY_SOURCE_UNVERIFIED' for r in forecasts),
+            **({'native_final_unverified': dict(unverified)}
+               if tolerate_legacy_empty_source else {}),
             research_backtests_included=False, query_read_only=True)
 
 
