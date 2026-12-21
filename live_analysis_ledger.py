@@ -148,19 +148,24 @@ class LiveAnalysisLedger:
     def integrity(self):
         with self.connect() as db:
             status=db.execute('PRAGMA integrity_check').fetchone()[0]
-            rows=db.execute('SELECT payload,sha256 FROM live_analysis_snapshots').fetchall()
+            rows=db.execute('SELECT league,fixture_id,model_digest,payload,sha256 FROM live_analysis_snapshots').fetchall()
             outcomes=db.execute('SELECT payload,sha256 FROM verified_analysis_results').fetchall()
             receipts=db.execute('SELECT league,fixture_id,model_digest,snapshot_sha256,completed_utc FROM live_analysis_commit_receipts').fetchall()
         if status!='ok':raise ValueError('SQLITE_INTEGRITY_FAILED')
         decoded={}
-        for raw,pin in rows:
-            p=self._decode(raw,pin);decoded[(p['league'],p['fixture_id'],p['model_digest'])]=p
+        for league,fixture,model,raw,pin in rows:
+            p=self._decode(raw,pin,expected=(league,fixture,model))
+            decoded[(league,fixture,model)]=p
         for league,fixture,model,pin,completed in receipts:
             p=decoded.get((league,fixture,model))
             if p is None or digest(p)!=pin or not p['created_at_utc']<=completed<p.get('record_deadline_utc',p['fixture_start_utc']):
                 raise ValueError('COMMIT_RECEIPT_CONFLICT')
         for raw,pin in outcomes:
-            if digest(json.loads(raw))!=pin:raise ValueError('RESULT_HASH_MISMATCH')
+            result=json.loads(raw)
+            if digest(result)!=pin:raise ValueError('RESULT_HASH_MISMATCH')
+            source=result.get('source_fixture')
+            if not isinstance(source,list) or digest(source)!=result.get('source_fixture_sha256'):
+                raise ValueError('RESULT_SOURCE_HASH_MISMATCH')
         return dict(sqlite=status,snapshots=len(receipts),unconfirmed_snapshots=len(rows)-len(receipts),verified_results=len(outcomes))
 
     def commit_proofs(self):

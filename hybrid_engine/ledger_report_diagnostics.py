@@ -108,6 +108,10 @@ def report_failure(exc):
 def _empty_league():
     return {
         "total_forecasts": 0,
+        "receipt_rows": 0,
+        "orphan_receipt_rows": 0,
+        "result_rows": 0,
+        "orphan_result_rows": 0,
         "matching_receipts": 0,
         "missing_receipts": 0,
         "receipt_conflicts": 0,
@@ -151,6 +155,8 @@ def cohort_inventory(service):
 
     scanned = 0
     result_rows = {name: [] for name in LEAGUES}
+    seen_result_keys = set()
+    inventory_rows = 0
     with closing(sqlite3.connect(
         path.as_uri() + "?mode=ro", uri=True, timeout=.2
     )) as db:
@@ -276,8 +282,58 @@ def cohort_inventory(service):
             else:
                 verdict = classify_result(
                     service, outcome, outcome_pin, forecast)
-            result_rows[league].append(
-                verdict_row(league, fixture, verdict))
+            result_key = (league, fixture, "REGULATION_ONLY")
+            if outcome is not None and result_key not in seen_result_keys:
+                seen_result_keys.add(result_key)
+                result_rows[league].append(
+                    verdict_row(league, fixture, verdict))
+            elif outcome is None:
+                result_rows[league].append(
+                    verdict_row(league, fixture, verdict))
+
+        # Count receipts and results independently of snapshots. These bounded
+        # scans expose orphan rows and avoid multiplying one final by each model.
+        for league, fixture, model in db.execute(
+            "SELECT league,fixture_id,model_digest FROM live_analysis_commit_receipts "
+            "ORDER BY league,fixture_id,model_digest LIMIT ?", (MAX_ROWS + 1,)
+        ):
+            inventory_rows += 1
+            if inventory_rows > MAX_ROWS:
+                raise ValueError("REPORT_SCAN_LIMIT")
+            if league not in empty:
+                continue
+            item = empty[league]
+            item["receipt_rows"] += 1
+            exists = db.execute(
+                "SELECT 1 FROM live_analysis_snapshots "
+                "WHERE league=? AND fixture_id=? AND model_digest=?",
+                (league, fixture, model),
+            ).fetchone()
+            if exists is None:
+                item["orphan_receipt_rows"] += 1
+
+        for league, fixture, payload_size in db.execute(
+            "SELECT league,fixture_id,length(CAST(payload AS BLOB)) "
+            "FROM verified_analysis_results ORDER BY league,fixture_id,scope "
+            "LIMIT ?", (MAX_ROWS + 1,)
+        ):
+            inventory_rows += 1
+            if inventory_rows > MAX_ROWS:
+                raise ValueError("REPORT_SCAN_LIMIT")
+            if league not in empty:
+                continue
+            item = empty[league]
+            item["result_rows"] += 1
+            exists = db.execute(
+                "SELECT 1 FROM live_analysis_snapshots "
+                "WHERE league=? AND fixture_id=? LIMIT 1",
+                (league, fixture),
+            ).fetchone()
+            if exists is None:
+                item["orphan_result_rows"] += 1
+                result_rows[league].append(verdict_row(
+                    league, fixture, ("missing", "ORPHAN_RESULT_WITHOUT_SNAPSHOT", {})
+                ))
 
     summary = tally(
         row for league_rows in result_rows.values() for row in league_rows
