@@ -394,21 +394,26 @@ class NativeResultProbeTests(TestCase):
 
 
 class RuntimeAccuracyReaderSelectionTests(TestCase):
-    def test_production_ledger_reader_is_wrapped_by_runtime_report_reader(self):
+    def test_europe_production_reader_is_wrapped_by_runtime_report_reader(self):
         from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.sqlite"
-            selected = _runtime_accuracy_reader(SimpleNamespace(path=path))
+            selected = _runtime_accuracy_reader(SimpleNamespace(path=path), "EUROLEAGUE")
             self.assertIsInstance(selected, RuntimeLedgerReports)
             self.assertEqual(selected.path, path)
 
-    def test_existing_runtime_reader_is_reused(self):
+    def test_nba_accuracy_keeps_the_original_pinned_reader(self):
+        from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
+        reader = SimpleNamespace(path=Path("nba.sqlite"))
+        self.assertIs(_runtime_accuracy_reader(reader, "NBA"), reader)
+
+    def test_existing_europe_runtime_reader_is_reused(self):
         from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
         from hybrid_engine.runtime_reports import RuntimeLedgerReports
         with TemporaryDirectory() as tmp:
             reader = RuntimeLedgerReports(Path(tmp) / "report.sqlite")
-            self.assertIs(_runtime_accuracy_reader(reader), reader)
+            self.assertIs(_runtime_accuracy_reader(reader, "EUROCUP"), reader)
 
 
 class LegacyEmptySourceRuntimeReportTests(TestCase):
