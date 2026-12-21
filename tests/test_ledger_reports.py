@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 from core.team_identity import digest
 from ledger_reports import LedgerReports, accuracy_command, compare_command, render_accuracy, render_compare
 from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inventory
-from hybrid_engine.runtime_reports import RuntimeLedgerReports
+from hybrid_engine.runtime_reports import RuntimeLedgerReports, _is_legacy_empty_source
 from hybrid_engine.ledger_result_probe import (
     classify_result, render as render_result_summary, tally, verdict_row,
 )
@@ -424,19 +424,30 @@ class LegacyEmptySourceRuntimeReportTests(TestCase):
         with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
             RuntimeLedgerReports(self.path).read("NBA")
 
-    def test_opt_in_excludes_and_discloses_empty_source_without_counting_pending(self):
+    def test_nba_empty_source_remains_fail_closed_even_with_europe_opt_in(self):
         self._rewrite_result(
             lambda record: record.update(
                 source_fixture=[], source_fixture_sha256=digest([])))
-        report = RuntimeLedgerReports(self.path).read(
-            "NBA", tolerate_legacy_empty_source=True)
-        self.assertEqual(report["native_final_unverified"], {"NBA": 1})
-        self.assertEqual(report["groups"], [])
-        self.assertEqual(report["pending"], 0)
-        self.assertIsNone(report["forecasts"][0]["actual"])
-        self.assertEqual(
-            report["forecasts"][0]["result_status"],
-            "LEGACY_EMPTY_SOURCE_UNVERIFIED",
+        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_empty_source_signature_is_narrow_and_requires_exact_error(self):
+        empty = json.dumps({"source_fixture": []})
+        self.assertTrue(
+            _is_legacy_empty_source(ValueError("REPORT_NATIVE_FINAL_REQUIRED"), empty)
+        )
+        self.assertFalse(
+            _is_legacy_empty_source(ValueError("REPORT_NATIVE_SCORE_CONFLICT"), empty)
+        )
+        self.assertFalse(
+            _is_legacy_empty_source(
+                ValueError("REPORT_NATIVE_FINAL_REQUIRED"),
+                json.dumps({"source_fixture": [{"id": "nonempty"}]}),
+            )
+        )
+        self.assertFalse(
+            _is_legacy_empty_source(ValueError("REPORT_NATIVE_FINAL_REQUIRED"), "{bad")
         )
 
     def test_nonempty_unmatched_native_source_is_not_suppressed(self):
