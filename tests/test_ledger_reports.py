@@ -197,6 +197,26 @@ class LedgerIntegrityRegressionTests(TestCase):
         self.path = Path(self.tmp.name) / "integrity-regression.sqlite"
         self.ledger, _ = fixture(self.path)
 
+    def test_cohort_inventory_enforces_python_side_deadline(self):
+        clock = {"now": 0.0}
+
+        def advance_during_classification(*args, **kwargs):
+            clock["now"] = 3.0
+            return ("verified", "OK", {})
+
+        with patch(
+            "hybrid_engine.ledger_report_diagnostics.time.monotonic",
+            side_effect=lambda: clock["now"],
+        ):
+            with patch(
+                "hybrid_engine.ledger_report_diagnostics.classify_result",
+                side_effect=advance_during_classification,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "REPORT_INVENTORY_TIMEOUT"
+                ):
+                    cohort_inventory(LedgerReports(self.path))
+
     def test_integrity_rejects_snapshot_database_key_payload_identity_mismatch(self):
         with sqlite3.connect(self.path) as db:
             db.execute(
