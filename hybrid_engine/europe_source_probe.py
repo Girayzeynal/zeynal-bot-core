@@ -45,6 +45,16 @@ def fetch(url,league,*,deadline):
     except Exception:return dict(status='SOURCE_NETWORK_OR_RESPONSE_ERROR',url=url)
 
 
+def wait_for_host_cooldown(url,*,deadline):
+    """Wait for a host-wide Retry-After only when the bounded audit can honor it."""
+    host=urlsplit(url).netloc.removeprefix('www.')
+    remaining=max(0,_COOLDOWN.get(host,0)-int(time.time()))
+    if not remaining:return True
+    if time.monotonic()+remaining>=deadline:return False
+    time.sleep(remaining)
+    return time.monotonic()<deadline
+
+
 def inspect(receipt,league):
     if receipt.get('status')!='RECEIVED':return dict(receipt)
     soup=BeautifulSoup(receipt['body'],'html.parser');articles=[]
@@ -65,13 +75,18 @@ def inspect(receipt,league):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output-directory',required=True);a=p.parse_args()
-    root=Path(a.output_directory);root.mkdir(parents=True,exist_ok=True);deadline=time.monotonic()+35;results=[]
+    root=Path(a.output_directory);root.mkdir(parents=True,exist_ok=True);deadline=time.monotonic()+360;results=[]
     for league,paths in PATHS.items():
         queue=[BASE+x for x in paths];seen=set()
         while queue and len(seen)<4 and time.monotonic()<deadline:
             url=queue.pop(0)
             if url in seen:continue
-            seen.add(url);receipt=fetch(url,league,deadline=deadline);summary=inspect(receipt,league)
+            seen.add(url)
+            if not wait_for_host_cooldown(url,deadline=deadline):
+                summary=dict(status='SOURCE_DEADLINE',url=url,league=league,
+                             retry_after_seconds=max(0,_COOLDOWN.get(urlsplit(url).netloc.removeprefix('www.'),0)-int(time.time())))
+                results.append(summary);print(json.dumps(summary,ensure_ascii=False),flush=True);break
+            receipt=fetch(url,league,deadline=deadline);summary=inspect(receipt,league)
             summary['league']=league;results.append(summary)
             if receipt.get('status')=='RECEIVED':
                 (root/(receipt['body_sha256']+'.json')).write_text(json.dumps(receipt,ensure_ascii=False))
