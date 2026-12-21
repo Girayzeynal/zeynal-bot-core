@@ -191,7 +191,7 @@ class EuropeanAuditRetryAfterTests(TestCase):
         with patch('hybrid_engine.europe_source_probe.time.time',return_value=100), \
              patch('hybrid_engine.europe_source_probe.time.monotonic',side_effect=lambda:clock['mono']), \
              patch('hybrid_engine.europe_source_probe.time.sleep',side_effect=sleep) as sleeper:
-            ok=wait_for_host_cooldown('https://www.eurocupbasketball.net/en/eurocup/news/',
+            ok=wait_for_host_cooldown('https://www.euroleaguebasketball.net/en/eurocup/news/',
                                       deadline=20.0)
         self.assertTrue(ok)
         sleeper.assert_called_once_with(10)
