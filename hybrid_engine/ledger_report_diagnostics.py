@@ -4,6 +4,7 @@ This module deliberately lives outside ledger_reports.py: challenger protocol
 source pins include that legacy module and must remain byte-for-byte stable.
 """
 import asyncio
+import inspect
 import logging
 import math
 import os
@@ -23,6 +24,28 @@ LOG = logging.getLogger(__name__)
 MAX_ROWS = 1000
 MAX_PAYLOAD_BYTES = 512 * 1024
 LEAGUES = ("NBA", "EUROLEAGUE", "EUROCUP")
+
+
+def coverage_note(report):
+    """Disclose opt-in legacy rows without presenting them as verified finals."""
+    if not isinstance(report, dict):
+        return ""
+    counts = report.get("native_final_unverified")
+    if not isinstance(counts, dict):
+        return ""
+    safe = {
+        league: count for league, count in counts.items()
+        if league in LEAGUES and type(count) is int and count > 0
+    }
+    if not safe:
+        return ""
+    total = sum(safe.values())
+    detail = ", ".join(f"{league} {count}" for league, count in sorted(safe.items()))
+    return (
+        f"Kapsam notu: {total} tahmin kaydının yerel kaynak doğrulaması yapılamadı "
+        f"(eski boş kaynak kaydı: {detail}). Bu kayıtlar metriklere dahil edilmedi "
+        "ve doğrulanmış sayılmadı."
+    )
 
 
 def _last_frame(exc):
@@ -85,6 +108,10 @@ def report_failure(exc):
 def _empty_league():
     return {
         "total_forecasts": 0,
+        "receipt_rows": 0,
+        "orphan_receipt_rows": 0,
+        "result_rows": 0,
+        "orphan_result_rows": 0,
         "matching_receipts": 0,
         "missing_receipts": 0,
         "receipt_conflicts": 0,
@@ -128,6 +155,7 @@ def cohort_inventory(service):
 
     scanned = 0
     result_rows = {name: [] for name in LEAGUES}
+    inventory_rows = 0
     with closing(sqlite3.connect(
         path.as_uri() + "?mode=ro", uri=True, timeout=.2
     )) as db:
@@ -253,8 +281,55 @@ def cohort_inventory(service):
             else:
                 verdict = classify_result(
                     service, outcome, outcome_pin, forecast)
+            # Classify once per forecast/model, even when several models
+            # share the same fixture-level native final. tally() aggregates
+            # prediction records and unique fixtures independently.
             result_rows[league].append(
                 verdict_row(league, fixture, verdict))
+
+        # Count receipts and results independently of snapshots. These bounded
+        # scans expose orphan rows and avoid multiplying one final by each model.
+        for league, fixture, model in db.execute(
+            "SELECT league,fixture_id,model_digest FROM live_analysis_commit_receipts "
+            "ORDER BY league,fixture_id,model_digest LIMIT ?", (MAX_ROWS + 1,)
+        ):
+            inventory_rows += 1
+            if inventory_rows > MAX_ROWS:
+                raise ValueError("REPORT_SCAN_LIMIT")
+            if league not in empty:
+                continue
+            item = empty[league]
+            item["receipt_rows"] += 1
+            exists = db.execute(
+                "SELECT 1 FROM live_analysis_snapshots "
+                "WHERE league=? AND fixture_id=? AND model_digest=?",
+                (league, fixture, model),
+            ).fetchone()
+            if exists is None:
+                item["orphan_receipt_rows"] += 1
+
+        for league, fixture, payload_size in db.execute(
+            "SELECT league,fixture_id,length(CAST(payload AS BLOB)) "
+            "FROM verified_analysis_results ORDER BY league,fixture_id,scope "
+            "LIMIT ?", (MAX_ROWS + 1,)
+        ):
+            inventory_rows += 1
+            if inventory_rows > MAX_ROWS:
+                raise ValueError("REPORT_SCAN_LIMIT")
+            if league not in empty:
+                continue
+            item = empty[league]
+            item["result_rows"] += 1
+            exists = db.execute(
+                "SELECT 1 FROM live_analysis_snapshots "
+                "WHERE league=? AND fixture_id=? LIMIT 1",
+                (league, fixture),
+            ).fetchone()
+            if exists is None:
+                item["orphan_result_rows"] += 1
+                result_rows[league].append(verdict_row(
+                    league, fixture, ("missing", "ORPHAN_RESULT_WITHOUT_SNAPSHOT", {})
+                ))
 
     summary = tally(
         row for league_rows in result_rows.values() for row in league_rows
@@ -293,6 +368,47 @@ def cohort_inventory(service):
     )
 
 
+def _success_inventory_note(inventory, league):
+    """Render a bounded, non-authoritative inventory beside a successful Europe report."""
+    if not isinstance(inventory, dict) or inventory.get("status") != "READ_ONLY_COHORT_INVENTORY":
+        return "Salt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
+    if league not in ("EUROLEAGUE", "EUROCUP"):
+        return ""
+    row = inventory.get("leagues", {}).get(league)
+    if not isinstance(row, dict):
+        return "Salt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
+    predictions = row.get("result_predictions", {})
+    invalid = row.get("result_invalid_reasons", {})
+    top = sorted(
+        ((key, count) for key, count in invalid.items()
+         if isinstance(key, str) and type(count) is int and count > 0),
+        key=lambda pair: (-pair[1], pair[0]),
+    )[:3]
+    reasons = ", ".join(f"{key}={count}" for key, count in top) or "yok"
+    return (
+        f"Salt-okunur kohort ({league}; karar/MAE girdisi değildir): "
+        f"tahmin={row.get('total_forecasts', 0)}, "
+        f"makbuz eksik={row.get('missing_receipts', 0)}, "
+        f"sonuç satırı={row.get('result_rows', 0)}, "
+        f"final doğrulanmış={predictions.get('verified', 0)}, "
+        f"eksik={predictions.get('missing', 0)}, "
+        f"geçersiz={predictions.get('invalid', 0)}, "
+        f"yetim sonuç={row.get('orphan_result_rows', 0)}; "
+        f"geçersiz nedenleri: {reasons}"
+    )
+
+
+def _runtime_accuracy_reader(reader, league):
+    """Use the operational reader only for Europe; preserve the pinned NBA reader."""
+    if league not in ("EUROLEAGUE", "EUROCUP"):
+        return reader
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    if isinstance(reader, RuntimeLedgerReports):
+        return reader
+    path = getattr(reader, "path", None)
+    return RuntimeLedgerReports(path) if path is not None else reader
+
+
 async def accuracy_command(update, context, league=None):
     """Accuracy reply wrapper with safe failure telemetry and separate inventory."""
     reader = context.application.bot_data.get("ledger_reports")
@@ -306,8 +422,15 @@ async def accuracy_command(update, context, league=None):
 
     try:
         from ledger_reports import render_accuracy
+        report_reader = _runtime_accuracy_reader(reader, league)
+        read_kwargs = {}
+        try:
+            if "tolerate_legacy_empty_source" in inspect.signature(report_reader.read).parameters:
+                read_kwargs["tolerate_legacy_empty_source"] = True
+        except (TypeError, ValueError):
+            pass
         report = await asyncio.wait_for(
-            asyncio.to_thread(reader.read, league, None), timeout=12)
+            asyncio.to_thread(report_reader.read, league, None, **read_kwargs), timeout=12)
         while isinstance(report, dict) and isinstance(report.get("report"), dict):
             report = report["report"]
         status = report.get("status") if isinstance(report, dict) else None
@@ -316,6 +439,19 @@ async def accuracy_command(update, context, league=None):
         if status == "NO_VERIFIED_LIVE_SCHEMA":
             raise ValueError("REPORT_SCHEMA_UNAVAILABLE")
         value = render_accuracy(report)
+        note = coverage_note(report)
+        if note:
+            value += "\n" + note
+        if league in ("EUROLEAGUE", "EUROCUP"):
+            try:
+                inventory = await asyncio.wait_for(
+                    asyncio.to_thread(cohort_inventory, report_reader), timeout=4)
+                value += "\n" + _success_inventory_note(inventory, league)
+            except (
+                ValueError, KeyError, TypeError, sqlite3.Error, OSError,
+                RuntimeError, asyncio.TimeoutError,
+            ):
+                value += "\nSalt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
     except (
         ValueError, KeyError, TypeError, sqlite3.Error, OSError,
         asyncio.TimeoutError, RuntimeError,
