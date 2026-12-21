@@ -196,6 +196,8 @@ def cohort_inventory(service):
             ORDER BY s.league,s.fixture_id,s.model_digest LIMIT ?
         """
         for row in db.execute(sql, (MAX_ROWS + 1,)):
+            if time.monotonic() > deadline:
+                raise ValueError("REPORT_INVENTORY_TIMEOUT")
             scanned += 1
             if scanned > MAX_ROWS:
                 raise ValueError("REPORT_SCAN_LIMIT")
@@ -273,6 +275,8 @@ def cohort_inventory(service):
                 item["quarter_shapes"].get(shape, 0) + 1
             )
 
+            if time.monotonic() > deadline:
+                raise ValueError("REPORT_INVENTORY_TIMEOUT")
             if outcome_size is not None and outcome_size > MAX_PAYLOAD_BYTES:
                 verdict = (
                     "invalid", "REPORT_PAYLOAD_LIMIT",
@@ -286,6 +290,8 @@ def cohort_inventory(service):
             # prediction records and unique fixtures independently.
             result_rows[league].append(
                 verdict_row(league, fixture, verdict))
+            if time.monotonic() > deadline:
+                raise ValueError("REPORT_INVENTORY_TIMEOUT")
 
         # Count receipts and results independently of snapshots. These bounded
         # scans expose orphan rows and avoid multiplying one final by each model.
@@ -293,6 +299,8 @@ def cohort_inventory(service):
             "SELECT league,fixture_id,model_digest FROM live_analysis_commit_receipts "
             "ORDER BY league,fixture_id,model_digest LIMIT ?", (MAX_ROWS + 1,)
         ):
+            if time.monotonic() > deadline:
+                raise ValueError("REPORT_INVENTORY_TIMEOUT")
             inventory_rows += 1
             if inventory_rows > MAX_ROWS:
                 raise ValueError("REPORT_SCAN_LIMIT")
@@ -313,6 +321,8 @@ def cohort_inventory(service):
             "FROM verified_analysis_results ORDER BY league,fixture_id,scope "
             "LIMIT ?", (MAX_ROWS + 1,)
         ):
+            if time.monotonic() > deadline:
+                raise ValueError("REPORT_INVENTORY_TIMEOUT")
             inventory_rows += 1
             if inventory_rows > MAX_ROWS:
                 raise ValueError("REPORT_SCAN_LIMIT")
