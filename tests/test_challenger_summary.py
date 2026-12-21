@@ -128,7 +128,7 @@ class CoverageSummaryTests(unittest.TestCase):
         # provenance. This repository-side revision is not an independent phone
         # signature or proof that a private plan was re-registered.
         p=dict(format=FORMAT,registered_at_utc=1794926907,policy=POLICY,source_pins=source_pins(),production_enabled=False)
-        self.assertEqual(digest(p),'REVISION_HASH_PENDING')
+        self.assertEqual(digest(p),'e8c47af5f0da0b79f6f1d603c2400cdae06dbd1372e6a8b2fa7fb8fc2d583149')
         self.assertNotIn('challenger_summary.py',source_pins())
 
     def test_view_rejects_a_rehashed_report_claiming_replaced_forecasts(self):
