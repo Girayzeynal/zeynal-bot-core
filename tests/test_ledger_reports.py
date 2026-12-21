@@ -170,6 +170,98 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
 
 
 
+class LedgerIntegrityRegressionTests(TestCase):
+    """Regression coverage for index identity, source pins, and orphan rows."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "integrity-regression.sqlite"
+        self.ledger, _ = fixture(self.path)
+
+    def test_integrity_rejects_snapshot_database_key_payload_identity_mismatch(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute(
+                """
+                INSERT INTO live_analysis_snapshots
+                    (league,fixture_id,model_digest,created_utc,payload,sha256)
+                SELECT league,fixture_id || '-DB-KEY-MISMATCH',model_digest,
+                       created_utc,payload,sha256
+                FROM live_analysis_snapshots
+                WHERE league='NBA'
+                """
+            )
+        with self.assertRaisesRegex(
+            ValueError, "SNAPSHOT_INDEX_PAYLOAD_CONFLICT"
+        ):
+            self.ledger.integrity()
+
+    def test_integrity_rejects_native_source_hash_mismatch(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER analysis_result_no_update")
+            raw = db.execute(
+                "SELECT payload FROM verified_analysis_results"
+            ).fetchone()[0]
+            record = json.loads(raw)
+            record["source_fixture"].append({"id": "SYNTHETIC_TAMPER"})
+            # Deliberately retain source_fixture_sha256; refresh only outer pin.
+            db.execute(
+                "UPDATE verified_analysis_results SET payload=?,sha256=?",
+                (json.dumps(record, sort_keys=True), digest(record)),
+            )
+        with self.assertRaisesRegex(
+            ValueError, "RESULT_SOURCE_HASH_MISMATCH"
+        ):
+            self.ledger.integrity()
+
+    def test_cohort_inventory_counts_orphan_result_without_snapshot(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER live_analysis_no_delete")
+            db.execute("DROP TRIGGER live_receipt_no_delete")
+            db.execute("DELETE FROM live_analysis_snapshots")
+            db.execute("DELETE FROM live_analysis_commit_receipts")
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        report = cohort_inventory(LedgerReports(self.path))
+        row = report["leagues"]["NBA"]
+        self.assertEqual(row["result_rows"], 1)
+        self.assertEqual(row["orphan_result_rows"], 1)
+        self.assertEqual(row["result_predictions"]["missing"], 1)
+        self.assertTrue(report["query_read_only"])
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+    def test_cohort_inventory_counts_orphan_receipt_without_snapshot(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute(
+                """
+                INSERT INTO live_analysis_commit_receipts
+                    (league,fixture_id,model_digest,snapshot_sha256,completed_utc)
+                VALUES(?,?,?,?,?)
+                """,
+                ("NBA", "ORPHAN-FIXTURE", "f" * 64, "a" * 64, NOW - 10),
+            )
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        report = cohort_inventory(LedgerReports(self.path))
+        row = report["leagues"]["NBA"]
+        self.assertEqual(row["receipt_rows"], 2)
+        self.assertEqual(row["orphan_receipt_rows"], 1)
+        self.assertTrue(report["query_read_only"])
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+    def test_result_inventory_counts_one_result_once_for_multiple_snapshots(self):
+        # fixture() creates two forecasts for one fixture and one shared final.
+        self.ledger, _ = fixture(self.path.parent / "multi-snapshot.sqlite", models=2)
+        path = self.path.parent / "multi-snapshot.sqlite"
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        report = cohort_inventory(LedgerReports(path))
+        row = report["leagues"]["NBA"]
+        self.assertEqual(row["total_forecasts"], 2)
+        self.assertEqual(row["matching_receipts"], 2)
+        self.assertEqual(row["result_rows"], 1)
+        self.assertEqual(row["result_predictions"]["verified"], 1)
+        self.assertEqual(row["result_fixtures"]["verified_only"], 1)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+
 class NativeResultProbeTests(TestCase):
     """Exercise the classifier against the real archive_catalog implementation."""
 
