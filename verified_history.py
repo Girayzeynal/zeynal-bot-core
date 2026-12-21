@@ -10,6 +10,10 @@ from providers.season_participants import ParticipantSourceError
 
 def checked_fetch(fetcher,provider,url):
     r=fetcher(provider,url)
+    # Retry only a transport-level ESPN history failure once; preserve fail-closed behavior.
+    if provider=='ESPN' and isinstance(r,dict) and r.get('status')=='SOURCE_NETWORK_ERROR':
+        time.sleep(0.2)
+        r=fetcher(provider,url)
     if r.get('status')!='DOCUMENT_RECEIVED':raise ParticipantSourceError(r.get('status','SOURCE_RECEIPT_INVALID'))
     if r.get('provider')!=provider or r.get('source_url')!=url or r.get('http_status')!=200 or digest(r['document'])!=r.get('document_sha256'):
         raise ParticipantSourceError('HISTORY_SOURCE_BINDING_MISMATCH')
