@@ -194,7 +194,9 @@ class EuropeanDataReview:
     def current_identity_context(self,ctx,owner):
         """Separate current association evidence; never alter forecast feature clocks."""
         ctx=deepcopy(ctx)
-        if not any(v!='KEY_NOT_AVAILABLE_IN_TEST_PROCESS' for v in self.bridge.access.configuration().values()):return ctx
+        # Official team identity is also required by the independent IDDAA
+        # market adapter. It must not depend on unrelated Odds API/API-Sports
+        # credentials being present in this process.
         from providers.season_participants import participant_urls
         from hybrid_engine.europe_provider_identity import binding_evidence
         key=(ctx['league'],ctx['season']);now=int(self.clock());old=self.catalogs.get(key)
