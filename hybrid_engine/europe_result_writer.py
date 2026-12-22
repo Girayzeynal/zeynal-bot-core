@@ -8,17 +8,25 @@ three deliberate differences:
    archive_catalog turns into provider_fixture_ids for Europe. The pinned
    reconcile uses ``v.get('id', v.get('identifier'))``, so any ``id`` key (even
    ``None``) shadows ``identifier`` and the stored source_fixture comes out empty.
-2. An empty selection raises RESULT_SOURCE_FIXTURE_MISSING instead of writing.
+2. An empty selection is refused for that fixture: RESULT_SOURCE_FIXTURE_MISSING.
 3. Before writing, the selected rows are replayed exactly as
    LedgerReports._result() will replay them. If they do not reproduce this one
-   completed fixture with the same teams, start, final and periods, the call
-   raises RESULT_SOURCE_REPLAY_CONFLICT instead of writing.
+   completed fixture with the same teams, start, final and periods, the fixture
+   is refused: RESULT_SOURCE_REPLAY_CONFLICT.
 
-Every raise happens inside one BEGIN IMMEDIATE transaction, so the call writes
-all of its rows or none. Existing result rows are never updated or repaired; a
-row that already exists is compared on actual/final_with_ot/periods exactly as
-the pinned reconcile does. ESPN catalogs are refused: NBA keeps using the
-pinned LiveAnalysisLedger.reconcile.
+Refusal scope. The two source refusals above are new checks: the registered
+reconcile never raised for them (it stored an empty source instead). They are
+isolated per fixture, so one bad native row cannot block healthy fixtures in
+the same catalog. A refused fixture is never written, and it is never silent:
+each refusal is appended to ``refusals`` (fixture, league, reason) for the
+caller to log. Every failure the registered reconcile already treats as fatal
+(catalog pin, commit receipt, RESULT_FIXTURE_CONFLICT,
+CONFLICTING_VERIFIED_FINAL_RESULT) stays fatal for the whole call, unchanged.
+
+All inserts of one call happen in one BEGIN IMMEDIATE transaction; a fatal
+error rolls back every insert of that call. Existing result rows are never
+updated or repaired. ESPN catalogs are refused: NBA keeps using the registered
+LiveAnalysisLedger.reconcile.
 """
 import json
 
@@ -52,8 +60,17 @@ def _replay_matches(source_rows, snapshot, fixture, catalog):
             bool(set(g['provider_fixture_ids']) & set(snapshot['provider_fixture_ids'])))
 
 
-def reconcile_europe(ledger, catalog, *, trusted_sha256):
+SOURCE_REFUSALS = ('RESULT_SOURCE_FIXTURE_MISSING', 'RESULT_SOURCE_REPLAY_CONFLICT')
+
+
+def reconcile_europe(ledger, catalog, *, trusted_sha256, refusals=None):
     c = lal.validate_catalog(catalog, trusted_sha256=trusted_sha256)
+    return reconcile_validated(ledger, c, trusted_sha256=trusted_sha256, refusals=refusals)
+
+
+def reconcile_validated(ledger, c, *, trusted_sha256, refusals=None):
+    """Write results for an already validated catalog payload (validate_catalog output)."""
+    refusals = [] if refusals is None else refusals
     if c['provider'] != PROVIDER:
         raise ValueError('EUROPE_WRITER_PROVIDER_REFUSED')
     games = {g['canonical_id']: g for g in c['fixtures'] if g['completed']}
@@ -84,9 +101,11 @@ def reconcile_europe(ledger, catalog, *, trusted_sha256):
             r['source_fixture'] = [v for v in c['raw']['data']
                                    if isinstance(v, dict) and v.get('identifier') in g['provider_fixture_ids']]
             if not r['source_fixture']:
-                raise ValueError('RESULT_SOURCE_FIXTURE_MISSING')
+                refusals.append(dict(league=p['league'], fixture_id=p['fixture_id'], reason=SOURCE_REFUSALS[0]))
+                continue
             if not _replay_matches(r['source_fixture'], p, g, c):
-                raise ValueError('RESULT_SOURCE_REPLAY_CONFLICT')
+                refusals.append(dict(league=p['league'], fixture_id=p['fixture_id'], reason=SOURCE_REFUSALS[1]))
+                continue
             r['source_fixture_sha256'] = lal.digest(r['source_fixture'])
             old = db.execute(
                 'SELECT payload,sha256 FROM verified_analysis_results WHERE league=? AND fixture_id=? AND scope=?',

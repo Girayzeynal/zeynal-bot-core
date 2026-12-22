@@ -24,8 +24,7 @@ from live_analysis_ledger import LiveAnalysisLedger
 from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
 from ledger_reports import LedgerReports
 from season_archive_inventory import archive_catalog
-from hybrid_engine import europe_result_writer
-from hybrid_engine.europe_result_writer import reconcile_europe
+from hybrid_engine.europe_result_writer import reconcile_europe, reconcile_validated
 from tests.test_release_integration import live_payload
 from tests.test_season_archive_audit import NOW, nba
 from tests.test_universal_analysis import fetcher, games
@@ -85,6 +84,32 @@ def verified_by_registered_reader(path, snapshot):
         return LedgerReports(path)._result(raw, pin, snapshot)
 
 
+def breaking(identifier, how):
+    """validate_catalog wrapper that damages one native row after the catalog pin check.
+
+    how='missing' renames the row's identifier (empty selection);
+    how='replay' changes its first-quarter score (selection no longer replays).
+    """
+    real = lal.validate_catalog
+
+    def wrapper(catalog, *, trusted_sha256):
+        payload = deepcopy(real(catalog, trusted_sha256=trusted_sha256))
+        for row in payload['raw']['data']:
+            if row.get('identifier') != identifier:
+                continue
+            if how == 'missing':
+                row['identifier'] = 'NOT_' + identifier
+            else:
+                row['local']['partials']['partials1'] += 5
+                row['local']['score'] += 5
+        return payload
+    return wrapper
+
+
+def fixture_ids(path):
+    return [r[1] for r in result_rows(path)]
+
+
 class WriterTests(TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -126,38 +151,31 @@ class WriterTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'REPORT_NATIVE_FINAL_REQUIRED'):
             verified_by_registered_reader(self.path, snapshot)
 
-    def test_empty_source_selection_writes_nothing(self):
+    def assert_refused(self, how, reason):
+        bundle = europe_bundle(europe_document())
+        fixture = completed(bundle, 'E2026_2')
+        commit_snapshot(self.path, fixture)
+        ledger = IdentityGuardedLiveAnalysisLedger(self.path)
+        with patch.object(lal, 'validate_catalog', side_effect=breaking('E2026_2', how)), \
+                self.assertLogs('identity_guarded_ledger', 'WARNING') as logs:
+            self.assertEqual(self.reconcile(bundle, ledger), 0)
+        self.assertEqual(result_rows(self.path), [])
+        self.assertEqual(ledger.last_europe_refusals,
+                         (dict(league='EUROLEAGUE', fixture_id=fixture['canonical_id'], reason=reason),))
+        self.assertIn(f"fixture={fixture['canonical_id']} reason={reason}", logs.output[0])
+
+    def test_empty_source_selection_is_refused_and_logged(self):
+        self.assert_refused('missing', 'RESULT_SOURCE_FIXTURE_MISSING')
+
+    def test_source_that_does_not_replay_is_refused_and_logged(self):
+        self.assert_refused('replay', 'RESULT_SOURCE_REPLAY_CONFLICT')
+
+    def test_catalog_is_validated_once_per_call(self):
         bundle = europe_bundle(europe_document())
         commit_snapshot(self.path, completed(bundle, 'E2026_2'))
-        real = lal.validate_catalog
-
-        def stripped(catalog, *, trusted_sha256):
-            payload = deepcopy(real(catalog, trusted_sha256=trusted_sha256))
-            for row in payload['raw']['data']:
-                row['identifier'] = 'NOT_' + row['identifier']
-            return payload
-
-        with patch.object(europe_result_writer.lal, 'validate_catalog', side_effect=stripped):
-            with self.assertRaisesRegex(ValueError, 'RESULT_SOURCE_FIXTURE_MISSING'):
-                self.reconcile(bundle)
-        self.assertEqual(result_rows(self.path), [])
-
-    def test_source_that_does_not_replay_to_the_fixture_writes_nothing(self):
-        bundle = europe_bundle(europe_document())
-        commit_snapshot(self.path, completed(bundle, 'E2026_2'))
-        real = lal.validate_catalog
-
-        def altered(catalog, *, trusted_sha256):
-            payload = deepcopy(real(catalog, trusted_sha256=trusted_sha256))
-            row = next(v for v in payload['raw']['data'] if v['identifier'] == 'E2026_2')
-            row['local']['partials']['partials1'] += 5
-            row['local']['score'] += 5
-            return payload
-
-        with patch.object(europe_result_writer.lal, 'validate_catalog', side_effect=altered):
-            with self.assertRaisesRegex(ValueError, 'RESULT_SOURCE_REPLAY_CONFLICT'):
-                self.reconcile(bundle)
-        self.assertEqual(result_rows(self.path), [])
+        with patch.object(lal, 'validate_catalog', wraps=lal.validate_catalog) as validate:
+            self.assertEqual(self.reconcile(bundle), 1)
+        self.assertEqual(validate.call_count, 1)
 
     def test_wrong_team_identity_writes_nothing(self):
         bundle = europe_bundle(europe_document())
@@ -175,22 +193,28 @@ class WriterTests(TestCase):
         self.assertEqual(self.reconcile(bundle), 0)
         self.assertEqual(result_rows(self.path), before)
 
-    def test_one_bad_fixture_rolls_back_the_whole_call(self):
+    def test_one_bad_source_does_not_block_healthy_fixtures(self):
+        bundle = europe_bundle(europe_document())
+        healthy = [completed(bundle, f'E2026_{n}') for n in (2, 4, 5)]
+        broken = completed(bundle, 'E2026_3')
+        snapshots = [commit_snapshot(self.path, f) for f in healthy]
+        commit_snapshot(self.path, broken)
+        ledger = IdentityGuardedLiveAnalysisLedger(self.path)
+        with patch.object(lal, 'validate_catalog', side_effect=breaking('E2026_3', 'missing')), \
+                self.assertLogs('identity_guarded_ledger', 'WARNING'):
+            self.assertEqual(self.reconcile(bundle, ledger), 3)
+        self.assertEqual(sorted(fixture_ids(self.path)), sorted(f['canonical_id'] for f in healthy))
+        self.assertEqual([r['fixture_id'] for r in ledger.last_europe_refusals], [broken['canonical_id']])
+        for snapshot in snapshots:
+            verified_by_registered_reader(self.path, snapshot)
+
+    def test_existing_fatal_conflict_still_rolls_back_the_whole_call(self):
+        # Unchanged registered semantics: an identity conflict is fatal, no partial writes.
         bundle = europe_bundle(europe_document())
         commit_snapshot(self.path, completed(bundle, 'E2026_2'))
-        commit_snapshot(self.path, completed(bundle, 'E2026_3'))
-        real = lal.validate_catalog
-
-        def one_missing(catalog, *, trusted_sha256):
-            payload = deepcopy(real(catalog, trusted_sha256=trusted_sha256))
-            for row in payload['raw']['data']:
-                if row['identifier'] == 'E2026_3':
-                    row['identifier'] = 'NOT_E2026_3'
-            return payload
-
-        with patch.object(europe_result_writer.lal, 'validate_catalog', side_effect=one_missing):
-            with self.assertRaisesRegex(ValueError, 'RESULT_SOURCE_FIXTURE_MISSING'):
-                self.reconcile(bundle)
+        commit_snapshot(self.path, completed(bundle, 'E2026_3'), home=dict(provider_id='WRONG_CLUB'))
+        with self.assertRaisesRegex(ValueError, 'RESULT_FIXTURE_CONFLICT'):
+            self.reconcile(bundle)
         self.assertEqual(result_rows(self.path), [])
 
     def test_existing_row_is_never_updated_or_repaired(self):
@@ -208,7 +232,7 @@ class WriterTests(TestCase):
                                      observed_at_utc=NOW - 2, ingested_at_utc=NOW - 1)
         ledger = IdentityGuardedLiveAnalysisLedger(self.path)
         with patch.object(LiveAnalysisLedger, 'reconcile', autospec=True, return_value=0) as registered, \
-                patch('hybrid_engine.europe_result_writer.reconcile_europe',
+                patch('hybrid_engine.europe_result_writer.reconcile_validated',
                       side_effect=AssertionError('ESPN must not use the Europe writer')):
             self.assertEqual(self.reconcile(bundle, ledger), 0)
         registered.assert_called_once_with(ledger, bundle, trusted_sha256=bundle['sha256'])
@@ -253,14 +277,14 @@ class AnalyzeChainTests(IsolatedAsyncioTestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
-    async def analyze(self, source):
+    async def analyze(self, source, home='Paris Basketball', away='Fenerbahçe Beko'):
         from verified_analysis import VerifiedAnalyzeService
         service = VerifiedAnalyzeService(IdentityGuardedLiveAnalysisLedger(self.path), source)
-        return await service.analyze('EUROLEAGUE', '2026-11-11', 'Paris Basketball', 'Fenerbahçe Beko')
+        return await service.analyze('EUROLEAGUE', '2026-11-11', home, away)
 
     async def test_analyze_writes_replayable_result_through_europe_writer(self):
-        with patch('hybrid_engine.europe_result_writer.reconcile_europe',
-                   wraps=reconcile_europe) as writer:
+        with patch('hybrid_engine.europe_result_writer.reconcile_validated',
+                   wraps=reconcile_validated) as writer:
             r = await self.analyze(fetcher())
         self.assertEqual(r['status'], 'ANALYSIS_OK', r.get('html'))
         self.assertGreaterEqual(writer.call_count, 1)
@@ -284,3 +308,35 @@ class AnalyzeChainTests(IsolatedAsyncioTestCase):
         r = await self.analyze(fetcher())
         self.assertEqual(r['status'], 'ANALYSIS_OK', r.get('html'))
         self.assertEqual(result_rows(self.path), before)
+
+    async def test_analyze_stays_ok_when_one_old_source_is_refused(self):
+        bundle = europe_bundle(europe_document())
+        broken = completed(bundle, 'E2026_3')
+        commit_snapshot(self.path, broken)
+        # Two different upcoming matches: each new analysis reconciles the same
+        # catalog again (a repeat of the same match returns its archived snapshot
+        # before reconciling, so it cannot fail here at all).
+        for home, away in (('Paris Basketball', 'Fenerbahçe Beko'), ('Partizan Belgrade', 'Baskonia')):
+            with self.subTest(home=home), \
+                    patch.object(lal, 'validate_catalog', side_effect=breaking('E2026_3', 'missing')), \
+                    self.assertLogs('identity_guarded_ledger', 'WARNING') as logs:
+                r = await self.analyze(fetcher(), home, away)
+                self.assertEqual(r['status'], 'ANALYSIS_OK', r.get('html'))
+                self.assertEqual(sorted(fixture_ids(self.path)), [self.fixture['canonical_id']])
+                self.assertTrue(any(f"fixture={broken['canonical_id']} reason=RESULT_SOURCE_FIXTURE_MISSING"
+                                    in line for line in logs.output))
+        verified_by_registered_reader(self.path, self.snapshot)
+
+    async def test_analyze_abstains_on_fatal_conflict_without_archiving(self):
+        # Existing registered behavior, documented: an identity conflict is fatal and
+        # visible; analyze never reports ANALYSIS_OK and archives no new snapshot.
+        bundle = europe_bundle(europe_document())
+        commit_snapshot(self.path, completed(bundle, 'E2026_3'), home=dict(provider_id='WRONG_CLUB'))
+        with closing(sqlite3.connect(self.path)) as db:
+            before = db.execute('SELECT COUNT(*) FROM live_analysis_snapshots').fetchone()[0]
+        r = await self.analyze(fetcher())
+        self.assertEqual(r['status'], 'ABSTAIN')
+        self.assertIn('RESULT_FIXTURE_CONFLICT', r['html'])
+        self.assertEqual(result_rows(self.path), [])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM live_analysis_snapshots').fetchone()[0], before)
