@@ -4,9 +4,56 @@ import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from verified_analysis import _admit_espn_market_quotes, _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence, render_analysis
+from verified_analysis import _admit_espn_market_quotes, _admit_market_quotes, _collect_europe_market_identity_context, _collect_market_evidence, _collect_roster_evidence, render_analysis
 from hybrid_engine.player_inputs import assess_player_input_eligibility
 from live_analysis_ledger import LiveAnalysisLedger
+
+
+class EuropeMarketIdentityBindingTests(unittest.TestCase):
+    def test_official_season_catalog_is_bound_to_market_context(self):
+        target = dict(league="EUROLEAGUE", season="2026/2027", fixture_id="fixture-eu",
+            fixture_start_utc=2000, home={"provider_id":"BES","official_name":"Besiktas"},
+            away={"provider_id":"FEN","official_name":"Fenerbahce"},
+            home_team_id="BES", away_team_id="FEN")
+        urls = {"season":"https://api-live.euroleague.net/season",
+                "clubs":"https://api-live.euroleague.net/clubs"}
+        calls = []
+        def fetcher(provider, url):
+            calls.append((provider, url))
+            return dict(provider=provider, source_url=url, status="DOCUMENT_RECEIVED",
+                http_status=200, document={"url":url}, document_sha256=digest({"url":url}),
+                observed_at_utc=90, ingested_at_utc=95)
+        proof = dict(rule="EUROPE_OFFICIAL_ALIASES_EXACT_START_V1",
+            catalog_sha256="a"*64, participant_snapshot_sha256="b"*64,
+            league="EUROLEAGUE", season="2026/2027", home_team_id="BES",
+            away_team_id="FEN", identity_scope="CURRENT_SOURCE_ASSOCIATION_NOT_ORIGINAL_FORECAST_INPUT",
+            legal_alias_policy="BESIKTAS_JK_ONLY_WITH_OFFICIAL_BES_AND_BJK", fuzzy_matching=False)
+        with patch("providers.season_participants.participant_urls", return_value=urls), \
+             patch("hybrid_engine.europe_provider_identity.binding_evidence", return_value=proof):
+            result = _collect_europe_market_identity_context(target, fetcher, clock=lambda:100)
+        self.assertEqual(calls, [("EUROLEAGUE_LIVE", urls["season"]),
+                                 ("EUROLEAGUE_LIVE", urls["clubs"])])
+        self.assertEqual(result["european_team_catalog"]["sha256"],
+                         digest(result["european_team_catalog"]["documents"]))
+        self.assertEqual(result["current_team_identity"]["status"],
+                         "OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED")
+        self.assertEqual(result["current_team_identity"]["rule"],
+                         "EUROPE_OFFICIAL_ALIASES_EXACT_START_V1")
+        self.assertNotIn("european_team_catalog", target)
+
+    def test_identity_catalog_collection_stops_at_tipoff(self):
+        target = dict(league="EUROCUP", season="2026/2027", fixture_start_utc=100,
+            home={"provider_id":"NEP","official_name":"Neptunas"},
+            away={"provider_id":"BUD","official_name":"Buducnost"})
+        calls = []
+        def fetcher(provider, url):
+            calls.append((provider, url))
+            raise AssertionError("NO_POST_TIPOFF_IDENTITY_FETCH")
+        with patch("providers.season_participants.participant_urls",
+                   return_value={"clubs":"https://api-live.euroleague.net/clubs"}):
+            with self.assertRaisesRegex(ValueError, "TIPOFF_DURING_IDENTITY_REVIEW"):
+                _collect_europe_market_identity_context(target, fetcher, clock=lambda:100)
+        self.assertEqual(calls, [])
 
 
 class MarketEvidenceAdmissionTests(unittest.TestCase):
