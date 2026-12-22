@@ -162,17 +162,30 @@ class UniversalAnalyzeTests(IsolatedAsyncioTestCase):
         out=await UniversalAnalyzeService(fetcher=fetch).preflight('EL','2026-11-11','Paris Basketball','Fenerbahce Beko')
         self.assertEqual(out['reason'],'PARTICIPANT_FIXTURE_ID_CONFLICT')
 
-    async def test_telegram_non_nba_route_never_bootstraps_espn_or_executes_models(self):
+    async def test_telegram_non_nba_route_uses_verified_service_without_legacy_bootstrap(self):
         with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'SYNTHETIC_ONLY','API_SPORTS_KEY':'SYNTHETIC_ONLY'}):
             app=importlib.import_module('main')
-        reply=AsyncMock();baseline=Mock();engine=Mock();service=UniversalAnalyzeService(fetcher=fetcher())
-        ctx=SimpleNamespace(application=SimpleNamespace(bot_data={'team_identity_service':service,'baseline_bootstrapper':baseline,'faz13':engine}))
-        for text in ('/analyze EUROLEAGUE 2026-11-11 Paris Basketball vs Fenerbahce Beko',
-                     '/analyze EUROLEAGUE 2026-11-11 Partizan Belgrade vs Baskonia'):
-            update=SimpleNamespace(message=SimpleNamespace(text=text,reply_text=reply))
-            await app.analyze_command(update,ctx)
-        self.assertEqual(reply.await_count,2);baseline.ensure_async.assert_not_called();engine.run_prematch.assert_not_called()
-        self.assertTrue(all('EUROLEAGUE_LIVE' in c.args[0] for c in reply.call_args_list))
+        baseline=Mock();legacy_engine=Mock()
+        release=SimpleNamespace(analyze=AsyncMock(return_value={'status':'ABSTAIN','html':'SYNTHETIC_VERIFIED_EUROPE'}))
+        ctx=SimpleNamespace(application=SimpleNamespace(bot_data={
+            'verified_analysis_service':release,
+            'baseline_bootstrapper':baseline,
+            'faz13':legacy_engine,
+        }))
+        deliver=AsyncMock()
+        with patch.object(app,'reply_analysis',deliver):
+            for text in ('/analyze EUROLEAGUE 2026-11-11 Paris Basketball vs Fenerbahce Beko',
+                         '/analyze EUROLEAGUE 2026-11-11 Partizan Belgrade vs Baskonia'):
+                update=SimpleNamespace(message=SimpleNamespace(text=text,reply_text=AsyncMock()))
+                await app.analyze_command(update,ctx)
+        self.assertEqual(release.analyze.await_count,2)
+        self.assertEqual(release.analyze.await_args_list[0].args,
+                         ('EUROLEAGUE','2026-11-11','Paris Basketball','Fenerbahce Beko'))
+        self.assertEqual(release.analyze.await_args_list[1].args,
+                         ('EUROLEAGUE','2026-11-11','Partizan Belgrade','Baskonia'))
+        baseline.ensure_async.assert_not_called()
+        legacy_engine.run_prematch.assert_not_called()
+        self.assertEqual(deliver.await_count,2)
 
     async def test_legacy_euro_catalog_pins_still_replay_and_cup_is_not_cast_to_league(self):
         old=archive_catalog(games(),provider='EUROLEAGUE_LIVE',observed_at_utc=NOW-2,ingested_at_utc=NOW-1)
