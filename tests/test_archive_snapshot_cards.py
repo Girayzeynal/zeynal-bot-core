@@ -200,7 +200,7 @@ class TelegramArchiveLabelIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await reply_analysis(update,context,report,SimpleNamespace(ledger=ledger))
             delivered_text="\n".join(call.args[0] for call in update.message.reply_text.await_args_list)
             self.assertIn("Arşiv SHA-256: "+digest(saved),delivered_text)
-            self.assertIn("Değişmez commit makbuzu: DOĞRULANDI",delivered_text)
+            self.assertIn("Arşiv commit makbuzu: DOĞRULANDI",delivered_text)
             self.assertIn("YENİ TAHMİN ÜRETİLMEDİ",delivered_text)
             self.assertIn("ARŞİV OKUMASI",delivered_text)
 
