@@ -118,13 +118,15 @@ class RealCaptureTests(TestCase):
         for pid, row in rows.items():
             if not row.get('box'):
                 continue
-            home_id = row['home_team_id']
-            team = next(t for t in summaries[pid]['boxscore']['teams'] if t['team']['id'] == home_id)
-            stat = {v['name']: v['displayValue'] for v in team['statistics']}
-            fga = int(stat['fieldGoalsMade-fieldGoalsAttempted'].split('-')[1])
-            fta = int(stat['freeThrowsMade-freeThrowsAttempted'].split('-')[1])
-            expected = fga + 0.44 * fta - int(stat['offensiveRebounds']) + int(stat['totalTurnovers'])
-            self.assertAlmostEqual(row['box']['teams']['home']['possessions_estimate'], expected, places=6)
+            for side in ('home', 'away'):
+                team_id = row[side + '_team_id']
+                team = next(t for t in summaries[pid]['boxscore']['teams'] if t['team']['id'] == team_id)
+                stat = {v['name']: v['displayValue'] for v in team['statistics']}
+                fga = int(stat['fieldGoalsMade-fieldGoalsAttempted'].split('-')[1])
+                fta = int(stat['freeThrowsMade-freeThrowsAttempted'].split('-')[1])
+                expected = fga + 0.44 * fta - int(stat['offensiveRebounds']) + int(stat['totalTurnovers'])
+                with self.subTest(fixture=pid, side=side):
+                    self.assertAlmostEqual(row['box']['teams'][side]['possessions_estimate'], expected, places=6)
 
 
 # ---- synthetic native league -------------------------------------------------
@@ -337,6 +339,55 @@ class SafetyTests(TestCase):
         self.assertEqual(len(fetch.calls), 2)
         self.assertEqual(store.requests_total(), 2)
 
+    def test_invalid_state_files_fail_closed(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        state = self.path / 'source-state.json'
+        good = dict(day='20261101', count=1, total=1, last_request_utc=0.0, cooldown_until_utc=0)
+        cases = {'corrupt': '{not json', 'missing_field': json.dumps({k: v for k, v in good.items() if k != 'total'}),
+                 'negative_count': json.dumps(dict(good, count=-1)), 'total_below_count': json.dumps(dict(good, total=0)),
+                 'extra_field': json.dumps(dict(good, extra=1)), 'bad_day': json.dumps(dict(good, day='yesterday'))}
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                state.write_text(text)
+                with self.assertRaisesRegex(ValueError, 'V3_SOURCE_STATE_INVALID'):
+                    store.observe_day(DAY0.date(), 2026)
+        state.unlink()
+
+    def test_symlinked_lock_or_state_file_is_refused(self):
+        outside = Path(self.tmp.name) / 'outside'
+        outside.write_text('')
+        for name in ('source-state.lock', 'source-state.json', 'store.lock'):
+            with self.subTest(file=name):
+                path = Path(self.tmp.name) / ('v3-' + name)
+                store = V3TrainingStore(path, by_url(self.scoreboards), request_interval_seconds=0)
+                os.symlink(outside, path / name)
+                with self.assertRaisesRegex(ValueError, 'V3_STORE_SYMLINK_REFUSED'):
+                    store.observe_day(DAY0.date(), 2026)
+        self.assertEqual(outside.read_text(), '')
+
+    def test_store_budget_counts_the_new_file(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        store.observe_day(DAY0.date(), 2026)
+        used = sum(p.stat().st_size for p in self.path.rglob('*.json'))
+        with patch('hybrid_engine.v3_training_store.MAX_STORE_BYTES', used + 100):
+            with self.assertRaisesRegex(ValueError, 'V3_STORE_BUDGET_EXCEEDED'):
+                store.observe_day((DAY0 + timedelta(days=1)).date(), 2026)
+        self.assertEqual(len(list(store.sources.glob('*.json'))), 1)
+
+    def test_busy_store_lock_writes_nothing(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        with open(self.path / 'store.lock', 'a+') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(Abstain, 'V3_STORE_LOCK_BUSY'):
+                store.observe_day(DAY0.date(), 2026)
+        self.assertEqual(list(store.sources.glob('*.json')), [])
+
+    def test_state_writes_leave_no_fixed_temporary_file(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        store.observe_day(DAY0.date(), 2026)
+        self.assertFalse((self.path / 'source-state.tmp').exists())
+        self.assertEqual(sorted(p.name for p in self.path.glob('.source-state-*')), [])
+
     def test_oversized_record_is_refused_before_writing(self):
         store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
         with patch('hybrid_engine.v3_training_store.MAX_FILE_BYTES', 1024):
@@ -494,6 +545,59 @@ class ReadinessTests(TestCase):
                                 '--last-day', (DAY0 + timedelta(days=14)).date().isoformat(),
                                 '--interval-seconds', '0'])
         report = json.loads(printed.call_args.args[0])
-        self.assertEqual(code, 0)
-        self.assertEqual(report['readiness']['status'], 'V3_TRAINING_DATA_READY')
+        self.assertEqual((code, report['status']), (0, 'READY'))
+        self.assertEqual(report['model_gates']['status'], 'V3_TRAINING_DATA_READY')
+        self.assertEqual((report['failed_days'], report['boxes_still_missing']), ([], 0))
         self.assertEqual((report['model_fitted'], report['forecasts_created']), (False, 0))
+
+    def run_script(self, receipts, *extra, patches=()):
+        import scripts.v3_training_readiness as script
+        with ExitStack() as stack:
+            stack.enter_context(patch('time.time', return_value=self.last + 600))
+            stack.enter_context(patch.object(script, 'fetch_document', by_url(receipts)))
+            printed = stack.enter_context(patch('builtins.print'))
+            for p in patches:
+                stack.enter_context(p)
+            code = script.main(['--first-day', DAY0.date().isoformat(),
+                                '--last-day', (DAY0 + timedelta(days=14)).date().isoformat(),
+                                '--interval-seconds', '0', *extra])
+        return code, json.loads(printed.call_args.args[0])
+
+    def test_a_missing_day_is_a_source_error_never_ready(self):
+        receipts = [r for r in self.scoreboards if '20261105' not in r['source_url']] + self.summaries
+        code, report = self.run_script(receipts)
+        self.assertEqual((code, report['status']), (4, 'SOURCE_ERROR'))
+        self.assertEqual(report['failed_days'], ['2026-11-05'])
+        self.assertEqual(report['model_gates']['status'], 'V3_TRAINING_DATA_READY')   # gates alone would say ready
+
+    def test_an_invalid_day_document_is_an_incomplete_collection(self):
+        receipts = deepcopy(self.scoreboards) + self.summaries
+        receipts[4]['document_sha256'] = '0' * 64                               # fails the receipt pin
+        code, report = self.run_script(receipts)
+        self.assertEqual((code, report['status']), (3, 'COLLECTION_INCOMPLETE'))
+        self.assertEqual(report['failed_days'], ['2026-11-05'])
+
+    def test_missing_game_summaries_are_an_incomplete_collection(self):
+        receipts = self.scoreboards + self.summaries[:-1]
+        code, report = self.run_script(receipts)
+        self.assertEqual((code, report['status']), (4, 'SOURCE_ERROR'))       # 404 summary = source failure
+        self.assertEqual(report['boxes_still_missing'], 1)
+        receipts = deepcopy(self.scoreboards + self.summaries)
+        receipts[-1]['document']['boxscore']['teams'][0]['statistics'][0]['displayValue'] = '0-1'
+        receipts[-1]['document_sha256'] = digest(receipts[-1]['document'])
+        code, report = self.run_script(receipts)
+        self.assertEqual((code, report['status']), (3, 'COLLECTION_INCOMPLETE'))
+        self.assertEqual(report['boxes_still_missing'], 1)
+
+    def test_request_cap_stop_is_an_incomplete_collection(self):
+        code, report = self.run_script(self.scoreboards + self.summaries, '--request-budget', '20')
+        self.assertEqual((code, report['status']), (3, 'COLLECTION_INCOMPLETE'))
+        self.assertEqual(report['stopped_by'], 'V3_TOTAL_REQUEST_CAP_REACHED')
+        self.assertEqual(report['requests_used'], 20)
+
+    def test_store_verification_failure_is_an_integrity_error(self):
+        broken = patch('hybrid_engine.v3_training_store.V3TrainingStore.readiness',
+                       side_effect=ValueError('V3_STORE_RECORD_HASH_MISMATCH'))
+        code, report = self.run_script(self.scoreboards + self.summaries, patches=[broken])
+        self.assertEqual((code, report['status']), (5, 'STORE_INTEGRITY_ERROR'))
+        self.assertEqual(report['store_integrity_error'], 'V3_STORE_RECORD_HASH_MISMATCH')

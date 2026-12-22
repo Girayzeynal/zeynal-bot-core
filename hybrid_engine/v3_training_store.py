@@ -22,6 +22,10 @@ Rules:
   per UTC day; an exhausted budget is reported, not bypassed. Budget, spacing
   and cooldown live in one state file guarded by an exclusive lock, so several
   processes or restarts share them; if the lock is busy no request is sent.
+  Lock and state files are opened with O_NOFOLLOW; state is written through a
+  random temporary file, fsynced and atomically replaced.
+* Store writes take a store lock: duplicate check, size/count budget (counting
+  the new file) and the write happen together.
 * The store path and every existing ancestor must be real directories (no
   symbolic links), and nothing may resolve under /data.
 * Every stored file is a record {record, sha256} whose sha256 covers the whole
@@ -39,10 +43,12 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timezone
 import fcntl
+import errno
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 
 from core.team_identity import digest
@@ -61,7 +67,10 @@ MAX_STORE_BYTES = 512 * 1024 * 1024
 DEFAULT_DAILY_REQUESTS = 200
 COOLDOWN_SECONDS = 900
 STOP_REASONS = ('V3_DAILY_REQUEST_BUDGET_EXHAUSTED', 'V3_TOTAL_REQUEST_CAP_REACHED',
-                'V3_SOURCE_COOLDOWN_ACTIVE', 'V3_SOURCE_RATE_LIMITED', 'V3_SOURCE_LOCK_BUSY')
+                'V3_SOURCE_COOLDOWN_ACTIVE', 'V3_SOURCE_RATE_LIMITED', 'V3_SOURCE_LOCK_BUSY',
+                'V3_STORE_LOCK_BUSY')
+SOURCE_FAILURES = ('V3_SOURCE_UNAVAILABLE', 'V3_SOURCE_COOLDOWN_ACTIVE', 'V3_SOURCE_RATE_LIMITED',
+                   'V3_SOURCE_LOCK_BUSY', 'V3_STORE_LOCK_BUSY')
 
 
 def _under_data(path):
@@ -136,39 +145,65 @@ class V3TrainingStore:
             if folder.is_symlink() or Path(os.path.realpath(folder)) != folder:
                 raise ValueError('V3_STORE_SYMLINK_REFUSED')
 
-    # ---- shared source budget (one state file, one exclusive lock) ----
+    # ---- locks and state (no symlink can be followed; writes are atomic) ----
+    @contextmanager
+    def _exclusive(self, name, busy_code):
+        """Non-blocking exclusive flock on a lock file opened with O_NOFOLLOW (no check-then-open race)."""
+        try:
+            fd = os.open(self.root / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError('V3_STORE_SYMLINK_REFUSED') from None
+            raise
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Abstain(busy_code) from None
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
     @contextmanager
     def _locked_state(self):
-        lock_path = self.root / 'source-state.lock'
-        if lock_path.is_symlink():
-            raise ValueError('V3_STORE_SYMLINK_REFUSED')
-        with open(lock_path, 'a+') as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Abstain('V3_SOURCE_LOCK_BUSY') from None
-            try:
-                yield self._read_state()
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        with self._exclusive('source-state.lock', 'V3_SOURCE_LOCK_BUSY'):
+            yield self._read_state()
 
     def _read_state(self):
-        path = self.root / 'source-state.json'
-        if not path.exists():
+        try:
+            fd = os.open(self.root / 'source-state.json', os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
             return dict(day=None, count=0, total=0, last_request_utc=0.0, cooldown_until_utc=0)
-        if path.is_symlink():
-            raise ValueError('V3_STORE_SYMLINK_REFUSED')
-        value = json.loads(path.read_text())
-        if (type(value.get('count')) is not int or value['count'] < 0 or
-                not isinstance(value.get('last_request_utc'), (int, float)) or
-                type(value.get('cooldown_until_utc')) is not int or
-                type(value.get('total')) is not int or value['total'] < value['count']):
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError('V3_STORE_SYMLINK_REFUSED') from None
+            raise
+        with os.fdopen(fd) as handle:
+            text = handle.read(65536)
+        try:
+            value = json.loads(text)
+        except ValueError:
+            raise ValueError('V3_SOURCE_STATE_INVALID') from None
+        if (not isinstance(value, dict) or
+                set(value) != {'day', 'count', 'total', 'last_request_utc', 'cooldown_until_utc'} or
+                not (value['day'] is None or (isinstance(value['day'], str) and re.fullmatch('[0-9]{8}', value['day']))) or
+                type(value['count']) is not int or value['count'] < 0 or
+                type(value['total']) is not int or value['total'] < value['count'] or
+                type(value['last_request_utc']) not in (int, float) or value['last_request_utc'] < 0 or
+                type(value['cooldown_until_utc']) is not int or value['cooldown_until_utc'] < 0):
             raise ValueError('V3_SOURCE_STATE_INVALID')
         return value
 
     def _write_state(self, state):
-        temporary = self.root / 'source-state.tmp'
-        temporary.write_text(json.dumps(state, sort_keys=True))
+        """Random exclusive temp file in the store, fsync, then atomic replace (callers hold the lock)."""
+        with tempfile.NamedTemporaryFile('w', dir=self.root, prefix='.source-state-', delete=False) as handle:
+            temporary = handle.name
+            handle.write(json.dumps(state, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, self.root / 'source-state.json')
 
     @staticmethod
@@ -215,11 +250,19 @@ class V3TrainingStore:
             raise Abstain('V3_SOURCE_UNAVAILABLE')
         return receipt
 
-    def _within_store_budget(self, folder, limit):
-        files = list(folder.glob('*.json'))
-        total = sum(p.stat().st_size for p in self.root.rglob('*.json'))
-        if len(files) >= limit or total >= MAX_STORE_BYTES:
-            raise ValueError('V3_STORE_BUDGET_EXCEEDED')
+    def _publish(self, folder, limit, path, wrapper, same_content_glob):
+        """Dedupe check, budget check (including the new file) and write under one store lock."""
+        size = len((json.dumps(wrapper, sort_keys=True, allow_nan=False) + '\n').encode())
+        with self._exclusive('store.lock', 'V3_STORE_LOCK_BUSY'):
+            existing = sorted(folder.glob(same_content_glob))
+            if existing:                                   # first observation of the same content wins
+                return existing[0]
+            files = list(folder.glob('*.json'))
+            total = sum(p.stat().st_size for p in self.root.rglob('*.json'))
+            if len(files) >= limit or total + size > MAX_STORE_BYTES:
+                raise ValueError('V3_STORE_BUDGET_EXCEEDED')
+            publish_json(path, wrapper)
+            return path
 
     # ---- collection ----------------------------------------------------
     def observe_day(self, day, season_start_year):
@@ -238,13 +281,10 @@ class V3TrainingStore:
         bundle = _catalog(receipt, season_start_year)
         completed = sum(1 for g in bundle['payload']['fixtures'] if g['completed'])
         key = digest(dict(year=season_start_year, url=url, fixtures=digest(bundle['payload']['fixtures'])))
-        existing = sorted(self.sources.glob('scoreboard-' + key + '-*.json'))
-        if existing:                                  # same native content already kept: first observation wins
-            return dict(completed_finals=completed, stored=existing[0].name)
         wrapper = _record_text(dict(season_start_year=season_start_year, content_key=key, receipt=receipt))
-        path = self.sources / ('scoreboard-' + key + '-' + wrapper['sha256'] + '.json')
-        self._within_store_budget(self.sources, MAX_SOURCE_FILES)
-        publish_json(path, wrapper)
+        path = self._publish(self.sources, MAX_SOURCE_FILES,
+                             self.sources / ('scoreboard-' + key + '-' + wrapper['sha256'] + '.json'),
+                             wrapper, 'scoreboard-' + key + '-*.json')
         return dict(completed_finals=completed, stored=path.name)
 
     def _read(self, path):
@@ -269,6 +309,12 @@ class V3TrainingStore:
             raise ValueError('V3_STORE_RECORD_HASH_MISMATCH')
         return record['receipt']
 
+    def pending_boxes(self, season_start_year):
+        """Regulation finals known from stored scoreboards that still have no verified box."""
+        rows = [v[0] for v in self._rows(season_start_year, int(time.time()))]
+        return sum(1 for r in rows if r['periods'] and all(len(r['periods'][s]) == 4 for s in ('home', 'away'))
+                   and self._box_file(r) is None)
+
     def acquire_boxes(self, season_start_year, *, maximum=8):
         """Fetch summaries for regulation finals that still lack a verified box."""
         if type(maximum) is not int or not 1 <= maximum <= 50:
@@ -283,9 +329,10 @@ class V3TrainingStore:
                 url = url_for(row)
                 receipt = _checked_receipt(self._fetch(url), url)
                 normalize_box(row, receipt)          # store only what the registered parser accepts
-                self._within_store_budget(self.boxes, MAX_BOX_FILES)
                 wrapper = _record_text(dict(box_key=self._box_key(row), receipt=receipt))
-                publish_json(self.boxes / (self._box_key(row) + '-' + wrapper['sha256'] + '.json'), wrapper)
+                self._publish(self.boxes, MAX_BOX_FILES,
+                              self.boxes / (self._box_key(row) + '-' + wrapper['sha256'] + '.json'),
+                              wrapper, self._box_key(row) + '-*.json')
                 verified += 1
             except Abstain as exc:
                 failures[str(exc)] = failures.get(str(exc), 0) + 1

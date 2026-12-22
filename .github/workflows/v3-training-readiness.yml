@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       request_budget:
-        description: "Total ESPN requests for this whole run (1-1000; about 1.5 s each). One per day plus one per regulation final"
+        description: "Total ESPN requests for this whole run (1-1000; about 1.5 s each; job limit 45 min). One per day plus one per regulation final"
         required: true
         type: string
         default: "800"
@@ -31,7 +31,7 @@ concurrency:
 jobs:
   readiness:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,9 +54,10 @@ jobs:
             --first-day "$FIRST_DAY" --last-day "$LAST_DAY" \
             --request-budget "$REQUEST_BUDGET" | tee readiness.json
           code=${PIPESTATUS[0]}
-          echo "exit=$code (0 ready, 2 not ready, other = error)"
+          echo "exit=$code (0 READY, 2 NOT_READY, 3 COLLECTION_INCOMPLETE, 4 SOURCE_ERROR, 5 STORE_INTEGRITY_ERROR)"
           if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
       - name: Keep the readiness report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: v3-training-readiness
