@@ -11,6 +11,8 @@ Synthetic accuracy here is never evidence of real model quality.
 """
 import ast
 from contextlib import ExitStack
+import fcntl
+import os
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import gzip
@@ -293,3 +295,111 @@ class SafetyTests(TestCase):
         modules = {n.module for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ImportFrom)}
         modules |= {a.name for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Import) for a in n.names}
         self.assertFalse({m for m in modules if m and 'adaptive' in m})
+
+    def test_budget_and_spacing_are_shared_across_instances_and_restarts(self):
+        fetch = by_url(self.scoreboards + self.summaries)
+        first = V3TrainingStore(self.path, fetch, daily_request_budget=3, request_interval_seconds=0)
+        first.observe_day(DAY0.date(), 2026)
+        first.observe_day((DAY0 + timedelta(days=1)).date(), 2026)
+        slept = []
+        restarted = V3TrainingStore(self.path, fetch, daily_request_budget=3,
+                                    request_interval_seconds=5, sleep=slept.append)
+        self.assertEqual(restarted.requests_today(), 2)
+        restarted.acquire_boxes(2026, maximum=1)
+        self.assertEqual(len(slept), 1)             # spacing remembered from the earlier process
+        self.assertAlmostEqual(slept[0], 5, places=3)
+        with self.assertRaisesRegex(Abstain, 'BUDGET_EXHAUSTED'):
+            restarted.observe_day(DAY0.date(), 2026)
+        self.assertEqual(len(fetch.calls), 3)
+
+    def test_busy_lock_sends_no_request(self):
+        fetch = by_url(self.scoreboards)
+        store = V3TrainingStore(self.path, fetch, request_interval_seconds=0)
+        with open(self.path / 'source-state.lock', 'a+') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)        # another collector holds the lock
+            with self.assertRaisesRegex(Abstain, 'V3_SOURCE_LOCK_BUSY'):
+                store.observe_day(DAY0.date(), 2026)
+        self.assertEqual(fetch.calls, [])
+        self.assertEqual(store.requests_today(), 0)
+
+    def test_symbolic_links_on_the_store_path_are_refused(self):
+        real = Path(self.tmp.name) / 'real'
+        real.mkdir()
+        link = Path(self.tmp.name) / 'link'
+        os.symlink(real, link)
+        with self.assertRaisesRegex(ValueError, 'SYMLINK'):
+            V3TrainingStore(link / 'v3', by_url([]))
+        self.assertEqual(list(real.iterdir()), [])    # nothing created through the link
+        to_data = Path(self.tmp.name) / 'to-data'
+        os.symlink('/data', to_data)
+        with self.assertRaisesRegex(ValueError, 'ISOLATED_FROM_PRODUCTION_VOLUME|SYMLINK'):
+            V3TrainingStore(to_data / 'v3', by_url([]))
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        store.observe_day(DAY0.date(), 2026)
+        stored = next(store.sources.glob('scoreboard-*.json'))
+        outside = Path(self.tmp.name) / 'outside.json'
+        outside.write_text(stored.read_text())
+        stored.unlink()
+        os.symlink(outside, stored)
+        with self.assertRaisesRegex(ValueError, 'V3_STORE_FILE_REFUSED'):
+            store.cohort(2026, self.now)
+
+    def test_box_receipt_of_another_game_under_this_name_fails_closed(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards + self.summaries), request_interval_seconds=0)
+        store.observe_day(DAY0.date(), 2026)
+        store.acquire_boxes(2026, maximum=6)
+        first, second = sorted(store.boxes.glob('*.json'))[:2]
+        first.unlink()
+        first.write_text(second.read_text())
+        with self.assertRaisesRegex(ValueError, 'V3_NATIVE_RECEIPT_PIN_OR_CLOCK'):
+            store.cohort(2026, self.now)
+
+
+class ReadinessTests(TestCase):
+    def setUp(self):
+        self.scoreboards, self.summaries = synthetic_league()
+        self.last = max(r['ingested_at_utc'] for r in self.scoreboards + self.summaries)
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with patch('time.time', return_value=self.last + 600):
+            self.store = V3TrainingStore(Path(self.tmp.name) / 'v3', by_url(self.scoreboards + self.summaries),
+                                         daily_request_budget=500, request_interval_seconds=0)
+            for d in range(15):
+                self.store.observe_day((DAY0 + timedelta(days=d)).date(), 2026)
+            self.store.acquire_boxes(2026, maximum=50)
+
+    def readiness(self, cutoff):
+        with patch('time.time', return_value=cutoff):
+            return self.store.readiness(2026, cutoff)
+
+    def test_ready_when_fit_and_predict_gates_are_met(self):
+        r = self.readiness(self.last + 600)
+        self.assertEqual(r['status'], 'V3_TRAINING_DATA_READY', r)
+        self.assertEqual((r['box_games'], r['teams_seen'], r['teams_not_ready']), (45, 6, []))
+        self.assertTrue(all(v['games'] == 15 for v in r['per_team'].values()))
+
+    def test_stale_teams_are_reported_after_fourteen_days(self):
+        r = self.readiness(self.last + 15 * 86400)
+        self.assertEqual(r['status'], 'V3_TRAINING_DATA_NOT_READY')
+        self.assertEqual(r['reasons'], ['TEAMS_BELOW_PREDICT_HISTORY_GATE'])
+        self.assertEqual(len(r['teams_not_ready']), 6)
+
+    def test_too_few_box_games_are_reported(self):
+        early = self.scoreboards[3]['ingested_at_utc'] + 7 * 3600
+        r = self.readiness(early)
+        self.assertLess(r['box_games'], 30)
+        self.assertIn('BOX_GAMES_BELOW_MINIMUM', r['reasons'])
+
+    def test_readiness_script_reports_without_writing_outside_a_temporary_directory(self):
+        import scripts.v3_training_readiness as script
+        fetch = by_url(self.scoreboards + self.summaries)
+        with patch('time.time', return_value=self.last + 600), \
+                patch.object(script, 'fetch_document', fetch), \
+                patch('builtins.print') as printed:
+            code = script.main(['--first-day', DAY0.date().isoformat(),
+                                '--last-day', (DAY0 + timedelta(days=14)).date().isoformat(),
+                                '--interval-seconds', '0'])
+        report = json.loads(printed.call_args.args[0])
+        self.assertEqual(code, 0)
+        self.assertEqual(report['readiness']['status'], 'V3_TRAINING_DATA_READY')
+        self.assertEqual((report['model_fitted'], report['forecasts_created']), (False, 0))

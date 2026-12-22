@@ -19,12 +19,20 @@ Rules:
 * Overtime games stay out of box acquisition (V3 fits regulation rates only).
 * Stored files are content-addressed and never overwritten.
 * Source requests are rate limited, cooled down after HTTP 403/429 and capped
-  per UTC day; an exhausted budget is reported, not bypassed.
+  per UTC day; an exhausted budget is reported, not bypassed. Budget, spacing
+  and cooldown live in one state file guarded by an exclusive lock, so several
+  processes or restarts share them; if the lock is busy no request is sent.
+* The store path and every existing ancestor must be real directories (no
+  symbolic links), and nothing may resolve under /data.
+* Stored box receipts are re-verified on every read (receipt pin and clocks,
+  then normalize_box against the fixture row).
 * cohort() returns the exact row shape nba_dynamic.fit() consumes and admits a
   row or a box only when it was observed at or before the requested cutoff.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -48,11 +56,20 @@ DEFAULT_DAILY_REQUESTS = 200
 COOLDOWN_SECONDS = 900
 
 
-def _refuse_production_volume(path):
-    real = os.path.realpath(path)
-    if real == '/data' or real.startswith('/data/'):
+def _under_data(path):
+    text = str(path)
+    return text == '/data' or text.startswith('/data/')
+
+
+def _checked_store_path(directory):
+    """Absolute path with no symbolic link anywhere on it and nothing under /data."""
+    lexical = Path(os.path.abspath(directory))
+    if _under_data(lexical) or _under_data(os.path.realpath(lexical)):
         raise ValueError('V3_STORE_MUST_BE_ISOLATED_FROM_PRODUCTION_VOLUME')
-    return Path(real)
+    for part in [lexical, *lexical.parents]:
+        if part.is_symlink():
+            raise ValueError('V3_STORE_SYMLINK_REFUSED')
+    return lexical
 
 
 def _checked_receipt(receipt, url):
@@ -79,57 +96,86 @@ class V3TrainingStore:
             raise ValueError('V3_DAILY_REQUEST_BUDGET_INVALID')
         if not 0 <= request_interval_seconds <= 10:
             raise ValueError('V3_REQUEST_INTERVAL_INVALID')
-        self.root = _refuse_production_volume(directory)
+        self.root = _checked_store_path(directory)
         self.fetcher = fetcher
         self.daily_request_budget = daily_request_budget
         self.interval = float(request_interval_seconds)
         self.sleep = sleep
-        self._last_request = None
         self.sources = self.root / 'scoreboards'
         self.boxes = self.root / 'boxes'
         for folder in (self.root, self.sources, self.boxes):
-            folder.mkdir(parents=True, exist_ok=True)
             if folder.is_symlink():
                 raise ValueError('V3_STORE_SYMLINK_REFUSED')
+            folder.mkdir(parents=True, exist_ok=True)
+            if folder.is_symlink() or Path(os.path.realpath(folder)) != folder:
+                raise ValueError('V3_STORE_SYMLINK_REFUSED')
 
-    # ---- source budget -------------------------------------------------
-    def _budget_path(self):
-        return self.root / ('requests-' + datetime.now(timezone.utc).strftime('%Y%m%d') + '.json')
+    # ---- shared source budget (one state file, one exclusive lock) ----
+    @contextmanager
+    def _locked_state(self):
+        lock_path = self.root / 'source-state.lock'
+        if lock_path.is_symlink():
+            raise ValueError('V3_STORE_SYMLINK_REFUSED')
+        with open(lock_path, 'a+') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Abstain('V3_SOURCE_LOCK_BUSY') from None
+            try:
+                yield self._read_state()
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _read_state(self):
+        path = self.root / 'source-state.json'
+        if not path.exists():
+            return dict(day=None, count=0, last_request_utc=0.0, cooldown_until_utc=0)
+        if path.is_symlink():
+            raise ValueError('V3_STORE_SYMLINK_REFUSED')
+        value = json.loads(path.read_text())
+        if (type(value.get('count')) is not int or value['count'] < 0 or
+                not isinstance(value.get('last_request_utc'), (int, float)) or
+                type(value.get('cooldown_until_utc')) is not int):
+            raise ValueError('V3_SOURCE_STATE_INVALID')
+        return value
+
+    def _write_state(self, state):
+        temporary = self.root / 'source-state.tmp'
+        temporary.write_text(json.dumps(state, sort_keys=True))
+        os.replace(temporary, self.root / 'source-state.json')
+
+    @staticmethod
+    def _today():
+        return datetime.fromtimestamp(time.time(), timezone.utc).strftime('%Y%m%d')
 
     def requests_today(self):
-        path = self._budget_path()
-        if not path.exists():
-            return 0
-        value = json.loads(path.read_text())
-        if type(value.get('count')) is not int or value['count'] < 0:
-            raise ValueError('V3_REQUEST_BUDGET_STATE_INVALID')
-        return value['count']
+        state = self._read_state()
+        return state['count'] if state['day'] == self._today() else 0
 
     def _cooldown_until(self):
-        path = self.root / 'cooldown.json'
-        return json.loads(path.read_text())['until_utc'] if path.exists() else 0
+        return self._read_state()['cooldown_until_utc']
 
     def _fetch(self, url):
-        now = int(time.time())
-        if self._cooldown_until() > now:
-            raise Abstain('V3_SOURCE_COOLDOWN_ACTIVE')
-        used = self.requests_today()
-        if used >= self.daily_request_budget:
-            raise Abstain('V3_DAILY_REQUEST_BUDGET_EXHAUSTED')
-        if self._last_request is not None and self.interval:
-            delay = self._last_request + self.interval - time.monotonic()
+        """Reserve budget and spacing under the lock, then fetch; never fetch without a reservation."""
+        with self._locked_state() as state:
+            now = time.time()
+            if state['cooldown_until_utc'] > now:
+                raise Abstain('V3_SOURCE_COOLDOWN_ACTIVE')
+            if state['day'] != self._today():
+                state.update(day=self._today(), count=0)
+            if state['count'] >= self.daily_request_budget:
+                raise Abstain('V3_DAILY_REQUEST_BUDGET_EXHAUSTED')
+            delay = state['last_request_utc'] + self.interval - now
             if delay > 0:
                 self.sleep(delay)
-        self._last_request = time.monotonic()
-        temporary = self._budget_path().with_suffix('.tmp')
-        temporary.write_text(json.dumps(dict(count=used + 1)))
-        os.replace(temporary, self._budget_path())
+            state.update(count=state['count'] + 1, last_request_utc=time.time())
+            self._write_state(state)
         receipt = self.fetcher('ESPN', url)
         if isinstance(receipt, dict) and receipt.get('http_status') in (403, 429):
             until = int(time.time()) + max(COOLDOWN_SECONDS, int(receipt.get('retry_after_seconds') or 0))
-            temporary = (self.root / 'cooldown.json').with_suffix('.tmp')
-            temporary.write_text(json.dumps(dict(until_utc=until, http_status=receipt['http_status'])))
-            os.replace(temporary, self.root / 'cooldown.json')
+            with self._locked_state() as state:
+                state['cooldown_until_utc'] = max(state['cooldown_until_utc'], until)
+                self._write_state(state)
             raise Abstain('V3_SOURCE_RATE_LIMITED')
         if not isinstance(receipt, dict) or receipt.get('status') != 'DOCUMENT_RECEIVED':
             raise Abstain('V3_SOURCE_UNAVAILABLE')
@@ -165,7 +211,8 @@ class V3TrainingStore:
         return dict(completed_finals=completed, stored=path.name)
 
     def _read(self, path):
-        if path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
+        if (path.is_symlink() or Path(os.path.realpath(path)).parent not in (self.sources, self.boxes) or
+                path.stat().st_size > MAX_FILE_BYTES):
             raise ValueError('V3_STORE_FILE_REFUSED')
         return json.loads(path.read_text())
 
@@ -212,9 +259,11 @@ class V3TrainingStore:
             if stored.get('season_start_year') != season_start_year:
                 continue
             receipt = stored['receipt']
-            _checked_receipt(receipt, receipt['source_url'])
+            if type(receipt.get('ingested_at_utc')) is not int:
+                raise ValueError('V3_NATIVE_RECEIPT_PIN_OR_CLOCK')
             if receipt['ingested_at_utc'] > cutoff:
-                continue
+                continue                      # not yet observed at this cutoff; never used
+            _checked_receipt(receipt, receipt['source_url'])
             bundle = _catalog(receipt, season_start_year)
             key = digest(dict(year=season_start_year, url=receipt['source_url'],
                               fixtures=digest(bundle['payload']['fixtures'])))
@@ -245,13 +294,49 @@ class V3TrainingStore:
             path = self._box_path(row)
             if path.exists():
                 receipt = self._read(path)
+                if type(receipt.get('ingested_at_utc')) is not int:
+                    raise ValueError('V3_NATIVE_RECEIPT_PIN_OR_CLOCK')
                 if receipt['ingested_at_utc'] <= cutoff:
+                    # Re-verify every box that is used: receipt pin/clocks, then fixture
+                    # binding (normalize_box checks URL, provider, event id, teams, date,
+                    # periods and final score).
+                    _checked_receipt(receipt, url_for(row))
                     box = normalize_box(row, receipt)
                     if effective_box_time(box) <= cutoff:
                         row['box'] = box
                         row['box_versions'] = [box]
             out.append([row])
         return out
+
+    def readiness(self, season_start_year, cutoff=None):
+        """Measure V3 training adequacy against nba_dynamic's own gates, without fitting.
+
+        Mirrors: fit() needs >= POLICY['minimum_games'] regulation box games;
+        predict() needs, per team, >= 6 training games and the latest one at most
+        14 days before the cutoff.
+        """
+        from hybrid_engine.nba_dynamic import POLICY
+        cutoff = int(time.time()) if cutoff is None else cutoff
+        boxed = [r for (r,) in self.cohort(season_start_year, cutoff)
+                 if r.get('box') and r['box'].get('regulation_eligible')]
+        teams = {}
+        for r in boxed:
+            for side in ('home', 'away'):
+                teams.setdefault(r[side + '_team_id'], []).append(r['fixture_start_utc'])
+        per_team = {t: dict(games=len(v), days_since_last=round((cutoff - max(v)) / 86400, 2))
+                    for t, v in sorted(teams.items())}
+        not_ready = sorted(t for t, v in per_team.items()
+                           if v['games'] < POLICY['minimum_team_games'] or v['days_since_last'] > 14)
+        reasons = []
+        if len(boxed) < POLICY['minimum_games']:
+            reasons.append('BOX_GAMES_BELOW_MINIMUM')
+        if not_ready:
+            reasons.append('TEAMS_BELOW_PREDICT_HISTORY_GATE')
+        return dict(format=FORMAT, cutoff_utc=cutoff, box_games=len(boxed),
+                    minimum_box_games=POLICY['minimum_games'], teams_seen=len(per_team),
+                    teams_not_ready=not_ready, per_team=per_team,
+                    status='V3_TRAINING_DATA_READY' if not reasons else 'V3_TRAINING_DATA_NOT_READY',
+                    reasons=reasons)
 
     def status(self, season_start_year, cutoff=None):
         cutoff = int(time.time()) if cutoff is None else cutoff
