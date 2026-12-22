@@ -6,6 +6,7 @@ import unittest
 class LivePredictionLedgerWiringTests(unittest.TestCase):
     def test_analyze_routes_only_through_verified_production_service(self):
         source = Path("main.py").read_text(encoding="utf-8")
+        normalized = "".join(source.split())
         tree = ast.parse(source)
         analyze = next(
             node for node in tree.body
@@ -18,8 +19,8 @@ class LivePredictionLedgerWiringTests(unittest.TestCase):
             and node.func.attr == "analyze"
         ]
         self.assertTrue(calls, "Verified analysis service call missing")
-        self.assertIn("release_service.analyze(league,date_str,home,away)", source.replace(" ", ""))
-        self.assertIn("await reply_analysis(update,context,report,release_service)", source.replace(" ", ""))
+        self.assertIn("release_service.analyze(league,date_str,home,away)", normalized)
+        self.assertIn("awaitreply_analysis(update,context,report,release_service)", normalized)
         self.assertNotIn("run_prematch", source)
         self.assertNotIn("Faz13Engine", source)
         self.assertIn("verified_analysis_service", source)
