@@ -45,6 +45,7 @@ from datetime import date, datetime, timezone
 import fcntl
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -69,6 +70,11 @@ COOLDOWN_SECONDS = 900
 STOP_REASONS = ('V3_DAILY_REQUEST_BUDGET_EXHAUSTED', 'V3_TOTAL_REQUEST_CAP_REACHED',
                 'V3_SOURCE_COOLDOWN_ACTIVE', 'V3_SOURCE_RATE_LIMITED', 'V3_SOURCE_LOCK_BUSY',
                 'V3_STORE_LOCK_BUSY')
+# Errors that mean the local store or its state cannot be trusted (not a source problem).
+INTEGRITY_ERRORS = ('V3_SOURCE_STATE_INVALID', 'V3_STORE_SYMLINK_REFUSED', 'V3_STORE_RECORD_HASH_MISMATCH',
+                    'V3_SCOREBOARD_CONTENT_PIN', 'V3_BOX_RECORD_CONFLICT', 'V3_STORE_FILE_REFUSED',
+                    'V3_STORE_BUDGET_EXCEEDED', 'V3_NATIVE_HISTORY_IDENTITY_CHANGED')
+MAX_FUTURE_CLOCK_SECONDS = 86400
 SOURCE_FAILURES = ('V3_SOURCE_UNAVAILABLE', 'V3_SOURCE_COOLDOWN_ACTIVE', 'V3_SOURCE_RATE_LIMITED',
                    'V3_SOURCE_LOCK_BUSY', 'V3_STORE_LOCK_BUSY')
 
@@ -183,17 +189,22 @@ class V3TrainingStore:
             raise
         with os.fdopen(fd) as handle:
             text = handle.read(65536)
+        def refuse_constant(token):              # NaN / Infinity / -Infinity are never valid state
+            raise ValueError(token)
         try:
-            value = json.loads(text)
+            value = json.loads(text, parse_constant=refuse_constant)
         except ValueError:
             raise ValueError('V3_SOURCE_STATE_INVALID') from None
+        horizon = time.time() + MAX_FUTURE_CLOCK_SECONDS
         if (not isinstance(value, dict) or
                 set(value) != {'day', 'count', 'total', 'last_request_utc', 'cooldown_until_utc'} or
                 not (value['day'] is None or (isinstance(value['day'], str) and re.fullmatch('[0-9]{8}', value['day']))) or
                 type(value['count']) is not int or value['count'] < 0 or
                 type(value['total']) is not int or value['total'] < value['count'] or
-                type(value['last_request_utc']) not in (int, float) or value['last_request_utc'] < 0 or
-                type(value['cooldown_until_utc']) is not int or value['cooldown_until_utc'] < 0):
+                type(value['last_request_utc']) not in (int, float) or
+                not math.isfinite(value['last_request_utc']) or not 0 <= value['last_request_utc'] <= horizon or
+                type(value['cooldown_until_utc']) is not int or
+                not 0 <= value['cooldown_until_utc'] <= horizon + COOLDOWN_SECONDS):
             raise ValueError('V3_SOURCE_STATE_INVALID')
         return value
 
@@ -201,10 +212,15 @@ class V3TrainingStore:
         """Random exclusive temp file in the store, fsync, then atomic replace (callers hold the lock)."""
         with tempfile.NamedTemporaryFile('w', dir=self.root, prefix='.source-state-', delete=False) as handle:
             temporary = handle.name
-            handle.write(json.dumps(state, sort_keys=True))
+            handle.write(json.dumps(state, sort_keys=True, allow_nan=False))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, self.root / 'source-state.json')
+        directory = os.open(self.root, os.O_RDONLY)        # make the rename itself durable
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     @staticmethod
     def _today():
@@ -234,7 +250,7 @@ class V3TrainingStore:
                 raise Abstain('V3_DAILY_REQUEST_BUDGET_EXHAUSTED')
             if self.total_request_cap is not None and state['total'] >= self.total_request_cap:
                 raise Abstain('V3_TOTAL_REQUEST_CAP_REACHED')
-            delay = state['last_request_utc'] + self.interval - now
+            delay = min(self.interval, state['last_request_utc'] + self.interval - now)   # never longer than the interval
             if delay > 0:
                 self.sleep(delay)
             state.update(count=state['count'] + 1, total=state['total'] + 1, last_request_utc=time.time())
@@ -339,6 +355,8 @@ class V3TrainingStore:
                 if str(exc) in STOP_REASONS:
                     break
             except (ValueError, KeyError, TypeError) as exc:
+                if isinstance(exc, ValueError) and str(exc) in INTEGRITY_ERRORS:
+                    raise                                  # an untrusted store stops collection outright
                 code = str(exc) if isinstance(exc, ValueError) and re.fullmatch('[A-Z][A-Z0-9_]{1,99}', str(exc)) \
                     else 'V3_NATIVE_BOX_VALIDATION_FAILED'
                 failures[code] = failures.get(code, 0) + 1

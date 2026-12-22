@@ -41,6 +41,11 @@ def captured():
     return w['payload']
 
 
+def text_with(value, key, literal):
+    """JSON text with one value replaced by a raw literal such as NaN or Infinity."""
+    return json.dumps(dict(value, **{key: '__X__'})).replace('"__X__"', literal)
+
+
 def by_url(receipts, *, missing_status='NOT_FOUND'):
     table = {r['source_url']: r for r in receipts}
     calls = []
@@ -345,13 +350,34 @@ class SafetyTests(TestCase):
         good = dict(day='20261101', count=1, total=1, last_request_utc=0.0, cooldown_until_utc=0)
         cases = {'corrupt': '{not json', 'missing_field': json.dumps({k: v for k, v in good.items() if k != 'total'}),
                  'negative_count': json.dumps(dict(good, count=-1)), 'total_below_count': json.dumps(dict(good, total=0)),
-                 'extra_field': json.dumps(dict(good, extra=1)), 'bad_day': json.dumps(dict(good, day='yesterday'))}
+                 'extra_field': json.dumps(dict(good, extra=1)), 'bad_day': json.dumps(dict(good, day='yesterday')),
+                 'nan_clock': text_with(good, 'last_request_utc', 'NaN'),
+                 'infinite_clock': text_with(good, 'last_request_utc', 'Infinity'),
+                 'negative_infinite_clock': text_with(good, 'last_request_utc', '-Infinity'),
+                 'far_future_clock': json.dumps(dict(good, last_request_utc=self.now + 10 * 86400)),
+                 'far_future_cooldown': json.dumps(dict(good, cooldown_until_utc=int(self.now) + 10 * 86400))}
         for name, text in cases.items():
             with self.subTest(case=name):
                 state.write_text(text)
                 with self.assertRaisesRegex(ValueError, 'V3_SOURCE_STATE_INVALID'):
                     store.observe_day(DAY0.date(), 2026)
         state.unlink()
+
+    def test_wait_never_exceeds_the_request_interval(self):
+        slept = []
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=2, sleep=slept.append)
+        store.observe_day(DAY0.date(), 2026)
+        state = json.loads((self.path / 'source-state.json').read_text())
+        state['last_request_utc'] = self.now + 3600                     # within the accepted horizon
+        (self.path / 'source-state.json').write_text(json.dumps(state))
+        store.observe_day((DAY0 + timedelta(days=1)).date(), 2026)
+        self.assertEqual(slept, [2])
+
+    def test_state_is_never_written_with_non_finite_numbers(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        with self.assertRaises(ValueError):
+            store._write_state(dict(day=None, count=0, total=0, last_request_utc=float('nan'), cooldown_until_utc=0))
+        self.assertFalse((self.path / 'source-state.json').exists())
 
     def test_symlinked_lock_or_state_file_is_refused(self):
         outside = Path(self.tmp.name) / 'outside'
@@ -594,6 +620,17 @@ class ReadinessTests(TestCase):
         self.assertEqual((code, report['status']), (3, 'COLLECTION_INCOMPLETE'))
         self.assertEqual(report['stopped_by'], 'V3_TOTAL_REQUEST_CAP_REACHED')
         self.assertEqual(report['requests_used'], 20)
+
+    def test_broken_state_file_is_an_integrity_error_and_the_report_is_still_written(self):
+        broken = patch('hybrid_engine.v3_training_store.V3TrainingStore._read_state',
+                       side_effect=ValueError('V3_SOURCE_STATE_INVALID'))
+        code, report = self.run_script(self.scoreboards + self.summaries, patches=[broken])
+        self.assertEqual((code, report['status']), (5, 'STORE_INTEGRITY_ERROR'))
+        self.assertEqual(report['store_integrity_error'], 'V3_SOURCE_STATE_INVALID')
+        self.assertIsNone(report['requests_used'])
+        days = list(report['scoreboard_days'].values())
+        self.assertEqual(days[0], 'V3_SOURCE_STATE_INVALID')              # collection stops at the first one
+        self.assertEqual(set(days[1:]), {'NOT_ATTEMPTED_V3_SOURCE_STATE_INVALID'})
 
     def test_store_verification_failure_is_an_integrity_error(self):
         broken = patch('hybrid_engine.v3_training_store.V3TrainingStore.readiness',

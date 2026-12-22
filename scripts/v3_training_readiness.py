@@ -25,7 +25,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hybrid_engine.data import Abstain  # noqa: E402
-from hybrid_engine.v3_training_store import SOURCE_FAILURES, STOP_REASONS, V3TrainingStore  # noqa: E402
+from hybrid_engine.v3_training_store import INTEGRITY_ERRORS, SOURCE_FAILURES, STOP_REASONS, V3TrainingStore  # noqa: E402
 from season_archive_collect import fetch_document  # noqa: E402
 
 
@@ -46,11 +46,11 @@ def main(argv=None):
                                 daily_request_budget=2000,                 # the per-run cap below binds
                                 total_request_cap=args.request_budget,   # whole run, even across UTC midnight
                                 request_interval_seconds=args.interval_seconds)
-        days, stopped = {}, None
+        days, stopped, integrity_error = {}, None, None
         day = args.first_day
         while day <= args.last_day:
-            if stopped is not None:
-                days[day.isoformat()] = 'NOT_ATTEMPTED_' + stopped
+            if stopped is not None or integrity_error is not None:
+                days[day.isoformat()] = 'NOT_ATTEMPTED_' + (integrity_error or stopped)
             else:
                 try:
                     days[day.isoformat()] = store.observe_day(day, args.season_start_year)['completed_finals']
@@ -59,12 +59,14 @@ def main(argv=None):
                         stopped = str(exc)
                     days[day.isoformat()] = str(exc)
                 except ValueError as exc:
+                    if str(exc) in INTEGRITY_ERRORS:
+                        integrity_error = str(exc)
                     days[day.isoformat()] = str(exc)[:100]
             day += timedelta(days=1)
         boxes = dict(verified=0, failures={})
-        integrity_error, readiness, pending = None, None, None
+        readiness, pending = None, None
         try:
-            while stopped is None:
+            while stopped is None and integrity_error is None:
                 report = store.acquire_boxes(args.season_start_year, maximum=50)
                 boxes['verified'] += report['verified']
                 for k, v in report['failures'].items():
@@ -72,10 +74,16 @@ def main(argv=None):
                 stopped = next((k for k in report['failures'] if k in STOP_REASONS), None)
                 if stopped or report['verified'] == 0 or report['remaining'] == 0:
                     break
-            pending = store.pending_boxes(args.season_start_year)
-            readiness = store.readiness(args.season_start_year)
+            if integrity_error is None:
+                pending = store.pending_boxes(args.season_start_year)
+                readiness = store.readiness(args.season_start_year)
         except ValueError as exc:
-            integrity_error = str(exc)[:100]
+            integrity_error = integrity_error or str(exc)[:100]
+        try:                                     # reporting must not crash on a broken state file
+            requests_used = store.requests_total()
+        except ValueError as exc:
+            requests_used = None
+            integrity_error = integrity_error or str(exc)[:100]
         failed_days = sorted(d for d, v in days.items() if not isinstance(v, int))
         source_failures = sorted({v for v in list(days.values()) + list(boxes['failures'])
                                   if isinstance(v, str) and v.replace('NOT_ATTEMPTED_', '') in SOURCE_FAILURES})
@@ -94,7 +102,7 @@ def main(argv=None):
         result = dict(status=status, scoreboard_days=days, failed_days=failed_days, boxes=boxes,
                       boxes_still_missing=pending, stopped_by=stopped, source_failures=source_failures,
                       store_integrity_error=integrity_error, model_gates=readiness,
-                      requests_used=store.requests_total(), request_cap_for_this_run=args.request_budget,
+                      requests_used=requests_used, request_cap_for_this_run=args.request_budget,
                       production_volume_used=False, model_fitted=False, forecasts_created=0)
     print(json.dumps(result, indent=2, sort_keys=True))
     return code
