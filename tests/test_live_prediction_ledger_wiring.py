@@ -4,24 +4,26 @@ import unittest
 
 
 class LivePredictionLedgerWiringTests(unittest.TestCase):
-    def test_analyze_handler_records_only_pre_tipoff_and_regulation_scope(self):
+    def test_analyze_routes_only_through_verified_production_service(self):
         source = Path("main.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
-        funcs = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)
-                 and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
-                         and c.func.attr == "run_prematch" for c in ast.walk(n))]
-        self.assertTrue(funcs, "Prematch handler not found")
-        body = ast.get_source_segment(source, funcs[0])
-        self.assertIn('PREDICTION_LEDGER_DB', body)
-        self.assertIn('prediction_ts >= fixture_start_utc', body)
-        self.assertIn('scope="REGULATION_ONLY"', body)
-        self.assertIn('record_prediction(', body)
-        self.assertIn('record_fixture_start(', body)
-        self.assertIn('"/data/prediction_ledger.sqlite"', body)
-        self.assertIn('os.path.ismount(persistent_root)', body)
-        self.assertIn('os.path.commonpath(', body)
-        self.assertIn('if ledger_ready:', body)
-        self.assertIn('Prediction ledger disabled:', body)
+        analyze = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "analyze_command"
+        )
+        calls = [
+            node for node in ast.walk(analyze)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "analyze"
+        ]
+        self.assertTrue(calls, "Verified analysis service call missing")
+        self.assertIn("release_service.analyze(league,date_str,home,away)", source.replace(" ", ""))
+        self.assertIn("await reply_analysis(update,context,report,release_service)", source.replace(" ", ""))
+        self.assertNotIn("run_prematch", source)
+        self.assertNotIn("Faz13Engine", source)
+        self.assertIn("verified_analysis_service", source)
+        self.assertIn("if release_service is None:", source)
 
 
 if __name__ == "__main__":
