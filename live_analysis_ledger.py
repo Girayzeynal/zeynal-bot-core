@@ -72,18 +72,21 @@ class LiveAnalysisLedger:
     def get_latest_verified(self,league,fixture_id,*,model_version,prediction_engine):
         """Read the newest committed snapshot across code-digest revisions, without mutation."""
         with self.connect() as db:
-            row=db.execute('''
+            rows=db.execute('''
                 SELECT s.payload,s.sha256,s.model_digest,s.created_utc,r.snapshot_sha256,r.completed_utc
                 FROM live_analysis_snapshots s
                 LEFT JOIN live_analysis_commit_receipts r
                   ON r.league=s.league AND r.fixture_id=s.fixture_id
                  AND r.model_digest=s.model_digest
                 WHERE s.league=? AND s.fixture_id=?
-                ORDER BY s.created_utc DESC
-                LIMIT 1
-            ''',(league,fixture_id)).fetchone()
-        if row is None:
+                ORDER BY s.created_utc DESC,s.model_digest ASC
+                LIMIT 2
+            ''',(league,fixture_id)).fetchall()
+        if not rows:
             return None
+        row=rows[0]
+        if len(rows)>1 and rows[1][3]==row[3]:
+            raise ValueError('ARCHIVED_SNAPSHOT_VERSION_AMBIGUOUS')
         raw,pin,index_digest,index_created,receipt_pin,completed=row
         payload=self._decode(raw,pin,expected=(league,fixture_id,index_digest))
         deadline=payload.get('record_deadline_utc',payload['fixture_start_utc'])
