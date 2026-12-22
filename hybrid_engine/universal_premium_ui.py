@@ -651,6 +651,27 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     assessment=snapshot.get("player_input_assessment") or {};roster=snapshot.get("roster_evidence") or {}
     records=roster.get("records") or [];pre_signals=roster.get("pre_signals") or []
     card5=["<b>5/5 · 🏥 KADRO / SAKATLIK / KALİBRASYON</b>","Oyuncu uygunluğu: "+html.escape(str(assessment.get("status","UNVERIFIED_NO_PLAYER_INPUTS")))]
+    # Official European season registration is a real roster identity source,
+    # but it is not proof of match availability and never changes model inputs.
+    registered=(roster.get("registered_players") or [])
+    if registered:
+        by_side={"home":[],"away":[]}
+        for player in registered:
+            if isinstance(player,dict) and player.get("side") in by_side:
+                by_side[player["side"]].append(player)
+        for side,label in (("home","Ev"),("away","Dep")):
+            rows=by_side[side]
+            if rows:
+                names=", ".join(
+                    html.escape(str(x.get("name") or "İsimsiz oyuncu"))+
+                    (" ["+html.escape(str(x["player_id"]))+"]" if x.get("player_id") else "")
+                    for x in rows[:8])
+                card5.append(f"{label} · resmî sezon kaydı ({len(rows)}): "+names)
+            else:
+                card5.append(f"{label} · resmî sezon kaydı: DOĞRULANMADI")
+        card5.append("Sezon kaydı maç uygunluğu/sakatlık/ilk beş/dakika kanıtı değildir; model_input=False.")
+    elif snapshot.get("league") in ("EUROLEAGUE","EUROCUP"):
+        card5.append("Resmî sezon oyuncu kaydı: "+html.escape(str(roster.get("status") or "VERİ YOK")))
     listed=0
     signal_keys=set()
     for item in pre_signals[:8]:
