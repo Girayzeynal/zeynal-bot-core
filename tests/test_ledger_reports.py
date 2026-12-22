@@ -146,8 +146,8 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
     async def test_registered_commands_dispatch_to_read_only_service(self):
         with TemporaryDirectory() as tmp:
             with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_ONLY','API_SPORTS_KEY':''}):
-                main=importlib.import_module('main');engine=main.Faz23Engine
-                with patch.object(main,'Faz23Engine',lambda:engine(str(Path(tmp)/'faz23.sqlite'))):app=main.build_app()
+                main=importlib.import_module('main')
+                app=main.build_app()
             names={n for hs in app.handlers.values() for h in hs for n in h.commands}
             self.assertTrue({'nba','analyze','accuracy','compare'}<=names)
             path=Path(tmp)/'test.sqlite';fixture(path);app.bot_data['ledger_reports']=LedgerReports(path)
