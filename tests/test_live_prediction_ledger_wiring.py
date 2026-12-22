@@ -29,3 +29,5 @@ class LivePredictionLedgerWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# Keep source-contract checks whitespace-insensitive.
