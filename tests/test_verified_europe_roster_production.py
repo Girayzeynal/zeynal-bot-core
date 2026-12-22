@@ -48,7 +48,8 @@ class VerifiedEuropeRosterProductionTests(unittest.TestCase):
             if "/clubs/PAN/" in url:
                 return {"provider":"EUROLEAGUE_LIVE","source_url":url,
                     "http_status":429,"status":"SOURCE_RATE_LIMITED"}
-            return self.receipt(url,"ZAL","Player ZAL","ID-ZAL")
+            club=url.split("/clubs/",1)[1].split("/",1)[0]
+            return self.receipt(url,club,"Player "+club,"ID-"+club)
         result=_collect_europe_registered_roster_evidence(CTX,fetcher,clock=lambda:NOW)
         self.assertEqual(result["status"],"PARTIAL_OFFICIAL_SEASON_REGISTRATION")
         self.assertEqual(result["teams"]["home"]["named_players"],1)
