@@ -604,8 +604,10 @@ class PredictionIdentityIntegrityTests(unittest.TestCase):
         )
         identity = _prediction_identity()
         self.assertEqual(identity["prediction_engine"], "VERIFIED_ANALYSIS_PROJECT_SCORES")
-        self.assertIsNone(identity["model_id"])
-        self.assertEqual(identity["identity_status"], "IDENTITY_UNVERIFIED")
+        self.assertTrue(identity["model_id"].startswith("VERIFIED_ANALYSIS_PROJECT_SCORES:FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER:"))
+        self.assertEqual(identity["model_id"].rsplit(":", 1)[-1], identity["model_digest"][:16])
+        self.assertEqual(identity["identity_status"], "IDENTITY_VERIFIED")
+        self.assertEqual(identity["identity_reason"], "DETERMINISTIC_PIPELINE_CODE_FINGERPRINT")
 
     def test_v341_ready_is_rejected_until_independent_verifier_exists(self):
         from research_record_store import validate_record, LIVE_PREMATCH_PREDICTION
