@@ -324,6 +324,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                         quotes=fallback_quotes, rejected=espn_rejected, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
+                            current_team_identity=report.get("current_team_identity"),
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
                             source_summary=summary,market_state=market_state,
                             provider_sources=provider_sources+([dict(source="ESPN",status="CACHED_SCOREBOARD_QUOTES",
@@ -366,7 +367,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                 "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
                 "KEY_NOT_AVAILABLE_IN_TEST_PROCESS","PROVIDER_QUOTA_EXHAUSTED",
                 "LOCAL_DAILY_REQUEST_BUDGET"} else None)
-        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
+        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock,
+            current_team_identity=report.get("current_team_identity"), market_state=market_state,
             provider_status=provider_status,
             provider_failures=provider_failures,
             error_code=provider_error,http_status=provider.get("http_status"),
