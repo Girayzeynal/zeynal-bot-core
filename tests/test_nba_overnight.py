@@ -196,11 +196,10 @@ class NBAOvernightTelegramTests(IsolatedAsyncioTestCase):
         port=site._server.sockets[0].getsockname()[1];journal=DeliveryJournal(fixture.root/'delivery.sqlite')
         try:
             with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_LOCAL_ONLY','API_SPORTS_KEY':'','ZEYNAL_HYBRID_NBA_RESEARCH':'0'}):
-                main=importlib.import_module('main');engine=main.Faz23Engine
+                main=importlib.import_module('main')
                 with patch.object(main,'TELEGRAM_BOT_TOKEN','123456:SYNTHETIC_LOCAL_ONLY'),\
                     patch.object(main,'Application',SimpleNamespace(builder=lambda:Application.builder().token('123456:SYNTHETIC_LOCAL_ONLY')
-                        .base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal)))),\
-                    patch.object(main,'Faz23Engine',lambda:engine(str(fixture.root/'faz23.sqlite'))):app=main.build_app()
+                        .base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal)))):app=main.build_app()
                 replay=SimpleNamespace(cases=lambda:[],has_pair=lambda h,a:True,analyze=AsyncMock(return_value=dict(
                     status='ABSTAIN',html='SYNTHETIC_OLD_DATE_ARCHIVE_ONLY',new_record=False)))
                 install_isolated_services(app,archive,root,chat_id=17,transport=fixture.fetch,

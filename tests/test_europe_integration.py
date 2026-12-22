@@ -275,11 +275,11 @@ class EuropeanTelegramDispatchTests(unittest.IsolatedAsyncioTestCase):
             runner=web.AppRunner(server);await runner.setup();site=web.TCPSite(runner,'127.0.0.1',0);await site.start()
             port=site._server.sockets[0].getsockname()[1];journal=DeliveryJournal(root/'delivery.sqlite')
             with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_LOCAL_ONLY','API_SPORTS_KEY':'','ZEYNAL_HYBRID_NBA_RESEARCH':'0'}):
-                main=importlib.import_module('main');engine=main.Faz23Engine
+                main=importlib.import_module('main')
                 class Local:
                     @staticmethod
                     def builder():return Application.builder().base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal))
-                with patch.object(main,'Application',Local),patch.object(main,'Faz23Engine',lambda:engine(str(root/'faz23.sqlite'))):app=main.build_app()
+                with patch.object(main,'Application',Local):app=main.build_app()
             install_isolated_services(app,archive,root/'isolated',chat_id=17,transport=fetch,
                 nba_service=SimpleNamespace(ledger=ledger),europe_directory=root/'europe')
             await app.initialize()

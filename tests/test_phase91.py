@@ -110,11 +110,11 @@ class DispatchTests(IsolatedAsyncioTestCase):
             site=web.TCPSite(runner,'127.0.0.1',0);await site.start();port=site._server.sockets[0].getsockname()[1]
             journal=DeliveryJournal(root/'isolated-delivery.sqlite')
             with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_LOCAL_ONLY','API_SPORTS_KEY':'','ZEYNAL_HYBRID_NBA_RESEARCH':'0'}):
-                main=importlib.import_module('main');engine=main.Faz23Engine
+                main=importlib.import_module('main')
                 class Local:
                     @staticmethod
                     def builder():return Application.builder().base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal))
-                with patch.object(main,'Application',Local),patch.object(main,'Faz23Engine',lambda:engine(str(root/'faz23.sqlite'))):app=main.build_app()
+                with patch.object(main,'Application',Local):app=main.build_app()
             archive=FrozenArchive(ROOT/'docs/prospective/euroleague-20261112')
             installed,_=install_isolated_services(app,archive,root/'isolated',chat_id=17,nba_service=SimpleNamespace(ledger=ledger) if live else None)
             app.bot_data['nba_fixture_loader']=AsyncMock(return_value=[dict(id='401000124',home='Synthetic Home 1',away='Synthetic Away 1',start=datetime.fromtimestamp(NOW+86400,timezone.utc),status='Başlamadı')])
