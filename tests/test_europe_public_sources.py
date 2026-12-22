@@ -243,6 +243,7 @@ class SourceHubUnitTests(unittest.TestCase):
             self.assertIn(status,rendered)
             self.assertIn(expected,rendered)
         self.assertNotIn("<script>",render_iddaa_market_status("<script>"))
+        self.assertIn("IDDAA_SCHEMA_DRIFT",render_iddaa_market_status("IDDAA_SCHEMA_DRIFT"))
 
 
 
