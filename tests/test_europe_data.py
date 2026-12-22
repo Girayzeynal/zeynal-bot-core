@@ -81,6 +81,8 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
             self.assertEqual(r['details']['admitted_observations'],1,r['html'])
             self.assertIn('GÜNCEL PİYASA DEĞERLENDİRMESİ',r['html']);self.assertIn('Native Book',r['html'])
             self.assertIn('170.5',r['html']);self.assertIn('NOT_CALIBRATED',r['html'])
+            self.assertIn('IDDAA sağlayıcı durumu',r['html'])
+            self.assertIn('IDDAA_UNCLASSIFIED_RESPONSE',r['html'])
             self.assertFalse(r['forecast_changed']);self.assertFalse(r['eligible_for_original_forecast_metrics'])
             self.assertEqual(r['source_context']['current_team_identity']['status'],'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
             self.assertEqual(before,self.originals())
@@ -98,6 +100,16 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         ctx=self.contexts['EUROLEAGUE'];r=self.reviewer.review(ctx,'market');n=len(self.calls)
         self.assertGreater(r['observed_at_utc'],ctx['prediction_generated_at_utc'])
         self.assertEqual(self.reviewer.review(ctx,'market'),r);self.assertEqual(len(self.calls),n)
+
+    async def test_iddaa_official_alias_catalog_is_independent_of_other_api_keys(self):
+        self.reviewer.bridge.access=ProviderAccess({},getter=self.getter,clock=lambda:self.now)
+        ctx=self.reviewer.current_identity_context(
+            self.contexts['EUROLEAGUE'],self.services['EUROLEAGUE'])
+        self.assertEqual(ctx['current_team_identity']['status'],
+                         'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+        from hybrid_engine.iddaa_bulletin import matching
+        event=dict(d=ctx['fixture_start_utc'],hn='Paris',an='Fenerbahce')
+        self.assertTrue(matching(event,ctx))
 
     async def test_current_official_aliases_reach_native_quote_admission_without_forecast_changes(self):
         ctx=self.contexts['EUROLEAGUE'];before=deepcopy(ctx);originals=self.originals()
@@ -159,13 +171,22 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):article_rows(bad,ctx,self.now)
         self.assertEqual(article_rows(receipt,ctx,self.now+3*86400),[])
 
-    async def test_missing_credentials_are_reported_without_network_or_fake_data(self):
-        self.reviewer.bridge.access=ProviderAccess({},getter=Mock(side_effect=AssertionError('NO KEY NO REQUEST')))
+    async def test_missing_provider_credentials_allow_official_identity_only_without_fake_quotes(self):
+        provider_getter=Mock(side_effect=AssertionError('NO PROVIDER KEY NO REQUEST'))
+        self.reviewer.bridge.access=ProviderAccess({},getter=provider_getter)
         official_calls={k:len(s.fetcher.calls) for k,s in self.services.items()}
         r=self.reviewer.review(self.contexts['EUROLEAGUE'],'market')
         self.assertEqual(r['details']['admitted_observations'],0)
         self.assertEqual(set(v['status'] for v in r['details']['provider_report']['providers'].values()),{'KEY_NOT_AVAILABLE_IN_TEST_PROCESS'})
-        self.assertEqual(official_calls,{k:len(s.fetcher.calls) for k,s in self.services.items()})
+        provider_getter.assert_not_called()
+        # The independent public EuroLeague participant catalog consists of
+        # exactly the season and clubs documents. It remains available when
+        # Odds API/API-Basketball credentials are absent; EuroCup is untouched.
+        self.assertEqual(
+            {k:len(s.fetcher.calls)-official_calls[k] for k,s in self.services.items()},
+            {'EUROLEAGUE':2,'EUROCUP':0})
+        self.assertEqual(r['source_context']['current_team_identity']['status'],
+                         'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
 
 
 class EuropeanCooldownTests(TestCase):

@@ -203,5 +203,49 @@ class SourceHubUnitTests(unittest.TestCase):
         self.assertEqual(status,"CONFLICT")
 
 
+    def test_europe_iddaa_transport_failure_codes_are_preserved(self):
+        for status,code in ((401,"IDDAA_HTTP_401_AUTHENTICATION_FAILED"),
+                            (403,"IDDAA_HTTP_403_ACCESS_DENIED"),
+                            (429,"IDDAA_HTTP_429_RATE_LIMITED")):
+            class Bulletin:
+                last_failure={"code":code,"http_status":status}
+                def review(self,*args,**kwargs):return "İddaa · Kaynak alınamadı."
+            rows,result=collect_iddaa_market_quotes(Bulletin(),CTX,TIME+30)
+            self.assertEqual(rows,[])
+            self.assertEqual(result,code)
+
+    def test_europe_iddaa_text_outcomes_remain_distinct(self):
+        cases=(
+            ("İddaa · Aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi.",
+             "IDDAA_NO_EXACT_FIXTURE"),
+            ("İddaa · Kaynak beklemede. Daha sonra tekrar deneyin.",
+             "IDDAA_COOLDOWN_OR_BUSY"),
+        )
+        for message,expected in cases:
+            class Bulletin:
+                last_failure=None
+                def review(self,*args,**kwargs):return message
+            rows,result=collect_iddaa_market_quotes(Bulletin(),CTX,TIME+30)
+            self.assertEqual(rows,[])
+            self.assertEqual(result,expected)
+
+    def test_europe_iddaa_status_is_always_rendered_safely(self):
+        from hybrid_engine.europe_data import render_iddaa_market_status
+        for status,expected in (
+            ("IDDAA_HTTP_401_AUTHENTICATION_FAILED","HTTP 401"),
+            ("IDDAA_HTTP_403_ACCESS_DENIED","HTTP 403"),
+            ("IDDAA_HTTP_429_RATE_LIMITED","HTTP 429"),
+            ("IDDAA_NO_EXACT_FIXTURE","tekil maç bulunamadı"),
+            ("IDDAA_COOLDOWN_OR_BUSY","bekleme/yoğunluk"),
+            ("CONFLICT","kimliği çelişti"),
+        ):
+            rendered=render_iddaa_market_status(status)
+            self.assertIn(status,rendered)
+            self.assertIn(expected,rendered)
+        self.assertNotIn("<script>",render_iddaa_market_status("<script>"))
+        self.assertIn("IDDAA_SCHEMA_DRIFT",render_iddaa_market_status("IDDAA_SCHEMA_DRIFT"))
+
+
+
 if __name__=="__main__":
     unittest.main()
