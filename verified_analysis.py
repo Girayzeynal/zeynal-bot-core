@@ -38,15 +38,17 @@ PREDICTION_ENGINE = "VERIFIED_ANALYSIS_PROJECT_SCORES"
 
 
 def _prediction_identity():
-    # model_id is intentionally unassigned: this source tree defines a version
-    # label and pipeline digest, but no separate stable model artifact ID.
+    # The deployed prediction pipeline has no separate learned-weight artifact.
+    # Its stable identity is therefore the engine/version plus the full,
+    # reproducible source-code digest; this verifies code identity, not calibration.
+    model_id = f"{PREDICTION_ENGINE}:{MODEL_VERSION}:{MODEL_DIGEST[:16]}"
     return dict(
         prediction_engine=PREDICTION_ENGINE,
-        model_id=None,
+        model_id=model_id,
         model_version=MODEL_VERSION,
         model_digest=MODEL_DIGEST,
-        identity_status="IDENTITY_UNVERIFIED",
-        identity_reason="STABLE_MODEL_ID_NOT_DEFINED",
+        identity_status="IDENTITY_VERIFIED",
+        identity_reason="DETERMINISTIC_PIPELINE_CODE_FINGERPRINT",
     )
 
 
