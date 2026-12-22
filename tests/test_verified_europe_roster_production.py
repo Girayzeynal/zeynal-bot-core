@@ -68,7 +68,7 @@ class VerifiedEuropeRosterProductionTests(unittest.TestCase):
             dict(CTX,fixture_start_utc=NOW),lambda *args:calls.append(args),
             clock=lambda:NOW)
         self.assertEqual(calls,[])
-        self.assertEqual(result["status"],"OFFICIAL_SEASON_REGISTRATION_UNAVAILABLE")
+        self.assertEqual(result["status"],"PREMATCH_CUTOFF_REACHED")
         self.assertEqual(result["source_count"],0)
 
 
