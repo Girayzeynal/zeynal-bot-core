@@ -106,6 +106,7 @@ def _iddaa_review_status(bulletin,record):
 
 _IDDAA_STATUS_TEXT={
     'IDDAA_QUOTES_VERIFIED':'Doğrulanmış ham fiyat gözlemi alındı.',
+    'POST_TIPOFF_NO_IDDAA_QUERY':'Maç başlangıcı geçti; yeni IDDAA sorgusu yapılmadı.',
     'NO_EXACT_IDDAA_QUOTES':'Eşleşen maç bulundu; kabul edilebilir fiyat bulunamadı.',
     'IDDAA_NO_EXACT_FIXTURE':'Bültende aynı lig, takımlar ve başlangıç saatiyle tekil maç bulunamadı.',
     'IDDAA_COOLDOWN_OR_BUSY':'Sağlayıcı bekleme/yoğunluk durumunda; yeni sorgu yapılmadı.',
