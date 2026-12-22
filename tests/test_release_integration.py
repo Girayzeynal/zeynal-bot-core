@@ -93,6 +93,28 @@ class AtomicLiveLedgerTests(TestCase):
             with self.assertRaises(sqlite3.IntegrityError):db.execute('DELETE FROM live_analysis_snapshots')
         self.assertEqual(self.ledger.integrity()['snapshots'],1)
 
+    def test_latest_verified_snapshot_survives_code_digest_revision_read_only(self):
+        payload=live_payload()
+        payload['model_version']='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
+        payload['model_digest']='a'*64
+        payload['prediction_identity']=dict(
+            prediction_engine='VERIFIED_ANALYSIS_PROJECT_SCORES',
+            model_id='VERIFIED_ANALYSIS_PROJECT_SCORES:FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER:aaaaaaaaaaaaaaaa',
+            model_version=payload['model_version'],model_digest=payload['model_digest'],
+            identity_status='IDENTITY_UNVERIFIED',identity_reason='LEGACY_ARCHIVED_IDENTITY')
+        with patch('time.time',return_value=NOW):
+            saved,created=self.ledger.commit(payload)
+            self.assertTrue(created)
+            before=self.ledger.integrity()
+            replay=self.ledger.get_latest_verified('NBA','CANONICAL',
+                model_version='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER',
+                prediction_engine='VERIFIED_ANALYSIS_PROJECT_SCORES')
+            after=self.ledger.integrity()
+        self.assertEqual(replay,saved)
+        self.assertEqual(replay['model_digest'],'a'*64)
+        self.assertEqual(before,after)
+        self.assertIsNone(self.ledger.get('NBA','CANONICAL','b'*64))
+
     def test_exact_tipoff_and_clock_crossing_transaction_rollback(self):
         with self.assertRaisesRegex(ValueError,'BEFORE_ATOMIC'):self.ledger.commit(live_payload(NOW))
         with patch('time.time',side_effect=[NOW,NOW,NOW+1]):
