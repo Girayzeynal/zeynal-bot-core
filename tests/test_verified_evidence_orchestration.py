@@ -1,4 +1,5 @@
 """Regression coverage for evidence admission and immutable analysis receipts."""
+from copy import deepcopy
 import tempfile
 import unittest
 from unittest.mock import patch
