@@ -222,6 +222,39 @@ def _provider_failure_records(provider_name, provider_diagnostic):
     )]
 
 
+def _collect_europe_market_identity_context(target, fetcher, *, clock=time.time):
+    """Attach a fresh official season catalog to the post-forecast market review only."""
+    if target.get("league") not in ("EUROLEAGUE", "EUROCUP"):
+        return target
+    from providers.season_participants import participant_urls
+    from hybrid_engine.europe_provider_identity import binding_evidence
+
+    season = target.get("season")
+    match = re.fullmatch(r"(20[0-9]{2})/(20[0-9]{2})", season or "")
+    if match is None or int(match[2]) != int(match[1]) + 1:
+        raise ValueError("EUROPE_IDENTITY_SEASON_INVALID")
+    fixture_start = target.get("fixture_start_utc")
+    if type(fixture_start) is not int or int(clock()) >= fixture_start:
+        raise ValueError("TIPOFF_DURING_IDENTITY_REVIEW")
+
+    documents = {}
+    for name, url in participant_urls(target["league"], int(match[1])).items():
+        if int(clock()) >= fixture_start:
+            raise ValueError("TIPOFF_DURING_IDENTITY_REVIEW")
+        receipt = fetcher("EUROLEAGUE_LIVE", url)
+        if not isinstance(receipt, dict):
+            raise ValueError("EUROPE_IDENTITY_SOURCE_RECEIPT_INVALID")
+        documents[name] = receipt
+
+    bundle = dict(documents=documents, sha256=digest(documents))
+    context = dict(target)
+    context["european_team_catalog"] = bundle
+    proof = binding_evidence(context)
+    context["current_team_identity"] = dict(
+        status="OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED", **proof)
+    return context
+
+
 def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
     """Collect current provider quotes plus already-cached ESPN observations; no new ESPN request."""
     from hybrid_engine.provider_access import shared_provider_access
@@ -291,6 +324,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                         quotes=fallback_quotes, rejected=espn_rejected, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
+                            current_team_identity=report.get("current_team_identity"),
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
                             source_summary=summary,market_state=market_state,
                             provider_sources=provider_sources+([dict(source="ESPN",status="CACHED_SCOREBOARD_QUOTES",
@@ -333,7 +367,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                 "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
                 "KEY_NOT_AVAILABLE_IN_TEST_PROCESS","PROVIDER_QUOTA_EXHAUSTED",
                 "LOCAL_DAILY_REQUEST_BUDGET"} else None)
-        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
+        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock,
+            current_team_identity=report.get("current_team_identity"), market_state=market_state,
             provider_status=provider_status,
             provider_failures=provider_failures,
             error_code=provider_error,http_status=provider.get("http_status"),
@@ -881,6 +916,16 @@ class VerifiedAnalyzeService:
                 home_team_id=report['home']['provider_id'],away_team_id=report['away']['provider_id'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,input_clocks=inputs)
+            if code in ('EUROLEAGUE', 'EUROCUP'):
+                try:
+                    market_target = await asyncio.to_thread(
+                        _collect_europe_market_identity_context, market_target, self.fetch)
+                except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+                    # Exact canonical names remain usable; provider aliases do not.
+                    # Never fuzzy-match or silently weaken the official identity gate.
+                    market_target['current_team_identity'] = dict(
+                        status='CURRENT_TEAM_CATALOG_UNAVAILABLE_EXACT_NAMES_ONLY',
+                        error_code=_diagnostic_error_code(exc))
             try:
                 cached_espn_receipts=[deepcopy(value) for (provider,url),value in self.cache.items()
                     if provider=="ESPN" and "/apis/site/v2/sports/basketball/nba/scoreboard?" in url]

@@ -1,12 +1,73 @@
 """Regression coverage for evidence admission and immutable analysis receipts."""
+from copy import deepcopy
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from core.team_identity import digest
-from verified_analysis import _admit_espn_market_quotes, _admit_market_quotes, _collect_market_evidence, _collect_roster_evidence, render_analysis
+from verified_analysis import _admit_espn_market_quotes, _admit_market_quotes, _collect_europe_market_identity_context, _collect_market_evidence, _collect_roster_evidence, render_analysis
 from hybrid_engine.player_inputs import assess_player_input_eligibility
 from live_analysis_ledger import LiveAnalysisLedger
+from providers.season_participants import participant_urls
+from tests.test_team_identity import documents as participant_documents
+
+
+class EuropeMarketIdentityBindingTests(unittest.TestCase):
+    def test_official_season_catalog_is_bound_to_market_context(self):
+        from tests.test_season_archive_audit import NOW
+        clubs = [
+            dict(code="PRS", name="Paris Basketball", abbreviatedName="Paris Basketball",
+                 editorialName="Paris", clubPermanentName="Paris Basketball",
+                 clubPermanentAlias="Paris Basketball", city="Paris", isVirtual=False),
+            dict(code="ULK", name="Fenerbahce New Sponsor Istanbul", abbreviatedName="Fenerbahce",
+                 editorialName="Fenerbahce", clubPermanentName="Fenerbahce Beko Istanbul",
+                 clubPermanentAlias="Fenerbahce", city="Istanbul", isVirtual=False),
+        ]
+        source_documents = participant_documents("EUROLEAGUE", 2026, at=NOW-1, rows=clubs)
+        urls = participant_urls("EUROLEAGUE", 2026)
+        calls = []
+        def fetcher(provider, url):
+            calls.append((provider, url))
+            return deepcopy(source_documents[next(name for name, source_url in urls.items()
+                                                   if source_url == url)])
+        target = dict(league="EUROLEAGUE", season="2026/2027", fixture_id="fixture-eu",
+            fixture_start_utc=NOW+7200, home={"provider_id":"PRS","official_name":"Paris Basketball"},
+            away={"provider_id":"ULK","official_name":"Fenerbahce New Sponsor Istanbul"},
+            home_team_id="PRS", away_team_id="ULK")
+        with patch("time.time", return_value=NOW):
+            result = _collect_europe_market_identity_context(target, fetcher, clock=lambda:NOW)
+        self.assertEqual(calls, [("EUROLEAGUE_LIVE", urls["season"]),
+                                 ("EUROLEAGUE_LIVE", urls["clubs"])])
+        self.assertEqual(result["european_team_catalog"]["sha256"],
+                         digest(result["european_team_catalog"]["documents"]))
+        self.assertEqual(result["current_team_identity"]["status"],
+                         "OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED")
+        self.assertEqual(result["current_team_identity"]["rule"],
+                         "EUROPE_OFFICIAL_ALIASES_EXACT_START_V1")
+        self.assertEqual(result["current_team_identity"]["home_team_id"], "PRS")
+        self.assertEqual(result["current_team_identity"]["away_team_id"], "ULK")
+        self.assertFalse(result["current_team_identity"]["fuzzy_matching"])
+        from hybrid_engine.europe_provider_identity import side_for
+        # The official catalog has a strict five-minute freshness window.
+        # Keep the resolver assertion on the same fixed clock as the fetched
+        # source receipts; do not weaken production freshness validation.
+        with patch("time.time", return_value=NOW):
+            self.assertEqual(side_for("Fenerbahce", result), "away")
+        self.assertNotIn("european_team_catalog", target)
+
+    def test_identity_catalog_collection_stops_at_tipoff(self):
+        target = dict(league="EUROCUP", season="2026/2027", fixture_start_utc=100,
+            home={"provider_id":"NEP","official_name":"Neptunas"},
+            away={"provider_id":"BUD","official_name":"Buducnost"})
+        calls = []
+        def fetcher(provider, url):
+            calls.append((provider, url))
+            raise AssertionError("NO_POST_TIPOFF_IDENTITY_FETCH")
+        with patch("providers.season_participants.participant_urls",
+                   return_value={"clubs":"https://api-live.euroleague.net/clubs"}):
+            with self.assertRaisesRegex(ValueError, "TIPOFF_DURING_IDENTITY_REVIEW"):
+                _collect_europe_market_identity_context(target, fetcher, clock=lambda:100)
+        self.assertEqual(calls, [])
 
 
 class MarketEvidenceAdmissionTests(unittest.TestCase):
