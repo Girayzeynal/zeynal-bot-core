@@ -124,8 +124,11 @@ _IDDAA_STATUS_TEXT={
 
 def render_iddaa_market_status(status):
     """Always expose the typed IDDAA outcome without leaking raw provider text."""
-    code=status if isinstance(status,str) and status in _IDDAA_STATUS_TEXT else 'IDDAA_UNCLASSIFIED_RESPONSE'
-    return 'IDDAA sağlayıcı durumu: <b>'+html.escape(code)+'</b> — '+html.escape(_IDDAA_STATUS_TEXT[code])
+    code=(status if isinstance(status,str) and
+          (status in _IDDAA_STATUS_TEXT or re.fullmatch(r'IDDAA_[A-Z0-9_]{2,96}',status))
+          else 'IDDAA_UNCLASSIFIED_RESPONSE')
+    description=_IDDAA_STATUS_TEXT.get(code,'Kaynak sağlayıcının ayrıntılı hata kodu korundu; fiyat kabul edilmedi.')
+    return 'IDDAA sağlayıcı durumu: <b>'+html.escape(code)+'</b> — '+html.escape(description)
 
 
 def collect_iddaa_market_quotes(bulletin,ctx,now):
