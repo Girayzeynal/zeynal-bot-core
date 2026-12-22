@@ -46,6 +46,8 @@ class EuropeMarketIdentityBindingTests(unittest.TestCase):
         self.assertEqual(result["current_team_identity"]["home_team_id"], "PRS")
         self.assertEqual(result["current_team_identity"]["away_team_id"], "ULK")
         self.assertFalse(result["current_team_identity"]["fuzzy_matching"])
+        from hybrid_engine.europe_provider_identity import side_for
+        self.assertEqual(side_for("Fenerbahce", result), "away")
         self.assertNotIn("european_team_catalog", target)
 
     def test_identity_catalog_collection_stops_at_tipoff(self):
