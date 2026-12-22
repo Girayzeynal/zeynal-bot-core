@@ -171,13 +171,21 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):article_rows(bad,ctx,self.now)
         self.assertEqual(article_rows(receipt,ctx,self.now+3*86400),[])
 
-    async def test_missing_credentials_are_reported_without_network_or_fake_data(self):
-        self.reviewer.bridge.access=ProviderAccess({},getter=Mock(side_effect=AssertionError('NO KEY NO REQUEST')))
+    async def test_missing_provider_credentials_allow_official_identity_only_without_fake_quotes(self):
+        provider_getter=Mock(side_effect=AssertionError('NO PROVIDER KEY NO REQUEST'))
+        self.reviewer.bridge.access=ProviderAccess({},getter=provider_getter)
         official_calls={k:len(s.fetcher.calls) for k,s in self.services.items()}
         r=self.reviewer.review(self.contexts['EUROLEAGUE'],'market')
         self.assertEqual(r['details']['admitted_observations'],0)
         self.assertEqual(set(v['status'] for v in r['details']['provider_report']['providers'].values()),{'KEY_NOT_AVAILABLE_IN_TEST_PROCESS'})
-        self.assertEqual(official_calls,{k:len(s.fetcher.calls) for k,s in self.services.items()})
+        provider_getter.assert_not_called()
+        # The independent public EuroLeague participant catalog consists of
+        # exactly the season and clubs documents. It remains available when
+        # Odds API/API-Basketball credentials are absent; EuroCup is untouched.
+        self.assertEqual(
+            {k:len(s.fetcher.calls)-official_calls[k] for k,s in self.services.items()},
+            {'EUROLEAGUE':2,'EUROCUP':0})
+        self.assertEqual(self.contexts['EUROLEAGUE']['fixture_id'],r['fixture_id'])
 
 
 class EuropeanCooldownTests(TestCase):
