@@ -100,7 +100,7 @@ class FiveCardSummaryTests(unittest.TestCase):
             fixture_start_utc=now+3600,home={"provider_id":"home-id","official_name":"Home"},
             away={"provider_id":"away-id","official_name":"Away"},scope="REGULATION_ONLY",
             record_deadline_utc=now+3600,cutoff_utc=now,model_version="V1",model_digest="d"*64,
-            prediction={"home":100.0,"away":98.0,"total":198.0,"margin":2.0,
+            prediction={"home":100.0,"away":98.0,"total":198.0,"margin":2.0,"home_handicap":-2.0,
                 "quarters":{"home":[25.0]*4,"away":[24.0,24.0,25.0,25.0]},
                 "halves":{"home":[50.0,50.0],"away":[48.0,50.0]}},
             input_clocks=[dict(observed_at_utc=now-20,ingested_at_utc=now-10)])
