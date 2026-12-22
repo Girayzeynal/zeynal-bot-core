@@ -222,7 +222,7 @@ def _provider_failure_records(provider_name, provider_diagnostic):
     )]
 
 
-def _europe_market_identity_context(target, fetcher, *, clock=time.time):
+def _collect_europe_market_identity_context(target, fetcher, *, clock=time.time):
     """Attach a fresh official season catalog to the post-forecast market review only."""
     if target.get("league") not in ("EUROLEAGUE", "EUROCUP"):
         return target
@@ -919,7 +919,7 @@ class VerifiedAnalyzeService:
             if code in ('EUROLEAGUE', 'EUROCUP'):
                 try:
                     market_target = await asyncio.to_thread(
-                        _europe_market_identity_context, market_target, self.fetch)
+                        _collect_europe_market_identity_context, market_target, self.fetch)
                 except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
                     # Exact canonical names remain usable; provider aliases do not.
                     # Never fuzzy-match or silently weaken the official identity gate.
