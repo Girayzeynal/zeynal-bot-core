@@ -1,4 +1,7 @@
 import unittest
+from unittest.mock import AsyncMock, patch
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from hybrid_engine.universal_premium_ui import present
 from core.team_identity import digest
 
@@ -166,6 +169,40 @@ class FiveCardSummaryTests(unittest.TestCase):
         self.assertIn("model etkisi YOK",body)
 
 
+
+
+class TelegramArchiveLabelIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_analysis_uses_archive_sha_label_expected_by_seal_renderer(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from live_analysis_ledger import LiveAnalysisLedger
+        from telegram_delivery import reply_analysis
+
+        now=1800000000
+        payload=dict(record_type="LIVE_PREMATCH_PREDICTION",evaluation_class="LIVE_RECORDED",
+            actual=None,league="NBA",season="2026/2027",fixture_id="five-card-fixture",
+            fixture_start_utc=now+3600,home={"provider_id":"home-id","official_name":"Home"},
+            away={"provider_id":"away-id","official_name":"Away"},scope="REGULATION_ONLY",
+            record_deadline_utc=now+3600,cutoff_utc=now,model_version="V1",model_digest="d"*64,
+            prediction={"home":100.0,"away":98.0,"total":198.0,"margin":2.0,"home_handicap":-2.0,
+                "quarters":{"home":[25.0]*4,"away":[24.0,24.0,25.0,25.0]},
+                "halves":{"home":[50.0,50.0],"away":[48.0,50.0]}},
+            input_clocks=[dict(observed_at_utc=now-20,ingested_at_utc=now-10)])
+        with TemporaryDirectory() as folder, patch("live_analysis_ledger.time.time",return_value=now), patch("telegram_delivery.time.time",return_value=now+1):
+            ledger=LiveAnalysisLedger(Path(folder)/"ledger.sqlite")
+            saved,_=ledger.commit(payload)
+            sent=SimpleNamespace(date=datetime.fromtimestamp(now+2,timezone.utc),message_id=7)
+            update=SimpleNamespace(update_id=123,effective_chat=SimpleNamespace(id=1),
+                message=SimpleNamespace(reply_text=AsyncMock(return_value=sent)))
+            context=SimpleNamespace(application=SimpleNamespace(bot_data={"production_premium_ui_enabled":True}))
+            report={"status":"ABSTAIN","snapshot":saved,"archived_snapshot":True,
+                "new_record":False,"html":"old fixture gate"}
+            await reply_analysis(update,context,report,SimpleNamespace(ledger=ledger))
+            delivered_text="\n".join(call.args[0] for call in update.message.reply_text.await_args_list)
+            self.assertIn("Arşiv SHA-256: "+digest(saved),delivered_text)
+            self.assertIn("Arşiv commit makbuzu: DOĞRULANDI",delivered_text)
+            self.assertIn("YENİ TAHMİN ÜRETİLMEDİ",delivered_text)
+            self.assertIn("ARŞİV OKUMASI",delivered_text)
 
 
 if __name__=="__main__":

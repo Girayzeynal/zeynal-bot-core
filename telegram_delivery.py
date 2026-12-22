@@ -166,7 +166,7 @@ async def reply_analysis(update,context,report,service):
         timeline_info = '\n'.join([
             'Üretim: ' + tsi(times.get('prediction_generated_at_utc')),
             'İlk kalıcı arşiv: ' + tsi(times.get('first_archived_at_utc')),
-            'Snapshot SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('snapshot_integrity_verified') is True else 'DOĞRULANMADI'),
+            'Arşiv SHA-256: ' + (str(times.get('snapshot_sha256')) if times.get('snapshot_integrity_verified') is True else 'DOĞRULANMADI'),
             'Arşiv commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
             'Canlı commit makbuzu: ' + ('DOĞRULANDI' if times.get('commit_receipt_verified') is True else ('UYGULANMAZ · arşiv replay' if times.get('archive_packet_verified') is True else 'DOĞRULANMADI')),
             'Arşiv paket SHA-256: ' + (str(times.get('archive_packet_sha256')) if times.get('archive_packet_verified') is True else 'UYGULANMAZ'),
