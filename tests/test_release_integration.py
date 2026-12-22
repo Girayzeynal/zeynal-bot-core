@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock,Mock,patch
 
 from core.team_identity import digest
 from live_analysis_ledger import LiveAnalysisLedger
+from hybrid_engine.archive_snapshot_compat import get_latest_verified
 from prediction_ledger import PredictionLedger,PredictionRecord,OutcomeRecord
 from verified_analysis import VerifiedAnalyzeService,project_scores,MODEL_DIGEST,_europe_catalog_url
 from verified_history import nba_history
@@ -106,7 +107,7 @@ class AtomicLiveLedgerTests(TestCase):
             saved,created=self.ledger.commit(payload)
             self.assertTrue(created)
             before=self.ledger.integrity()
-            replay=self.ledger.get_latest_verified('NBA','CANONICAL',
+            replay=get_latest_verified(self.ledger,'NBA','CANONICAL',
                 model_version='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER',
                 prediction_engine='VERIFIED_ANALYSIS_PROJECT_SCORES')
             after=self.ledger.integrity()

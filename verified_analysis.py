@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from core.league_identity import resolve_league
 from live_analysis_ledger import LiveAnalysisLedger
+from hybrid_engine.archive_snapshot_compat import get_latest_verified as get_latest_archived_snapshot
 from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
 from prematch_monte_carlo import PrematchMonteCarloEngine,PrematchSimulationInput
 from season_archive_collect import fetch_document
@@ -928,8 +929,8 @@ class VerifiedAnalyzeService:
             if archive_replay:
                 try:
                     old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
-                    if old is None and hasattr(self.ledger,'get_latest_verified'):
-                        old=await asyncio.to_thread(self.ledger.get_latest_verified,code,g['canonical_id'],
+                    if old is None:
+                        old=await asyncio.to_thread(get_latest_archived_snapshot,self.ledger,code,g['canonical_id'],
                             model_version=MODEL_VERSION,prediction_engine=PREDICTION_ENGINE)
                     if old is not None:
                         archived_digest=old.get('model_digest')
