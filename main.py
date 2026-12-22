@@ -210,13 +210,13 @@ async def start_health(app: Application):
 def build_app() -> Application:
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    analysis_service=production_service()
+    app.bot_data['verified_analysis_service']=production_service()
     # Observe only failed ESPN transport receipts. This wraps the real service's
     # transport before runtime_identity wraps the service itself (below), so
     # every self.fetch call (fixture, identity, history, summaries) is covered;
     # successful receipts, the cache and the model path are unchanged.
+    analysis_service=app.bot_data['verified_analysis_service']
     analysis_service.transport=wrap_transport(analysis_service.transport)
-    app.bot_data['verified_analysis_service']=analysis_service
     # Disabled by default. Research-only output; production=False remains intact.
     if os.getenv('ZEYNAL_HYBRID_NBA_RESEARCH','0')=='1':
         from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService

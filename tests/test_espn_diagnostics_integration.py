@@ -194,12 +194,16 @@ class BuildAppOrderTests(TestCase):
         source = (ROOT / 'main.py').read_text(encoding='utf-8')
         build = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'build_app')
         text = ast.get_source_segment(source, build)
+        store = text.index("app.bot_data['verified_analysis_service']=production_service()")
+        target = text.index("analysis_service=app.bot_data['verified_analysis_service']")
         wrap = text.index('analysis_service.transport=wrap_transport(analysis_service.transport)')
-        store = text.index("app.bot_data['verified_analysis_service']=analysis_service")
         observe = text.index('observe_analysis(app.bot_data)')
-        self.assertLess(wrap, store)
-        self.assertLess(store, observe)
+        self.assertLess(store, target)                 # the real service object, not a later wrapper
+        self.assertLess(target, wrap)
+        self.assertLess(wrap, observe)                 # before runtime_identity wraps the service
         self.assertEqual(text.count('production_service()'), 1)
+        between = text[target:observe]
+        self.assertNotIn("app.bot_data['verified_analysis_service']=", between)   # no replacement in between
 
     def test_wrapper_never_retries_and_returns_the_same_receipt(self):
         calls = []
