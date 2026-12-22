@@ -928,13 +928,18 @@ class VerifiedAnalyzeService:
             if archive_replay:
                 try:
                     old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
+                    if old is None and hasattr(self.ledger,'get_latest_verified'):
+                        old=await asyncio.to_thread(self.ledger.get_latest_verified,code,g['canonical_id'],
+                            model_version=MODEL_VERSION,prediction_engine=PREDICTION_ENGINE)
                     if old is not None:
-                        actual=(old.get('league'),old.get('fixture_id'),old.get('model_digest'),
+                        archived_digest=old.get('model_digest')
+                        actual=(old.get('league'),old.get('fixture_id'),archived_digest,
                             old.get('fixture_start_utc'),(old.get('home') or {}).get('provider_id'),
                             (old.get('away') or {}).get('provider_id'))
-                        expected=(code,g['canonical_id'],MODEL_DIGEST,g['start_ts_utc'],
+                        expected=(code,g['canonical_id'],archived_digest,g['start_ts_utc'],
                             report['home']['provider_id'],report['away']['provider_id'])
-                        if actual!=expected:raise ValueError('ARCHIVED_FIXTURE_IDENTITY_CONFLICT')
+                        if (type(archived_digest) is not str or not re.fullmatch(r'[0-9a-f]{64}',archived_digest)
+                                or actual!=expected):raise ValueError('ARCHIVED_FIXTURE_IDENTITY_CONFLICT')
                 except (ValueError,KeyError,TypeError,sqlite3.Error):
                     return dict(status='ABSTAIN',html='Maç başladı/bitti; kayıtlı snapshot kimlik, SHA-256 veya değişmez commit makbuzundan doğrulanamadı. Yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_UNVERIFIED',
                         preflight=report,requested_league=code)
