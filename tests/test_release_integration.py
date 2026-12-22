@@ -99,7 +99,7 @@ class AtomicLiveLedgerTests(TestCase):
         payload['model_digest']='a'*64
         payload['prediction_identity']=dict(
             prediction_engine='VERIFIED_ANALYSIS_PROJECT_SCORES',
-            model_id='VERIFIED_ANALYSIS_PROJECT_SCORES:FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER:aaaaaaaaaaaaaaaa',
+            model_id=None,
             model_version=payload['model_version'],model_digest=payload['model_digest'],
             identity_status='IDENTITY_UNVERIFIED',identity_reason='LEGACY_ARCHIVED_IDENTITY')
         with patch('time.time',return_value=NOW):
