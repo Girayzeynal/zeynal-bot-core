@@ -185,7 +185,8 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         self.assertEqual(
             {k:len(s.fetcher.calls)-official_calls[k] for k,s in self.services.items()},
             {'EUROLEAGUE':2,'EUROCUP':0})
-        self.assertEqual(self.contexts['EUROLEAGUE']['fixture_id'],r['fixture_id'])
+        self.assertEqual(r['source_context']['current_team_identity']['status'],
+                         'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
 
 
 class EuropeanCooldownTests(TestCase):
