@@ -403,8 +403,20 @@ def _collect_europe_registered_roster_evidence(target, fetcher, *, clock=time.ti
     if league not in ("EUROLEAGUE","EUROCUP"):
         raise ValueError("EUROPE_NATIVE_ROSTER_LEAGUE_REQUIRED")
     fixture_start=target.get("fixture_start_utc")
-    if type(fixture_start) is not int or int(clock())>=fixture_start:
-        raise ValueError("EUROPE_NATIVE_ROSTER_PREMATCH_CUTOFF")
+    if type(fixture_start) is not int:
+        raise ValueError("EUROPE_NATIVE_ROSTER_FIXTURE_CLOCK_REQUIRED")
+    if int(clock())>=fixture_start:
+        return dict(status="PREMATCH_CUTOFF_REACHED",
+            teams={side:dict(status="PREMATCH_CUTOFF_REACHED",
+                registered_players=[],model_input=False) for side in ("home","away")},
+            registered_players=[],named_players=0,source_count=0,
+            model_input=False,player_candidates=[],records=[],
+            injury_status_verified=False,match_availability_verified=False,
+            lineup_verified=False,minutes_verified=False,
+            source_scope="OFFICIAL_SEASON_REGISTRATION_ONLY_NOT_MATCH_AVAILABILITY",
+            diagnostics=dict(stage="EUROPE_NATIVE_SEASON_REGISTRATION",
+                outcome="PREMATCH_CUTOFF_REACHED",successful_clubs=0,
+                requested_clubs=0,model_input=False))
     teams={}
     request_count=0
     for side in ("home","away"):
