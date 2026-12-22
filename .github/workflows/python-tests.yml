@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - "fix/remove-legacy-faz13-production-20261222"
       - "dev/**"
       - "feature/hybrid-market-roster-evidence-20261114"
       - "feature/issue90-nba-verification-20261118"
