@@ -9,6 +9,17 @@ from live_analysis_ledger import LiveAnalysisLedger
 class IdentityGuardedLiveAnalysisLedger(LiveAnalysisLedger):
     """Production adapter that keeps identity conflict checks inside the ledger write lock."""
 
+    def reconcile(self, catalog, *, trusted_sha256):
+        # EUROLEAGUE_LIVE results go through the Europe-only writer, which selects
+        # the native row by `identifier` and refuses to store an empty or
+        # non-replayable source_fixture. Every other provider (ESPN/NBA) keeps the
+        # registered LiveAnalysisLedger.reconcile unchanged.
+        provider = _ledger.validate_catalog(catalog, trusted_sha256=trusted_sha256)["provider"]
+        if provider == "EUROLEAGUE_LIVE":
+            from hybrid_engine.europe_result_writer import reconcile_europe
+            return reconcile_europe(self, catalog, trusted_sha256=trusted_sha256)
+        return super().reconcile(catalog, trusted_sha256=trusted_sha256)
+
     def commit(self, payload):
         p = deepcopy(payload)
         created = False
