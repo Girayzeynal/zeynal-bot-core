@@ -103,6 +103,28 @@ class RosterPureTests(TestCase):
                     PREFIX+'summary?event=1&apiKey=secret'):
             with self.subTest(url=url): self.assertFalse(allowed_url(url))
 
+    def test_native_get_follows_only_approved_nba_redirect_with_transparent_headers(self):
+        class Response:
+            def __init__(self, status, headers=None, body=b''):
+                self.status_code=status; self.headers=headers or {}; self.body=body
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def iter_content(self, size):
+                if self.body: yield self.body
+
+        redirect=Response(301, {'Location':'https://www.nba.com/players/injury-report'})
+        page=Response(200, body=b'<html>official report index</html>')
+        with patch('requests.get', side_effect=[redirect,page]) as get:
+            result=native_get(season_index('2026/2027'), deadline=time.monotonic()+10)
+        self.assertEqual(result['status'],'RECEIVED')
+        self.assertEqual(result['url'],season_index('2026/2027'))
+        self.assertEqual(result['body'],b'<html>official report index</html>')
+        self.assertEqual(get.call_count,2)
+        self.assertEqual(get.call_args_list[1].args[0],'https://www.nba.com/players/injury-report')
+        self.assertFalse(get.call_args_list[0].kwargs['allow_redirects'])
+        self.assertIn('ZeynalBot/1.0',get.call_args_list[0].kwargs['headers']['User-Agent'])
+        self.assertEqual(get.call_args_list[0].kwargs['headers']['Referer'],'https://www.nba.com/')
+
     def test_invalid_season_is_not_silently_replaced_with_current_year(self):
         for season in ('2025/2027','2026','../../2026','2026/2026'):
             with self.assertRaises(ValueError): season_index(season)
