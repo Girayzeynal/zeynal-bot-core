@@ -120,7 +120,11 @@ class LiveAnalysisLedger:
         inserted=0
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            snapshots=db.execute('SELECT s.payload,s.sha256 FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest)').fetchall()
+            snapshots=db.execute(
+                'SELECT s.payload,s.sha256 FROM live_analysis_snapshots s '
+                'JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest) '
+                'ORDER BY s.rowid'
+            ).fetchall()
             for raw,pin in snapshots:
                 p=self._decode(raw,pin);self._confirm_existing_receipt(db,p);g=games.get(p['fixture_id'])
                 if g is None or not set(g['provider_fixture_ids'])&set(p['provider_fixture_ids']):continue
@@ -131,8 +135,22 @@ class LiveAnalysisLedger:
                 r=dict(record_type='VERIFIED_FINAL_RESULT',league=p['league'],fixture_id=p['fixture_id'],scope='REGULATION_ONLY',
                     actual=actual,final_with_ot=g['final_scores'],periods=g['periods'],source_catalog_sha256=trusted_sha256,
                     observed_at_utc=c['observed_at_utc'],ingested_at_utc=c['ingested_at_utc'])
-                native=c['raw']['events'] if c['provider']=='ESPN' else c['raw']['data']
-                r['source_fixture']=[v for v in native if v.get('id',v.get('identifier')) in g['provider_fixture_ids']]
+                native_key = 'events' if c['provider'] == 'ESPN' else 'data'
+                native = c['raw'].get(native_key)
+                if type(native) is not list:
+                    raise ValueError('RESULT_SOURCE_FIXTURE_PAYLOAD_INVALID')
+                ids = {str(value) for value in g['provider_fixture_ids']}
+                # Match the native identity field used by archive_catalog:
+                # ESPN fixtures are keyed by event.id; EuroLeague by identifier.
+                provider_id_key = 'id' if c['provider'] == 'ESPN' else 'identifier'
+                r['source_fixture'] = [
+                    item for item in native
+                    if isinstance(item, dict)
+                    and item.get(provider_id_key) is not None
+                    and str(item[provider_id_key]) in ids
+                ]
+                if not r['source_fixture']:
+                    raise ValueError('RESULT_SOURCE_FIXTURE_MISSING')
                 r['source_fixture_sha256']=digest(r['source_fixture'])
                 old=db.execute('SELECT payload,sha256 FROM verified_analysis_results WHERE league=? AND fixture_id=? AND scope=?',
                     (p['league'],p['fixture_id'],r['scope'])).fetchone()
@@ -148,19 +166,24 @@ class LiveAnalysisLedger:
     def integrity(self):
         with self.connect() as db:
             status=db.execute('PRAGMA integrity_check').fetchone()[0]
-            rows=db.execute('SELECT payload,sha256 FROM live_analysis_snapshots').fetchall()
+            rows=db.execute('SELECT league,fixture_id,model_digest,payload,sha256 FROM live_analysis_snapshots').fetchall()
             outcomes=db.execute('SELECT payload,sha256 FROM verified_analysis_results').fetchall()
             receipts=db.execute('SELECT league,fixture_id,model_digest,snapshot_sha256,completed_utc FROM live_analysis_commit_receipts').fetchall()
         if status!='ok':raise ValueError('SQLITE_INTEGRITY_FAILED')
         decoded={}
-        for raw,pin in rows:
-            p=self._decode(raw,pin);decoded[(p['league'],p['fixture_id'],p['model_digest'])]=p
+        for league,fixture,model,raw,pin in rows:
+            p=self._decode(raw,pin,expected=(league,fixture,model))
+            decoded[(league,fixture,model)]=p
         for league,fixture,model,pin,completed in receipts:
             p=decoded.get((league,fixture,model))
             if p is None or digest(p)!=pin or not p['created_at_utc']<=completed<p.get('record_deadline_utc',p['fixture_start_utc']):
                 raise ValueError('COMMIT_RECEIPT_CONFLICT')
         for raw,pin in outcomes:
-            if digest(json.loads(raw))!=pin:raise ValueError('RESULT_HASH_MISMATCH')
+            result=json.loads(raw)
+            if digest(result)!=pin:raise ValueError('RESULT_HASH_MISMATCH')
+            source=result.get('source_fixture')
+            if not isinstance(source,list) or digest(source)!=result.get('source_fixture_sha256'):
+                raise ValueError('RESULT_SOURCE_HASH_MISMATCH')
         return dict(sqlite=status,snapshots=len(receipts),unconfirmed_snapshots=len(rows)-len(receipts),verified_results=len(outcomes))
 
     def commit_proofs(self):

@@ -13,7 +13,10 @@ from unittest.mock import AsyncMock, patch
 
 from core.team_identity import digest
 from ledger_reports import LedgerReports, accuracy_command, compare_command, render_accuracy, render_compare
-from hybrid_engine.ledger_report_diagnostics import report_failure, cohort_inventory
+from hybrid_engine.ledger_report_diagnostics import (
+    report_failure, cohort_inventory, accuracy_command as diagnostic_accuracy_command,
+)
+from hybrid_engine.runtime_reports import RuntimeLedgerReports, _is_legacy_empty_source
 from hybrid_engine.ledger_result_probe import (
     classify_result, render as render_result_summary, tally, verdict_row,
 )
@@ -156,6 +159,22 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
             await compare_command(update,SimpleNamespace(args=['NBA','401000123'],application=app))
             self.assertIn('MAE',reply.call_args_list[0].args[0]);self.assertIn('Tek kayıtlı model',reply.call_args_list[1].args[0])
 
+    async def test_europe_success_runs_bounded_read_only_inventory(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic-europe-report.sqlite"
+            fixture(path)
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            reader = RuntimeLedgerReports(path)
+            reply = AsyncMock()
+            update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply))
+            app = SimpleNamespace(bot_data={"ledger_reports": reader})
+            context = SimpleNamespace(application=app)
+            await diagnostic_accuracy_command(update, context, league="EUROLEAGUE")
+            rendered = "\n".join(call.args[0] for call in reply.call_args_list)
+            self.assertIn("Salt-okunur kohort (EUROLEAGUE", rendered)
+            self.assertIn("karar/MAE girdisi değildir", rendered)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
     async def test_usage_and_invalid_data_do_not_expose_exception_details(self):
         reply=AsyncMock();update=SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply))
         await compare_command(update,SimpleNamespace(args=[],application=None))
@@ -167,6 +186,120 @@ class ReportCommandTests(IsolatedAsyncioTestCase):
         self.assertIn('REPORT_SQLITE_READ_FAILED',reply.call_args.args[0])
         self.assertIn('Aşama: archive_read',reply.call_args.args[0])
 
+
+
+class LedgerIntegrityRegressionTests(TestCase):
+    """Regression coverage for index identity, source pins, and orphan rows."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "integrity-regression.sqlite"
+        self.ledger, _ = fixture(self.path)
+
+    def test_cohort_inventory_enforces_python_side_deadline(self):
+        clock = {"now": 0.0}
+
+        def advance_during_classification(*args, **kwargs):
+            clock["now"] = 3.0
+            return ("verified", "OK", {})
+
+        with patch(
+            "hybrid_engine.ledger_report_diagnostics.time.monotonic",
+            side_effect=lambda: clock["now"],
+        ):
+            with patch(
+                "hybrid_engine.ledger_report_diagnostics.classify_result",
+                side_effect=advance_during_classification,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "REPORT_INVENTORY_TIMEOUT"
+                ):
+                    cohort_inventory(LedgerReports(self.path))
+
+    def test_integrity_rejects_snapshot_database_key_payload_identity_mismatch(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute(
+                """
+                INSERT INTO live_analysis_snapshots
+                    (league,fixture_id,model_digest,created_utc,payload,sha256)
+                SELECT league,fixture_id || '-DB-KEY-MISMATCH',model_digest,
+                       created_utc,payload,sha256
+                FROM live_analysis_snapshots
+                WHERE league='NBA'
+                """
+            )
+        with self.assertRaisesRegex(
+            ValueError, "SNAPSHOT_INDEX_PAYLOAD_CONFLICT"
+        ):
+            self.ledger.integrity()
+
+    def test_integrity_rejects_native_source_hash_mismatch(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER analysis_result_no_update")
+            raw = db.execute(
+                "SELECT payload FROM verified_analysis_results"
+            ).fetchone()[0]
+            record = json.loads(raw)
+            record["source_fixture"].append({"id": "SYNTHETIC_TAMPER"})
+            # Deliberately retain source_fixture_sha256; refresh only outer pin.
+            db.execute(
+                "UPDATE verified_analysis_results SET payload=?,sha256=?",
+                (json.dumps(record, sort_keys=True), digest(record)),
+            )
+        with self.assertRaisesRegex(
+            ValueError, "RESULT_SOURCE_HASH_MISMATCH"
+        ):
+            self.ledger.integrity()
+
+    def test_cohort_inventory_counts_orphan_result_without_snapshot(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER live_analysis_no_delete")
+            db.execute("DROP TRIGGER live_receipt_no_delete")
+            db.execute("DELETE FROM live_analysis_snapshots")
+            db.execute("DELETE FROM live_analysis_commit_receipts")
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        report = cohort_inventory(LedgerReports(self.path))
+        row = report["leagues"]["NBA"]
+        self.assertEqual(row["result_rows"], 1)
+        self.assertEqual(row["orphan_result_rows"], 1)
+        self.assertEqual(row["result_predictions"]["missing"], 1)
+        self.assertTrue(report["query_read_only"])
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+    def test_cohort_inventory_counts_orphan_receipt_without_snapshot(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute(
+                """
+                INSERT INTO live_analysis_commit_receipts
+                    (league,fixture_id,model_digest,snapshot_sha256,completed_utc)
+                VALUES(?,?,?,?,?)
+                """,
+                ("NBA", "ORPHAN-FIXTURE", "f" * 64, "a" * 64, NOW - 10),
+            )
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        report = cohort_inventory(LedgerReports(self.path))
+        row = report["leagues"]["NBA"]
+        self.assertEqual(row["receipt_rows"], 2)
+        self.assertEqual(row["orphan_receipt_rows"], 1)
+        self.assertTrue(report["query_read_only"])
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+    def test_shared_final_is_classified_once_per_model_but_counted_once_per_fixture(self):
+        # Two model forecasts share one native final; each prediction must be
+        # classified while fixture/result-row inventory remains deduplicated.
+        self.ledger, _ = fixture(self.path.parent / "multi-snapshot.sqlite", models=2)
+        path = self.path.parent / "multi-snapshot.sqlite"
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        report = cohort_inventory(LedgerReports(path))
+        row = report["leagues"]["NBA"]
+        self.assertEqual(row["total_forecasts"], 2)
+        self.assertEqual(row["matching_receipts"], 2)
+        self.assertEqual(row["result_rows"], 1)
+        self.assertEqual(row["result_predictions"]["verified"], 2)
+        self.assertEqual(row["result_fixtures"]["verified_only"], 1)
+        self.assertTrue(report["query_read_only"])
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
 
 class NativeResultProbeTests(TestCase):
@@ -389,3 +522,125 @@ class NativeResultProbeTests(TestCase):
         reverse = tally(list(reversed(rows)))["NBA"]["fixtures"]
         self.assertEqual(forward, reverse)
         self.assertEqual(forward["mixed"], 1)
+
+
+
+class RuntimeAccuracyReaderSelectionTests(TestCase):
+    def test_europe_production_reader_is_wrapped_by_runtime_report_reader(self):
+        from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sqlite"
+            selected = _runtime_accuracy_reader(SimpleNamespace(path=path), "EUROLEAGUE")
+            self.assertIsInstance(selected, RuntimeLedgerReports)
+            self.assertEqual(selected.path, path)
+
+    def test_nba_accuracy_keeps_the_original_pinned_reader(self):
+        from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
+        reader = SimpleNamespace(path=Path("nba.sqlite"))
+        self.assertIs(_runtime_accuracy_reader(reader, "NBA"), reader)
+
+    def test_existing_europe_runtime_reader_is_reused(self):
+        from hybrid_engine.ledger_report_diagnostics import _runtime_accuracy_reader
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        with TemporaryDirectory() as tmp:
+            reader = RuntimeLedgerReports(Path(tmp) / "report.sqlite")
+            self.assertIs(_runtime_accuracy_reader(reader, "EUROCUP"), reader)
+
+
+class LegacyEmptySourceRuntimeReportTests(TestCase):
+    """Opt-in disclosure is narrow; every other native-result failure stays fatal."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "legacy-empty-source.sqlite"
+        fixture(self.path)
+
+    def _rewrite_result(self, mutate, *, replace_pin=True):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER analysis_result_no_update")
+            rowid, raw = db.execute(
+                "SELECT rowid,payload FROM verified_analysis_results LIMIT 1"
+            ).fetchone()
+            record = json.loads(raw)
+            mutate(record)
+            encoded = json.dumps(record, separators=(",", ":"), sort_keys=True)
+            pin = digest(record) if replace_pin else "incorrect-result-pin"
+            db.execute(
+                "UPDATE verified_analysis_results SET payload=?,sha256=? WHERE rowid=?",
+                (encoded, pin, rowid),
+            )
+
+    def test_default_reader_remains_fail_closed_for_empty_source(self):
+        self._rewrite_result(
+            lambda record: record.update(
+                source_fixture=[], source_fixture_sha256=digest([])))
+        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
+            RuntimeLedgerReports(self.path).read("NBA")
+
+    def test_nba_empty_source_remains_fail_closed_even_with_europe_opt_in(self):
+        self._rewrite_result(
+            lambda record: record.update(
+                source_fixture=[], source_fixture_sha256=digest([])))
+        with self.assertRaisesRegex(ValueError, "REPORT_NATIVE_FINAL_REQUIRED"):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_empty_source_signature_is_narrow_and_requires_exact_error(self):
+        empty = json.dumps({"source_fixture": []})
+        self.assertTrue(
+            _is_legacy_empty_source(ValueError("REPORT_NATIVE_FINAL_REQUIRED"), empty)
+        )
+        self.assertFalse(
+            _is_legacy_empty_source(ValueError("REPORT_NATIVE_SCORE_CONFLICT"), empty)
+        )
+        self.assertFalse(
+            _is_legacy_empty_source(
+                ValueError("REPORT_NATIVE_FINAL_REQUIRED"),
+                json.dumps({"source_fixture": [{"id": "nonempty"}]}),
+            )
+        )
+        self.assertFalse(
+            _is_legacy_empty_source(ValueError("REPORT_NATIVE_FINAL_REQUIRED"), "{bad")
+        )
+
+    def test_nonempty_unmatched_native_source_is_not_suppressed(self):
+        def mismatch(record):
+            source = record["source_fixture"]
+            source[0]["id"] = "999999999"
+            record["source_fixture_sha256"] = digest(source)
+        self._rewrite_result(mismatch)
+        with self.assertRaisesRegex(ValueError, "provider_id_conflict"):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_wrong_result_pin_is_not_suppressed(self):
+        self._rewrite_result(
+            lambda record: record.update(
+                source_fixture=[], source_fixture_sha256=digest([])),
+            replace_pin=False,
+        )
+        with self.assertRaisesRegex(ValueError, "REPORT_RESULT_PIN_OR_SCOPE"):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_malformed_result_json_is_not_suppressed(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TRIGGER analysis_result_no_update")
+            db.execute(
+                "UPDATE verified_analysis_results SET payload=?,sha256=?",
+                ("{malformed", "not-a-valid-record-pin"),
+            )
+        with self.assertRaises(ValueError):
+            RuntimeLedgerReports(self.path).read(
+                "NBA", tolerate_legacy_empty_source=True)
+
+    def test_clean_result_output_schema_is_unchanged_by_default(self):
+        base = RuntimeLedgerReports(self.path).read("NBA")
+        self.assertNotIn("native_final_unverified", base)
+        opted_in = RuntimeLedgerReports(self.path).read(
+            "NBA", tolerate_legacy_empty_source=True)
+        self.assertEqual(opted_in["native_final_unverified"], {})
+        self.assertEqual(base["groups"], opted_in["groups"])
+        self.assertEqual(base["pending"], opted_in["pending"])
