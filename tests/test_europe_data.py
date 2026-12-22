@@ -81,6 +81,8 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
             self.assertEqual(r['details']['admitted_observations'],1,r['html'])
             self.assertIn('GÜNCEL PİYASA DEĞERLENDİRMESİ',r['html']);self.assertIn('Native Book',r['html'])
             self.assertIn('170.5',r['html']);self.assertIn('NOT_CALIBRATED',r['html'])
+            self.assertIn('IDDAA sağlayıcı durumu',r['html'])
+            self.assertIn('IDDAA_UNCLASSIFIED_RESPONSE',r['html'])
             self.assertFalse(r['forecast_changed']);self.assertFalse(r['eligible_for_original_forecast_metrics'])
             self.assertEqual(r['source_context']['current_team_identity']['status'],'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
             self.assertEqual(before,self.originals())
