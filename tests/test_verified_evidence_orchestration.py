@@ -48,7 +48,11 @@ class EuropeMarketIdentityBindingTests(unittest.TestCase):
         self.assertEqual(result["current_team_identity"]["away_team_id"], "ULK")
         self.assertFalse(result["current_team_identity"]["fuzzy_matching"])
         from hybrid_engine.europe_provider_identity import side_for
-        self.assertEqual(side_for("Fenerbahce", result), "away")
+        # The official catalog has a strict five-minute freshness window.
+        # Keep the resolver assertion on the same fixed clock as the fetched
+        # source receipts; do not weaken production freshness validation.
+        with patch("time.time", return_value=NOW):
+            self.assertEqual(side_for("Fenerbahce", result), "away")
         self.assertNotIn("european_team_catalog", target)
 
     def test_identity_catalog_collection_stops_at_tipoff(self):
