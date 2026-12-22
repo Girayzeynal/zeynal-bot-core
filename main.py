@@ -242,7 +242,7 @@ async def main_async():
         if os.getenv('ZEYNAL_VERIFIED_RESULT_POLL','0')=='1':
             from hybrid_engine.production_results import run as verified_result_poll
             verified_result_task=asyncio.create_task(verified_result_poll(app),name='verified-result-poll')
-        scheduler_task = asyncio.create_task(scheduler_loop(engines), name="scheduler-loop")
+        scheduler_task = asyncio.create_task(scheduler_loop(), name="scheduler-loop")
         await scheduler_task
     finally:
         if verified_result_task is not None:
