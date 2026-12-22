@@ -3,7 +3,14 @@
 
 def get_latest_verified(ledger, league, fixture_id, *, model_version, prediction_engine):
     """Return the newest uniquely committed matching-model snapshot without mutation."""
-    with ledger.connect() as db:
+    # Lightweight test doubles and alternate ledger adapters may expose only get().
+    # Without the SQLite read interface we cannot verify cross-digest receipts;
+    # fail closed instead of raising or attaching an unverified archived snapshot.
+    connect = getattr(ledger, "connect", None)
+    decode = getattr(ledger, "_decode", None)
+    if not callable(connect) or not callable(decode):
+        return None
+    with connect() as db:
         rows=db.execute('''
             SELECT s.payload,s.sha256,s.model_digest,s.created_utc,r.snapshot_sha256,r.completed_utc
             FROM live_analysis_snapshots s
