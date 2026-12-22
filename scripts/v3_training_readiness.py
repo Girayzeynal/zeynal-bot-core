@@ -19,7 +19,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hybrid_engine.data import Abstain  # noqa: E402
-from hybrid_engine.v3_training_store import V3TrainingStore  # noqa: E402
+from hybrid_engine.v3_training_store import STOP_REASONS, V3TrainingStore  # noqa: E402
 from season_archive_collect import fetch_document  # noqa: E402
 
 
@@ -38,6 +38,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix='v3-readiness-') as folder:
         store = V3TrainingStore(Path(folder) / 'store', fetch_document,
                                 daily_request_budget=args.request_budget,
+                                total_request_cap=args.request_budget,   # whole run, even across UTC midnight
                                 request_interval_seconds=args.interval_seconds)
         days, stopped = {}, None
         day = args.first_day
@@ -45,8 +46,7 @@ def main(argv=None):
             try:
                 days[day.isoformat()] = store.observe_day(day, args.season_start_year)['completed_finals']
             except Abstain as exc:
-                if str(exc) in ('V3_DAILY_REQUEST_BUDGET_EXHAUSTED', 'V3_SOURCE_COOLDOWN_ACTIVE',
-                                'V3_SOURCE_RATE_LIMITED'):
+                if str(exc) in STOP_REASONS:
                     stopped = str(exc)
                 days[day.isoformat()] = str(exc)
             except ValueError as exc:
@@ -58,11 +58,14 @@ def main(argv=None):
             boxes['verified'] += report['verified']
             for k, v in report['failures'].items():
                 boxes['failures'][k] = boxes['failures'].get(k, 0) + v
-            if report['verified'] == 0 or report['remaining'] == 0:
+            stop = next((k for k in report['failures'] if k in STOP_REASONS), None)
+            if stop:
+                stopped = stop
+            if stop or report['verified'] == 0 or report['remaining'] == 0:
                 break
         result = dict(scoreboard_days=days, boxes=boxes, stopped_by=stopped,
                       readiness=store.readiness(args.season_start_year),
-                      requests_used=store.requests_today(), production_volume_used=False,
+                      requests_used=store.requests_total(), request_cap_for_this_run=args.request_budget, production_volume_used=False,
                       model_fitted=False, forecasts_created=0)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result['readiness']['status'] == 'V3_TRAINING_DATA_READY' else 2

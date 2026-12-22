@@ -24,8 +24,14 @@ Rules:
   processes or restarts share them; if the lock is busy no request is sent.
 * The store path and every existing ancestor must be real directories (no
   symbolic links), and nothing may resolve under /data.
-* Stored box receipts are re-verified on every read (receipt pin and clocks,
-  then normalize_box against the fixture row).
+* Every stored file is a record {record, sha256} whose sha256 covers the whole
+  receipt (provider, URL, HTTP status, document hash, document, observed and
+  ingested clocks). The file name carries that hash, so a changed clock or any
+  other field fails closed on read. Limitation: this detects accidental or
+  partial edits; someone able to rewrite a file and recompute every hash is
+  not stopped by a self-contained hash (that needs an external anchor).
+* Stored box receipts are re-verified on every read (record hash, receipt pin
+  and clocks, then normalize_box against the fixture row).
 * cohort() returns the exact row shape nba_dynamic.fit() consumes and admits a
   row or a box only when it was observed at or before the requested cutoff.
 """
@@ -54,6 +60,8 @@ MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_STORE_BYTES = 512 * 1024 * 1024
 DEFAULT_DAILY_REQUESTS = 200
 COOLDOWN_SECONDS = 900
+STOP_REASONS = ('V3_DAILY_REQUEST_BUDGET_EXHAUSTED', 'V3_TOTAL_REQUEST_CAP_REACHED',
+                'V3_SOURCE_COOLDOWN_ACTIVE', 'V3_SOURCE_RATE_LIMITED', 'V3_SOURCE_LOCK_BUSY')
 
 
 def _under_data(path):
@@ -83,6 +91,21 @@ def _checked_receipt(receipt, url):
     return receipt
 
 
+def _record_text(record):
+    wrapper = dict(record=record, sha256=digest(record))
+    text = json.dumps(wrapper, sort_keys=True, allow_nan=False) + '\n'
+    if len(text.encode()) > MAX_FILE_BYTES:
+        raise ValueError('V3_STORE_FILE_TOO_LARGE')
+    return wrapper
+
+
+def _verified_record(wrapper, name_hash):
+    if (not isinstance(wrapper, dict) or set(wrapper) != {'record', 'sha256'} or
+            digest(wrapper['record']) != wrapper['sha256'] or wrapper['sha256'] != name_hash):
+        raise ValueError('V3_STORE_RECORD_HASH_MISMATCH')
+    return wrapper['record']
+
+
 def _catalog(receipt, season_start_year):
     return archive_catalog(receipt['document'], provider='ESPN', season_start_year=season_start_year,
                            observed_at_utc=receipt['observed_at_utc'],
@@ -91,7 +114,10 @@ def _catalog(receipt, season_start_year):
 
 class V3TrainingStore:
     def __init__(self, directory, fetcher, *, daily_request_budget=DEFAULT_DAILY_REQUESTS,
-                 request_interval_seconds=1.0, sleep=time.sleep):
+                 request_interval_seconds=1.0, sleep=time.sleep, total_request_cap=None):
+        if total_request_cap is not None and (type(total_request_cap) is not int or total_request_cap < 1):
+            raise ValueError('V3_TOTAL_REQUEST_CAP_INVALID')
+        self.total_request_cap = total_request_cap
         if type(daily_request_budget) is not int or not 1 <= daily_request_budget <= 2000:
             raise ValueError('V3_DAILY_REQUEST_BUDGET_INVALID')
         if not 0 <= request_interval_seconds <= 10:
@@ -129,13 +155,14 @@ class V3TrainingStore:
     def _read_state(self):
         path = self.root / 'source-state.json'
         if not path.exists():
-            return dict(day=None, count=0, last_request_utc=0.0, cooldown_until_utc=0)
+            return dict(day=None, count=0, total=0, last_request_utc=0.0, cooldown_until_utc=0)
         if path.is_symlink():
             raise ValueError('V3_STORE_SYMLINK_REFUSED')
         value = json.loads(path.read_text())
         if (type(value.get('count')) is not int or value['count'] < 0 or
                 not isinstance(value.get('last_request_utc'), (int, float)) or
-                type(value.get('cooldown_until_utc')) is not int):
+                type(value.get('cooldown_until_utc')) is not int or
+                type(value.get('total')) is not int or value['total'] < value['count']):
             raise ValueError('V3_SOURCE_STATE_INVALID')
         return value
 
@@ -149,8 +176,13 @@ class V3TrainingStore:
         return datetime.fromtimestamp(time.time(), timezone.utc).strftime('%Y%m%d')
 
     def requests_today(self):
+        """Reporting only: read without the lock, so a concurrent writer may make it momentarily stale."""
         state = self._read_state()
         return state['count'] if state['day'] == self._today() else 0
+
+    def requests_total(self):
+        """Reporting only (unlocked read): requests reserved over the store's lifetime."""
+        return self._read_state()['total']
 
     def _cooldown_until(self):
         return self._read_state()['cooldown_until_utc']
@@ -165,10 +197,12 @@ class V3TrainingStore:
                 state.update(day=self._today(), count=0)
             if state['count'] >= self.daily_request_budget:
                 raise Abstain('V3_DAILY_REQUEST_BUDGET_EXHAUSTED')
+            if self.total_request_cap is not None and state['total'] >= self.total_request_cap:
+                raise Abstain('V3_TOTAL_REQUEST_CAP_REACHED')
             delay = state['last_request_utc'] + self.interval - now
             if delay > 0:
                 self.sleep(delay)
-            state.update(count=state['count'] + 1, last_request_utc=time.time())
+            state.update(count=state['count'] + 1, total=state['total'] + 1, last_request_utc=time.time())
             self._write_state(state)
         receipt = self.fetcher('ESPN', url)
         if isinstance(receipt, dict) and receipt.get('http_status') in (403, 429):
@@ -204,10 +238,13 @@ class V3TrainingStore:
         bundle = _catalog(receipt, season_start_year)
         completed = sum(1 for g in bundle['payload']['fixtures'] if g['completed'])
         key = digest(dict(year=season_start_year, url=url, fixtures=digest(bundle['payload']['fixtures'])))
-        path = self.sources / ('scoreboard-' + key + '.json')
-        if not path.exists():
-            self._within_store_budget(self.sources, MAX_SOURCE_FILES)
-            publish_json(path, dict(season_start_year=season_start_year, receipt=receipt))
+        existing = sorted(self.sources.glob('scoreboard-' + key + '-*.json'))
+        if existing:                                  # same native content already kept: first observation wins
+            return dict(completed_finals=completed, stored=existing[0].name)
+        wrapper = _record_text(dict(season_start_year=season_start_year, content_key=key, receipt=receipt))
+        path = self.sources / ('scoreboard-' + key + '-' + wrapper['sha256'] + '.json')
+        self._within_store_budget(self.sources, MAX_SOURCE_FILES)
+        publish_json(path, wrapper)
         return dict(completed_finals=completed, stored=path.name)
 
     def _read(self, path):
@@ -216,8 +253,21 @@ class V3TrainingStore:
             raise ValueError('V3_STORE_FILE_REFUSED')
         return json.loads(path.read_text())
 
-    def _box_path(self, row):
-        return self.boxes / (digest(dict(provider=row['provider'], url=url_for(row))) + '.json')
+    def _box_key(self, row):
+        return digest(dict(provider=row['provider'], url=url_for(row)))
+
+    def _box_file(self, row):
+        found = sorted(self.boxes.glob(self._box_key(row) + '-*.json'))
+        if len(found) > 1:
+            raise ValueError('V3_BOX_RECORD_CONFLICT')
+        return found[0] if found else None
+
+    def _box_receipt(self, path, row):
+        name_hash = path.stem.split('-', 1)[1]
+        record = _verified_record(self._read(path), name_hash)
+        if set(record) != {'box_key', 'receipt'} or record['box_key'] != self._box_key(row):
+            raise ValueError('V3_STORE_RECORD_HASH_MISMATCH')
+        return record['receipt']
 
     def acquire_boxes(self, season_start_year, *, maximum=8):
         """Fetch summaries for regulation finals that still lack a verified box."""
@@ -225,7 +275,7 @@ class V3TrainingStore:
             raise ValueError('V3_BOX_BATCH_BUDGET')
         rows = [v[0] for v in self._rows(season_start_year, int(time.time()))]
         wanted = [r for r in rows if r['periods'] and all(len(r['periods'][s]) == 4 for s in ('home', 'away'))
-                  and not self._box_path(r).exists()]
+                  and self._box_file(r) is None]
         wanted.sort(key=lambda r: (-r['fixture_start_utc'], r['fixture_id']))
         verified, failures = 0, {}
         for row in wanted[:maximum]:
@@ -234,12 +284,12 @@ class V3TrainingStore:
                 receipt = _checked_receipt(self._fetch(url), url)
                 normalize_box(row, receipt)          # store only what the registered parser accepts
                 self._within_store_budget(self.boxes, MAX_BOX_FILES)
-                publish_json(self._box_path(row), receipt)
+                wrapper = _record_text(dict(box_key=self._box_key(row), receipt=receipt))
+                publish_json(self.boxes / (self._box_key(row) + '-' + wrapper['sha256'] + '.json'), wrapper)
                 verified += 1
             except Abstain as exc:
                 failures[str(exc)] = failures.get(str(exc), 0) + 1
-                if str(exc) in ('V3_DAILY_REQUEST_BUDGET_EXHAUSTED', 'V3_SOURCE_COOLDOWN_ACTIVE',
-                                'V3_SOURCE_RATE_LIMITED'):
+                if str(exc) in STOP_REASONS:
                     break
             except (ValueError, KeyError, TypeError) as exc:
                 code = str(exc) if isinstance(exc, ValueError) and re.fullmatch('[A-Z][A-Z0-9_]{1,99}', str(exc)) \
@@ -255,7 +305,10 @@ class V3TrainingStore:
         if len(files) > MAX_SOURCE_FILES:
             raise ValueError('V3_STORE_BUDGET_EXCEEDED')
         for path in files:
-            stored = self._read(path)
+            parts = path.stem.split('-')
+            if len(parts) != 3:
+                raise ValueError('V3_STORE_RECORD_HASH_MISMATCH')
+            stored = _verified_record(self._read(path), parts[2])
             if stored.get('season_start_year') != season_start_year:
                 continue
             receipt = stored['receipt']
@@ -267,7 +320,7 @@ class V3TrainingStore:
             bundle = _catalog(receipt, season_start_year)
             key = digest(dict(year=season_start_year, url=receipt['source_url'],
                               fixtures=digest(bundle['payload']['fixtures'])))
-            if path.name != 'scoreboard-' + key + '.json':
+            if parts[1] != key or stored.get('content_key') != key:
                 raise ValueError('V3_SCOREBOARD_CONTENT_PIN')
             for versions in historical_rows([(bundle, bundle['sha256'])]):
                 eligible = [r for r in versions
@@ -291,9 +344,9 @@ class V3TrainingStore:
             raise ValueError('V3_PAST_CUTOFF_REQUIRED')
         out = []
         for (row,) in self._rows(season_start_year, cutoff):
-            path = self._box_path(row)
-            if path.exists():
-                receipt = self._read(path)
+            path = self._box_file(row)
+            if path is not None:
+                receipt = self._box_receipt(path, row)
                 if type(receipt.get('ingested_at_utc')) is not int:
                     raise ValueError('V3_NATIVE_RECEIPT_PIN_OR_CLOCK')
                 if receipt['ingested_at_utc'] <= cutoff:

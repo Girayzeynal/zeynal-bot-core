@@ -1,8 +1,9 @@
 """V3 training store: native ESPN receipts -> point-in-time cohort -> real nba_dynamic.
 
 * RealCaptureTests use the repository's captured ESPN documents
-  (docs/evidence/issue90-native-20261118.json.gz) and compare the new store
-  with the V2 FeatureStore as a read-only oracle: same receipts, same rows.
+  (docs/evidence/issue90-native-20261118.json.gz). Expected fixtures and the row
+  schema are pinned, and possessions are recomputed straight from the raw ESPN
+  statistics in the test, independently of the store and of boxes.py.
 * SyntheticLeagueTests build a small synthetic NBA league in native ESPN shape and
   run the real (unmodified) nba_dynamic.fit / predict on the store's cohort.
 * SafetyTests cover the production-volume guard, request budget, cooldown,
@@ -94,22 +95,36 @@ class RealCaptureTests(TestCase):
         for row in overtime:
             self.assertNotIn(url_for(row), fetch.calls)
 
-    def test_same_receipts_give_the_same_cohort_as_the_v2_feature_store(self):
-        # V2 is only read here as an oracle for the row shape; nothing of V2 is
-        # imported by the store module and no V2 file or directory is changed.
-        from hybrid_engine.adaptive_data import FeatureStore
+    ROW_KEYS = {'additional_fields_status', 'availability_evidence', 'away_team_id', 'box', 'box_versions',
+                'efficiency', 'final_scores', 'fixture_id', 'fixture_start_utc', 'home_team_id',
+                'ingested_at_utc', 'injuries', 'league', 'lineups', 'observed_at_utc', 'pace', 'periods',
+                'player_statistics', 'prediction', 'provider', 'provider_fixture_ids', 'record_type',
+                'rotation', 'season', 'source_available_at_utc', 'source_catalog_sha256', 'team_statistics',
+                'team_statistics_status'}
+
+    def test_pinned_fixtures_schema_and_raw_possessions(self):
         store = self.store()
         store.add_scoreboard(self.scoreboard, 2026)
         store.acquire_boxes(2026, maximum=50)
-        oracle = FeatureStore(Path(self.tmp.name) / 'v2-oracle', [], by_url(self.receipts))
-        oracle.observe(self.scoreboard, 'NBA', 2026)
-        (oracle.boxes / 'box-receipts').mkdir(parents=True, exist_ok=True)
-        for box in store.boxes.glob('*.json'):
-            publish_json(oracle.boxes / 'box-receipts' / box.name, json.loads(box.read_text()))
-        mine = store.cohort(2026, self.now)
-        theirs = oracle.cohort('NBA', 2026, self.now)
-        key = lambda versions: versions[0]['fixture_id']
-        self.assertEqual(sorted(mine, key=key), sorted(theirs, key=key))
+        rows = {r['provider_fixture_ids'][0]: r for (r,) in store.cohort(2026, self.now)}
+        self.assertEqual(sorted(rows), ['401910002', '401910003', '401910004', '401910005', '401910006'])
+        self.assertEqual(sorted(k for k, r in rows.items() if r.get('box')),
+                         ['401910002', '401910003', '401910004', '401910006'])
+        self.assertEqual(len(rows['401910005']['periods']['home']), 5)      # overtime final: no box
+        for row in rows.values():
+            self.assertEqual(set(row) | {'box', 'box_versions'}, self.ROW_KEYS)
+        summaries = {r['source_url'].rsplit('=', 1)[1]: r['document'] for r in self.receipts
+                     if '/summary?event=' in r['source_url']}
+        for pid, row in rows.items():
+            if not row.get('box'):
+                continue
+            home_id = row['home_team_id']
+            team = next(t for t in summaries[pid]['boxscore']['teams'] if t['team']['id'] == home_id)
+            stat = {v['name']: v['displayValue'] for v in team['statistics']}
+            fga = int(stat['fieldGoalsMade-fieldGoalsAttempted'].split('-')[1])
+            fta = int(stat['freeThrowsMade-freeThrowsAttempted'].split('-')[1])
+            expected = fga + 0.44 * fta - int(stat['offensiveRebounds']) + int(stat['totalTurnovers'])
+            self.assertAlmostEqual(row['box']['teams']['home']['possessions_estimate'], expected, places=6)
 
 
 # ---- synthetic native league -------------------------------------------------
@@ -285,16 +300,58 @@ class SafetyTests(TestCase):
         store.observe_day(DAY0.date(), 2026)
         path = next(store.sources.glob('scoreboard-*.json'))
         value = json.loads(path.read_text())
-        value['receipt']['document']['events'][0]['competitions'][0]['competitors'][0]['score'] = '999'
+        value['record']['receipt']['document']['events'][0]['competitions'][0]['competitors'][0]['score'] = '999'
         path.write_text(json.dumps(value))
-        with self.assertRaisesRegex(ValueError, 'V3_NATIVE_RECEIPT_PIN_OR_CLOCK'):
+        with self.assertRaisesRegex(ValueError, 'V3_STORE_RECORD_HASH_MISMATCH'):
             store.cohort(2026, self.now)
 
-    def test_store_module_does_not_import_v2(self):
-        source = (ROOT / 'hybrid_engine/v3_training_store.py').read_text()
-        modules = {n.module for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ImportFrom)}
-        modules |= {a.name for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Import) for a in n.names}
-        self.assertFalse({m for m in modules if m and 'adaptive' in m})
+    def test_backdated_clock_in_any_stored_record_fails_closed(self):
+        for folder, pattern in (('sources', 'scoreboard-*.json'), ('boxes', '*.json')):
+            with self.subTest(folder=folder):
+                path = Path(self.tmp.name) / ('clock-' + folder)
+                store = V3TrainingStore(path, by_url(self.scoreboards + self.summaries), request_interval_seconds=0)
+                store.observe_day(DAY0.date(), 2026)
+                store.acquire_boxes(2026, maximum=6)
+                target = sorted(getattr(store, folder).glob(pattern))[0]
+                value = json.loads(target.read_text())
+                value['record']['receipt']['ingested_at_utc'] -= 86400      # document hash unchanged
+                value['record']['receipt']['observed_at_utc'] -= 86400
+                target.write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError, 'V3_STORE_RECORD_HASH_MISMATCH'):
+                    store.cohort(2026, self.now)
+
+    def test_total_run_cap_holds_across_utc_midnight(self):
+        fetch = by_url(self.scoreboards + self.summaries)
+        midnight = (DAY0 + timedelta(days=3)).timestamp()
+        with patch('time.time', return_value=midnight - 10):
+            store = V3TrainingStore(self.path, fetch, daily_request_budget=50, total_request_cap=2,
+                                    request_interval_seconds=0)
+            store.observe_day(DAY0.date(), 2026)
+        with patch('time.time', return_value=midnight + 10):
+            self.assertEqual(store.requests_today(), 0)          # daily counter reset
+            store.observe_day((DAY0 + timedelta(days=1)).date(), 2026)
+            report = store.acquire_boxes(2026, maximum=3)
+            self.assertEqual(report['failures'], {'V3_TOTAL_REQUEST_CAP_REACHED': 1})
+            with self.assertRaisesRegex(Abstain, 'V3_TOTAL_REQUEST_CAP_REACHED'):
+                store.observe_day(DAY0.date(), 2026)
+        self.assertEqual(len(fetch.calls), 2)
+        self.assertEqual(store.requests_total(), 2)
+
+    def test_oversized_record_is_refused_before_writing(self):
+        store = V3TrainingStore(self.path, by_url(self.scoreboards), request_interval_seconds=0)
+        with patch('hybrid_engine.v3_training_store.MAX_FILE_BYTES', 1024):
+            with self.assertRaisesRegex(ValueError, 'V3_STORE_FILE_TOO_LARGE'):
+                store.observe_day(DAY0.date(), 2026)
+        self.assertEqual(list(store.sources.glob('*.json')), [])
+
+    def test_store_script_and_tests_do_not_import_v2(self):
+        for name in ('hybrid_engine/v3_training_store.py', 'scripts/v3_training_readiness.py',
+                     'tests/test_v3_training_store.py'):
+            tree = ast.parse((ROOT / name).read_text())
+            modules = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+            modules |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+            with self.subTest(file=name):
+                self.assertFalse({m for m in modules if m and ('adaptive' in m or 'issue90' in m)})
 
     def test_budget_and_spacing_are_shared_across_instances_and_restarts(self):
         fetch = by_url(self.scoreboards + self.summaries)
@@ -349,9 +406,11 @@ class SafetyTests(TestCase):
         store.observe_day(DAY0.date(), 2026)
         store.acquire_boxes(2026, maximum=6)
         first, second = sorted(store.boxes.glob('*.json'))[:2]
+        first_key, second_name = first.stem.split('-')[0], second.stem.split('-')[1]
         first.unlink()
-        first.write_text(second.read_text())
-        with self.assertRaisesRegex(ValueError, 'V3_NATIVE_RECEIPT_PIN_OR_CLOCK'):
+        # A complete, self-consistent record of another game filed under this game's key.
+        os.replace(second, store.boxes / (first_key + '-' + second_name + '.json'))
+        with self.assertRaisesRegex(ValueError, 'V3_STORE_RECORD_HASH_MISMATCH'):
             store.cohort(2026, self.now)
 
 
@@ -389,6 +448,41 @@ class ReadinessTests(TestCase):
         r = self.readiness(early)
         self.assertLess(r['box_games'], 30)
         self.assertIn('BOX_GAMES_BELOW_MINIMUM', r['reasons'])
+
+    def test_readiness_matches_real_fit_and_predict_outcomes(self):
+        # READY: fit accepts exactly the counted games and predict works for every pairing.
+        cutoff = self.last + 600
+        r = self.readiness(cutoff)
+        with patch('time.time', return_value=cutoff):
+            model = nba_dynamic.fit(self.store.cohort(2026, cutoff), cutoff_utc=cutoff)
+            self.assertEqual(len(model['payload']['training_ids']), r['box_games'])
+            for home in TEAMS:
+                for away in TEAMS:
+                    if home != away:
+                        nba_dynamic.predict(model, dict(fixture_id='F' + home + away, league='NBA',
+                            season='2026/2027', fixture_start_utc=cutoff + 7200,
+                            home_team_id=home, away_team_id=away), cutoff_utc=cutoff)
+        # NOT READY (stale): predict refuses with the gate readiness reported.
+        stale = self.last + 15 * 86400
+        self.assertIn('TEAMS_BELOW_PREDICT_HISTORY_GATE', self.readiness(stale)['reasons'])
+        with patch('time.time', return_value=stale):
+            model = nba_dynamic.fit(self.store.cohort(2026, stale), cutoff_utc=stale)
+            with self.assertRaisesRegex(Abstain, 'DYNAMIC_RECENT_TEAM_HISTORY_REQUIRED'):
+                nba_dynamic.predict(model, dict(fixture_id='FX', league='NBA', season='2026/2027',
+                    fixture_start_utc=stale + 7200, home_team_id='1', away_team_id='2'), cutoff_utc=stale)
+        # NOT READY (too few boxes): fit refuses with the gate readiness reported.
+        early = self.scoreboards[3]['ingested_at_utc'] + 7 * 3600
+        self.assertIn('BOX_GAMES_BELOW_MINIMUM', self.readiness(early)['reasons'])
+        with patch('time.time', return_value=early), self.assertRaisesRegex(Abstain, 'THIRTY_NATIVE_BOX_GAMES'):
+            nba_dynamic.fit(self.store.cohort(2026, early), cutoff_utc=early)
+
+    def test_readiness_thresholds_equal_the_literals_predict_enforces(self):
+        import inspect
+        source = inspect.getsource(nba_dynamic.predict)
+        self.assertIn("len(entries)<6", source)
+        self.assertIn("cutoff_utc-max(r['start'] for r in entries)>14*86400", source)
+        self.assertEqual((nba_dynamic.POLICY['minimum_team_games'], nba_dynamic.POLICY['maximum_team_age_days'],
+                          nba_dynamic.POLICY['minimum_games']), (6, 14, 30))
 
     def test_readiness_script_reports_without_writing_outside_a_temporary_directory(self):
         import scripts.v3_training_readiness as script

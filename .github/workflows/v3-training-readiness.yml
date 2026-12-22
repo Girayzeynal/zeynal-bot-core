@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       first_day:
-        description: "First UTC day to collect (YYYY-MM-DD), e.g. season start"
+        description: "First UTC day to collect (YYYY-MM-DD). 2026-27 regular season opened 2026-10-20"
         required: true
         type: string
       last_day:
@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       request_budget:
-        description: "Maximum ESPN requests for this run (1-1000; about 1.5 s each)"
+        description: "Total ESPN requests for this whole run (1-1000; about 1.5 s each). One per day plus one per regulation final"
         required: true
         type: string
         default: "800"
