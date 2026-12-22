@@ -20,3 +20,5 @@ class MarketPrematchCutoffContract(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# Quote-style independent source contract regression.
