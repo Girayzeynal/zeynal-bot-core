@@ -391,6 +391,88 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
 
 
+def _collect_europe_registered_roster_evidence(target, fetcher, *, clock=time.time):
+    """Collect exact official EuroLeague/EuroCup season registrations for both fixture clubs.
+
+    This is a roster identity directory, NOT a match-availability/injury feed.
+    It is deliberately excluded from player_candidates and numerical model input.
+    """
+    from hybrid_engine.europe_native_roster_source import endpoint, parse_native
+    league=target.get("league")
+    season=target.get("season")
+    if league not in ("EUROLEAGUE","EUROCUP"):
+        raise ValueError("EUROPE_NATIVE_ROSTER_LEAGUE_REQUIRED")
+    fixture_start=target.get("fixture_start_utc")
+    if type(fixture_start) is not int or int(clock())>=fixture_start:
+        raise ValueError("EUROPE_NATIVE_ROSTER_PREMATCH_CUTOFF")
+    teams={}
+    request_count=0
+    for side in ("home","away"):
+        team=target.get(side) or {}
+        club=team.get("provider_id")
+        try:
+            url=endpoint(league,season,club)
+        except (TypeError,ValueError):
+            teams[side]=dict(status="UNVERIFIED_NATIVE_CLUB_CODE",
+                registered_players=[],model_input=False)
+            continue
+        if int(clock())>=fixture_start:
+            teams[side]=dict(status="PREMATCH_CUTOFF_REACHED",
+                source_url=url,registered_players=[],model_input=False)
+            continue
+        request_count+=1
+        try:
+            receipt=fetcher("EUROLEAGUE_LIVE",url)
+            if not isinstance(receipt,dict):
+                raise ValueError("EUROPE_NATIVE_ROSTER_RECEIPT_INVALID")
+            if receipt.get("status")!="DOCUMENT_RECEIVED":
+                teams[side]=dict(status=receipt.get("status","SOURCE_UNAVAILABLE"),
+                    source_url=url,http_status=receipt.get("http_status"),
+                    registered_players=[],model_input=False)
+                continue
+            document=receipt.get("document")
+            observed=receipt.get("observed_at_utc")
+            ingested=receipt.get("ingested_at_utc")
+            if (receipt.get("provider")!="EUROLEAGUE_LIVE" or
+                receipt.get("source_url")!=url or receipt.get("http_status")!=200 or
+                receipt.get("document_sha256")!=digest(document) or
+                type(receipt.get("body_sha256")) is not str or
+                not re.fullmatch(r"[0-9a-f]{64}",receipt["body_sha256"]) or
+                type(observed) is not int or type(ingested) is not int or
+                not (0<observed<=ingested<=int(clock())) or
+                int(clock())-observed>600 or int(clock())>=fixture_start):
+                raise ValueError("EUROPE_NATIVE_ROSTER_RECEIPT_OR_CLOCK_REFUSED")
+            body=json.dumps(document,ensure_ascii=False,sort_keys=True,
+                separators=(",",":")).encode("utf-8")
+            parsed=parse_native(dict(status="RECEIVED",body=body,
+                observed_at_utc=observed),league,season,club,now=int(clock()))
+            parsed["body_sha256"]=receipt["body_sha256"]
+            parsed["ingested_at_utc"]=ingested
+            parsed["provider"]="EUROLEAGUE_LIVE"
+            parsed["http_status"]=200
+            parsed["source_pin"]=receipt["document_sha256"]
+            teams[side]=parsed
+        except (ValueError,KeyError,TypeError,AttributeError,OverflowError) as exc:
+            teams[side]=dict(status=_diagnostic_error_code(exc),
+                source_url=url,registered_players=[],model_input=False)
+    usable=sum(x.get("status")=="OFFICIAL_SEASON_REGISTRATION_OBSERVED"
+        for x in teams.values())
+    players=[dict(side=side,**player) for side in ("home","away")
+        for player in teams[side].get("registered_players",[])]
+    return dict(status=("OFFICIAL_SEASON_REGISTRATION_OBSERVED" if usable==2 else
+        "PARTIAL_OFFICIAL_SEASON_REGISTRATION" if usable==1 else
+        "OFFICIAL_SEASON_REGISTRATION_UNAVAILABLE"),
+        teams=teams,registered_players=players,named_players=len(players),
+        source_count=request_count,model_input=False,player_candidates=[],
+        records=[],injury_status_verified=False,match_availability_verified=False,
+        lineup_verified=False,minutes_verified=False,
+        source_scope="OFFICIAL_SEASON_REGISTRATION_ONLY_NOT_MATCH_AVAILABILITY",
+        diagnostics=dict(stage="EUROPE_NATIVE_SEASON_REGISTRATION",
+            outcome="COMPLETED" if usable else "NO_VERIFIED_REGISTRATION",
+            successful_clubs=usable,requested_clubs=request_count,
+            model_input=False))
+
+
 def _configured_official_report_archive():
     """Resolve only an existing isolated read-only archive; never traverse /data."""
     configured=os.getenv('NBA_OFFICIAL_REPORT_ARCHIVE')
@@ -904,8 +986,8 @@ class VerifiedAnalyzeService:
                     prediction_generated_at_utc=max(prediction_generated_at_utc,
                         roster_evidence.get("evidence_available_at_utc", prediction_generated_at_utc))
                 else:
-                    roster_evidence=dict(status='ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE',records=[],
-                        player_candidates=[],model_input=False,source_count=0)
+                    roster_evidence=await asyncio.to_thread(
+                        _collect_europe_registered_roster_evidence,roster_target,self.fetch)
             except Exception as exc:
                 roster_evidence=dict(status='ROSTER_EVIDENCE_UNAVAILABLE',records=[],player_candidates=[],
                     model_input=False,source_count=0,
