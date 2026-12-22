@@ -61,7 +61,8 @@ class VerifiedEuropeRosterProductionTests(unittest.TestCase):
         calls=[]
         def fetcher(provider,url):
             calls.append(url)
-            return self.receipt(url,"ZAL","Player ZAL","ID-ZAL")
+            club=url.split("/clubs/",1)[1].split("/",1)[0]
+            return self.receipt(url,club,"Player "+club,"ID-"+club)
         result=_collect_europe_registered_roster_evidence(ctx,fetcher,clock=lambda:NOW)
         self.assertTrue(all("/competitions/U/seasons/U2026/" in url for url in calls))
         self.assertEqual(result["status"],"OFFICIAL_SEASON_REGISTRATION_OBSERVED")
