@@ -431,12 +431,12 @@ class ProviderTelegramTests(unittest.IsolatedAsyncioTestCase):
             journal = DeliveryJournal(root/'mock-http.sqlite')
             with patch.dict(os.environ, {'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_LOCAL_ONLY',
                                         'API_SPORTS_KEY':'', 'PREDICTION_LEDGER_DB':str(root/'unused.sqlite')}):
-                main = importlib.import_module('main'); engine = main.Faz23Engine
+                main = importlib.import_module('main')
                 class Local:
                     @staticmethod
                     def builder():
                         return Application.builder().base_url(f'http://127.0.0.1:{port}/bot').request(AuditedRequest(journal))
-                with patch.object(main, 'Application', Local), patch.object(main, 'Faz23Engine', lambda:engine(str(root/'faz23.sqlite'))):
+                with patch.object(main, 'Application', Local):
                     app = main.build_app()
             ledger = LiveAnalysisLedger(root/'nba.sqlite')
             archived_snapshot, _ = ledger.commit(snap)
