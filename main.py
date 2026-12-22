@@ -140,7 +140,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         report=await release_service.analyze(league,date_str,home,away)
     except Exception as exc:
         logger.error('Analysis service failed: %s',type(exc).__name__)
-        await update.message.reply_text('Analiz hizmeti kullanılamıyor veya süre aşıldı. Arşiv durumu doğrulanamadı.')
+        await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.')
         return
     report = dict(report, requested_league=league.upper())
     if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
