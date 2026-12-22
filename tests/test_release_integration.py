@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock,Mock,patch
 
 from core.team_identity import digest
 from live_analysis_ledger import LiveAnalysisLedger
+from hybrid_engine.archive_snapshot_compat import get_latest_verified
 from prediction_ledger import PredictionLedger,PredictionRecord,OutcomeRecord
 from verified_analysis import VerifiedAnalyzeService,project_scores,MODEL_DIGEST,_europe_catalog_url
 from verified_history import nba_history
@@ -92,6 +93,28 @@ class AtomicLiveLedgerTests(TestCase):
         with sqlite3.connect(self.path) as db:
             with self.assertRaises(sqlite3.IntegrityError):db.execute('DELETE FROM live_analysis_snapshots')
         self.assertEqual(self.ledger.integrity()['snapshots'],1)
+
+    def test_latest_verified_snapshot_survives_code_digest_revision_read_only(self):
+        payload=live_payload()
+        payload['model_version']='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER'
+        payload['model_digest']='a'*64
+        payload['prediction_identity']=dict(
+            prediction_engine='VERIFIED_ANALYSIS_PROJECT_SCORES',
+            model_id=None,
+            model_version=payload['model_version'],model_digest=payload['model_digest'],
+            identity_status='IDENTITY_UNVERIFIED',identity_reason='LEGACY_ARCHIVED_IDENTITY')
+        with patch('time.time',return_value=NOW):
+            saved,created=self.ledger.commit(payload)
+            self.assertTrue(created)
+            before=self.ledger.integrity()
+            replay=get_latest_verified(self.ledger,'NBA','CANONICAL',
+                model_version='FAZ13_SCORE_MATCHUP_PERIODS_V1_MULTILAYER',
+                prediction_engine='VERIFIED_ANALYSIS_PROJECT_SCORES')
+            after=self.ledger.integrity()
+        self.assertEqual(replay,saved)
+        self.assertEqual(replay['model_digest'],'a'*64)
+        self.assertEqual(before,after)
+        self.assertIsNone(self.ledger.get('NBA','CANONICAL','b'*64))
 
     def test_exact_tipoff_and_clock_crossing_transaction_rollback(self):
         with self.assertRaisesRegex(ValueError,'BEFORE_ATOMIC'):self.ledger.commit(live_payload(NOW))

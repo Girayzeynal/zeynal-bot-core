@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from core.team_identity import digest
 from core.league_identity import resolve_league
 from live_analysis_ledger import LiveAnalysisLedger
+from hybrid_engine.archive_snapshot_compat import get_latest_verified as get_latest_archived_snapshot
 from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
 from prematch_monte_carlo import PrematchMonteCarloEngine,PrematchSimulationInput
 from season_archive_collect import fetch_document
@@ -38,15 +39,17 @@ PREDICTION_ENGINE = "VERIFIED_ANALYSIS_PROJECT_SCORES"
 
 
 def _prediction_identity():
-    # model_id is intentionally unassigned: this source tree defines a version
-    # label and pipeline digest, but no separate stable model artifact ID.
+    # The deployed prediction pipeline has no separate learned-weight artifact.
+    # Its stable identity is therefore the engine/version plus the full,
+    # reproducible source-code digest; this verifies code identity, not calibration.
+    model_id = f"{PREDICTION_ENGINE}:{MODEL_VERSION}:{MODEL_DIGEST[:16]}"
     return dict(
         prediction_engine=PREDICTION_ENGINE,
-        model_id=None,
+        model_id=model_id,
         model_version=MODEL_VERSION,
         model_digest=MODEL_DIGEST,
-        identity_status="IDENTITY_UNVERIFIED",
-        identity_reason="STABLE_MODEL_ID_NOT_DEFINED",
+        identity_status="IDENTITY_VERIFIED",
+        identity_reason="DETERMINISTIC_PIPELINE_CODE_FINGERPRINT",
     )
 
 
@@ -222,6 +225,39 @@ def _provider_failure_records(provider_name, provider_diagnostic):
     )]
 
 
+def _collect_europe_market_identity_context(target, fetcher, *, clock=time.time):
+    """Attach a fresh official season catalog to the post-forecast market review only."""
+    if target.get("league") not in ("EUROLEAGUE", "EUROCUP"):
+        return target
+    from providers.season_participants import participant_urls
+    from hybrid_engine.europe_provider_identity import binding_evidence
+
+    season = target.get("season")
+    match = re.fullmatch(r"(20[0-9]{2})/(20[0-9]{2})", season or "")
+    if match is None or int(match[2]) != int(match[1]) + 1:
+        raise ValueError("EUROPE_IDENTITY_SEASON_INVALID")
+    fixture_start = target.get("fixture_start_utc")
+    if type(fixture_start) is not int or int(clock()) >= fixture_start:
+        raise ValueError("TIPOFF_DURING_IDENTITY_REVIEW")
+
+    documents = {}
+    for name, url in participant_urls(target["league"], int(match[1])).items():
+        if int(clock()) >= fixture_start:
+            raise ValueError("TIPOFF_DURING_IDENTITY_REVIEW")
+        receipt = fetcher("EUROLEAGUE_LIVE", url)
+        if not isinstance(receipt, dict):
+            raise ValueError("EUROPE_IDENTITY_SOURCE_RECEIPT_INVALID")
+        documents[name] = receipt
+
+    bundle = dict(documents=documents, sha256=digest(documents))
+    context = dict(target)
+    context["european_team_catalog"] = bundle
+    proof = binding_evidence(context)
+    context["current_team_identity"] = dict(
+        status="OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED", **proof)
+    return context
+
+
 def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
     """Collect current provider quotes plus already-cached ESPN observations; no new ESPN request."""
     from hybrid_engine.provider_access import shared_provider_access
@@ -291,6 +327,7 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                         quotes=fallback_quotes, rejected=espn_rejected, source_pin=None,
                         prediction_generated_at_utc=generated or now,
                         diagnostics=dict(stage="MARKET_REVIEW",iddaa_status=fallback_status,
+                            current_team_identity=report.get("current_team_identity"),
                             iddaa_failure=getattr(iddaa_bulletin,'last_failure',None) if iddaa_bulletin is not None else None,
                             source_summary=summary,market_state=market_state,
                             provider_sources=provider_sources+([dict(source="ESPN",status="CACHED_SCOREBOARD_QUOTES",
@@ -333,7 +370,8 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
                 "PROVIDER_COOLDOWN","PROVIDER_NETWORK_OR_RESPONSE_ERROR",
                 "KEY_NOT_AVAILABLE_IN_TEST_PROCESS","PROVIDER_QUOTA_EXHAUSTED",
                 "LOCAL_DAILY_REQUEST_BUDGET"} else None)
-        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock, market_state=market_state,
+        diagnostic = dict(stage="EVENT_DISCOVERY", fixture_clock=fixture_clock,
+            current_team_identity=report.get("current_team_identity"), market_state=market_state,
             provider_status=provider_status,
             provider_failures=provider_failures,
             error_code=provider_error,http_status=provider.get("http_status"),
@@ -352,6 +390,100 @@ def _collect_market_evidence(target, iddaa_bulletin=None, espn_receipts=()):
         return dict(status="VERIFIED_PREMATCH_QUOTES" if quotes else provider.get("status", "VERİ YOK"),
                     quotes=quotes, rejected=rejected, source_pin=pin,
                     prediction_generated_at_utc=generated, diagnostics=diagnostic)
+
+
+def _collect_europe_registered_roster_evidence(target, fetcher, *, clock=time.time):
+    """Collect exact official EuroLeague/EuroCup season registrations for both fixture clubs.
+
+    This is a roster identity directory, NOT a match-availability/injury feed.
+    It is deliberately excluded from player_candidates and numerical model input.
+    """
+    from hybrid_engine.europe_native_roster_source import endpoint, parse_native
+    league=target.get("league")
+    season=target.get("season")
+    if league not in ("EUROLEAGUE","EUROCUP"):
+        raise ValueError("EUROPE_NATIVE_ROSTER_LEAGUE_REQUIRED")
+    fixture_start=target.get("fixture_start_utc")
+    if type(fixture_start) is not int:
+        raise ValueError("EUROPE_NATIVE_ROSTER_FIXTURE_CLOCK_REQUIRED")
+    if int(clock())>=fixture_start:
+        return dict(status="PREMATCH_CUTOFF_REACHED",
+            teams={side:dict(status="PREMATCH_CUTOFF_REACHED",
+                registered_players=[],model_input=False) for side in ("home","away")},
+            registered_players=[],named_players=0,source_count=0,
+            model_input=False,player_candidates=[],records=[],
+            injury_status_verified=False,match_availability_verified=False,
+            lineup_verified=False,minutes_verified=False,
+            source_scope="OFFICIAL_SEASON_REGISTRATION_ONLY_NOT_MATCH_AVAILABILITY",
+            diagnostics=dict(stage="EUROPE_NATIVE_SEASON_REGISTRATION",
+                outcome="PREMATCH_CUTOFF_REACHED",successful_clubs=0,
+                requested_clubs=0,model_input=False))
+    teams={}
+    request_count=0
+    for side in ("home","away"):
+        team=target.get(side) or {}
+        club=team.get("provider_id")
+        try:
+            url=endpoint(league,season,club)
+        except (TypeError,ValueError):
+            teams[side]=dict(status="UNVERIFIED_NATIVE_CLUB_CODE",
+                registered_players=[],model_input=False)
+            continue
+        if int(clock())>=fixture_start:
+            teams[side]=dict(status="PREMATCH_CUTOFF_REACHED",
+                source_url=url,registered_players=[],model_input=False)
+            continue
+        request_count+=1
+        try:
+            receipt=fetcher("EUROLEAGUE_LIVE",url)
+            if not isinstance(receipt,dict):
+                raise ValueError("EUROPE_NATIVE_ROSTER_RECEIPT_INVALID")
+            if receipt.get("status")!="DOCUMENT_RECEIVED":
+                teams[side]=dict(status=receipt.get("status","SOURCE_UNAVAILABLE"),
+                    source_url=url,http_status=receipt.get("http_status"),
+                    registered_players=[],model_input=False)
+                continue
+            document=receipt.get("document")
+            observed=receipt.get("observed_at_utc")
+            ingested=receipt.get("ingested_at_utc")
+            if (receipt.get("provider")!="EUROLEAGUE_LIVE" or
+                receipt.get("source_url")!=url or receipt.get("http_status")!=200 or
+                receipt.get("document_sha256")!=digest(document) or
+                type(receipt.get("body_sha256")) is not str or
+                not re.fullmatch(r"[0-9a-f]{64}",receipt["body_sha256"]) or
+                type(observed) is not int or type(ingested) is not int or
+                not (0<observed<=ingested<=int(clock())) or
+                int(clock())-observed>600 or int(clock())>=fixture_start):
+                raise ValueError("EUROPE_NATIVE_ROSTER_RECEIPT_OR_CLOCK_REFUSED")
+            body=json.dumps(document,ensure_ascii=False,sort_keys=True,
+                separators=(",",":")).encode("utf-8")
+            parsed=parse_native(dict(status="RECEIVED",body=body,
+                observed_at_utc=observed),league,season,club,now=int(clock()))
+            parsed["body_sha256"]=receipt["body_sha256"]
+            parsed["ingested_at_utc"]=ingested
+            parsed["provider"]="EUROLEAGUE_LIVE"
+            parsed["http_status"]=200
+            parsed["source_pin"]=receipt["document_sha256"]
+            teams[side]=parsed
+        except (ValueError,KeyError,TypeError,AttributeError,OverflowError) as exc:
+            teams[side]=dict(status=_diagnostic_error_code(exc),
+                source_url=url,registered_players=[],model_input=False)
+    usable=sum(x.get("status")=="OFFICIAL_SEASON_REGISTRATION_OBSERVED"
+        for x in teams.values())
+    players=[dict(side=side,**player) for side in ("home","away")
+        for player in teams[side].get("registered_players",[])]
+    return dict(status=("OFFICIAL_SEASON_REGISTRATION_OBSERVED" if usable==2 else
+        "PARTIAL_OFFICIAL_SEASON_REGISTRATION" if usable==1 else
+        "OFFICIAL_SEASON_REGISTRATION_UNAVAILABLE"),
+        teams=teams,registered_players=players,named_players=len(players),
+        source_count=request_count,model_input=False,player_candidates=[],
+        records=[],injury_status_verified=False,match_availability_verified=False,
+        lineup_verified=False,minutes_verified=False,
+        source_scope="OFFICIAL_SEASON_REGISTRATION_ONLY_NOT_MATCH_AVAILABILITY",
+        diagnostics=dict(stage="EUROPE_NATIVE_SEASON_REGISTRATION",
+            outcome="COMPLETED" if usable else "NO_VERIFIED_REGISTRATION",
+            successful_clubs=usable,requested_clubs=request_count,
+            model_input=False))
 
 
 def _configured_official_report_archive():
@@ -797,13 +929,18 @@ class VerifiedAnalyzeService:
             if archive_replay:
                 try:
                     old=await asyncio.to_thread(self.ledger.get,code,g['canonical_id'],MODEL_DIGEST)
+                    if old is None:
+                        old=await asyncio.to_thread(get_latest_archived_snapshot,self.ledger,code,g['canonical_id'],
+                            model_version=MODEL_VERSION,prediction_engine=PREDICTION_ENGINE)
                     if old is not None:
-                        actual=(old.get('league'),old.get('fixture_id'),old.get('model_digest'),
+                        archived_digest=old.get('model_digest')
+                        actual=(old.get('league'),old.get('fixture_id'),archived_digest,
                             old.get('fixture_start_utc'),(old.get('home') or {}).get('provider_id'),
                             (old.get('away') or {}).get('provider_id'))
-                        expected=(code,g['canonical_id'],MODEL_DIGEST,g['start_ts_utc'],
+                        expected=(code,g['canonical_id'],archived_digest,g['start_ts_utc'],
                             report['home']['provider_id'],report['away']['provider_id'])
-                        if actual!=expected:raise ValueError('ARCHIVED_FIXTURE_IDENTITY_CONFLICT')
+                        if (type(archived_digest) is not str or not re.fullmatch(r'[0-9a-f]{64}',archived_digest)
+                                or actual!=expected):raise ValueError('ARCHIVED_FIXTURE_IDENTITY_CONFLICT')
                 except (ValueError,KeyError,TypeError,sqlite3.Error):
                     return dict(status='ABSTAIN',html='Maç başladı/bitti; kayıtlı snapshot kimlik, SHA-256 veya değişmez commit makbuzundan doğrulanamadı. Yeni tahmin üretilmedi. ARCHIVED_SNAPSHOT_UNVERIFIED',
                         preflight=report,requested_league=code)
@@ -867,8 +1004,8 @@ class VerifiedAnalyzeService:
                     prediction_generated_at_utc=max(prediction_generated_at_utc,
                         roster_evidence.get("evidence_available_at_utc", prediction_generated_at_utc))
                 else:
-                    roster_evidence=dict(status='ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE',records=[],
-                        player_candidates=[],model_input=False,source_count=0)
+                    roster_evidence=await asyncio.to_thread(
+                        _collect_europe_registered_roster_evidence,roster_target,self.fetch)
             except Exception as exc:
                 roster_evidence=dict(status='ROSTER_EVIDENCE_UNAVAILABLE',records=[],player_candidates=[],
                     model_input=False,source_count=0,
@@ -881,6 +1018,16 @@ class VerifiedAnalyzeService:
                 home_team_id=report['home']['provider_id'],away_team_id=report['away']['provider_id'],
                 fixture_start_utc=g['start_ts_utc'],home=report['home'],away=report['away'],
                 model_version=MODEL_VERSION,model_digest=MODEL_DIGEST,input_clocks=inputs)
+            if code in ('EUROLEAGUE', 'EUROCUP'):
+                try:
+                    market_target = await asyncio.to_thread(
+                        _collect_europe_market_identity_context, market_target, self.fetch)
+                except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+                    # Exact canonical names remain usable; provider aliases do not.
+                    # Never fuzzy-match or silently weaken the official identity gate.
+                    market_target['current_team_identity'] = dict(
+                        status='CURRENT_TEAM_CATALOG_UNAVAILABLE_EXACT_NAMES_ONLY',
+                        error_code=_diagnostic_error_code(exc))
             try:
                 cached_espn_receipts=[deepcopy(value) for (provider,url),value in self.cache.items()
                     if provider=="ESPN" and "/apis/site/v2/sports/basketball/nba/scoreboard?" in url]
