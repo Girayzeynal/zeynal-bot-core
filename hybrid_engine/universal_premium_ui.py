@@ -668,7 +668,8 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
                     for x in rows[:8])
                 card5.append(f"{label} · resmî sezon kaydı ({len(rows)}): "+names)
             else:
-                card5.append(f"{label} · resmî sezon kaydı: DOĞRULANMADI")
+                team_status=(roster.get("teams",{}).get(side,{}) or {}).get("status","DOĞRULANMADI")
+                card5.append(f"{label} · resmî sezon kaydı: "+html.escape(str(team_status)))
         card5.append("Sezon kaydı maç uygunluğu/sakatlık/ilk beş/dakika kanıtı değildir; model_input=False.")
     elif snapshot.get("league") in ("EUROLEAGUE","EUROCUP"):
         card5.append("Resmî sezon oyuncu kaydı: "+html.escape(str(roster.get("status") or "VERİ YOK")))
