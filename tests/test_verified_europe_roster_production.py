@@ -1,4 +1,4 @@
-"""Production VerifiedAnalyzeService European roster wiring contracts."""
+""""Production VerifiedAnalyzeService European roster wiring contracts."""
 import unittest
 
 from core.team_identity import digest
@@ -15,8 +15,11 @@ CTX={
 
 class VerifiedEuropeRosterProductionTests(unittest.TestCase):
     def receipt(self,url,club,name,pid):
+        # The official registration payload must match the competition encoded
+        # in the requested native endpoint: E2026 for EuroLeague, U2026 for EuroCup.
+        season_code=url.split("/seasons/",1)[1].split("/",1)[0]
         document=[{"type":"J","person":{"name":name,"code":pid},
-            "club":{"code":club},"season":{"code":"E2026"}}]
+            "club":{"code":club},"season":{"code":season_code}}]
         return {"provider":"EUROLEAGUE_LIVE","source_url":url,"http_status":200,
             "status":"DOCUMENT_RECEIVED","document":document,
             "document_sha256":digest(document),"body_sha256":"a"*64,
