@@ -99,6 +99,16 @@ class EuropeanSourceTests(IsolatedAsyncioTestCase):
         self.assertGreater(r['observed_at_utc'],ctx['prediction_generated_at_utc'])
         self.assertEqual(self.reviewer.review(ctx,'market'),r);self.assertEqual(len(self.calls),n)
 
+    async def test_iddaa_official_alias_catalog_is_independent_of_other_api_keys(self):
+        self.reviewer.bridge.access=ProviderAccess({},getter=self.getter,clock=lambda:self.now)
+        ctx=self.reviewer.current_identity_context(
+            self.contexts['EUROLEAGUE'],self.services['EUROLEAGUE'])
+        self.assertEqual(ctx['current_team_identity']['status'],
+                         'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+        from hybrid_engine.iddaa_bulletin import matching
+        event=dict(d=ctx['fixture_start_utc'],hn='Paris',an='Fenerbahce')
+        self.assertTrue(matching(event,ctx))
+
     async def test_current_official_aliases_reach_native_quote_admission_without_forecast_changes(self):
         ctx=self.contexts['EUROLEAGUE'];before=deepcopy(ctx);originals=self.originals()
         self.provider_home_alias='Paris';self.provider_away_alias='Fenerbahce'
