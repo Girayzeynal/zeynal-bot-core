@@ -355,13 +355,34 @@ class SafetyTests(TestCase):
                  'infinite_clock': text_with(good, 'last_request_utc', 'Infinity'),
                  'negative_infinite_clock': text_with(good, 'last_request_utc', '-Infinity'),
                  'far_future_clock': json.dumps(dict(good, last_request_utc=self.now + 10 * 86400)),
-                 'far_future_cooldown': json.dumps(dict(good, cooldown_until_utc=int(self.now) + 10 * 86400))}
+                 'far_future_cooldown': json.dumps(dict(good, cooldown_until_utc=int(self.now) + 10 * 86400)),
+                 'not_a_calendar_day': json.dumps(dict(good, day='99999999')),
+                 'february_30': json.dumps(dict(good, day='20270230')),
+                 'month_13': json.dumps(dict(good, day='20261301')),
+                 'future_day': json.dumps(dict(good, day=(datetime.fromtimestamp(self.now, timezone.utc)
+                                                          + timedelta(days=3)).strftime('%Y%m%d')))}
         for name, text in cases.items():
             with self.subTest(case=name):
                 state.write_text(text)
                 with self.assertRaisesRegex(ValueError, 'V3_SOURCE_STATE_INVALID'):
                     store.observe_day(DAY0.date(), 2026)
         state.unlink()
+
+    def test_valid_earlier_day_resets_only_the_daily_counter_not_the_run_cap(self):
+        fetch = by_url(self.scoreboards)
+        store = V3TrainingStore(self.path, fetch, daily_request_budget=1, total_request_cap=2,
+                                request_interval_seconds=0)
+        store.observe_day(DAY0.date(), 2026)
+        state = json.loads((self.path / 'source-state.json').read_text())
+        state['day'] = '20261101'                                         # deliberate edit to an earlier day
+        (self.path / 'source-state.json').write_text(json.dumps(state))
+        store.observe_day((DAY0 + timedelta(days=1)).date(), 2026)        # daily counter reset (documented)
+        state = json.loads((self.path / 'source-state.json').read_text())
+        state['day'] = '20261101'
+        (self.path / 'source-state.json').write_text(json.dumps(state))
+        with self.assertRaisesRegex(Abstain, 'V3_TOTAL_REQUEST_CAP_REACHED'):
+            store.observe_day(DAY0.date(), 2026)
+        self.assertEqual(len(fetch.calls), 2)
 
     def test_wait_never_exceeds_the_request_interval(self):
         slept = []

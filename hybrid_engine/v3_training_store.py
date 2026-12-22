@@ -198,7 +198,7 @@ class V3TrainingStore:
         horizon = time.time() + MAX_FUTURE_CLOCK_SECONDS
         if (not isinstance(value, dict) or
                 set(value) != {'day', 'count', 'total', 'last_request_utc', 'cooldown_until_utc'} or
-                not (value['day'] is None or (isinstance(value['day'], str) and re.fullmatch('[0-9]{8}', value['day']))) or
+                not (value['day'] is None or self._valid_day(value['day'])) or
                 type(value['count']) is not int or value['count'] < 0 or
                 type(value['total']) is not int or value['total'] < value['count'] or
                 type(value['last_request_utc']) not in (int, float) or
@@ -221,6 +221,23 @@ class V3TrainingStore:
             os.fsync(directory)
         finally:
             os.close(directory)
+
+    @staticmethod
+    def _valid_day(text):
+        """A real UTC calendar day (YYYYMMDD) not later than tomorrow.
+
+        This catches corrupt values. It cannot stop a deliberate edit to an earlier
+        day, which resets the daily counter exactly like a new day does; the
+        per-run total_request_cap is the limit that never resets.
+        """
+        if not isinstance(text, str) or not re.fullmatch('[0-9]{8}', text):
+            return False
+        try:
+            day = datetime.strptime(text, '%Y%m%d').replace(tzinfo=timezone.utc).date()
+        except ValueError:
+            return False
+        today = datetime.fromtimestamp(time.time(), timezone.utc).date()
+        return (today - day).days >= -1
 
     @staticmethod
     def _today():
