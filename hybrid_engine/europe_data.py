@@ -78,6 +78,55 @@ def article_rows(receipt,ctx,now):
     return results[:4]
 
 
+def _iddaa_review_status(bulletin,record):
+    """Keep native adapter failure codes distinct from a genuine fixture miss."""
+    failure=getattr(bulletin,'last_failure',None)
+    if isinstance(failure,dict):
+        code=failure.get('code')
+        if isinstance(code,str) and re.fullmatch(r'IDDAA_[A-Z0-9_]{2,96}',code):
+            return code
+        status=failure.get('http_status')
+        if status==401:return 'IDDAA_HTTP_401_AUTHENTICATION_FAILED'
+        if status==403:return 'IDDAA_HTTP_403_ACCESS_DENIED'
+        if status==429:return 'IDDAA_HTTP_429_RATE_LIMITED'
+        return 'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
+    if isinstance(record,str):
+        value=record.casefold()
+        if any(x in value for x in ('tekil maç eşleşmedi','maç kimliği doğrulanamadı',
+                                    'eşleşmiş maç öncesi toplam baremi bulunamadı')):
+            return 'IDDAA_NO_EXACT_FIXTURE'
+        if 'kaynak beklemede' in value:return 'IDDAA_COOLDOWN_OR_BUSY'
+        if 'maç başladı' in value:return 'IDDAA_PREMATCH_CUTOFF'
+        if 'lig kimliği bültende doğrulanamadı' in value:return 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
+        if any(x in value for x in ('kaynak doğrulanamadı','bülten alınamadı',
+                                    'beklenmeyen belge türü','kaynak erişim')):
+            return 'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE'
+    return 'IDDAA_UNCLASSIFIED_RESPONSE'
+
+
+_IDDAA_STATUS_TEXT={
+    'IDDAA_QUOTES_VERIFIED':'Doğrulanmış ham fiyat gözlemi alındı.',
+    'NO_EXACT_IDDAA_QUOTES':'Eşleşen maç bulundu; kabul edilebilir fiyat bulunamadı.',
+    'IDDAA_NO_EXACT_FIXTURE':'Bültende aynı lig, takımlar ve başlangıç saatiyle tekil maç bulunamadı.',
+    'IDDAA_COOLDOWN_OR_BUSY':'Sağlayıcı bekleme/yoğunluk durumunda; yeni sorgu yapılmadı.',
+    'IDDAA_PREMATCH_CUTOFF':'Maç başlangıcı geçti; yeni IDDAA sorgusu yapılmadı.',
+    'IDDAA_LEAGUE_IDENTITY_CONFLICT':'Lig kimliği bülten tarafından doğrulanamadı.',
+    'IDDAA_HTTP_401_AUTHENTICATION_FAILED':'Kimlik doğrulama reddedildi (HTTP 401).',
+    'IDDAA_HTTP_403_ACCESS_DENIED':'Erişim reddedildi (HTTP 403).',
+    'IDDAA_HTTP_429_RATE_LIMITED':'Sağlayıcı hız sınırına ulaşıldı (HTTP 429).',
+    'IDDAA_HTTP_ERROR':'Sağlayıcı HTTP hatası döndürdü.',
+    'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE':'Kaynak taşıma/şema hatası; fiyat kabul edilmedi.',
+    'IDDAA_UNCLASSIFIED_RESPONSE':'Sağlayıcı yanıtı sınıflandırılamadı; fiyat kabul edilmedi.',
+    'CONFLICT':'Maç veya başlangıç kimliği çelişti; fiyatlar reddedildi.',
+}
+
+
+def render_iddaa_market_status(status):
+    """Always expose the typed IDDAA outcome without leaking raw provider text."""
+    code=status if isinstance(status,str) and status in _IDDAA_STATUS_TEXT else 'IDDAA_UNCLASSIFIED_RESPONSE'
+    return 'IDDAA sağlayıcı durumu: <b>'+html.escape(code)+'</b> — '+html.escape(_IDDAA_STATUS_TEXT[code])
+
+
 def collect_iddaa_market_quotes(bulletin,ctx,now):
     """Read the existing IDDAA adapter as an independent raw market source."""
     if now>=ctx['fixture_start_utc']:
@@ -87,7 +136,7 @@ def collect_iddaa_market_quotes(bulletin,ctx,now):
             away_team_id=str(ctx['away']['provider_id']))
         record=bulletin.review(ctx['league'],ctx,return_observation=True)
         if not isinstance(record,dict):
-            return [],'IDDAA_UNAVAILABLE_OR_NO_EXACT_FIXTURE'
+            return [],_iddaa_review_status(bulletin,record)
         from hybrid_engine.production_markets import iddaa_quotes
         rows=iddaa_quotes(record,ctx,target,now)
         accepted=[]
@@ -263,7 +312,7 @@ class EuropeanDataReview:
         parts.append('Çok kaynaklı piyasa kapsamı: '+source_summary['status']+
             ' | '+str(source_summary['source_count'])+'/16 | '+
             (', '.join(source_summary['sources']) if source_summary['sources'] else 'VERİ YOK'))
-        if iddaa_status=='CONFLICT':parts.append('IDDAA: CONFLICT — maç/başlangıç kimliği uyuşmadı; fiyatlar reddedildi.')
+        parts.append(render_iddaa_market_status(iddaa_status))
         if not accepted and not iddaa_quotes:parts.append('Doğrulanmış ve eşleşmiş piyasa değerlendirmesi yok; barem veya olasılık uydurulmadı.')
         return '\n\n'.join(parts),dict(provider_report=report,admitted_observations=accepted,
             iddaa_status=iddaa_status,iddaa_quote_count=len(iddaa_quotes),
