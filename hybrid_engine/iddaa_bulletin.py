@@ -295,6 +295,19 @@ def raw_market_text(rows, *, mapped_ids=()):
     return out
 
 
+# Explicit İddaa bulletin labels observed on 23 Dec 2026 whose official EuroLeague
+# catalog name differs. Each maps to an official catalog *name*, which must still
+# resolve at run time to exactly one current club on the correct side of the
+# fixture (verified catalog only). No prefix/suffix stripping, no fuzzy matching,
+# no clock change; add a label only from observed bulletin evidence.
+IDDAA_OFFICIAL_NAMES = {
+    ('EUROCUP', 'Napoli Basket'): 'Napoli Basketball',
+    ('EUROCUP', 'BC Siauliai'): 'Siauliai Basketball',
+}
+_IDDAA_OFFICIAL_KEYS = {(league, normalize_name(label)): official
+                        for (league, label), official in IDDAA_OFFICIAL_NAMES.items()}
+
+
 def matching(event, ctx):
     if event.get('d') != ctx['fixture_start_utc']:
         return False
@@ -313,6 +326,11 @@ def matching(event, ctx):
             try:
                 if side_for(name,ctx)==side:continue
             except (ValueError,KeyError,TypeError,IdentityRefusal):pass
+            mapped = _IDDAA_OFFICIAL_KEYS.get((ctx['league'], normalize_name(name)))
+            if mapped is not None:
+                try:
+                    if side_for(mapped,ctx)==side:continue
+                except (ValueError,KeyError,TypeError,IdentityRefusal):pass
         return False
     return True
 
