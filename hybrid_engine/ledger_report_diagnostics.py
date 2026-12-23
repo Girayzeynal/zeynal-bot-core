@@ -4,6 +4,7 @@ This module deliberately lives outside ledger_reports.py: challenger protocol
 source pins include that legacy module and must remain byte-for-byte stable.
 """
 import asyncio
+import json
 import logging
 import math
 import os
@@ -111,6 +112,107 @@ def _empty_league():
 
 def _safe_league(value):
     return value if value in LEAGUES else "ALL"
+
+
+OVERSIZED_LIST_LIMIT = 5
+OVERSIZED_LOAD_LIMIT = 32 * 1024 * 1024
+
+
+def _json_bytes(value):
+    return len(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _largest_sections(payload, count=3):
+    """Top-level sections of a stored payload by their serialized size (diagnostic only)."""
+    if not isinstance(payload, dict):
+        return []
+    sizes = sorted(((key, _json_bytes(value)) for key, value in payload.items()), key=lambda kv: (-kv[1], kv[0]))
+    out = []
+    for key, size in sizes[:count]:
+        children = []
+        if isinstance(payload[key], dict):
+            children = sorted(((k, _json_bytes(v)) for k, v in payload[key].items()), key=lambda kv: (-kv[1], kv[0]))[:3]
+        out.append(dict(name=str(key), bytes=size, children=[dict(name=str(k), bytes=v) for k, v in children]))
+    return out
+
+
+def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
+    """Read-only list of stored snapshots/results above the report payload limit.
+
+    Nothing is skipped, repaired or written; it only names which records stop
+    the accuracy report and which stored sections make them large.
+    """
+    from pathlib import Path
+    raw_path = getattr(service, "path", None)
+    if raw_path is None:
+        return dict(status="ARCHIVE_UNAVAILABLE", count=0, records=[], limit_bytes=MAX_PAYLOAD_BYTES)
+    path = Path(raw_path).absolute()
+    if not path.is_file():
+        return dict(status="ARCHIVE_UNAVAILABLE", count=0, records=[], limit_bytes=MAX_PAYLOAD_BYTES)
+    if path.resolve() != path:
+        raise ValueError("REPORT_SYMLINK_REFUSED")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = time.monotonic() + 3
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        sql = f"""
+            SELECT s.league,s.fixture_id,s.model_digest,
+                   length(CAST(s.payload AS BLOB)),length(CAST(o.payload AS BLOB))
+            FROM live_analysis_snapshots s
+            LEFT JOIN verified_analysis_results o
+              ON o.league=s.league AND o.fixture_id=s.fixture_id AND o.scope='REGULATION_ONLY'
+            WHERE length(CAST(s.payload AS BLOB))>{MAX_PAYLOAD_BYTES}
+               OR length(CAST(o.payload AS BLOB))>{MAX_PAYLOAD_BYTES}
+            ORDER BY s.league,s.fixture_id,s.model_digest
+        """
+        rows = db.execute(sql).fetchall()
+        records = []
+        for league, fixture, model, size, outcome_size in rows[:limit]:
+            item = dict(league=league, fixture_id=fixture, model_digest=model,
+                        snapshot_bytes=size, result_bytes=outcome_size, home=None, away=None,
+                        snapshot_sections=[], result_sections=[])
+            if size is not None and size > MAX_PAYLOAD_BYTES and size <= OVERSIZED_LOAD_LIMIT:
+                raw = db.execute("SELECT payload FROM live_analysis_snapshots WHERE league=? AND fixture_id=? "
+                                 "AND model_digest=?", (league, fixture, model)).fetchone()[0]
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    item["home"] = (payload.get("home") or {}).get("official_name")
+                    item["away"] = (payload.get("away") or {}).get("official_name")
+                item["snapshot_sections"] = _largest_sections(payload)
+            if outcome_size is not None and outcome_size > MAX_PAYLOAD_BYTES and outcome_size <= OVERSIZED_LOAD_LIMIT:
+                raw = db.execute("SELECT payload FROM verified_analysis_results WHERE league=? AND fixture_id=? "
+                                 "AND scope='REGULATION_ONLY'", (league, fixture)).fetchone()[0]
+                item["result_sections"] = _largest_sections(json.loads(raw))
+            records.append(item)
+    return dict(status="READ_ONLY_OVERSIZED_RECORDS", count=len(rows), records=records,
+                limit_bytes=MAX_PAYLOAD_BYTES, query_read_only=True)
+
+
+def _kb(n):
+    return "yok" if n is None else f"{n / 1024:.0f} KB"
+
+
+def render_oversized(report):
+    if report.get("status") != "READ_ONLY_OVERSIZED_RECORDS" or not report.get("count"):
+        return ""
+    lines = [f"Boyut sınırını aşan kayıt: {report['count']} (sınır {_kb(report['limit_bytes'])}; "
+             "salt okunur tanı, kayıtlar değiştirilmedi veya atlanmadı)"]
+    for r in report["records"]:
+        teams = f"{r['home']} – {r['away']} · " if r.get("home") and r.get("away") else ""
+        line = (f"{r['league']} · {teams}fixture {str(r['fixture_id'])[:12]} · sürüm {str(r['model_digest'])[:8]} · "
+                f"tahmin kaydı {_kb(r['snapshot_bytes'])} · sonuç kaydı {_kb(r['result_bytes'])}")
+        for label, key in (("tahmin", "snapshot_sections"), ("sonuç", "result_sections")):
+            parts = []
+            for sec in r[key]:
+                child = ", ".join(f"{c['name']} {_kb(c['bytes'])}" for c in sec["children"])
+                parts.append(f"{sec['name']} {_kb(sec['bytes'])}" + (f" ({child})" if child else ""))
+            if parts:
+                line += f" | en büyük {label} bölümleri: " + "; ".join(parts)
+        lines.append(line)
+    if report["count"] > len(report["records"]):
+        lines.append(f"… gösterilmeyen {report['count'] - len(report['records'])} kayıt")
+    return "\n".join(lines)
 
 
 def cohort_inventory(service):
@@ -409,6 +511,17 @@ async def accuracy_command(update, context, league=None):
             RuntimeError, asyncio.TimeoutError,
         ):
             value += "\nSalt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
+        try:
+            oversized = await asyncio.wait_for(
+                asyncio.to_thread(oversized_records, reader), timeout=4)
+            text = render_oversized(oversized)
+            if text:
+                value += "\n" + text
+        except (
+            ValueError, KeyError, TypeError, sqlite3.Error, OSError,
+            RuntimeError, asyncio.TimeoutError,
+        ):
+            value += "\nBoyut tanısı: REPORT_OVERSIZE_DIAGNOSTIC_UNAVAILABLE"
 
     from hybrid_engine.predictions_command import split_plain
     for chunk in split_plain(value):
