@@ -118,6 +118,15 @@ _IDDAA_STATUS_TEXT={
     'IDDAA_HTTP_ERROR':'Sağlayıcı HTTP hatası döndürdü.',
     'IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE':'Kaynak taşıma/şema hatası; fiyat kabul edilmedi.',
     'IDDAA_UNCLASSIFIED_RESPONSE':'Sağlayıcı yanıtı sınıflandırılamadı; fiyat kabul edilmedi.',
+    'IDDAA_REQUEST_CONTEXT_INVALID':'Lig veya maç bilgisi sorgu için geçersiz; bülten sorgulanmadı.',
+    'IDDAA_LEAGUE_HAS_NO_PREMATCH_EVENTS':'Bültende bu ligin başlamamış maçı yok.',
+    'IDDAA_TEAMS_FOUND_START_DIFFERS':'Takımlar bültende bulundu ama başlangıç saati resmî saatle aynı değil; eşleştirilmedi.',
+    'IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED':'Resmî kulüp kataloğu doğrulandı; bu iki takımın maçı bültende bulunamadı.',
+    'IDDAA_TEAMS_NOT_FOUND_CATALOG_UNAVAILABLE':'Resmî kulüp kataloğu alınamadı; takım adları birebir eşleşmedi.',
+    'IDDAA_TEAMS_NOT_FOUND':'Bu iki takımın maçı bültende bulunamadı.',
+    'IDDAA_FIXTURE_MATCH_AMBIGUOUS':'Birden fazla bülten maçı eşleşti; hiçbiri kabul edilmedi.',
+    'IDDAA_FIXTURE_HAS_NO_SUPPORTED_MARKET':'Maç bültende bulundu; desteklenen barem yok.',
+    'IDDAA_LOCAL_ARCHIVE_CAPACITY':'Yerel gözlem arşivi kapasitesi doldu; gözlem kaydedilmedi.',
     'CONFLICT':'Maç veya başlangıç kimliği çelişti; fiyatlar reddedildi.',
 }
 

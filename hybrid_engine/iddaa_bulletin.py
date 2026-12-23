@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 import math
+import re
 import threading
 import time
 from urllib.robotparser import RobotFileParser
@@ -316,7 +317,38 @@ def matching(event, ctx):
     return True
 
 
+def _exception_class(exc):
+    """Bounded class name only; never the exception text."""
+    return re.sub(r'[^A-Z0-9]', '', type(exc).__name__.upper())[:40] or 'UNKNOWN'
+
+
 class Bulletin:
+    @staticmethod
+    def _miss_reason(league_events, matched, ctx):
+        """Why a fixture-bound review found no single event; identity rules unchanged."""
+        catalog = (ctx.get('current_team_identity') or {}).get('status') or 'NOT_REQUESTED'
+        detail = dict(league_event_count=len(league_events), matched_event_count=len(matched),
+                      team_catalog_status=str(catalog)[:80])
+        if len(matched) > 1:
+            return 'IDDAA_FIXTURE_MATCH_AMBIGUOUS', detail
+        if not league_events:
+            return 'IDDAA_LEAGUE_HAS_NO_PREMATCH_EVENTS', detail
+        deltas = []
+        for e in league_events:
+            try:
+                if matching(dict(e, d=ctx['fixture_start_utc']), ctx):
+                    deltas.append(e['d'] - ctx['fixture_start_utc'])
+            except (ValueError, KeyError, TypeError):
+                continue
+        if deltas:
+            detail['start_delta_seconds'] = sorted(deltas, key=abs)[:3]
+            return 'IDDAA_TEAMS_FOUND_START_DIFFERS', detail
+        if catalog == 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED':
+            return 'IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED', detail
+        if ctx.get('league') in ('EUROLEAGUE', 'EUROCUP'):
+            return 'IDDAA_TEAMS_NOT_FOUND_CATALOG_UNAVAILABLE', detail
+        return 'IDDAA_TEAMS_NOT_FOUND', detail
+
     def __init__(self, root, *, getter=read, clock=time.time):
         self.root = local_path(root)
         self.getter = getter
@@ -355,17 +387,23 @@ class Bulletin:
         self.cache[url] = entry
         return entry
 
+    def _outcome(self, code, message, **detail):
+        """Typed reason next to the unchanged user text; no native names or raw text."""
+        self.last_failure = dict(dict(http_status=None, retry_after_seconds=None), code=code, **detail)
+        return message
+
     def review(self, league, ctx=None, *, first_only=False, return_observation=False):
         self.last_failure = None
         now = int(self.clock())
         if league not in LEAGUES or (ctx is not None and (
                 ctx.get('league') != league or type(ctx.get('fixture_start_utc')) is not int
                 or not ctx.get('fixture_id'))):
-            return 'İddaa · Lig veya maç kimliği doğrulanamadı.'
+            return self._outcome('IDDAA_REQUEST_CONTEXT_INVALID', 'İddaa · Lig veya maç kimliği doğrulanamadı.')
         if ctx and now >= ctx['fixture_start_utc']:
-            return 'İddaa · Maç başladı. Yeni bülten sorgusu yapılmadı.'
+            return self._outcome('IDDAA_PREMATCH_CUTOFF', 'İddaa · Maç başladı. Yeni bülten sorgusu yapılmadı.')
         if self.retry_at > now or not self.lock.acquire(blocking=False):
-            return 'İddaa · Kaynak beklemede. Daha sonra tekrar deneyin.'
+            return self._outcome('IDDAA_COOLDOWN_OR_BUSY', 'İddaa · Kaynak beklemede. Daha sonra tekrar deneyin.',
+                                 retry_after_seconds=max(0, self.retry_at-now) or None)
         try:
             if ctx is not None and ctx.get('league') in ('EUROLEAGUE', 'EUROCUP') and ctx.get('european_team_catalog') is None:
                 # Same official club catalog as the Odds API path (shared, cached); no fuzzy match.
@@ -374,19 +412,23 @@ class Bulletin:
             deadline = time.monotonic() + 10
             _, competitions, cp = self.document(COMPETITIONS, 3600, deadline)
             _, config, mp = self.document(MARKETS, 3600, deadline)
-            stamp, board, bp = self.document(EVENTS, 60, deadline)
+            # A fixture-bound observation is re-checked by iddaa_quotes with a strict
+            # <60 s freshness rule; a 45 s cache keeps that check from racing the cache.
+            stamp, board, bp = self.document(EVENTS, 45 if return_observation else 60, deadline)
             code, title = LEAGUES[league]
             if [r.get('n') for r in competitions if r.get('i') == code and r.get('si') == '2'] != [title]:
-                return 'İddaa · Lig kimliği bültende doğrulanamadı.'
+                return self._outcome('IDDAA_LEAGUE_IDENTITY_CONFLICT', 'İddaa · Lig kimliği bültende doğrulanamadı.')
             if board.get('isdiff') is not False or not isinstance(board['events'], list):
                 raise SourceError('Tam bülten alınamadı')
             now = int(self.clock())
-            events = [e for e in board['events'] if isinstance(e, dict) and e.get('ci') == code
-                      and e.get('sid') == 2 and e.get('s') == 0 and type(e.get('d')) is int and e['d'] > now
-                      and all(isinstance(e.get(k), str) and 0 < len(e[k]) <= 100 for k in ('hn','an'))
-                      and type(e.get('i')) is int and (not ctx or matching(e, ctx))]
+            league_events = [e for e in board['events'] if isinstance(e, dict) and e.get('ci') == code
+                             and e.get('sid') == 2 and e.get('s') == 0 and type(e.get('d')) is int and e['d'] > now
+                             and all(isinstance(e.get(k), str) and 0 < len(e[k]) <= 100 for k in ('hn','an'))
+                             and type(e.get('i')) is int]
+            events = [e for e in league_events if not ctx or matching(e, ctx)]
             if ctx and len(events) != 1:
-                return 'İddaa · Aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi.'
+                miss, detail = self._miss_reason(league_events, events, ctx)
+                return self._outcome(miss, 'İddaa · Aynı lig, iki takım ve başlangıç saatiyle tekil maç eşleşmedi.', **detail)
             if len({e['i'] for e in events}) != len(events):
                 raise SourceError('Çakışan maç kimliği')
             observed = []
@@ -400,9 +442,10 @@ class Bulletin:
                         event_record['normalized_markets']=normalized_markets(raw,config['m'])
                     observed.append(event_record)
             if not observed:
-                return 'İddaa · '+league+' için eşleşmiş maç öncesi toplam baremi bulunamadı.'
+                return self._outcome('IDDAA_FIXTURE_HAS_NO_SUPPORTED_MARKET',
+                                     'İddaa · '+league+' için eşleşmiş maç öncesi toplam baremi bulunamadı.')
             if int(self.clock()) >= min(e['start'] for e in observed):
-                return 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.'
+                return self._outcome('IDDAA_PREMATCH_CUTOFF', 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.')
             from hybrid_engine.iddaa_comparison import first_path, indexable, remember
             if first_only and not any(indexable(e, now) and not first_path(self.root, league, e).exists()
                                       for e in observed):
@@ -414,7 +457,7 @@ class Bulletin:
             pin = digest(record)
             target = self.root / ('bulletin-'+pin+'.json')
             if not target.exists() and sum(1 for _ in self.root.glob('bulletin-*.json')) >= 2048:
-                return 'İddaa · Gözlem arşivinin kapasitesi doldu.'
+                return self._outcome('IDDAA_LOCAL_ARCHIVE_CAPACITY', 'İddaa · Gözlem arşivinin kapasitesi doldu.')
             publish_json(target, record)
             remember(self.root, record, pin, int(self.clock()))
             out = ['🇹🇷 <b>İddaa · '+league+' basketbol bülteni</b>', 'Okuma '+tsi(stamp),
@@ -447,7 +490,7 @@ class Bulletin:
             if shown < len(observed):
                 out.append(f'Gösterilen maç {shown}/{len(observed)}')
             if int(self.clock()) >= min(e['start'] for e in observed):
-                return 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.'
+                return self._outcome('IDDAA_PREMATCH_CUTOFF', 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.')
             if return_observation:
                 return record
             return '\n'.join(out)
@@ -458,9 +501,16 @@ class Bulletin:
                     code=exc.failure_code or 'IDDAA_SOURCE_RESPONSE_INVALID',
                     http_status=exc.http_status, retry_after_seconds=exc.wait)
             else:
-                self.last_failure = dict(code='IDDAA_SCHEMA_OR_TRANSPORT_ERROR',
+                self.last_failure = dict(code='IDDAA_SCHEMA_OR_TRANSPORT_ERROR_'+_exception_class(exc),
                                          http_status=None, retry_after_seconds=60)
             return 'İddaa · '+(str(exc) if isinstance(exc, SourceError) else 'Kaynak doğrulanamadı.')
+        except Exception as exc:
+            # Previously escaped to the caller and surfaced only as a generic
+            # source/schema failure. Same outcome (no quotes), typed class name.
+            self.retry_at = int(self.clock()) + 60
+            self.last_failure = dict(code='IDDAA_UNEXPECTED_'+_exception_class(exc),
+                                     http_status=None, retry_after_seconds=60)
+            return 'İddaa · Kaynak doğrulanamadı.'
         finally:
             self.lock.release()
 
