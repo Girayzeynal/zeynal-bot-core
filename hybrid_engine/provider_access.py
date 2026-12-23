@@ -24,6 +24,12 @@ ORIGINS = {'THE_ODDS_API': 'https://api.the-odds-api.com',
            'API_BASKETBALL': 'https://v1.basketball.api-sports.io'}
 HEADERS = {'THE_ODDS_API': 'x-api-key', 'API_BASKETBALL': 'x-apisports-key'}
 MAX_BYTES = 2 * 1024 * 1024
+# Documented The Odds API error codes that explain an authentication/quota failure.
+# Only these fixed names are kept from an error body; native text is never returned.
+PROVIDER_ERROR_CODES = frozenset({'MISSING_KEY', 'INVALID_KEY', 'DEACTIVATED_KEY',
+                                  'EXCEEDED_FREQ_LIMIT', 'OUT_OF_USAGE_CREDITS'})
+QUOTA_HEADERS = ('x-requests-remaining', 'x-requests-used', 'x-requests-last',
+                 'x-ratelimit-requests-remaining', 'x-ratelimit-requests-limit')
 PRIVATE_FILE = '.zeynal-test-providers.env'
 
 
@@ -97,12 +103,7 @@ def get_document(provider, url, key, *, timeout):
             # Do not persist a response containing this process's credential.
             if key and key.encode() in raw:
                 return dict(status='PROVIDER_SECRET_ECHO_REFUSED')
-            quota = {}
-            for header in ('x-requests-remaining', 'x-requests-used', 'x-requests-last',
-                           'x-ratelimit-requests-remaining', 'x-ratelimit-requests-limit'):
-                value = response.headers.get(header)
-                if value is not None and value.isdigit():
-                    quota[header] = int(value)
+            quota = _quota_headers(response.headers)
             return dict(status='DOCUMENT_RECEIVED', http_status=response.status,
                         source_url=url, provider=provider, observed_at_utc=observed,
                         ingested_at_utc=int(time.time()), document=document,
@@ -113,12 +114,50 @@ def get_document(provider, url, key, *, timeout):
                   'RATE_LIMITED' if exc.code == 429 else
                   'ENDPOINT_OR_COVERAGE_UNAVAILABLE' if exc.code == 404 else
                   'PROVIDER_HTTP_ERROR')
-        retry = exc.headers.get('Retry-After', '')
+        retry = exc.headers.get('Retry-After', '') if exc.headers is not None else ''
+        quota = _quota_headers(exc.headers)
+        code = _provider_error_code(exc, key)
         exc.close()
-        return dict(status=status, http_status=exc.code,
-                    retry_after_seconds=min(3600, int(retry)) if retry.isdigit() else 300)
+        result = dict(status=status, http_status=exc.code,
+                      retry_after_seconds=min(3600, int(retry)) if retry.isdigit() else 300)
+        if quota:
+            result['quota'] = quota
+        if code:
+            result['provider_error_code'] = code
+        return result
     except Exception:
         return dict(status='PROVIDER_NETWORK_OR_RESPONSE_ERROR')
+
+
+def _quota_headers(headers):
+    quota = {}
+    if headers is None:
+        return quota
+    for header in QUOTA_HEADERS:
+        value = headers.get(header)
+        if isinstance(value, str) and value.isdigit():
+            quota[header] = int(value)
+    return quota
+
+
+def _provider_error_code(exc, key):
+    """Fixed documented code from a bounded error body; nothing else is kept."""
+    try:
+        raw = exc.read(8193)
+    except Exception:
+        return None
+    if not raw or len(raw) > 8192 or (key and key.encode() in raw):
+        return None
+    try:
+        body = json.loads(raw, parse_constant=lambda _: None)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    code = body.get('error_code') if isinstance(body, dict) else None
+    return code if code in PROVIDER_ERROR_CODES else None
+
+
+def _next_utc_day(now):
+    return (now//86400+1)*86400
 
 
 class ProviderAccess:
@@ -133,6 +172,10 @@ class ProviderAccess:
         self.cache = {}
         self.cooldown = {}
         self.remaining = {}
+        # When a provider reports zero credits, stop calling it until the next UTC
+        # day; then one call re-checks it (monthly reset dates are not assumed).
+        self.quota_recheck_at = {}
+        self.quota_reason = {}
         self.calls = {}
         self.lock = threading.Lock()
 
@@ -149,7 +192,8 @@ class ProviderAccess:
         with self.lock:
             return {p:dict(configuration=state,local_calls_today=self.calls.get((p,now//86400),0),
                 local_daily_limit=self.max_calls,local_counter_resets_at_utc=(now//86400+1)*86400,
-                provider_reported_remaining=self.remaining.get(p),cooldown_until_utc=self.cooldown.get(p))
+                provider_reported_remaining=self.remaining.get(p),cooldown_until_utc=self.cooldown.get(p),
+                quota_recheck_at_utc=self.quota_recheck_at.get(p),quota_reason=self.quota_reason.get(p))
                 for p,state in self.configuration().items()}
 
     def get(self, provider, path, params=None, *, ttl=120, deadline=None):
@@ -169,7 +213,16 @@ class ProviderAccess:
             if now < self.cooldown.get(provider, 0):
                 return dict(status='PROVIDER_COOLDOWN', retry_after_seconds=self.cooldown[provider]-now)
             if self.remaining.get(provider, 1) <= 0:
-                return dict(status='PROVIDER_QUOTA_EXHAUSTED')
+                if now < self.quota_recheck_at.get(provider, now+1):
+                    blocked = dict(status='PROVIDER_QUOTA_EXHAUSTED')
+                    if self.quota_reason.get(provider):
+                        blocked['provider_error_code'] = self.quota_reason[provider]
+                    if provider in self.quota_recheck_at:
+                        blocked['quota_recheck_at_utc'] = self.quota_recheck_at[provider]
+                    return blocked
+                self.remaining.pop(provider, None)
+                self.quota_recheck_at.pop(provider, None)
+                self.quota_reason.pop(provider, None)
             budget_key = (provider, now//86400)
             if self.calls.get(budget_key, 0) >= self.max_calls:
                 return dict(status='LOCAL_DAILY_REQUEST_BUDGET')
@@ -216,11 +269,20 @@ class ProviderAccess:
                 for name in ('x-requests-remaining','x-ratelimit-requests-remaining'):
                     if name in result.get('quota', {}):
                         self.remaining[provider] = result['quota'][name]
+                if self.remaining.get(provider, 1) <= 0:
+                    self.quota_recheck_at[provider] = _next_utc_day(now)
+                    self.quota_reason[provider] = 'PROVIDER_REPORTED_ZERO_REMAINING'
                 if len(self.cache) >= 12:
                     self.cache.pop(next(iter(self.cache)))
                 self.cache[url] = deepcopy(result)
             else:
                 self.cooldown[provider] = now+min(3600, max(30, result.get('retry_after_seconds', 60)))
+                quota = result.get('quota') or {}
+                zero = any(quota.get(n) == 0 for n in ('x-requests-remaining','x-ratelimit-requests-remaining'))
+                if result.get('provider_error_code') == 'OUT_OF_USAGE_CREDITS' or zero:
+                    self.remaining[provider] = 0
+                    self.quota_recheck_at[provider] = _next_utc_day(now)
+                    self.quota_reason[provider] = result.get('provider_error_code') or 'PROVIDER_REPORTED_ZERO_REMAINING'
             return result
 
 
