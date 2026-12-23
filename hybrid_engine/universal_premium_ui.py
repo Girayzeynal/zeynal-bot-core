@@ -68,6 +68,98 @@ def _canonical_market_label(snapshot):
     return "DOĞRULANMADI"
 
 
+# Display-only upstream names: endpoints or wrappers of one provider are one source.
+_UPSTREAM = {
+    "EUROLEAGUE_LIVE": "EUROLEAGUE_LIVE", "API-LIVE.EUROLEAGUE.NET": "EUROLEAGUE_LIVE",
+    "ESPN": "ESPN", "SITE.API.ESPN.COM": "ESPN", "SPORTS.CORE.API.ESPN.COM": "ESPN",
+    "SITE.WEB.API.ESPN.COM": "ESPN", "CDN.ESPN.COM": "ESPN",
+    "API_BASKETBALL": "API_SPORTS", "V1.BASKETBALL.API-SPORTS.IO": "API_SPORTS",
+    "THE_ODDS_API": "THE_ODDS_API", "API.THE-ODDS-API.COM": "THE_ODDS_API",
+    "IDDAA": "IDDAA", "SPORTSBOOKV2.IDDAA.COM": "IDDAA",
+}
+_SUMMARY_MARKET_LABELS = {"TEK KAYNAK", "ÇOKLU KAYNAK DOĞRULANDI"}
+
+
+def _upstream(name):
+    key = str(name or "").strip().upper()
+    return _UPSTREAM.get(key, key)
+
+
+def _unique_upstreams(names):
+    seen = []
+    for name in names or ():
+        up = _upstream(name)
+        if up and up not in seen:
+            seen.append(up)
+    return seen
+
+
+def _delivered_sources(snapshot):
+    """Sources that actually supplied data to this record (history, quotes, roster rows)."""
+    diagnostics = snapshot.get("evidence_diagnostics") or {}
+    rows = []
+    for name in (diagnostics.get("model_sources") or {}).get("sources") or []:
+        rows.append((_upstream(name), "geçmiş"))
+    for quote in snapshot.get("market_snapshot") or []:
+        provider = (quote.get("payload") or {}).get("source_provider") if isinstance(quote, dict) else None
+        if provider:
+            rows.append((_upstream(provider), "piyasa"))
+    for record in (snapshot.get("roster_evidence") or {}).get("records") or []:
+        if isinstance(record, dict) and record.get("source"):
+            rows.append((_upstream(record["source"]), "kadro"))
+    roles = {}
+    for name, role in rows:
+        if name and role not in roles.setdefault(name, []):
+            roles[name].append(role)
+    return roles
+
+
+def _delivered_text(snapshot):
+    roles = _delivered_sources(snapshot)
+    if not roles:
+        return "VERİ YOK"
+    return f"{len(roles)} · " + ", ".join(html.escape(name) + " (" + "/".join(r) + ")" for name, r in roles.items())
+
+
+def _direction_text(delta):
+    return "MODEL ÜST TARAFINDA" if delta > 0 else "MODEL ALT TARAFINDA" if delta < 0 else "EŞİT"
+
+
+def _total_only_view(snapshot, model_total):
+    """Recorded consensus total vs model when only the total market is verified.
+
+    Totals carry no side ambiguity, so a direction is safe; the handicap side is
+    never derived here. Uses the forecast-time consensus line, never a new value.
+    """
+    decision = ((snapshot.get("prediction") or {}).get("multilayer") or {}).get("market_decision") or {}
+    line = decision.get("market_total")
+    if (type(model_total) not in (int, float) or type(line) not in (int, float)
+            or _canonical_market_label(snapshot) not in _SUMMARY_MARKET_LABELS):
+        return None
+    providers = []
+    for quote in snapshot.get("market_snapshot") or []:
+        payload = (quote.get("payload") or {}) if isinstance(quote, dict) else {}
+        if payload.get("period") == "FULL" and payload.get("market") == "TOTAL" and payload.get("source_provider"):
+            up = _upstream(payload["source_provider"])
+            if up not in providers:
+                providers.append(up)
+    if not providers:
+        return None
+    delta = float(model_total) - float(line)
+    return dict(line=float(line), delta=delta, direction=_direction_text(delta), providers=providers,
+                p_fair_over=decision.get("p_fair_total_over"), books=decision.get("no_vig_total_books", 0))
+
+
+def _handicap_unverified_note(snapshot):
+    """Explain a missing handicap side only when such quotes exist but lack orientation proof."""
+    for quote in snapshot.get("market_snapshot") or []:
+        payload = (quote.get("payload") or {}) if isinstance(quote, dict) else {}
+        if payload.get("market") == "HOME_HANDICAP" and payload.get("handicap_orientation_verified") is not True:
+            name = _upstream(payload.get("source_provider"))
+            return ("İddaa" if name == "IDDAA" else name) + " handikap yönü doğrulanmadı"
+    return None
+
+
 def _single_source_espn_full_game_lines(snapshot):
     """Read only fixture-bound, archived ESPN FULL quotes; never infer prices or calibration."""
     quotes = snapshot.get("market_snapshot") or []
@@ -112,8 +204,7 @@ def _market_line_comparison(snapshot, model_total, model_margin):
     return {
         "total_line": float(lines["TOTAL"]),
         "total_delta": float(model_total) - float(lines["TOTAL"]),
-        "total_direction": ("ÜST" if model_total > lines["TOTAL"] else
-                            "ALT" if model_total < lines["TOTAL"] else "EŞİT"),
+        "total_direction": _direction_text(float(model_total) - float(lines["TOTAL"])),
         "home_handicap_line": float(lines["HOME_HANDICAP"]),
         "market_implied_home_margin": market_margin,
         "margin_delta": float(model_margin) - market_margin,
@@ -331,7 +422,8 @@ def _sections(snapshot, timeline_info):
             "Piyasa: " + html.escape(str(market_label)),
         ]
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
-            market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}")
+            market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}"
+                                f" | Fark {model_total-market_total:+.2f} · Yön: {_direction_text(model_total-market_total)}")
             implied_margin = market_decision.get("market_implied_home_margin")
             market_lines.append(
                 f"Ev marjı (ev−dep) · Model {model_spread:+.2f}"
@@ -340,6 +432,14 @@ def _sections(snapshot, timeline_info):
                    if type(implied_margin) in (int, float) else " | piyasanın ima ettiği ev marjı doğrulanmadı"))
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
+            total_view = _total_only_view(snapshot, model_total)
+            if total_view:
+                market_lines.append(
+                    f"Toplam · Model {model_total:.2f} | Piyasa ({html.escape(', '.join(total_view['providers']))})"
+                    f" {total_view['line']:.2f} | Fark {total_view['delta']:+.2f} · Yön: {total_view['direction']}")
+            handicap_note = _handicap_unverified_note(snapshot)
+            if handicap_note:
+                market_lines.append("Handikap: " + html.escape(handicap_note) + "; taraf türetilmedi.")
         if market_decision.get("p_fair_total_over") is not None:
             market_lines.append(f"No-vig toplam ÜST p_fair: %{100*market_decision['p_fair_total_over']:.1f} "
                                 f"({market_decision.get('no_vig_total_books', 0)} eşleşmiş fiyat çifti)")
@@ -374,7 +474,7 @@ def _sections(snapshot, timeline_info):
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
                    + " | piyasa sonucu: " + html.escape(market_result)
-                   + (" | sağlayıcı durumu: " + html.escape(str(market_diag.get("provider_status") or "NOT_RECORDED"))
+                   + (" | The Odds API durumu: " + html.escape(str(market_diag.get("provider_status") or "NOT_RECORDED"))
                       if "provider_status" in market_diag else "")
                    + (" | mevcut adım hatası: " + html.escape(str(current_error)) if current_error else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
@@ -408,8 +508,12 @@ def _sections(snapshot, timeline_info):
                 market += ("\nİddaa aday (eşleştirilmedi): " + html.escape(str(candidate.get("home", "?"))[:80])
                            + " – " + html.escape(str(candidate.get("away", "?"))[:80])
                            + (" | Δ " + str(delta) + " sn" if type(delta) is int else ""))
-        if market_diag.get("auth_fallback_status"):
-            market += chr(10) + "Kimlik doğrulama yedeği: " + html.escape(str(market_diag["auth_fallback_status"]))
+        odds_auth_failed = (market_diag.get("provider_status") == "AUTHENTICATION_FAILED" or
+                            market_diag.get("status") == "AUTHENTICATION_FAILED" or
+                            any((f or {}).get("status") == "AUTHENTICATION_FAILED"
+                                for f in market_diag.get("provider_failures") or []))
+        if market_diag.get("auth_fallback_status") and odds_auth_failed:
+            market += chr(10) + "The Odds API yedek anahtar durumu: " + html.escape(str(market_diag["auth_fallback_status"]))
         if market_state:
             market += ("\nTam maç toplam + ev handikapı: "
                        + html.escape(str(market_state.get("full_game_total_and_home_handicap", "VERİ YOK")))
@@ -481,10 +585,14 @@ def _sections(snapshot, timeline_info):
     rejected_team_rows = roster_diag.get("cross_team_rejected_count")
     if type(rejected_team_rows) is int:
         roster += "\nMaç dışı takım kayıtları reddedildi: " + str(rejected_team_rows)
-    roster += ("\n<b>KANIT KABUL/RET TANISI</b>"
-               + "\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
-               + " | " + html.escape(str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN")))
-               + "\nResmî PDF: " + html.escape(str(roster_diag.get("official_extraction_status") or
+    roster_status = str(roster_diag.get("error_code") or roster_packet.get("status", "UNKNOWN"))
+    if roster_status == "ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE":
+        roster_line = ("\nKadrolar: bu lig için kadro/sakatlık kaynağı bağlı değil · oyuncu verisi toplanmadı ("
+                       + html.escape(roster_status) + ")")
+    else:
+        roster_line = ("\nKadrolar: " + html.escape(str(roster_diag.get("outcome", "NOT_RECORDED")))
+                       + " | " + html.escape(roster_status))
+    official_lines = ("\nResmî PDF: " + html.escape(str(roster_diag.get("official_extraction_status") or
                     ("PDF_NOT_REACHED" if not roster_diag.get("official_report_discovered") else "EXTRACTION_STATUS_NOT_RECORDED")))
                + " | eşleşen satır " + str(roster_diag.get("official_fixture_rows", 0))
                + " | saat doğrulandı " + ("EVET" if roster_diag.get("official_pdf_clock_verified") is True else "HAYIR")
@@ -492,7 +600,9 @@ def _sections(snapshot, timeline_info):
                + "\nResmî kaynak aşaması: " + html.escape(str(roster_diag.get("official_stage") or "NOT_RECORDED"))
                + " | kod: " + html.escape(str(roster_diag.get("official_code") or "YOK"))
                + " | HTTP: " + html.escape(str(roster_diag.get("official_http_status") or "YOK"))
-               + " | keşif: " + html.escape(str(roster_diag.get("official_discovery_mode") or "YOK"))
+               + " | keşif: " + html.escape(str(roster_diag.get("official_discovery_mode") or "YOK")))
+    roster += ("\n<b>KANIT KABUL/RET TANISI</b>" + roster_line
+               + (official_lines if str(snapshot.get("league") or "").upper() == "NBA" else "")
                + "\nRotasyon: " + html.escape(str(rotation_diag.get("outcome", "NOT_RECORDED")))
                + f" | aday {rotation_diag.get('candidates_before', 0)} → {rotation_diag.get('candidates_after', 0)}"
                + " | neden " + html.escape(str(rotation_diag.get("error_code") or "YOK"))
@@ -526,6 +636,7 @@ def _sections(snapshot, timeline_info):
              + "\nÇok kaynaklı kanıt havuzu: " + html.escape(str(evidence_sources.get("status", "VERİ YOK")))
              + f" | {evidence_sources.get('source_count', 0)}/16 | "
              + html.escape(", ".join(evidence_sources.get("sources") or []) or "VERİ YOK")
+             + "\nVeri veren kaynaklar: " + _delivered_text(snapshot)
              + "\nModel güveni: NOT_CALIBRATED · 100 fit + 100 ayrık audit tamamlanmadan güven endeksi üretilmez.\n"
              + "Risk görünümü: periyot varyansı ve P05–P95 dağılım genişliği ham tanı metrikleridir; kalibre risk olasılığı değildir.\n"
              + "Yalnızca doğrulanmış V1/V3 kapsamı etkinleştirilir.\n"
@@ -536,7 +647,8 @@ def _sections(snapshot, timeline_info):
              + "V3.4.1 model input SHA-256: " + html.escape(str(v341.get("model_input_sha256") or "TANIMLI DEĞİL · ADAPTER MODEL GİRDİSİNİ SUNMUYOR")) + "\n"
              + "V3.4.1 evidence input SHA-256: " + html.escape(str(v341.get("evidence_input_sha256") or v341.get("input_sha256") or "VERİ YOK")) + "\n"
              + "V3.4.1 evidence payload SHA-256: " + html.escape(str(v341.get("evidence_payload_sha256") or "VERİ YOK")) + "\n"
-             + timeline_info)
+             + "Snapshot SHA-256: " + html.escape(digest(snapshot)) + "\n"
+             + "Arşiv zamanları ve commit makbuzları: 🗃 İlk Tahmin — Arşiv bölümünde.")
     return {
         "period": _periods(snapshot),
         "ranges": _ranges(snapshot),
@@ -572,11 +684,16 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     card1=["<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>",league_name,f"{home_name} – {away_name}",
         f"Beklenen skor: {show(home)} – {show(away)} | Toplam: {show(total)} | Ev marjı: {show(margin)}"]
     espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
+    total_view=None if market_verified else _total_only_view(snapshot,total)
+    handicap_note=None if market_verified else _handicap_unverified_note(snapshot)
     if market_verified and numeric(total) and numeric(decision.get("market_total")):
         delta=float(total)-float(decision["market_total"])
-        card1.append(f"Piyasa toplam farkı: {delta:+.2f} sayı · "+("ÜST eğilimi" if delta>0 else "ALT eğilimi" if delta<0 else "ÇİZGİYLE EŞİT"))
+        card1.append(f"Piyasa toplam farkı: {delta:+.2f} sayı · "+_direction_text(delta))
     elif espn_lines:
-        card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Toplam farkı {espn_lines['total_delta']:+.2f} · {espn_lines['total_direction']} eğilimi")
+        card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Toplam farkı {espn_lines['total_delta']:+.2f} · {espn_lines['total_direction']}")
+    elif total_view:
+        card1.append(f"Piyasa toplam farkı: {total_view['delta']:+.2f} sayı · {total_view['direction']} · "
+                     +html.escape(market_label)+" ("+html.escape(", ".join(total_view["providers"]))+") · KALİBRE DEĞİL")
     else:card1.append("Piyasa toplam yönü: VERİ YOK · yön türetilmedi.")
     implied=decision.get("market_implied_home_margin")
     if market_verified and numeric(margin) and numeric(implied):
@@ -584,6 +701,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         card1.append(f"Piyasa handikapına göre: {edge:+.2f} sayı · "+("EV sahibi taraf eğilimi" if edge>0 else "DEPLASMAN taraf eğilimi" if edge<0 else "Piyasa marjıyla eşit"))
     elif espn_lines:
         card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Handikap farkı {espn_lines['margin_delta']:+.2f} · {espn_lines['handicap_direction']}")
+    elif handicap_note:card1.append("Piyasa handikap tarafı: "+html.escape(handicap_note)+" · taraf türetilmedi.")
     else:card1.append("Piyasa handikap tarafı: VERİ YOK · taraf türetilmedi.")
     period_selection = _period_selection_text(profile)
     card1.extend([period_selection,
@@ -642,10 +760,14 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
     if market_verified and numeric(total) and numeric(market_total):
         card4.append(f"Toplam · Model {float(total):.2f} | Piyasa {float(market_total):.2f} | Fark {float(total)-float(market_total):+.2f}")
-        card4.append("Yön: "+("ÜST" if float(total)>float(market_total) else "ALT" if float(total)<float(market_total) else "EŞİT"))
+        card4.append("Yön: "+_direction_text(float(total)-float(market_total)))
     elif espn_lines:
         card4.append(f"Toplam · Model {float(total):.2f} | ESPN {espn_lines['total_line']:.2f} | Fark {espn_lines['total_delta']:+.2f} · {espn_lines['total_direction']}")
         card4.append("TEK KAYNAK (ESPN) · KALİBRE DEĞİL")
+    elif total_view:
+        card4.append(f"Toplam · Model {float(total):.2f} | Piyasa ({html.escape(', '.join(total_view['providers']))}) "
+                     f"{total_view['line']:.2f} | Fark {total_view['delta']:+.2f}")
+        card4.append("Yön: "+total_view["direction"]+" · "+html.escape(market_label)+" · KALİBRE DEĞİL")
     else:card4.append("Toplam çizgisi/farkı: VERİ YOK · yön türetilmedi.")
     market_spread=decision.get("market_spread")
     if market_verified and numeric(margin) and numeric(market_spread):
@@ -653,9 +775,14 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     elif espn_lines:
         card4.append(f"Handikap · Model ev marjı {float(margin):+.2f} | ESPN ev handikapı {espn_lines['home_handicap_line']:+.2f} | piyasa ima ev marjı {espn_lines['market_implied_home_margin']:+.2f} | fark {espn_lines['margin_delta']:+.2f} · {espn_lines['handicap_direction']}")
         card4.append("TEK KAYNAK (ESPN) · KALİBRE DEĞİL")
+    elif handicap_note:card4.append("Handikap karşılaştırması: "+html.escape(handicap_note)+"; taraf türetilmedi.")
     else:card4.append("Handikap karşılaştırması: VERİ YOK.")
     for key,label in (("p_fair_total_over","No-vig ÜST"),("p_fair_home_cover","No-vig ev handikap")):
-        value=decision.get(key);card4.append(f"{label}: %{100*value:.1f}" if market_verified and numeric(value) else f"{label}: VERİ YOK")
+        value=decision.get(key)
+        if market_verified and numeric(value):card4.append(f"{label}: %{100*value:.1f}")
+        elif key=="p_fair_total_over" and total_view and numeric(value):
+            card4.append(f"{label}: %{100*value:.1f} ({total_view['books']} eşleşmiş fiyat çifti · tek pazar)")
+        else:card4.append(f"{label}: VERİ YOK")
     if not quotes:card4.append("Piyasa yok; oran veya yön üretilmedi.")
     card4.append("LEAN — PLAY DEĞİL · NOT_CALIBRATED")
 
@@ -715,9 +842,10 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     card5.append("V3.4.1 yayın durumu: "+html.escape(str(snapshot.get("v341_publication_status") or v341.get("model_status") or "NOT_READY")))
     card5.append("Kalibrasyon: "+html.escape(str(snapshot.get("calibration_status") or "NOT_CALIBRATED")))
     evidence=(snapshot.get("evidence_diagnostics") or {}).get("sources") or {}
-    source_count=evidence.get("source_count")
-    source_count_text=str(source_count) if type(source_count) is int else "VERİ YOK"
-    card5.append("Aktif kanıt kapsamı: "+html.escape(str(evidence.get("status","VERİ YOK")))+f" · {source_count_text}/16 · "+html.escape(", ".join(evidence.get("sources") or []) or "VERİ YOK"))
+    inventory=_unique_upstreams(evidence.get("sources") or [])
+    card5.append("Veri veren kaynaklar: "+_delivered_text(snapshot))
+    card5.append("Sorgulanan kaynak envanteri: "+(f"{len(inventory)}/16 · "+html.escape(", ".join(inventory)) if inventory else "VERİ YOK")
+        +" · veri vermeyenler dahil; bağımsız doğrulama değildir")
     card5.extend(["<b>İLK TAHMİN — ARŞİV MÜHRÜ</b>","Snapshot SHA-256: "+html.escape(digest(snapshot)),
         html.escape(timeline_info) if timeline_info else "İlk arşiv zamanı / değişmez commit makbuzu: VERİ YOK"])
     return ["\n".join(card) for card in (card1,card2,card3,card4,card5)]

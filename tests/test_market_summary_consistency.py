@@ -1,0 +1,173 @@
+"""Summary cards and market detail show the same recorded market facts, honestly labelled.
+
+Fixture mirrors the 23 Dec 2026 production record La Laguna Tenerife – Skyliners Frankfurt:
+İddaa supplied a verified full-game total (173.5) but its handicap orientation is unverified.
+"""
+import unittest
+
+from hybrid_engine.universal_premium_ui import _five_card_blocks, _sections
+
+TIMELINE = ("Üretim: 23.12.2026 19:27:42 TSİ\nİlk kalıcı arşiv: 23.12.2026 19:27:43 TSİ\n"
+            "Arşiv SHA-256: x\nArşiv commit makbuzu: DOĞRULANDI")
+
+
+def iddaa_snapshot(model_total=176.07, line=173.5, league="EUROCUP"):
+    def q(market, line_, **extra):
+        return {"payload": dict(source_provider="IDDAA", period="FULL", market=market, line=line_,
+                                fixture_id="fx", fixture_start_utc=2000, **extra)}
+    return dict(
+        league=league, fixture_id="fx", fixture_start_utc=2000, created_at_utc=1000,
+        home={"official_name": "La Laguna Tenerife"}, away={"official_name": "Skyliners Frankfurt"},
+        model_version="V1", model_digest="a" * 64, provider="EUROLEAGUE_LIVE",
+        prediction={
+            "home": 92.55, "away": model_total - 92.55, "total": model_total, "margin": 9.03,
+            "quarters": {"home": [22.31, 21.61, 24.61, 24.01], "away": [20.52, 20.97, 21.02, 21.02]},
+            "multilayer": {"market_decision": {
+                "market_verified": False, "market_status": "TEK KAYNAK", "market_total": line,
+                "market_spread": None, "market_implied_home_margin": None,
+                "p_fair_total_over": 0.488, "no_vig_total_books": 1,
+                "edge_total_points": model_total - line, "decision": "LEAN — PLAY DEĞİL"}},
+        },
+        market_snapshot=[
+            q("TOTAL", line, prices={"over": 1.9, "under": 1.8}),
+            q("HOME_HANDICAP", -8.5, handicap_orientation_verified=False),
+            q("WINNER", 0.0, prices={"home": 1.3, "away": 3.4}),
+        ],
+        roster_evidence={"status": "ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE", "records": [], "source_count": 0},
+        player_input_assessment={"eligible": False, "status": "UNVERIFIED_NO_PLAYER_INPUTS",
+                                 "signals": {"S1": False, "S2": False, "S0_CAL": False}},
+        evidence_diagnostics={
+            "sources": {"status": "SOURCE_INVENTORY_ONLY", "source_count": 4,
+                        "sources": ["EUROLEAGUE_LIVE", "API_BASKETBALL", "THE_ODDS_API", "IDDAA"]},
+            "model_sources": {"status": "SINGLE_SOURCE_UNCONFIRMED", "source_count": 1,
+                              "sources": ["EUROLEAGUE_LIVE"]},
+            "roster": {"outcome": "COMPLETED"},
+            "rotation": {"outcome": "NOT_RUN_NO_CANDIDATES"},
+            "market": {
+                "stage": "MARKET_QUOTES", "status": "VERIFIED_PREMATCH_QUOTES", "outcome": "VERIFIED",
+                "accepted": 3, "rejected": 0, "iddaa_status": "IDDAA_QUOTES_VERIFIED",
+                "provider_status": "LEAGUE_NOT_AVAILABLE_FROM_PROVIDER", "auth_fallback_status": "NOT_RECORDED",
+                "source_summary": {"status": "SINGLE_SOURCE_UNCONFIRMED", "source_count": 1, "sources": ["IDDAA"]},
+                "market_state": {"status": "TEK KAYNAK", "line_consensus_status": "SINGLE_SOURCE_UNCONFIRMED",
+                                 "full_game_total_and_home_handicap": "TEK KAYNAK",
+                                 "full_game_pair_provider_count": 1, "full_game_pair_providers": ["IDDAA"]},
+            },
+        },
+    )
+
+
+class TotalDirectionTests(unittest.TestCase):
+    def test_total_direction_is_shown_from_the_recorded_verified_total(self):
+        cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
+        self.assertIn("Piyasa toplam farkı: +2.57 sayı · MODEL ÜST TARAFINDA · TEK KAYNAK (IDDAA) · KALİBRE DEĞİL",
+                      cards[0])
+        self.assertIn("Toplam · Model 176.07 | Piyasa (IDDAA) 173.50 | Fark +2.57", cards[3])
+        self.assertIn("Yön: MODEL ÜST TARAFINDA · TEK KAYNAK · KALİBRE DEĞİL", cards[3])
+        self.assertIn("No-vig ÜST: %48.8 (1 eşleşmiş fiyat çifti · tek pazar)", cards[3])
+        self.assertIn("LEAN — PLAY DEĞİL · NOT_CALIBRATED", cards[3])
+        self.assertIn("Karar kapısı: LEAN — PLAY DEĞİL · NOT_CALIBRATED", cards[0])
+        self.assertNotIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
+
+    def test_alt_and_equal(self):
+        self.assertIn("MODEL ALT TARAFINDA", _five_card_blocks(iddaa_snapshot(model_total=170.0), TIMELINE)[0])
+        self.assertIn("Fark -3.50", _five_card_blocks(iddaa_snapshot(model_total=170.0), TIMELINE)[3])
+        equal = _five_card_blocks(iddaa_snapshot(model_total=173.5), TIMELINE)
+        self.assertIn("Piyasa toplam farkı: +0.00 sayı · EŞİT", equal[0])
+        self.assertIn("Yön: EŞİT", equal[3])
+
+    def test_handicap_side_is_never_derived_from_unverified_orientation(self):
+        cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
+        self.assertIn("Piyasa handikap tarafı: İddaa handikap yönü doğrulanmadı · taraf türetilmedi.", cards[0])
+        self.assertIn("Handikap karşılaştırması: İddaa handikap yönü doğrulanmadı; taraf türetilmedi.", cards[3])
+        self.assertIn("No-vig ev handikap: VERİ YOK", cards[3])
+        for text in cards[0] + cards[3], _sections(iddaa_snapshot(), TIMELINE)["market"]:
+            self.assertNotIn("EV sahibi taraf", text)
+            self.assertNotIn("DEPLASMAN taraf", text)
+
+    def test_detail_and_summary_show_the_same_numbers(self):
+        market = _sections(iddaa_snapshot(), TIMELINE)["market"]
+        self.assertIn("Toplam · Model 176.07 | Piyasa (IDDAA) 173.50 | Fark +2.57 · Yön: MODEL ÜST TARAFINDA", market)
+        self.assertIn("Handikap: İddaa handikap yönü doğrulanmadı; taraf türetilmedi.", market)
+        self.assertIn("No-vig toplam ÜST p_fair: %48.8 (1 eşleşmiş fiyat çifti)", market)
+        self.assertIn("Model − piyasa toplam farkı: +2.57 sayı", market)
+
+    def test_nothing_is_shown_without_a_recorded_total_or_quotes_or_on_conflict(self):
+        no_total = iddaa_snapshot()
+        no_total["prediction"]["multilayer"]["market_decision"]["market_total"] = None
+        no_quotes = iddaa_snapshot()
+        no_quotes["market_snapshot"] = []
+        no_quotes["evidence_diagnostics"]["market"]["market_state"] = {"status": "VERİ YOK", "line_consensus_status": "VERİ YOK"}
+        conflict = iddaa_snapshot()
+        conflict["evidence_diagnostics"]["market"]["market_state"]["status"] = "ÇELİŞKİ"
+        handicap_only = iddaa_snapshot()
+        handicap_only["market_snapshot"] = handicap_only["market_snapshot"][1:]
+        for snap in (no_total, no_quotes, conflict, handicap_only):
+            cards = _five_card_blocks(snap, TIMELINE)
+            self.assertIn("Piyasa toplam yönü: VERİ YOK", cards[0])
+            self.assertIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
+            self.assertIn("No-vig ÜST: VERİ YOK", cards[3])
+            self.assertNotIn("TARAFINDA", cards[0] + cards[3])
+
+
+class SourceCountTests(unittest.TestCase):
+    def test_delivered_sources_are_separate_from_the_queried_inventory(self):
+        card5 = _five_card_blocks(iddaa_snapshot(), TIMELINE)[4]
+        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", card5)
+        self.assertIn("Sorgulanan kaynak envanteri: 4/16 · EUROLEAGUE_LIVE, API_SPORTS, THE_ODDS_API, IDDAA"
+                      " · veri vermeyenler dahil; bağımsız doğrulama değildir", card5)
+        self.assertNotIn("Aktif kanıt kapsamı", card5)
+        audit = _sections(iddaa_snapshot(), TIMELINE)["audit"]
+        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", audit)
+
+    def test_endpoints_and_wrappers_of_one_upstream_count_once(self):
+        snap = iddaa_snapshot()
+        snap["evidence_diagnostics"]["sources"]["sources"] = [
+            "EUROLEAGUE_LIVE", "API-LIVE.EUROLEAGUE.NET", "ESPN", "SITE.API.ESPN.COM",
+            "SPORTS.CORE.API.ESPN.COM", "API_BASKETBALL", "V1.BASKETBALL.API-SPORTS.IO", "IDDAA"]
+        snap["evidence_diagnostics"]["model_sources"]["sources"] = ["EUROLEAGUE_LIVE", "API-LIVE.EUROLEAGUE.NET"]
+        card5 = _five_card_blocks(snap, TIMELINE)[4]
+        self.assertIn("Sorgulanan kaynak envanteri: 4/16 · EUROLEAGUE_LIVE, ESPN, API_SPORTS, IDDAA", card5)
+        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", card5)
+
+
+class LabelCleanupTests(unittest.TestCase):
+    def test_odds_api_status_is_named_and_fallback_shown_only_on_auth_failure(self):
+        market = _sections(iddaa_snapshot(), TIMELINE)["market"]
+        self.assertIn("The Odds API durumu: LEAGUE_NOT_AVAILABLE_FROM_PROVIDER", market)
+        self.assertNotIn("sağlayıcı durumu:", market)
+        self.assertNotIn("yedek anahtar durumu", market)
+        self.assertNotIn("Kimlik doğrulama yedeği", market)
+
+    def test_roster_not_configured_is_stated_plainly_and_nba_pdf_lines_only_for_nba(self):
+        roster = _sections(iddaa_snapshot(), TIMELINE)["roster"]
+        self.assertIn("Kadrolar: bu lig için kadro/sakatlık kaynağı bağlı değil · oyuncu verisi toplanmadı "
+                      "(ROSTER_SOURCE_NOT_CONFIGURED_FOR_LEAGUE)", roster)
+        self.assertNotIn("COMPLETED", roster)
+        self.assertNotIn("Resmî PDF", roster)
+        self.assertNotIn("Resmî kaynak aşaması", roster)
+        nba = iddaa_snapshot(league="NBA")
+        nba["roster_evidence"]["status"] = "CURRENT_SOURCE_OBSERVATIONS"
+        nba_roster = _sections(nba, TIMELINE)["roster"]
+        self.assertIn("Resmî PDF: PDF_NOT_REACHED", nba_roster)
+        self.assertIn("Kadrolar: COMPLETED | CURRENT_SOURCE_OBSERVATIONS", nba_roster)
+
+    def test_archive_stamp_is_shown_in_the_archive_section_not_repeated_in_audit(self):
+        sections = _sections(iddaa_snapshot(), TIMELINE)
+        self.assertNotIn("İlk kalıcı arşiv", sections["audit"])
+        self.assertIn("🗃 İlk Tahmin — Arşiv bölümünde", sections["audit"])
+        self.assertIn("Snapshot SHA-256: ", sections["audit"])
+        self.assertIn("İlk kalıcı arşiv: 23.12.2026 19:27:43 TSİ", sections["archive"])
+        self.assertIn("Arşiv commit makbuzu: DOĞRULANDI", _five_card_blocks(iddaa_snapshot(), TIMELINE)[4])
+
+    def test_safety_labels_are_preserved(self):
+        cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
+        market = _sections(iddaa_snapshot(), TIMELINE)["market"]
+        self.assertIn("Piyasa: TEK KAYNAK", cards[3])
+        self.assertIn("NOT_CALIBRATED", cards[3])
+        self.assertIn("LEAN — PLAY DEĞİL", market)
+        self.assertIn("Bu farklar kalibre bahis olasılığı veya PLAY sinyali değildir.", market)
+        self.assertNotIn("PLAY —", " ".join(cards))
+
+
+if __name__ == "__main__":
+    unittest.main()

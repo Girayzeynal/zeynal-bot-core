@@ -256,7 +256,7 @@ class PremiumEvidenceMaturityPresentationTests(unittest.TestCase):
             auth_fallback_status="NO_APPROVED_FALLBACK_CONFIGURED")
         market=_sections(snapshot, "test")["market"]
         self.assertIn("HTTP: 401", market)
-        self.assertIn("Kimlik doğrulama yedeği: NO_APPROVED_FALLBACK_CONFIGURED", market)
+        self.assertIn("The Odds API yedek anahtar durumu: NO_APPROVED_FALLBACK_CONFIGURED", market)
         self.assertNotIn("SYNTHETIC_SECRET", market)
 
     def test_summary_includes_bettor_facing_market_state_without_inventing_lines(self):
@@ -376,7 +376,7 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
         from hybrid_engine.universal_premium_ui import _five_card_blocks
         cards=_five_card_blocks(self._espn_snapshot(),"test")
         self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL",cards[0])
-        self.assertIn("ÜST eğilimi",cards[0])
+        self.assertIn("MODEL ÜST TARAFINDA",cards[0])
         self.assertIn("DEPLASMAN taraf eğilimi",cards[0])
         self.assertIn("ESPN 205.50",cards[3])
         self.assertIn("Fark +2.50",cards[3])
@@ -602,9 +602,9 @@ class ProviderFailureFallbackDiagnosticsTests(unittest.TestCase):
         ]
         rendered = _sections(snapshot, "test")["market"]
         self.assertIn("piyasa sonucu: VERIFIED_PREMATCH_QUOTES", rendered)
-        self.assertIn("sağlayıcı durumu: AUTHENTICATION_FAILED", rendered)
+        self.assertIn("The Odds API durumu: AUTHENTICATION_FAILED", rendered)
         self.assertIn("THE_ODDS_API: AUTHENTICATION_FAILED (HTTP 401)", rendered)
-        self.assertIn("Kimlik doğrulama yedeği: NOT_RECORDED", rendered)
+        self.assertIn("The Odds API yedek anahtar durumu: NOT_RECORDED", rendered)
         self.assertIn("Piyasa: TEK KAYNAK", rendered)
 
     def test_legacy_snapshot_without_fallback_field_is_not_retroactively_relabelled(self):
@@ -613,7 +613,7 @@ class ProviderFailureFallbackDiagnosticsTests(unittest.TestCase):
         market.update(status="AUTHENTICATION_FAILED", provider_status="AUTHENTICATION_FAILED", http_status=401)
         market.pop("auth_fallback_status", None)
         rendered = _sections(snapshot, "test")["market"]
-        self.assertNotIn("Kimlik doğrulama yedeği:", rendered)
+        self.assertNotIn("yedek anahtar durumu:", rendered)
 
 
 if __name__ == "__main__":
