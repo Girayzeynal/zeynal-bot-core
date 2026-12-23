@@ -1,13 +1,35 @@
 """Atomic prediction-identity guard without changing the registered ledger protocol source."""
 from copy import deepcopy
 import json
+import logging
 
 import live_analysis_ledger as _ledger
 from live_analysis_ledger import LiveAnalysisLedger
 
+LOG = logging.getLogger(__name__)
+
 
 class IdentityGuardedLiveAnalysisLedger(LiveAnalysisLedger):
     """Production adapter that keeps identity conflict checks inside the ledger write lock."""
+
+    last_europe_refusals = ()
+
+    def reconcile(self, catalog, *, trusted_sha256):
+        # EUROLEAGUE_LIVE results go through the Europe-only writer, which selects
+        # the native row by `identifier` and refuses (per fixture, logged) an empty
+        # or non-replayable source_fixture. Every other provider (ESPN/NBA) keeps
+        # the registered LiveAnalysisLedger.reconcile unchanged.
+        validated = _ledger.validate_catalog(catalog, trusted_sha256=trusted_sha256)
+        if validated["provider"] != "EUROLEAGUE_LIVE":
+            return super().reconcile(catalog, trusted_sha256=trusted_sha256)
+        from hybrid_engine.europe_result_writer import reconcile_validated
+        refusals = []
+        inserted = reconcile_validated(self, validated, trusted_sha256=trusted_sha256, refusals=refusals)
+        self.last_europe_refusals = tuple(refusals)
+        for item in refusals:
+            LOG.warning("EUROPE_RESULT_NOT_WRITTEN league=%s fixture=%s reason=%s",
+                        item["league"], item["fixture_id"], item["reason"])
+        return inserted
 
     def commit(self, payload):
         p = deepcopy(payload)
