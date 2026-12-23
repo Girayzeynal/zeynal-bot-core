@@ -532,10 +532,21 @@ class Bulletin:
                                      'İddaa · '+league+' için eşleşmiş maç öncesi toplam baremi bulunamadı.')
             if int(self.clock()) >= min(e['start'] for e in observed):
                 return self._outcome('IDDAA_PREMATCH_CUTOFF', 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.')
-            from hybrid_engine.iddaa_comparison import first_path, indexable, remember
-            if first_only and not any(indexable(e, now) and not first_path(self.root, league, e).exists()
-                                      for e in observed):
-                return 'İddaa · Kaydedilecek yeni ilk yarı baremi yok.'
+            # The optional first-line comparison index (hybrid_engine.iddaa_comparison) was
+            # never shipped with this release; importing it unconditionally raised
+            # ModuleNotFoundError on every matched fixture and dropped all İddaa quotes.
+            # The index only serves the background first-half capture, not quotes.
+            try:
+                from hybrid_engine.iddaa_comparison import first_path, indexable, remember
+            except ImportError:
+                first_path = indexable = remember = None
+            if first_only:
+                if indexable is None:
+                    return self._outcome('IDDAA_COMPARISON_INDEX_NOT_INSTALLED',
+                                         'İddaa · İlk yarı karşılaştırma dizini bu sürümde yok.')
+                if not any(indexable(e, now) and not first_path(self.root, league, e).exists()
+                           for e in observed):
+                    return 'İddaa · Kaydedilecek yeni ilk yarı baremi yok.'
             record = dict(platform='İddaa', league=league, url=EVENTS, observed_at_utc=stamp,
                           price_published_at_utc=None, opening_verified=False, events=observed,
                           fixture_id=ctx['fixture_id'] if ctx else None, source_sha256={'competitions': cp, 'market_definitions': mp, 'events': bp})
@@ -545,7 +556,8 @@ class Bulletin:
             if not target.exists() and sum(1 for _ in self.root.glob('bulletin-*.json')) >= 2048:
                 return self._outcome('IDDAA_LOCAL_ARCHIVE_CAPACITY', 'İddaa · Gözlem arşivinin kapasitesi doldu.')
             publish_json(target, record)
-            remember(self.root, record, pin, int(self.clock()))
+            if remember is not None:
+                remember(self.root, record, pin, int(self.clock()))
             out = ['🇹🇷 <b>İddaa · '+league+' basketbol bülteni</b>', 'Okuma '+tsi(stamp),
                    'İlk açılış ve fiyat yayın saati bilinmiyor.']
             shown = 0
