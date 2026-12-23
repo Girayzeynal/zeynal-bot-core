@@ -34,8 +34,15 @@ class ExplicitIddaaNameTests(TestCase):
         return dict(d=d, hn=home, an=away)
 
     def test_table_holds_exactly_the_two_observed_labels(self):
-        self.assertEqual(IDDAA_OFFICIAL_NAMES, {('EUROCUP', 'Napoli Basket'): 'Napoli Basketball',
-                                                ('EUROCUP', 'BC Siauliai'): 'Siauliai Basketball'})
+        self.assertEqual(IDDAA_OFFICIAL_NAMES, {
+            ('EUROCUP', 'Napoli Basket'): 'Napoli Basketball',
+            ('EUROCUP', 'BC Siauliai'): 'Siauliai Basketball',
+            ('EUROCUP', 'Rigas Zelli'): 'Riga Zelli',
+            ('EUROCUP', 'Hapoel Jerusalem'): 'Hapoel Midtown Jerusalem',
+            ('EUROCUP', 'Olimp Ljubljana'): 'Cedevita Olimpija Ljubljana',
+            ('EUROCUP', 'Reyer Venezia'): 'Umana Reyer Venice',
+            ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
+            ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade'})
 
     def test_observed_bulletin_fixtures_now_match_with_the_verified_catalog(self):
         ctx = self.ctx(TOFAS, NAPOLI)
@@ -69,6 +76,7 @@ class ExplicitIddaaNameTests(TestCase):
         ctx = dict(self.ctx(TOFAS, NAPOLI), league='EUROLEAGUE')
         self.assertIsNone(ib._IDDAA_OFFICIAL_KEYS.get(('EUROLEAGUE', 'napolibasket')))
         self.assertFalse(matching(self.event('Tofaş', 'Napoli Basket'), ctx))
+        self.assertIsNone(ib._IDDAA_OFFICIAL_KEYS.get(('EUROCUP', 'bcdubai')))
 
     def test_ambiguous_or_refused_catalog_resolution_rejects_the_match(self):
         ctx = self.ctx(TOFAS, NAPOLI)
@@ -143,3 +151,48 @@ class ExhaustiveSideTests(TestCase):
                     checked += 3
         self.assertEqual(checked, 32 * 31 * 2 * 3)
         self.assertEqual(accepted, 2 * 31 * 2)   # each label: 31 fixtures at home + 31 away
+
+
+class AllLabelsSideTests(TestCase):
+    """Every table label, in its own league: binds its own club against every opponent on
+    either side, and never stands in for any other club of that league on either side."""
+
+    def setUp(self):
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        emi.clear_cache()
+        self.addCleanup(emi.clear_cache)
+
+    def test_every_label_binds_only_its_own_club(self):
+        from tests.test_europe_market_identity import official_receipts
+        source = ClubSource()
+        expected = {('EUROCUP', 'Napoli Basket'): 'NAP', ('EUROCUP', 'BC Siauliai'): 'SIA',
+                    ('EUROCUP', 'Rigas Zelli'): 'RIG', ('EUROCUP', 'Hapoel Jerusalem'): 'JER',
+                    ('EUROCUP', 'Olimp Ljubljana'): 'LJU', ('EUROCUP', 'Reyer Venezia'): 'VNC',
+                    ('EUROLEAGUE', 'BC Dubai'): 'DUB', ('EUROLEAGUE', 'Kızıl Yıldız'): 'RED'}
+        self.assertEqual(set(expected), set(IDDAA_OFFICIAL_NAMES))
+        accepted = 0
+        for (league, label), own in expected.items():
+            clubs = {c['code']: c['name'] for c in
+                     official_receipts(league=league)['clubs']['document']['data']}
+            self.assertIn(own, clubs)
+
+            def ctx(h, a):
+                return with_official_catalog(target((h, clubs[h]), (a, clubs[a]), start=START, league=league),
+                                             fetcher=source, clock=lambda: NOW)
+            others = sorted(c for c in clubs if c != own)
+            for opp in others:                         # own club vs every opponent, both sides
+                home = ctx(own, opp)
+                away = ctx(opp, own)
+                self.assertTrue(matching(dict(d=START, hn=label, an=clubs[opp]), home), (label, opp))
+                self.assertTrue(matching(dict(d=START, hn=clubs[opp], an=label), away), (label, opp))
+                self.assertFalse(matching(dict(d=START, hn=clubs[opp], an=label), home), (label, opp))
+                self.assertFalse(matching(dict(d=START, hn=label, an=clubs[opp]), away), (label, opp))
+                accepted += 2
+            for wrong in others:                       # label never stands in for another club
+                foil = others[0] if wrong != others[0] else others[1]
+                pair = ctx(wrong, foil)
+                self.assertFalse(matching(dict(d=START, hn=label, an=clubs[foil]), pair), (label, wrong))
+                self.assertFalse(matching(dict(d=START, hn=clubs[foil], an=label), ctx(foil, wrong)), (label, wrong))
+        self.assertEqual(accepted, 2 * (6 * 31 + 2 * 19))
