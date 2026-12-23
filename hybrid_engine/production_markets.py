@@ -28,6 +28,12 @@ def iddaa_quotes(record,ctx,target,now):
         record.get('fixture_id')!=target['fixture_id'] or len(record.get('events',[]))!=1):
         raise ValueError('IDDAA_FIXTURE_BINDING')
     e=record['events'][0];stamp=record['observed_at_utc']
+    if isinstance(ctx,dict) and ctx.get('league') in ('EUROLEAGUE','EUROCUP') and ctx.get('european_team_catalog') is None:
+        # Re-check with the same verified official club catalog Bulletin.review matched with
+        # (shared 240 s cache, no extra fetch). Without it, an event review accepted by
+        # official alias was dropped here by exact-name comparison. Payloads use target only.
+        from hybrid_engine.europe_market_identity import with_official_catalog
+        ctx=with_official_catalog(ctx)
     if not matching(dict(d=e['start'],hn=e['home'],an=e['away']),ctx) or type(stamp) is not int or not 0<=now-stamp<60:
         raise ValueError('IDDAA_FIXTURE_OR_CLOCK')
     out=[]

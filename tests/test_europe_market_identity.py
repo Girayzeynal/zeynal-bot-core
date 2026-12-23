@@ -364,3 +364,71 @@ class OptInTests(TestCase):
         self.assertIn('enable_live_catalog(_catalog_fetch)', body)
         self.assertLess(body.index("app.bot_data['verified_analysis_service']=production_service()"),
                         body.index('enable_live_catalog(_catalog_fetch)'))
+
+
+class IddaaQuoteTests(TestCase):
+    """İddaa quotes must survive the second, exact check in production_markets.iddaa_quotes.
+
+    Uses the real clock: with_official_catalog and the official registry read it directly.
+    """
+
+    def setUp(self):
+        import time
+        self.now = int(time.time())
+        self.start = self.now + 7200
+        self.source = ClubSource()
+        self.source.docs = {k: dict(v, observed_at_utc=self.now - 1, ingested_at_utc=self.now)
+                            for k, v in self.source.docs.items()}
+        emi.enable_live_catalog(self.source)
+        self.addCleanup(emi.disable_live_catalog)
+        self.ctx = target(start=self.start)
+        self.ctx.update(home_team_id='DUB', away_team_id='PAN', prediction_generated_at_utc=self.now)
+
+    def record(self, home='Dubai Basketball', away='Panathinaikos'):
+        return dict(platform='İddaa', league='EUROLEAGUE', fixture_id=self.ctx['fixture_id'], observed_at_utc=self.now,
+                    events=[dict(start=self.start, home=home, away=away, normalized_markets=[
+                        dict(market='TOTAL', period='FULL', line=170.5, prices=dict(over=1.85, under=1.85),
+                             include_overtime=True, native_market_id=1)])])
+
+    def test_provider_names_survive_the_second_check(self):
+        from hybrid_engine.production_markets import iddaa_quotes
+        rows = iddaa_quotes(self.record(), self.ctx, self.ctx, self.now)
+        self.assertEqual([(r['payload']['market'], r['payload']['line']) for r in rows], [('TOTAL', 170.5)])
+        self.assertNotIn('european_team_catalog', rows[0]['payload'])     # payload is built from target only
+        self.assertNotIn('european_team_catalog', self.ctx)                # caller context unchanged
+
+    def test_without_catalog_or_with_unofficial_names_quotes_are_refused(self):
+        from hybrid_engine.production_markets import iddaa_quotes
+        with self.assertRaisesRegex(ValueError, 'IDDAA_FIXTURE_OR_CLOCK'):
+            iddaa_quotes(self.record(home='Dubai Basketball Club'), self.ctx, self.ctx, self.now)
+        emi.disable_live_catalog()
+        with self.assertRaisesRegex(ValueError, 'IDDAA_FIXTURE_OR_CLOCK'):          # behaviour before the catalog
+            iddaa_quotes(self.record(), self.ctx, self.ctx, self.now)
+
+    def test_analyze_market_path_admits_iddaa_quotes_with_one_catalog_fetch(self):
+        import verified_analysis as va
+        record = self.record()
+
+        class Bulletin:
+            last_failure = None
+
+            def review(inner, league, ctx, return_observation=False):
+                # The real Bulletin.review matches with its own catalog copy; the caller's ctx stays bare.
+                from hybrid_engine.iddaa_bulletin import matching
+                checked = with_official_catalog(ctx)
+                assert matching(dict(d=self.start, hn='Dubai Basketball', an='Panathinaikos'), checked)
+                return dict(record, observed_at_utc=int(__import__('time').time()))
+
+        market_target = {k: self.ctx[k] for k in ('league', 'season', 'fixture_id', 'fixture_start_utc', 'home', 'away',
+                                                  'home_team_id', 'away_team_id')}
+        market_target.update(provider_fixture_ids={}, model_version='TEST', model_digest=va.MODEL_DIGEST,
+                             input_clocks=[dict(provider='EUROLEAGUE_LIVE', observed_at_utc=self.now - 60,
+                                                ingested_at_utc=self.now - 60)])
+        with TemporaryDirectory() as tmp, \
+                patch('hybrid_engine.provider_access.shared_provider_access',
+                      return_value=ProviderAccess({}, getter=lambda *a, **k: None)):
+            evidence = va._collect_market_evidence(market_target, Bulletin(), ())
+        self.assertEqual(evidence['diagnostics']['iddaa_status'], 'IDDAA_QUOTES_VERIFIED', evidence['diagnostics'])
+        self.assertEqual([(q['payload']['source_provider'], q['payload']['line']) for q in evidence['quotes']],
+                         [('IDDAA', 170.5)])
+        self.assertEqual(len(self.source.calls), 2)                        # season + clubs, shared by both checks
