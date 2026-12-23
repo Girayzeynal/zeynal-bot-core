@@ -172,6 +172,10 @@ class NBAReplayReadOnlyReports:
 
 def install_isolated_services(app,archive,data_directory,*,chat_id,transport=None,nba_service=None,decision_layer=False,audit_report=None,nba_replay=None,replay_only=False,forward_el=None,provider_bridge=None,roster_review=None,europe_directory=None):
     if replay_only and (nba_service is not None or forward_el is not None or europe_directory is not None):raise ValueError('REPLAY_ONLY_FORBIDS_LIVE_NBA_SERVICE')
+    # This harness installs its own report readers below; the production /accuracy
+    # reader main() wires to /data must not bypass them, so /accuracy falls back to
+    # the harness's ledger_reports exactly as before.
+    app.bot_data.pop('accuracy_reports',None)
     if nba_replay is None and nba_service is None:
         from hybrid_engine.nba_replay import NBAReplayArchive
         nba_replay=NBAReplayArchive()
