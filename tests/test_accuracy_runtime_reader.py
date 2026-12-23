@@ -196,3 +196,76 @@ class WiringTests(TestCase):
         self.assertIn('from hybrid_engine.runtime_reports import production_reports as accuracy_reports', source)
         self.assertIn("app.bot_data['ledger_reports'] = production_reports()", source)
         self.assertIn('from ledger_reports import accuracy_command, compare_command, production_reports', source)
+
+
+class PeriodShapeValidationTests(TestCase):
+    """Stored period dicts are reshaped only when exactly well-formed; otherwise fail closed."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_valid_dict_none_and_existing_matrix_behaviour_are_preserved(self):
+        from hybrid_engine.runtime_reports import _period_matrix
+        self.assertEqual(_period_matrix(DICT_PERIODS['quarters'], 4, 'Q'), MATRIX_PERIODS['quarters'])
+        self.assertEqual(_period_matrix(DICT_PERIODS['halves'], 2, 'H'), MATRIX_PERIODS['halves'])
+        self.assertIsNone(_period_matrix(None, 4, 'Q'))
+        matrix = MATRIX_PERIODS['quarters']
+        self.assertIs(_period_matrix(matrix, 4, 'Q'), matrix)                 # untouched, pinned metrics validate
+
+    def test_malformed_dicts_fail_closed_with_a_stable_code(self):
+        from hybrid_engine.runtime_reports import _period_matrix
+        good = dict(home=[27.5, 27.0, 28.0, 27.5], away=[25.0, 24.5, 25.5, 25.0])
+        cases = {
+            'missing away': dict(home=good['home']),
+            'extra key': dict(good, total=[1, 2, 3, 4]),
+            'short list': dict(good, home=good['home'][:3]),
+            'long list not truncated': dict(good, away=good['away'] + [1.0]),
+            'not a list': dict(good, home='27,27,28,27'),
+            'string value': dict(good, home=[27.5, '27', 28.0, 27.5]),
+            'boolean value': dict(good, away=[True, 24.5, 25.5, 25.0]),
+            'nan': dict(good, home=[float('nan'), 27.0, 28.0, 27.5]),
+            'infinite': dict(good, away=[float('inf'), 24.5, 25.5, 25.0]),
+            'negative': dict(good, home=[-1.0, 27.0, 28.0, 27.5]),
+            'none value': dict(good, away=None),
+        }
+        for name, value in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, '^REPORT_QUARTER_SHAPE_INVALID$'):
+                    _period_matrix(value, 4, 'REPORT_QUARTER_SHAPE_INVALID')
+        with self.assertRaisesRegex(ValueError, '^REPORT_HALF_SHAPE_INVALID$'):
+            _period_matrix(dict(home=[54.5, 55.5, 1.0], away=[49.5, 50.5]), 2, 'REPORT_HALF_SHAPE_INVALID')
+
+    def test_malformed_stored_quarters_reject_the_report_with_the_code(self):
+        bad = dict(quarters=dict(home=[27.5, 27.0, 28.0, 27.5, 0.0], away=[25.0, 24.5, 25.5, 25.0]))
+        path = ledger(self.dir / 'bad.sqlite', bad)
+        with self.assertRaisesRegex(ValueError, 'REPORT_QUARTER_SHAPE_INVALID'):
+            RuntimeLedgerReports(path).read('NBA')
+        bad_halves = dict(quarters=DICT_PERIODS['quarters'], halves=dict(home=[54.5], away=[49.5, 50.5]))
+        path = ledger(self.dir / 'bad_halves.sqlite', bad_halves)
+        with self.assertRaisesRegex(ValueError, 'REPORT_HALF_SHAPE_INVALID'):
+            RuntimeLedgerReports(path).read('NBA')
+
+    def test_existing_sum_checks_still_apply_after_reshaping(self):
+        wrong_sum = dict(quarters=dict(home=[30.0, 27.0, 28.0, 27.5], away=[25.0, 24.5, 25.5, 25.0]))
+        with self.assertRaisesRegex(ValueError, 'REPORT_PERIOD_PROJECTION_CONFLICT'):
+            RuntimeLedgerReports(ledger(self.dir / 'sum.sqlite', wrong_sum)).read('NBA')
+        wrong_halves = dict(quarters=DICT_PERIODS['quarters'], halves=dict(home=[55.0, 55.0], away=[49.5, 50.5]))
+        with self.assertRaisesRegex(ValueError, 'REPORT_HALF_PROJECTION_CONFLICT'):
+            RuntimeLedgerReports(ledger(self.dir / 'halves.sqlite', wrong_halves)).read('NBA')
+
+    def test_quarters_without_halves_are_measured(self):
+        path = ledger(self.dir / 'q_only.sqlite', dict(quarters=DICT_PERIODS['quarters']))
+        report = RuntimeLedgerReports(path).read('NBA')
+        self.assertIsNone(report['forecasts'][0]['predicted_halves'])
+        self.assertIn('periods', report['groups'][0]['details'])
+
+    def test_command_reports_a_controlled_message_instead_of_crashing(self):
+        from hybrid_engine.ledger_report_diagnostics import accuracy_command
+        bad = dict(quarters=dict(home=[27.5, 27.0, 28.0], away=[25.0, 24.5, 25.5, 25.0]))
+        reader = RuntimeLedgerReports(ledger(self.dir / 'cmd.sqlite', bad))
+        sent = []
+        asyncio.run(accuracy_command(update(sent), context(accuracy_reports=reader), 'NBA'))
+        self.assertTrue(sent[0].startswith('Arşiv doğrulanamadı; performans sonucu üretilmedi. '
+                                           'Hata: REPORT_QUARTER_SHAPE_INVALID'), sent[0])
