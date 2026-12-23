@@ -54,6 +54,22 @@ class CoverageTests(TestCase):
         self.assertEqual(report['unresolved'], {'Unknown Club': 'TEAM_ALIAS_NOT_REGISTERED'})
         self.assertEqual((report['resolved_labels'], report['total_labels']), (5, 6))
 
+    def test_all_labels_from_the_23_dec_reports_now_resolve(self):
+        cup = [ev('BC Siauliai', 'Türk Telekom'), ev('Rigas Zelli', 'Hapoel Jerusalem'), ev('Tofaş', 'Napoli Basket'),
+               ev('Ratiopharm Ulm', 'PAOK'), ev('Le Mans', 'Olimp Ljubljana'), ev('Reyer Venezia', 'Maxima Roma'),
+               ev('London Lions', 'U-BT Cluj-Napoca'), ev('Tenerife', 'Frankfurt')]
+        report = self.run_cov(cup)
+        self.assertEqual((report['resolved_labels'], report['total_labels'], report['unresolved']), (16, 16, {}))
+        self.assertEqual([(r['home_code'], r['away_code']) for r in report['fixtures']],
+                         [('SIA', 'TTK'), ('RIG', 'JER'), ('BUR', 'NAP'), ('ULM', 'PAO'), ('LEM', 'LJU'),
+                          ('VNC', 'MRO'), ('LLI', 'CLU'), ('TNF', 'FRA')])
+        league = [ev('BC Dubai', 'Panathinaikos'), ev('Zalgiris Kaunas', 'Valencia Basket'), ev('Kızıl Yıldız', 'Baskonia'),
+                  ev('Maccabi Tel Aviv', 'Anadolu Efes'), ev('Olimpia Milano', 'Paris')]
+        report = self.run_cov(league, league='EUROLEAGUE')
+        self.assertEqual((report['resolved_labels'], report['total_labels'], report['unresolved']), (10, 10, {}))
+        self.assertEqual([(r['home_code'], r['away_code']) for r in report['fixtures']],
+                         [('DUB', 'PAN'), ('ZAL', 'PAM'), ('RED', 'BAS'), ('TEL', 'IST'), ('MIL', 'PRS')])
+
     def test_no_generic_or_fuzzy_resolution(self):
         report = self.run_cov([ev('Basket Napoli', 'KK Siauliai'), ev('Napoli Bask', 'Siauliai BC')])
         self.assertEqual(report['resolved_labels'], 0)
