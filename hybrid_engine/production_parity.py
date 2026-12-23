@@ -34,7 +34,11 @@ async def _send(update, value):
 
 def _reader(context, *, accuracy=False):
     state = context.application.bot_data
-    reader = (state.get("accuracy_reports") if accuracy else None) or state.get("ledger_reports")
+    # accuracy=True prefers the installed accuracy reader; fallback only if none
+    # was installed at all (never by truthiness). Other reads keep the pinned reader.
+    reader = state.get("accuracy_reports") if accuracy else None
+    if reader is None:
+        reader = state.get("ledger_reports")
     if reader is None:
         raise ValueError("PRODUCTION_LEDGER_NOT_CONFIGURED")
     return reader

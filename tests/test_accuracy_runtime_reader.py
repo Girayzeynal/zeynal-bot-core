@@ -166,6 +166,19 @@ class WiringTests(TestCase):
         asyncio.run(accuracy_command(update(sent), context(ledger_reports=pinned), 'NBA'))
         self.assertEqual(pinned.calls, [('NBA', None)])
 
+    def test_installed_accuracy_reader_is_used_even_if_falsey(self):
+        from hybrid_engine import production_parity as parity
+        from hybrid_engine.ledger_report_diagnostics import accuracy_command
+
+        class Falsey(Reader):
+            def __bool__(self):
+                return False
+        report = dict(status='VERIFIED_LIVE_REPORT', groups=[], forecasts=[], unique_fixtures=0, pending=0)
+        acc, pinned, sent = Falsey(report), Reader(report), []
+        asyncio.run(accuracy_command(update(sent), context(accuracy_reports=acc, ledger_reports=pinned), 'NBA'))
+        self.assertEqual((acc.calls, pinned.calls), ([('NBA', None)], []))
+        self.assertIs(parity._reader(context(accuracy_reports=acc, ledger_reports=pinned), accuracy=True), acc)
+
     def test_other_parity_reads_keep_the_pinned_reader(self):
         from hybrid_engine import production_parity as parity
         acc, pinned = object(), object()
