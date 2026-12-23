@@ -112,12 +112,12 @@ class TotalDirectionTests(unittest.TestCase):
 class SourceCountTests(unittest.TestCase):
     def test_delivered_sources_are_separate_from_the_queried_inventory(self):
         card5 = _five_card_blocks(iddaa_snapshot(), TIMELINE)[4]
-        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", card5)
+        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", card5)
         self.assertIn("Sorgulanan kaynak envanteri: 4/16 · EUROLEAGUE_LIVE, API_SPORTS, THE_ODDS_API, IDDAA"
                       " · veri vermeyenler dahil; bağımsız doğrulama değildir", card5)
         self.assertNotIn("Aktif kanıt kapsamı", card5)
         audit = _sections(iddaa_snapshot(), TIMELINE)["audit"]
-        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", audit)
+        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", audit)
 
     def test_endpoints_and_wrappers_of_one_upstream_count_once(self):
         snap = iddaa_snapshot()
@@ -127,7 +127,7 @@ class SourceCountTests(unittest.TestCase):
         snap["evidence_diagnostics"]["model_sources"]["sources"] = ["EUROLEAGUE_LIVE", "API-LIVE.EUROLEAGUE.NET"]
         card5 = _five_card_blocks(snap, TIMELINE)[4]
         self.assertIn("Sorgulanan kaynak envanteri: 4/16 · EUROLEAGUE_LIVE, ESPN, API_SPORTS, IDDAA", card5)
-        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", card5)
+        self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", card5)
 
 
 class LabelCleanupTests(unittest.TestCase):
@@ -171,3 +171,92 @@ class LabelCleanupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeliveredMeaningTests(unittest.TestCase):
+    def test_count_is_distinct_upstreams_with_roles_not_independent_market_providers(self):
+        card5 = _five_card_blocks(iddaa_snapshot(), TIMELINE)[4]
+        self.assertIn("farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", card5)
+        two_books = iddaa_snapshot()
+        two_books["market_snapshot"].append({"payload": dict(source_provider="ESPN", period="FULL", market="TOTAL",
+                                                             line=173.5, fixture_id="fx", fixture_start_utc=2000)})
+        self.assertIn("Veri veren kaynaklar: 3 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa), ESPN (piyasa)"
+                      " · farklı veri türleri; bağımsız piyasa sağlayıcısı: 2",
+                      _five_card_blocks(two_books, TIMELINE)[4])
+        history_only = iddaa_snapshot()
+        history_only["market_snapshot"] = []
+        self.assertIn("Veri veren kaynaklar: 1 · EUROLEAGUE_LIVE (geçmiş) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 0",
+                      _five_card_blocks(history_only, TIMELINE)[4])
+
+
+class LegacyArchiveTests(unittest.TestCase):
+    """Older records: missing or inconsistent fields must never be completed into a direction."""
+
+    def assert_no_direction(self, snap):
+        cards = _five_card_blocks(snap, TIMELINE)
+        market = _sections(snap, TIMELINE)["market"]
+        for text in (cards[0], cards[3], market):
+            self.assertNotIn("TARAFINDA", text)
+            self.assertNotIn("Yön: EŞİT", text)
+            self.assertNotIn("Piyasa (IDDAA) ", text)
+        self.assertIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
+
+    def test_record_without_a_recorded_market_total(self):
+        snap = iddaa_snapshot()
+        del snap["prediction"]["multilayer"]["market_decision"]["market_total"]
+        self.assert_no_direction(snap)
+
+    def test_record_without_multilayer_or_decision(self):
+        snap = iddaa_snapshot()
+        del snap["prediction"]["multilayer"]
+        self.assert_no_direction(snap)
+        snap = iddaa_snapshot()
+        snap["prediction"]["multilayer"] = {}
+        self.assert_no_direction(snap)
+
+    def test_recorded_total_without_any_quote(self):
+        snap = iddaa_snapshot()
+        snap["market_snapshot"] = []
+        self.assert_no_direction(snap)
+        snap = iddaa_snapshot()
+        snap.pop("market_snapshot")
+        self.assert_no_direction(snap)
+
+    def test_recorded_total_not_backed_by_this_records_quotes(self):
+        snap = iddaa_snapshot()
+        snap["prediction"]["multilayer"]["market_decision"]["market_total"] = 180.0   # quotes say 173.5
+        self.assert_no_direction(snap)
+
+    def test_quote_without_numeric_line_or_missing_model_total(self):
+        snap = iddaa_snapshot()
+        snap["market_snapshot"][0]["payload"]["line"] = None
+        self.assert_no_direction(snap)
+        snap = iddaa_snapshot()
+        snap["prediction"]["total"] = None
+        self.assert_no_direction(snap)
+
+    def test_legacy_state_without_line_consensus_falls_back_without_direction(self):
+        snap = iddaa_snapshot()
+        snap["evidence_diagnostics"]["market"]["market_state"] = {}
+        snap["prediction"]["multilayer"]["market_decision"].pop("market_status")
+        self.assert_no_direction(snap)
+
+    def test_legacy_snapshot_without_diagnostics_renders_without_error(self):
+        snap = iddaa_snapshot()
+        snap.pop("evidence_diagnostics")
+        cards = _five_card_blocks(snap, TIMELINE)
+        self.assertIn("Veri veren kaynaklar: 1 · IDDAA (piyasa)", cards[4])
+        self.assertIn("Sorgulanan kaynak envanteri: VERİ YOK", cards[4])
+        _sections(snap, TIMELINE)
+
+
+class PairedLegacyTests(unittest.TestCase):
+    def test_paired_record_detail_adds_direction_only_when_quote_backed(self):
+        snap = iddaa_snapshot()
+        snap["prediction"]["multilayer"]["market_decision"].update(market_verified=True, market_total=173.5, market_spread=-8.5,
+                                                                market_implied_home_margin=8.5)
+        self.assertIn("Fark +2.57 · Yön: MODEL ÜST TARAFINDA", _sections(snap, TIMELINE)["market"])
+        snap["market_snapshot"] = [q for q in snap["market_snapshot"] if q["payload"]["market"] != "TOTAL"]
+        market = _sections(snap, TIMELINE)["market"]
+        self.assertIn("Toplam · Model 176.07 | Piyasa medyanı 173.50", market)
+        self.assertNotIn("TARAFINDA", market)

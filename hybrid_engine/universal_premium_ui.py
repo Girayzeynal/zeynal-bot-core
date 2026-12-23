@@ -118,11 +118,25 @@ def _delivered_text(snapshot):
     roles = _delivered_sources(snapshot)
     if not roles:
         return "VERİ YOK"
-    return f"{len(roles)} · " + ", ".join(html.escape(name) + " (" + "/".join(r) + ")" for name, r in roles.items())
+    market = sum(1 for r in roles.values() if "piyasa" in r)
+    return (f"{len(roles)} · " + ", ".join(html.escape(name) + " (" + "/".join(r) + ")" for name, r in roles.items())
+            + f" · farklı veri türleri; bağımsız piyasa sağlayıcısı: {market}")
 
 
 def _direction_text(delta):
     return "MODEL ÜST TARAFINDA" if delta > 0 else "MODEL ALT TARAFINDA" if delta < 0 else "EŞİT"
+
+
+def _recorded_total_is_quote_backed(snapshot, line):
+    """True only if this record's own full-game total quotes have the recorded median line."""
+    from statistics import median
+    lines = []
+    for quote in snapshot.get("market_snapshot") or []:
+        payload = (quote.get("payload") or {}) if isinstance(quote, dict) else {}
+        if (payload.get("period") == "FULL" and payload.get("market") == "TOTAL"
+                and type(payload.get("line")) in (int, float)):
+            lines.append(float(payload["line"]))
+    return bool(lines) and type(line) in (int, float) and abs(median(lines) - float(line)) <= 1e-6
 
 
 def _total_only_view(snapshot, model_total):
@@ -136,14 +150,19 @@ def _total_only_view(snapshot, model_total):
     if (type(model_total) not in (int, float) or type(line) not in (int, float)
             or _canonical_market_label(snapshot) not in _SUMMARY_MARKET_LABELS):
         return None
-    providers = []
+    providers, lines = [], []
     for quote in snapshot.get("market_snapshot") or []:
         payload = (quote.get("payload") or {}) if isinstance(quote, dict) else {}
-        if payload.get("period") == "FULL" and payload.get("market") == "TOTAL" and payload.get("source_provider"):
+        if (payload.get("period") == "FULL" and payload.get("market") == "TOTAL" and payload.get("source_provider")
+                and type(payload.get("line")) in (int, float)):
+            lines.append(float(payload["line"]))
             up = _upstream(payload["source_provider"])
             if up not in providers:
                 providers.append(up)
-    if not providers:
+    # The recorded consensus must be backed by this record's own total quotes
+    # (same median rule as market_consensus); otherwise nothing is derived.
+    from statistics import median
+    if not providers or abs(median(lines) - float(line)) > 1e-6:
         return None
     delta = float(model_total) - float(line)
     return dict(line=float(line), delta=delta, direction=_direction_text(delta), providers=providers,
@@ -422,8 +441,10 @@ def _sections(snapshot, timeline_info):
             "Piyasa: " + html.escape(str(market_label)),
         ]
         if market_verified and all(type(v) in (int, float) for v in (model_total, model_spread, market_total, market_spread)):
+            backed = _recorded_total_is_quote_backed(snapshot, market_total)
             market_lines.append(f"Toplam · Model {model_total:.2f} | Piyasa medyanı {market_total:.2f}"
-                                f" | Fark {model_total-market_total:+.2f} · Yön: {_direction_text(model_total-market_total)}")
+                                + (f" | Fark {model_total-market_total:+.2f} · Yön: {_direction_text(model_total-market_total)}"
+                                   if backed else ""))
             implied_margin = market_decision.get("market_implied_home_margin")
             market_lines.append(
                 f"Ev marjı (ev−dep) · Model {model_spread:+.2f}"
