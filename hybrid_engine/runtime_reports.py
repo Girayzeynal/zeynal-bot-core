@@ -80,7 +80,13 @@ def _period_matrix(value, rows, code):
         if not isinstance(values, (list, tuple)) or len(values) != rows:
             raise ValueError(code)
         for v in values:
-            if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+            if type(v) not in (int, float) or v < 0:
+                raise ValueError(code)
+            try:
+                finite = math.isfinite(v)
+            except OverflowError:            # an int too large for a float
+                raise ValueError(code) from None
+            if not finite:
                 raise ValueError(code)
         sides.append(values)
     return [[sides[0][i], sides[1][i]] for i in range(rows)]

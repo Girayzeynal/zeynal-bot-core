@@ -228,6 +228,7 @@ class PeriodShapeValidationTests(TestCase):
             'nan': dict(good, home=[float('nan'), 27.0, 28.0, 27.5]),
             'infinite': dict(good, away=[float('inf'), 24.5, 25.5, 25.0]),
             'negative': dict(good, home=[-1.0, 27.0, 28.0, 27.5]),
+            'int too large for a float': dict(good, away=[10**10000, 24.5, 25.5, 25.0]),
             'none value': dict(good, away=None),
         }
         for name, value in cases.items():
@@ -236,6 +237,10 @@ class PeriodShapeValidationTests(TestCase):
                     _period_matrix(value, 4, 'REPORT_QUARTER_SHAPE_INVALID')
         with self.assertRaisesRegex(ValueError, '^REPORT_HALF_SHAPE_INVALID$'):
             _period_matrix(dict(home=[54.5, 55.5, 1.0], away=[49.5, 50.5]), 2, 'REPORT_HALF_SHAPE_INVALID')
+        with self.assertRaisesRegex(ValueError, '^REPORT_HALF_SHAPE_INVALID$'):
+            _period_matrix(dict(home=[10**10000, 55.5], away=[49.5, 50.5]), 2, 'REPORT_HALF_SHAPE_INVALID')
+        self.assertEqual(_period_matrix(dict(home=[27, 27, 28, 28], away=[25, 25, 25, 25]), 4, 'Q'),
+                         [[27, 25], [27, 25], [28, 25], [28, 25]])           # ordinary ints still accepted as-is
 
     def test_malformed_stored_quarters_reject_the_report_with_the_code(self):
         bad = dict(quarters=dict(home=[27.5, 27.0, 28.0, 27.5, 0.0], away=[25.0, 24.5, 25.5, 25.0]))
