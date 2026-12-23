@@ -295,7 +295,8 @@ def cohort_inventory(service):
 
 async def accuracy_command(update, context, league=None):
     """Accuracy reply wrapper with safe failure telemetry and separate inventory."""
-    reader = context.application.bot_data.get("ledger_reports")
+    state = context.application.bot_data
+    reader = state.get("accuracy_reports") or state.get("ledger_reports")
     if reader is None:
         exc = ValueError("PRODUCTION_LEDGER_NOT_CONFIGURED")
         code, stage = report_failure(exc)

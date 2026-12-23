@@ -32,15 +32,16 @@ async def _send(update, value):
         await message.reply_text(part, parse_mode=None, disable_web_page_preview=True)
 
 
-def _reader(context):
-    reader = context.application.bot_data.get("ledger_reports")
+def _reader(context, *, accuracy=False):
+    state = context.application.bot_data
+    reader = (state.get("accuracy_reports") if accuracy else None) or state.get("ledger_reports")
     if reader is None:
         raise ValueError("PRODUCTION_LEDGER_NOT_CONFIGURED")
     return reader
 
 
-async def _read(context, league, fixture=None):
-    reader = _reader(context)
+async def _read(context, league, fixture=None, *, accuracy=False):
+    reader = _reader(context, accuracy=accuracy)
     result = await asyncio.wait_for(
         asyncio.to_thread(reader.read, league, fixture), timeout=READ_SECONDS)
     while isinstance(result, dict) and isinstance(result.get("report"), dict):
@@ -50,10 +51,10 @@ async def _read(context, league, fixture=None):
     return result
 
 
-async def _all(context):
+async def _all(context, *, accuracy=False):
     result = {}
     for league in LEAGUES:
-        result[league] = await _read(context, league)
+        result[league] = await _read(context, league, accuracy=accuracy)
     return result
 
 
@@ -147,7 +148,7 @@ async def accuracy_command(update, context):
         await legacy_accuracy(update, context)
         return
     try:
-        reports = await _all(context)
+        reports = await _all(context, accuracy=True)
         value = await asyncio.to_thread(render_performance, reports)
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Üç ligde doğrulanmış üretim performans arşivi okunamadı; güven veya başarı yüzdesi uydurulmadı."
