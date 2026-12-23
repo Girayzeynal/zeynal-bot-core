@@ -4,6 +4,7 @@ This module deliberately lives outside ledger_reports.py: challenger protocol
 source pins include that legacy module and must remain byte-for-byte stable.
 """
 import asyncio
+import json
 import logging
 import math
 import os
@@ -111,6 +112,135 @@ def _empty_league():
 
 def _safe_league(value):
     return value if value in LEAGUES else "ALL"
+
+
+OVERSIZED_LIST_LIMIT = 5
+OVERSIZED_LOAD_LIMIT = 32 * 1024 * 1024
+
+
+def _json_bytes(value):
+    return len(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _largest_sections(payload, count=3):
+    """Top-level sections of a stored payload by their serialized size (diagnostic only)."""
+    if not isinstance(payload, dict):
+        return []
+    sizes = sorted(((key, _json_bytes(value)) for key, value in payload.items()), key=lambda kv: (-kv[1], kv[0]))
+    out = []
+    for key, size in sizes[:count]:
+        children = []
+        if isinstance(payload[key], dict):
+            children = sorted(((k, _json_bytes(v)) for k, v in payload[key].items()), key=lambda kv: (-kv[1], kv[0]))[:3]
+        out.append(dict(name=str(key), bytes=size, children=[dict(name=str(k), bytes=v) for k, v in children]))
+    return out
+
+
+def _official_name(payload, side):
+    team = payload.get(side) if isinstance(payload, dict) else None
+    name = team.get("official_name") if isinstance(team, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _sections_or_reason(raw):
+    """Largest sections of one stored JSON text; malformed JSON is reported, never raised."""
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, [], "JSON çözülemedi"
+    return payload, _largest_sections(payload), None
+
+
+def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
+    """Read-only list of stored snapshots and results above the report payload limit.
+
+    Snapshots and results are counted separately on their own primary keys, so a
+    result shared by several model versions is counted once. Only ``limit`` rows of
+    each kind are fetched. Nothing is skipped, repaired or written.
+    """
+    from pathlib import Path
+    empty = dict(status="ARCHIVE_UNAVAILABLE", snapshot_count=0, result_count=0, snapshots=[], results=[],
+                 limit_bytes=MAX_PAYLOAD_BYTES, load_limit_bytes=OVERSIZED_LOAD_LIMIT)
+    raw_path = getattr(service, "path", None)
+    if raw_path is None:
+        return empty
+    path = Path(raw_path).absolute()
+    if not path.is_file():
+        return empty
+    if path.resolve() != path:
+        raise ValueError("REPORT_SYMLINK_REFUSED")
+    size = "length(CAST(payload AS BLOB))"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = time.monotonic() + 3
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        snapshot_count = db.execute(
+            f"SELECT COUNT(*) FROM live_analysis_snapshots WHERE {size}>?", (MAX_PAYLOAD_BYTES,)).fetchone()[0]
+        result_count = db.execute(
+            f"SELECT COUNT(*) FROM verified_analysis_results WHERE scope='REGULATION_ONLY' AND {size}>?",
+            (MAX_PAYLOAD_BYTES,)).fetchone()[0]
+        snapshots = []
+        for league, fixture, model, nbytes in db.execute(
+                f"SELECT league,fixture_id,model_digest,{size} FROM live_analysis_snapshots WHERE {size}>? "
+                "ORDER BY league,fixture_id,model_digest LIMIT ?", (MAX_PAYLOAD_BYTES, limit)).fetchall():
+            item = dict(league=league, fixture_id=fixture, model_digest=model, bytes=nbytes,
+                        home=None, away=None, sections=[], sections_note=None)
+            if nbytes > OVERSIZED_LOAD_LIMIT:
+                item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
+            else:
+                raw = db.execute("SELECT payload FROM live_analysis_snapshots WHERE league=? AND fixture_id=? "
+                                 "AND model_digest=?", (league, fixture, model)).fetchone()[0]
+                payload, item["sections"], item["sections_note"] = _sections_or_reason(raw)
+                item["home"], item["away"] = _official_name(payload, "home"), _official_name(payload, "away")
+            snapshots.append(item)
+        results = []
+        for league, fixture, nbytes in db.execute(
+                f"SELECT league,fixture_id,{size} FROM verified_analysis_results WHERE scope='REGULATION_ONLY' "
+                f"AND {size}>? ORDER BY league,fixture_id LIMIT ?", (MAX_PAYLOAD_BYTES, limit)).fetchall():
+            item = dict(league=league, fixture_id=fixture, bytes=nbytes, sections=[], sections_note=None)
+            if nbytes > OVERSIZED_LOAD_LIMIT:
+                item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
+            else:
+                raw = db.execute("SELECT payload FROM verified_analysis_results WHERE league=? AND fixture_id=? "
+                                 "AND scope='REGULATION_ONLY'", (league, fixture)).fetchone()[0]
+                _, item["sections"], item["sections_note"] = _sections_or_reason(raw)
+            results.append(item)
+    return dict(status="READ_ONLY_OVERSIZED_RECORDS", snapshot_count=snapshot_count, result_count=result_count,
+                snapshots=snapshots, results=results, limit_bytes=MAX_PAYLOAD_BYTES,
+                load_limit_bytes=OVERSIZED_LOAD_LIMIT, query_read_only=True)
+
+
+def _kb(n):
+    return "yok" if n is None else f"{n / 1024:.0f} KB"
+
+
+def _section_text(item):
+    if item.get("sections_note"):
+        return " | " + item["sections_note"]
+    parts = []
+    for sec in item["sections"]:
+        child = ", ".join(f"{c['name']} {_kb(c['bytes'])}" for c in sec["children"])
+        parts.append(f"{sec['name']} {_kb(sec['bytes'])}" + (f" ({child})" if child else ""))
+    return (" | en büyük bölümler: " + "; ".join(parts)) if parts else ""
+
+
+def render_oversized(report):
+    if report.get("status") != "READ_ONLY_OVERSIZED_RECORDS" or not (report.get("snapshot_count") or report.get("result_count")):
+        return ""
+    lines = [f"Boyut sınırını aşan kayıt (sınır {_kb(report['limit_bytes'])}; salt okunur tanı, kayıtlar değiştirilmedi "
+             f"veya atlanmadı): tahmin kaydı {report['snapshot_count']} · sonuç kaydı {report['result_count']}"]
+    for r in report["snapshots"]:
+        teams = f"{r['home']} – {r['away']} · " if r.get("home") and r.get("away") else ""
+        lines.append(f"Tahmin · {r['league']} · {teams}fixture {str(r['fixture_id'])[:12]} · sürüm "
+                     f"{str(r['model_digest'])[:8]} · {_kb(r['bytes'])}" + _section_text(r))
+    if report["snapshot_count"] > len(report["snapshots"]):
+        lines.append(f"… gösterilmeyen {report['snapshot_count'] - len(report['snapshots'])} tahmin kaydı")
+    for r in report["results"]:
+        lines.append(f"Sonuç · {r['league']} · fixture {str(r['fixture_id'])[:12]} · {_kb(r['bytes'])}" + _section_text(r))
+    if report["result_count"] > len(report["results"]):
+        lines.append(f"… gösterilmeyen {report['result_count'] - len(report['results'])} sonuç kaydı")
+    return "\n".join(lines)
 
 
 def cohort_inventory(service):
@@ -409,6 +539,17 @@ async def accuracy_command(update, context, league=None):
             RuntimeError, asyncio.TimeoutError,
         ):
             value += "\nSalt-okunur kohort: REPORT_INVENTORY_UNAVAILABLE"
+        try:
+            oversized = await asyncio.wait_for(
+                asyncio.to_thread(oversized_records, reader), timeout=4)
+            text = render_oversized(oversized)
+            if text:
+                value += "\n" + text
+        except (
+            ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, OSError,
+            RuntimeError, asyncio.TimeoutError,
+        ):
+            value += "\nBoyut tanısı: REPORT_OVERSIZE_DIAGNOSTIC_UNAVAILABLE"
 
     from hybrid_engine.predictions_command import split_plain
     for chunk in split_plain(value):
