@@ -328,7 +328,10 @@ class Bulletin:
         """Why a fixture-bound review found no single event; identity rules unchanged."""
         catalog = (ctx.get('current_team_identity') or {}).get('status') or 'NOT_REQUESTED'
         detail = dict(league_event_count=len(league_events), matched_event_count=len(matched),
-                      team_catalog_status=str(catalog)[:80])
+                      team_catalog_status=str(catalog)[:80],
+                      # Nearest public bulletin fixtures, for a human to compare names; never matched.
+                      candidates=[dict(home=e['hn'][:80], away=e['an'][:80], delta_seconds=e['d']-ctx['fixture_start_utc'])
+                                  for e in sorted(league_events, key=lambda e: abs(e['d']-ctx['fixture_start_utc']))[:3]])
         if len(matched) > 1:
             return 'IDDAA_FIXTURE_MATCH_AMBIGUOUS', detail
         if not league_events:
