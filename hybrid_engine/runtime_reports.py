@@ -63,6 +63,16 @@ def failure(exc):
     return label if re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', label) else 'REPORT_VALIDATION_FAILED'
 
 
+def _finite_non_negative(v):
+    """Non-boolean int/float, >= 0 and finite; an int too large for a float is False."""
+    if type(v) not in (int, float) or v < 0:
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def _period_matrix(value, rows, code):
     """Reshape a stored {home: [...], away: [...]} period dict into a rows x 2 matrix.
 
@@ -169,7 +179,7 @@ class RuntimeLedgerReports(LedgerReports):
             if generated is not None and (type(generated) is not int or not 0 < generated <= p['created_at_utc']):
                 raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
             scores = [p['prediction'][s] for s in ('home','away')]
-            if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in scores):
+            if not all(_finite_non_negative(v) for v in scores):
                 raise ValueError('REPORT_SCORE_REQUIRED')
             # Use the same report schema as LedgerReports without changing
             # the stored forecast or holding the SQLite read transaction.

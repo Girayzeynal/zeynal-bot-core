@@ -274,3 +274,59 @@ class PeriodShapeValidationTests(TestCase):
         asyncio.run(accuracy_command(update(sent), context(accuracy_reports=reader), 'NBA'))
         self.assertTrue(sent[0].startswith('Arşiv doğrulanamadı; performans sonucu üretilmedi. '
                                            'Hata: REPORT_QUARTER_SHAPE_INVALID'), sent[0])
+
+
+class ScoreValidationTests(TestCase):
+    """Corrupt stored team scores fail closed with REPORT_SCORE_REQUIRED, never an uncaught error."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_score_value_rules(self):
+        from hybrid_engine.runtime_reports import _finite_non_negative
+        for ok in (0, 110, 110.0, 99.5):
+            self.assertTrue(_finite_non_negative(ok), ok)
+        bad = dict(true=True, false=False, negative_int=-1, negative_float=-0.5, nan=float('nan'),
+                   inf=float('inf'), negative_inf=float('-inf'), text='110', none=None,
+                   huge_int=10**10000, huge_negative_int=-10**10000)
+        for label, value in bad.items():
+            self.assertFalse(_finite_non_negative(value), label)
+
+    def test_huge_stored_score_is_rejected_with_the_stable_code(self):
+        path = self.dir / 'huge.sqlite'
+        ledger(path)
+        reader = RuntimeLedgerReports(path)
+        from live_analysis_ledger import LiveAnalysisLedger as L
+        original = L._decode
+
+        def decode(raw, pin, expected=None):
+            p = original(raw, pin, expected=expected)
+            p['prediction']['home'] = 10**10000
+            return p
+        with patch.object(L, '_decode', staticmethod(decode)):
+            with self.assertRaisesRegex(ValueError, '^REPORT_SCORE_REQUIRED$'):
+                reader.read('NBA')
+            sent = []
+            from hybrid_engine.ledger_report_diagnostics import accuracy_command
+            asyncio.run(accuracy_command(update(sent), context(accuracy_reports=reader), 'NBA'))
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith('Arşiv doğrulanamadı; performans sonucu üretilmedi. '
+                                           'Hata: REPORT_SCORE_REQUIRED'), sent[0][:200])
+
+    def test_inventory_counts_a_huge_score_as_invalid_instead_of_crashing(self):
+        from hybrid_engine.ledger_report_diagnostics import cohort_inventory
+        from live_analysis_ledger import LiveAnalysisLedger as L
+        path = self.dir / 'inventory.sqlite'
+        ledger(path)
+        original = L._decode
+
+        def decode(raw, pin, expected=None):
+            p = original(raw, pin, expected=expected)
+            p['prediction']['away'] = 10**10000
+            return p
+        with patch.object(L, '_decode', staticmethod(decode)):
+            inventory = cohort_inventory(RuntimeLedgerReports(path))
+        self.assertEqual(inventory['status'], 'READ_ONLY_COHORT_INVENTORY')
+        self.assertEqual(inventory['leagues']['NBA']['invalid_snapshot_records'], 1)
