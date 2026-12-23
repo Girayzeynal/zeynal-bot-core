@@ -25,7 +25,12 @@ def _registry(encoded,league,year):
     return registry,snapshot
 
 
-def official_registry(snapshot):
+def catalog_registry(league,season,bundle):
+    """Verified official registry for a whole season (no fixture sides), same checks as below."""
+    return official_registry(dict(league=league,season=season,european_team_catalog=bundle),require_sides=False)
+
+
+def official_registry(snapshot,*,require_sides=True):
     league=snapshot['league']
     if league not in ('EUROLEAGUE','EUROCUP'):raise ValueError('EUROPE_ALIAS_LEAGUE_REQUIRED')
     season=snapshot['season'];m=re.fullmatch(r'(20[0-9]{2})/(20[0-9]{2})',season)
@@ -39,7 +44,7 @@ def official_registry(snapshot):
     encoded=json.dumps(bundle,sort_keys=True,allow_nan=False)
     if len(encoded.encode())>512*1024:raise ValueError('EUROPE_ALIAS_CATALOG_SIZE')
     registry,catalog=_registry(encoded,league,int(m[1]))
-    for side in ('home','away'):
+    for side in (('home','away') if require_sides else ()):
         team=registry.resolve(league,season,snapshot[side]['official_name'],asof_utc=now)
         if team.provider_ids!=(('EUROLEAGUE_LIVE',str(snapshot[side]['provider_id'])),):
             raise ValueError('EUROPE_ALIAS_TARGET_ID_CONFLICT')

@@ -434,6 +434,44 @@ class Bulletin:
         self.last_failure = dict(dict(http_status=None, retry_after_seconds=None), code=code, **detail)
         return message
 
+    def league_events(self, league):
+        """Read-only list of a league's pre-match bulletin fixtures (no file writes).
+
+        Same robots, cache, cooldown and lock rules as review(); used only by the
+        on-request name coverage report. Returns (events, None) or ([], failure code).
+        """
+        self.last_failure = None
+        now = int(self.clock())
+        if league not in LEAGUES:
+            return [], 'IDDAA_REQUEST_CONTEXT_INVALID'
+        if self.retry_at > now or not self.lock.acquire(blocking=False):
+            return [], 'IDDAA_COOLDOWN_OR_BUSY'
+        try:
+            deadline = time.monotonic() + 10
+            _, competitions, _ = self.document(COMPETITIONS, 3600, deadline)
+            _, board, _ = self.document(EVENTS, 60, deadline)
+            code, title = LEAGUES[league]
+            if [r.get('n') for r in competitions if r.get('i') == code and r.get('si') == '2'] != [title]:
+                return [], 'IDDAA_LEAGUE_IDENTITY_CONFLICT'
+            if board.get('isdiff') is not False or not isinstance(board['events'], list):
+                raise SourceError('Tam bülten alınamadı')
+            now = int(self.clock())
+            events = [dict(home=e['hn'], away=e['an'], start=e['d']) for e in board['events']
+                      if isinstance(e, dict) and e.get('ci') == code and e.get('sid') == 2 and e.get('s') == 0
+                      and type(e.get('d')) is int and e['d'] > now and type(e.get('i')) is int
+                      and all(isinstance(e.get(k), str) and 0 < len(e[k]) <= 100 for k in ('hn', 'an'))]
+            return sorted(events, key=lambda e: (e['start'], e['home'], e['away'])), None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            self.retry_at = int(self.clock()) + getattr(exc, 'wait', 60)
+            if isinstance(exc, SourceError):
+                return [], exc.failure_code or 'IDDAA_SOURCE_RESPONSE_INVALID'
+            return [], 'IDDAA_SCHEMA_OR_TRANSPORT_ERROR_' + _exception_class(exc)
+        except Exception as exc:
+            self.retry_at = int(self.clock()) + 60
+            return [], 'IDDAA_UNEXPECTED_' + _exception_class(exc)
+        finally:
+            self.lock.release()
+
     def review(self, league, ctx=None, *, first_only=False, return_observation=False):
         self.last_failure = None
         now = int(self.clock())
