@@ -104,3 +104,42 @@ class ExplicitIddaaNameTests(TestCase):
         self.assertEqual(len(quotes), 1)
         self.assertEqual(quotes[0]['payload']['home']['official_name'], 'Tofas Bursa')
         self.assertEqual(quotes[0]['payload']['away']['official_name'], 'Napoli Basketball')
+
+
+class ExhaustiveSideTests(TestCase):
+    """Every ordered pair of the 32 official EuroCup clubs: a mapped label may only
+    ever bind its own club, on the side the official fixture gives it."""
+
+    def setUp(self):
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        emi.clear_cache()
+        self.addCleanup(emi.clear_cache)
+
+    def test_mapped_labels_never_bind_a_wrong_club_or_side(self):
+        from tests.test_europe_market_identity import official_receipts
+        clubs = official_receipts(league='EUROCUP')['clubs']['document']['data']
+        self.assertEqual(len(clubs), 32)
+        expected = {'Napoli Basket': 'NAP', 'BC Siauliai': 'SIA'}
+        source = ClubSource()
+        checked = accepted = 0
+        for h in clubs:
+            for a in clubs:
+                if h['code'] == a['code']:
+                    continue
+                ctx = with_official_catalog(target((h['code'], h['name']), (a['code'], a['name']), start=START,
+                                                   league='EUROCUP'), fetcher=source, clock=lambda: NOW)
+                self.assertEqual(ctx['current_team_identity']['status'], 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+                for label, code in expected.items():
+                    # Mapped label at home, the real away name opposite (and the reverse).
+                    home_ok = matching(dict(d=START, hn=label, an=a['name']), ctx)
+                    away_ok = matching(dict(d=START, hn=h['name'], an=label), ctx)
+                    self.assertEqual(home_ok, h['code'] == code, (label, h['code'], a['code']))
+                    self.assertEqual(away_ok, a['code'] == code, (label, h['code'], a['code']))
+                    # Same label on both sides can never match one fixture.
+                    self.assertFalse(matching(dict(d=START, hn=label, an=label), ctx))
+                    accepted += home_ok + away_ok
+                    checked += 3
+        self.assertEqual(checked, 32 * 31 * 2 * 3)
+        self.assertEqual(accepted, 2 * 31 * 2)   # each label: 31 fixtures at home + 31 away
