@@ -169,6 +169,53 @@ def _total_only_view(snapshot, model_total):
                 p_fair_over=decision.get("p_fair_total_over"), books=decision.get("no_vig_total_books", 0))
 
 
+_LINE_DISAGREEMENT_LABEL = "ÇOKLU KAYNAK KAPSAMI · AYNI BAREM TEYİDİ YOK"
+
+
+def _provider_display(name):
+    return "İddaa" if name == "IDDAA" else name
+
+
+def _per_provider_total_view(snapshot, model_total):
+    """Each provider's recorded full-game total line when sources did not agree on one.
+
+    Shows every provider's own line instead of hiding them as missing data. A
+    direction is stated only when the model sits on the same side of every
+    recorded line; otherwise none is derived. No consensus value is invented.
+    """
+    if type(model_total) not in (int, float) or _canonical_market_label(snapshot) != _LINE_DISAGREEMENT_LABEL:
+        return None
+    by_provider = {}
+    for quote in snapshot.get("market_snapshot") or []:
+        payload = (quote.get("payload") or {}) if isinstance(quote, dict) else {}
+        line = payload.get("line")
+        if (payload.get("period") == "FULL" and payload.get("market") == "TOTAL" and payload.get("source_provider")
+                and type(line) in (int, float) and math.isfinite(line)):
+            by_provider.setdefault(_upstream(payload["source_provider"]), set()).add(float(line))
+    if not by_provider:
+        return None
+    lines = sorted(v for values in by_provider.values() for v in values)
+    low, high, model = lines[0], lines[-1], float(model_total)
+    direction = ("MODEL TÜM BAREMLERİN ÜST TARAFINDA" if model > high else
+                 "MODEL TÜM BAREMLERİN ALT TARAFINDA" if model < low else None)
+    text = " · ".join(_provider_display(name) + " " + "/".join(f"{v:.2f}" for v in sorted(values))
+                      for name, values in by_provider.items())
+    delta = (f"{model-high:+.2f}" if low == high else f"{model-high:+.2f} … {model-low:+.2f}")
+    return dict(text=text, delta=delta, direction=direction, providers=list(by_provider))
+
+
+def _verified_handicap_providers(snapshot):
+    names = []
+    for quote in snapshot.get("market_snapshot") or []:
+        payload = (quote.get("payload") or {}) if isinstance(quote, dict) else {}
+        if (payload.get("period") == "FULL" and payload.get("market") == "HOME_HANDICAP"
+                and payload.get("handicap_orientation_verified") is True and payload.get("source_provider")):
+            name = _provider_display(_upstream(payload["source_provider"]))
+            if name not in names:
+                names.append(name)
+    return names
+
+
 def _handicap_unverified_note(snapshot):
     """Explain a missing handicap side only when such quotes exist but lack orientation proof."""
     for quote in snapshot.get("market_snapshot") or []:
@@ -454,10 +501,16 @@ def _sections(snapshot, timeline_info):
         else:
             market_lines.append("Karşılaştırılabilir tam maç toplamı ve ev handikapı birlikte doğrulanmadı.")
             total_view = _total_only_view(snapshot, model_total)
+            provider_view = None if total_view else _per_provider_total_view(snapshot, model_total)
             if total_view:
                 market_lines.append(
                     f"Toplam · Model {model_total:.2f} | Piyasa ({html.escape(', '.join(total_view['providers']))})"
                     f" {total_view['line']:.2f} | Fark {total_view['delta']:+.2f} · Yön: {total_view['direction']}")
+            elif provider_view:
+                market_lines.append(
+                    f"Toplam · Model {model_total:.2f} | {html.escape(provider_view['text'])} | Fark {provider_view['delta']}"
+                    + (f" · Yön: {provider_view['direction']}" if provider_view["direction"]
+                       else " · model baremler arasında; yön türetilmedi"))
             handicap_note = _handicap_unverified_note(snapshot)
             if handicap_note:
                 market_lines.append("Handikap: " + html.escape(handicap_note) + "; taraf türetilmedi.")
@@ -467,10 +520,18 @@ def _sections(snapshot, timeline_info):
         if market_decision.get("p_fair_home_cover") is not None:
             market_lines.append(f"No-vig ev handikap p_fair: %{100*market_decision['p_fair_home_cover']:.1f} "
                                 f"({market_decision.get('no_vig_spread_books', 0)} eşleşmiş fiyat çifti)")
+        disagreement = not market_verified and market_label == _LINE_DISAGREEMENT_LABEL
         if market_decision.get("edge_total_points") is not None:
-            market_lines.append(f"Model − piyasa toplam farkı: {market_decision['edge_total_points']:+.2f} sayı")
+            market_lines.append(
+                f"Model − tüm toplam tekliflerinin medyanı: {market_decision['edge_total_points']:+.2f} sayı "
+                "(kaynaklar aynı bareme inmedi; yön bu medyandan türetilmez)" if disagreement else
+                f"Model − piyasa toplam farkı: {market_decision['edge_total_points']:+.2f} sayı")
         if market_decision.get("edge_home_cover_points") is not None:
-            market_lines.append(f"Model − piyasa ima edilen ev marjı farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
+            basis = ", ".join(_verified_handicap_providers(snapshot)) or "VERİ YOK"
+            market_lines.append(
+                f"Model − yönü doğrulanmış handikap tekliflerinin ({html.escape(basis)}) ima ettiği ev marjı farkı: "
+                f"{market_decision['edge_home_cover_points']:+.2f} sayı · tek başına taraf kararı değildir" if disagreement else
+                f"Model − piyasa ima edilen ev marjı farkı: {market_decision['edge_home_cover_points']:+.2f} sayı")
         market_lines.extend(["Bu farklar kalibre bahis olasılığı veya PLAY sinyali değildir.",
                              "NOT_CALIBRATED · Kalibrasyon yok.", "LEAN — PLAY DEĞİL"])
         market = "\n".join(market_lines)
@@ -706,6 +767,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         f"Beklenen skor: {show(home)} – {show(away)} | Toplam: {show(total)} | Ev marjı: {show(margin)}"]
     espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
     total_view=None if market_verified else _total_only_view(snapshot,total)
+    provider_view=None if market_verified or total_view or espn_lines else _per_provider_total_view(snapshot,total)
     handicap_note=None if market_verified else _handicap_unverified_note(snapshot)
     if market_verified and numeric(total) and numeric(decision.get("market_total")):
         delta=float(total)-float(decision["market_total"])
@@ -715,6 +777,10 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     elif total_view:
         card1.append(f"Piyasa toplam farkı: {total_view['delta']:+.2f} sayı · {total_view['direction']} · "
                      +html.escape(market_label)+" ("+html.escape(", ".join(total_view["providers"]))+") · KALİBRE DEĞİL")
+    elif provider_view:
+        card1.append("Piyasa toplamı (aynı barem teyidi yok): "+html.escape(provider_view["text"])+" · "
+                     +(provider_view["direction"]+" · KALİBRE DEĞİL" if provider_view["direction"]
+                       else "model baremler arasında; yön türetilmedi."))
     else:card1.append("Piyasa toplam yönü: VERİ YOK · yön türetilmedi.")
     implied=decision.get("market_implied_home_margin")
     if market_verified and numeric(margin) and numeric(implied):
@@ -789,6 +855,10 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         card4.append(f"Toplam · Model {float(total):.2f} | Piyasa ({html.escape(', '.join(total_view['providers']))}) "
                      f"{total_view['line']:.2f} | Fark {total_view['delta']:+.2f}")
         card4.append("Yön: "+total_view["direction"]+" · "+html.escape(market_label)+" · KALİBRE DEĞİL")
+    elif provider_view:
+        card4.append(f"Toplam · Model {float(total):.2f} | "+html.escape(provider_view["text"])+f" | Fark {provider_view['delta']}")
+        card4.append("Yön: "+(provider_view["direction"]+" · AYNI BAREM TEYİDİ YOK · KALİBRE DEĞİL" if provider_view["direction"]
+                              else "model baremler arasında; yön türetilmedi · AYNI BAREM TEYİDİ YOK"))
     else:card4.append("Toplam çizgisi/farkı: VERİ YOK · yön türetilmedi.")
     market_spread=decision.get("market_spread")
     if market_verified and numeric(margin) and numeric(market_spread):
