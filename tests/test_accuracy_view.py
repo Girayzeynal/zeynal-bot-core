@@ -230,3 +230,52 @@ class PathPreservationTests(Base):
                                     'hybrid_engine.forecast_error_review.render_summary'})
         calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         self.assertFalse(calls & {'open', 'exec', 'eval'})
+
+
+class ArchiveDateTests(Base):
+    """Archive range and version order use every forecast's created_utc, pending ones included."""
+
+    def with_newer_pending(self, report, char, seconds):
+        out = copy.deepcopy(report)
+        row = next(r for r in out['forecasts'] if r['model_digest'] == char * 64)
+        pending = dict(copy.deepcopy(row), actual=None, created_utc=row['created_utc'] + seconds,
+                       fixture_id='PENDING_' + char)
+        for key in ('actual_periods', 'final_with_ot', 'label_available_utc'):
+            pending.pop(key, None)
+        out['forecasts'].append(pending)
+        return out
+
+    def test_newer_pending_forecast_moves_its_version_up_and_extends_its_range(self):
+        # A settled earlier than B, but A has a newer pending forecast than B's latest record.
+        report = self.report([('a', 0, True, True), ('b', 20, True, True), ('1', 10, True, True)])
+        before = render_versioned_accuracy(report, '1' * 64).split('DİĞER ESKİ SÜRÜMLER')[1]
+        self.assertLess(before.index('bbbbbbbb'), before.index('aaaaaaaa'))
+        later = self.with_newer_pending(report, 'a', 2 * 86400)
+        after = render_versioned_accuracy(later, '1' * 64).split('DİĞER ESKİ SÜRÜMLER')[1]
+        self.assertLess(after.index('aaaaaaaa'), after.index('bbbbbbbb'))
+        a_line = next(l for l in after.splitlines() if l.startswith('aaaaaaaa'))
+        self.assertIn('tahmin arşiv tarihi: 26.10.2026 – 28.10.2026', a_line)
+
+    def test_pending_forecast_is_counted_in_the_detail_block_range_and_pending(self):
+        report = self.report([('1', 0, True, True)])
+        later = self.with_newer_pending(report, '1', 2 * 86400)
+        text = render_versioned_accuracy(later, '1' * 64)
+        self.assertIn('tahmin arşiv tarihi: 26.10.2026 – 28.10.2026 | sonuç bekleyen: 1', text)
+
+    def test_settled_metrics_are_unchanged_by_pending_forecasts(self):
+        report = self.report([('1', 0, True, True), ('2', 20, True, True)])
+        later = self.with_newer_pending(report, '1', 2 * 86400)
+        self.assertEqual(later['groups'], report['groups'])
+
+        def metric_lines(text):
+            return [l for l in text.splitlines()
+                    if l.startswith(('Sonuçlanmış n=', 'Toplam P', 'Toplam %90', 'Takım/periyot', 'Çeyrek toplamı'))]
+        self.assertEqual(metric_lines(render_versioned_accuracy(later, '1' * 64)),
+                         metric_lines(render_versioned_accuracy(report, '1' * 64)))
+
+    def test_result_time_is_never_used_for_the_archive_date(self):
+        report = self.report([('1', 0, True, True)])
+        moved = copy.deepcopy(report)
+        for r in moved['forecasts']:
+            r['label_available_utc'] = r['created_utc'] + 30 * 86400
+        self.assertEqual(render_versioned_accuracy(moved, '1' * 64), render_versioned_accuracy(report, '1' * 64))

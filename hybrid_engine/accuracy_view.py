@@ -33,9 +33,10 @@ def _rows(report, group):
     return [r for r in report.get('forecasts', []) if (r.get('league'), r.get('model_digest')) == key]
 
 
-def _settled_stamps(report, group):
-    return [r['created_utc'] for r in _rows(report, group)
-            if r.get('actual') is not None and type(r.get('created_utc')) is int]
+def _archive_stamps(report, group):
+    """Forecast archive times (created_utc) of every forecast of this version,
+    settled or pending; result times are never used."""
+    return [r['created_utc'] for r in _rows(report, group) if type(r.get('created_utc')) is int]
 
 
 def _pending(report, group):
@@ -65,7 +66,7 @@ def _period_line(title, cells, settled):
 def _detail(report, group):
     d = group['details']
     settled = group['n']
-    lines = [f"{_archive_range(_settled_stamps(report, group))} | sonuç bekleyen: {_pending(report, group)}",
+    lines = [f"{_archive_range(_archive_stamps(report, group))} | sonuç bekleyen: {_pending(report, group)}",
              f"Sonuçlanmış n={settled} | MAE {group['team_mae']:.2f} | RMSE {group['team_rmse']:.2f} | "
              f"Toplam MAE {group['total_mae']:.2f} | Bias {d['team_scores']['bias']:+.2f} | "
              f"Toplam RMSE {d['total']['rmse']:.2f}"]
@@ -93,12 +94,12 @@ def _detail(report, group):
 
 def _summary(report, group):
     return (f"{group['model_digest'][:8]} · {group['model_version'][:60]} · "
-            f"{_archive_range(_settled_stamps(report, group))} · n={group['n']} | "
+            f"{_archive_range(_archive_stamps(report, group))} · n={group['n']} | "
             f"MAE {group['team_mae']:.2f} | RMSE {group['team_rmse']:.2f} | Toplam MAE {group['total_mae']:.2f}")
 
 
 def _latest(report, group):
-    stamps = _settled_stamps(report, group)
+    stamps = _archive_stamps(report, group)
     return (max(stamps) if stamps else -1, group['model_digest'])
 
 
