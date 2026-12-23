@@ -15,6 +15,7 @@ from telegram_preflight import render_identity_preflight, render_service_preflig
 from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
+from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure
 
 
 from aiohttp import web
@@ -136,17 +137,45 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             disable_web_page_preview=True,
         )
         return
+    # Request-scoped record of failed ESPN transports only. It is closed on
+    # every path below; successful analyses are delivered unchanged.
+    diagnostic_token=begin_analysis_diagnostics()
     try:
-        report=await release_service.analyze(league,date_str,home,away)
+        try:
+            report=await release_service.analyze(league,date_str,home,away)
+        finally:
+            # Closed on success, failure and cancellation alike; nothing leaks
+            # into the next request handled in this context.
+            failures=finish_analysis_diagnostics(diagnostic_token)
     except Exception as exc:
         logger.error('Analysis service failed: %s',type(exc).__name__)
-        await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.')
+        detail=render_failure(failures[-1]) if failures else None
+        _remember_analysis_failure(context,league,failures)
+        if detail:
+            # Only the sanitized stage/code/HTTP/exception-class label; never str(exc).
+            await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.'
+                                            '\nESPN tanısı: '+detail)
+        else:
+            await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.')
         return
+    _remember_analysis_failure(context,league,failures)
     report = dict(report, requested_league=league.upper())
     if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
         report["html"] = html.escape(render_service_preflight(report, date_str))
+    detail=render_failure(failures[-1]) if failures else None
+    if detail and report.get("status") == "ABSTAIN":
+        report["html"] = (report.get("html") or "Analiz kaydedilmedi.")+"\n"+html.escape("ESPN tanısı: "+detail)
     await reply_analysis(update,context,report,release_service)
     return
+
+
+def _remember_analysis_failure(context,league,failures):
+    """Last failed ESPN transport per league, for the read-only /test runtime view."""
+    state=context.application.bot_data.setdefault('last_analysis_failure',{})
+    if failures:
+        state[league.upper()]=dict(failures[-1],observed_at_utc=int(datetime.now(timezone.utc).timestamp()))
+    else:
+        state.pop(league.upper(),None)
 
 # ============================
 # HEALTH SERVER
@@ -182,6 +211,12 @@ def build_app() -> Application:
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
     app.bot_data['verified_analysis_service']=production_service()
+    # Observe only failed ESPN transport receipts. This wraps the real service's
+    # transport before runtime_identity wraps the service itself (below), so
+    # every self.fetch call (fixture, identity, history, summaries) is covered;
+    # successful receipts, the cache and the model path are unchanged.
+    analysis_service=app.bot_data['verified_analysis_service']
+    analysis_service.transport=wrap_transport(analysis_service.transport)
     # Disabled by default. Research-only output; production=False remains intact.
     if os.getenv('ZEYNAL_HYBRID_NBA_RESEARCH','0')=='1':
         from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService
