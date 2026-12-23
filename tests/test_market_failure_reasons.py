@@ -109,6 +109,36 @@ class IddaaReasonTests(TestCase):
         bulletin, _ = self.review([])
         self.assertEqual(bulletin.lifetimes[ib.EVENTS], 60)
 
+    def quote_check(self, side_effect):
+        with TemporaryDirectory() as tmp:
+            bulletin = FakeBulletin(Path(tmp))
+            record = dict(platform='İddaa', league='NBA', fixture_id='SYNTHETIC-1', observed_at_utc=NOW,
+                          events=[dict(id=7, home='Boston', away='Orlando', start=START, quotes=[])])
+            with patch('hybrid_engine.production_markets.iddaa_quotes', side_effect=side_effect) as parse:
+                return bulletin._quote_check(record, dict(ctx(), european_team_catalog={'big': 1})), parse
+
+    def test_quote_parse_failure_keeps_a_typed_reason(self):
+        code, parse = self.quote_check(KeyError('prices'))
+        self.assertEqual(code, 'IDDAA_QUOTE_CHECK_KEYERROR')
+        self.assertNotIn('european_team_catalog', parse.call_args.args[2])   # slim target
+        self.assertEqual(self.quote_check(ValueError('SOME_SCHEMA_RULE'))[0], 'IDDAA_QUOTE_CHECK_SOME_SCHEMA_RULE')
+        self.assertEqual(self.quote_check(ValueError('free text, not a code'))[0], 'IDDAA_QUOTE_CHECK_VALUEERROR')
+
+    def test_binding_errors_and_success_are_left_to_the_caller(self):
+        for exc in (ValueError('IDDAA_FIXTURE_BINDING'), ValueError('IDDAA_FIXTURE_OR_CLOCK')):
+            self.assertIsNone(self.quote_check(exc)[0])
+        self.assertIsNone(self.quote_check(lambda *a: [])[0])
+
+    def test_real_parser_accepts_a_matched_record(self):
+        with TemporaryDirectory() as tmp:
+            bulletin = FakeBulletin(Path(tmp))
+            record = dict(platform='İddaa', league='NBA', fixture_id='SYNTHETIC-1', observed_at_utc=NOW,
+                          events=[dict(id=7, home='Boston', away='Orlando', start=START, quotes=[],
+                                       normalized_markets=[dict(native_market_id=1, period='FULL', market='WINNER',
+                                           line=None, prices=dict(home=1.8, away=2.0), include_overtime=True)])])
+            with patch('time.time', return_value=NOW):
+                self.assertIsNone(bulletin._quote_check(record, ctx()))
+
     def test_new_codes_do_not_raise_a_market_conflict(self):
         for code in ('IDDAA_LEAGUE_HAS_NO_PREMATCH_EVENTS', 'IDDAA_TEAMS_FOUND_START_DIFFERS',
                      'IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED', 'IDDAA_TEAMS_NOT_FOUND_CATALOG_UNAVAILABLE',

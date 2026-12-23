@@ -349,6 +349,27 @@ class Bulletin:
             return 'IDDAA_TEAMS_NOT_FOUND_CATALOG_UNAVAILABLE', detail
         return 'IDDAA_TEAMS_NOT_FOUND', detail
 
+    def _quote_check(self, record, ctx):
+        """Run the caller's own quote parser once so a parse failure keeps a typed reason.
+
+        The caller (verified analysis) re-parses the returned record; when that parse
+        raised anything but its two binding errors, only a generic source/schema
+        state survived. Binding/clock errors are left to the caller unchanged.
+        """
+        from hybrid_engine.production_markets import iddaa_quotes
+        target = {k: v for k, v in ctx.items() if k not in ('european_team_catalog', 'current_team_identity')}
+        try:
+            iddaa_quotes(record, ctx, target, int(self.clock()))
+        except ValueError as exc:
+            name = str(exc)
+            if name in ('IDDAA_FIXTURE_BINDING', 'IDDAA_FIXTURE_OR_CLOCK'):
+                return None
+            return 'IDDAA_QUOTE_CHECK_' + (name if re.fullmatch(r'[A-Z][A-Z0-9_]{2,60}', name)
+                                           else _exception_class(exc))
+        except Exception as exc:
+            return 'IDDAA_QUOTE_CHECK_' + _exception_class(exc)
+        return None
+
     def __init__(self, root, *, getter=read, clock=time.time):
         self.root = local_path(root)
         self.getter = getter
@@ -492,6 +513,9 @@ class Bulletin:
             if int(self.clock()) >= min(e['start'] for e in observed):
                 return self._outcome('IDDAA_PREMATCH_CUTOFF', 'İddaa · Bülten okunurken maç başladı. Bülteni yeniden açın.')
             if return_observation:
+                failure = self._quote_check(record, ctx) if ctx is not None else None
+                if failure:
+                    return self._outcome(failure, 'İddaa · Kaynak doğrulanamadı.')
                 return record
             return '\n'.join(out)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
