@@ -440,6 +440,13 @@ class ProviderBridge:
                 report['providers']={p:dict(status='LOCAL_EVIDENCE_STORAGE_FULL' if
                     state!='KEY_NOT_AVAILABLE_IN_TEST_PROCESS' else state,observations=[]) for p,state in config.items()}
                 return report
+            if snapshot.get('league') in ('EUROLEAGUE','EUROCUP') and snapshot.get('european_team_catalog') is None:
+                # Production market contexts carry no official club catalog; attach a
+                # verified one so provider names bind to official club ids (no fuzzy match).
+                from hybrid_engine.europe_market_identity import with_official_catalog
+                snapshot = with_official_catalog(snapshot, clock=self.clock)
+                if 'current_team_identity' in snapshot:      # absent unless enabled at startup
+                    report['current_team_identity'] = snapshot['current_team_identity']
             deadline = self.clock()+12
             for provider, method in [('THE_ODDS_API', self._odds), ('API_BASKETBALL', self._basketball)]:
                 if config[provider] == 'KEY_NOT_AVAILABLE_IN_TEST_PROCESS':
