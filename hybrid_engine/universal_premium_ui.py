@@ -397,6 +397,17 @@ def _sections(snapshot, timeline_info):
         iddaa_status = str(market_diag.get("iddaa_status") or "")
         if iddaa_status == "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE":
             market += "\nİddaa kapsamı: kaynak erişimi veya veri şeması doğrulanamadı"
+        iddaa_failure = market_diag.get("iddaa_failure")
+        if isinstance(iddaa_failure, dict) and iddaa_status and iddaa_status != "IDDAA_QUOTES_VERIFIED":
+            if type(iddaa_failure.get("league_event_count")) is int:
+                market += "\nİddaa bülteninde bu ligin başlamamış maçı: " + str(iddaa_failure["league_event_count"])
+            for candidate in (iddaa_failure.get("candidates") or [])[:3]:
+                if not isinstance(candidate, dict):
+                    continue
+                delta = candidate.get("delta_seconds")
+                market += ("\nİddaa aday (eşleştirilmedi): " + html.escape(str(candidate.get("home", "?"))[:80])
+                           + " – " + html.escape(str(candidate.get("away", "?"))[:80])
+                           + (" | Δ " + str(delta) + " sn" if type(delta) is int else ""))
         if market_diag.get("auth_fallback_status"):
             market += chr(10) + "Kimlik doğrulama yedeği: " + html.escape(str(market_diag["auth_fallback_status"]))
         if market_state:

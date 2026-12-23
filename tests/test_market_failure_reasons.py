@@ -73,6 +73,29 @@ class IddaaReasonTests(TestCase):
         bulletin, _ = self.review([event(7, 'Chicago', 'Miami')])
         self.assertEqual(bulletin.last_failure['code'], 'IDDAA_TEAMS_NOT_FOUND')
 
+    def test_nearest_candidates_are_listed_for_a_human_and_never_matched(self):
+        far = event(9, 'Denver', 'Utah', d=START + 7200)
+        near = event(8, 'BC <Siauliai>', 'Türk Telekom', d=START)
+        bulletin, out = self.review([far, near, event(7, 'Chicago', 'Miami', d=START - 600)])
+        self.assertIsInstance(out, str)
+        cands = bulletin.last_failure['candidates']
+        self.assertEqual([c['home'] for c in cands], ['BC <Siauliai>', 'Chicago', 'Denver'])
+        self.assertEqual(cands[1]['delta_seconds'], -600)
+
+    def test_candidates_are_rendered_escaped_and_only_on_a_miss(self):
+        from tests.test_premium_evidence_maturity import PremiumEvidenceMaturityPresentationTests
+        from hybrid_engine.universal_premium_ui import _sections
+        snapshot = PremiumEvidenceMaturityPresentationTests._snapshot(None)
+        diag = snapshot['evidence_diagnostics']['market']
+        diag.update(iddaa_status='IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED',
+                    iddaa_failure=dict(code='IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED', league_event_count=5,
+                                       candidates=[dict(home='BC <Siauliai>', away='Türk Telekom', delta_seconds=0)]))
+        market = _sections(snapshot, 'test')['market']
+        self.assertIn('İddaa bülteninde bu ligin başlamamış maçı: 5', market)
+        self.assertIn('İddaa aday (eşleştirilmedi): BC &lt;Siauliai&gt; – Türk Telekom | Δ 0 sn', market)
+        diag['iddaa_status'] = 'IDDAA_QUOTES_VERIFIED'
+        self.assertNotIn('İddaa aday', _sections(snapshot, 'test')['market'])
+
     def test_two_matches_are_ambiguous(self):
         bulletin, _ = self.review([event(7), event(8)])
         self.assertEqual(bulletin.last_failure['code'], 'IDDAA_FIXTURE_MATCH_AMBIGUOUS')
