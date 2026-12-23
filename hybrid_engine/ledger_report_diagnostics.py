@@ -136,82 +136,110 @@ def _largest_sections(payload, count=3):
     return out
 
 
-def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
-    """Read-only list of stored snapshots/results above the report payload limit.
+def _official_name(payload, side):
+    team = payload.get(side) if isinstance(payload, dict) else None
+    name = team.get("official_name") if isinstance(team, dict) else None
+    return name if isinstance(name, str) and name else None
 
-    Nothing is skipped, repaired or written; it only names which records stop
-    the accuracy report and which stored sections make them large.
+
+def _sections_or_reason(raw):
+    """Largest sections of one stored JSON text; malformed JSON is reported, never raised."""
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, [], "JSON çözülemedi"
+    return payload, _largest_sections(payload), None
+
+
+def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
+    """Read-only list of stored snapshots and results above the report payload limit.
+
+    Snapshots and results are counted separately on their own primary keys, so a
+    result shared by several model versions is counted once. Only ``limit`` rows of
+    each kind are fetched. Nothing is skipped, repaired or written.
     """
     from pathlib import Path
+    empty = dict(status="ARCHIVE_UNAVAILABLE", snapshot_count=0, result_count=0, snapshots=[], results=[],
+                 limit_bytes=MAX_PAYLOAD_BYTES, load_limit_bytes=OVERSIZED_LOAD_LIMIT)
     raw_path = getattr(service, "path", None)
     if raw_path is None:
-        return dict(status="ARCHIVE_UNAVAILABLE", count=0, records=[], limit_bytes=MAX_PAYLOAD_BYTES)
+        return empty
     path = Path(raw_path).absolute()
     if not path.is_file():
-        return dict(status="ARCHIVE_UNAVAILABLE", count=0, records=[], limit_bytes=MAX_PAYLOAD_BYTES)
+        return empty
     if path.resolve() != path:
         raise ValueError("REPORT_SYMLINK_REFUSED")
+    size = "length(CAST(payload AS BLOB))"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         deadline = time.monotonic() + 3
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        sql = f"""
-            SELECT s.league,s.fixture_id,s.model_digest,
-                   length(CAST(s.payload AS BLOB)),length(CAST(o.payload AS BLOB))
-            FROM live_analysis_snapshots s
-            LEFT JOIN verified_analysis_results o
-              ON o.league=s.league AND o.fixture_id=s.fixture_id AND o.scope='REGULATION_ONLY'
-            WHERE length(CAST(s.payload AS BLOB))>{MAX_PAYLOAD_BYTES}
-               OR length(CAST(o.payload AS BLOB))>{MAX_PAYLOAD_BYTES}
-            ORDER BY s.league,s.fixture_id,s.model_digest
-        """
-        rows = db.execute(sql).fetchall()
-        records = []
-        for league, fixture, model, size, outcome_size in rows[:limit]:
-            item = dict(league=league, fixture_id=fixture, model_digest=model,
-                        snapshot_bytes=size, result_bytes=outcome_size, home=None, away=None,
-                        snapshot_sections=[], result_sections=[])
-            if size is not None and size > MAX_PAYLOAD_BYTES and size <= OVERSIZED_LOAD_LIMIT:
+        snapshot_count = db.execute(
+            f"SELECT COUNT(*) FROM live_analysis_snapshots WHERE {size}>?", (MAX_PAYLOAD_BYTES,)).fetchone()[0]
+        result_count = db.execute(
+            f"SELECT COUNT(*) FROM verified_analysis_results WHERE scope='REGULATION_ONLY' AND {size}>?",
+            (MAX_PAYLOAD_BYTES,)).fetchone()[0]
+        snapshots = []
+        for league, fixture, model, nbytes in db.execute(
+                f"SELECT league,fixture_id,model_digest,{size} FROM live_analysis_snapshots WHERE {size}>? "
+                "ORDER BY league,fixture_id,model_digest LIMIT ?", (MAX_PAYLOAD_BYTES, limit)).fetchall():
+            item = dict(league=league, fixture_id=fixture, model_digest=model, bytes=nbytes,
+                        home=None, away=None, sections=[], sections_note=None)
+            if nbytes > OVERSIZED_LOAD_LIMIT:
+                item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
+            else:
                 raw = db.execute("SELECT payload FROM live_analysis_snapshots WHERE league=? AND fixture_id=? "
                                  "AND model_digest=?", (league, fixture, model)).fetchone()[0]
-                payload = json.loads(raw)
-                if isinstance(payload, dict):
-                    item["home"] = (payload.get("home") or {}).get("official_name")
-                    item["away"] = (payload.get("away") or {}).get("official_name")
-                item["snapshot_sections"] = _largest_sections(payload)
-            if outcome_size is not None and outcome_size > MAX_PAYLOAD_BYTES and outcome_size <= OVERSIZED_LOAD_LIMIT:
+                payload, item["sections"], item["sections_note"] = _sections_or_reason(raw)
+                item["home"], item["away"] = _official_name(payload, "home"), _official_name(payload, "away")
+            snapshots.append(item)
+        results = []
+        for league, fixture, nbytes in db.execute(
+                f"SELECT league,fixture_id,{size} FROM verified_analysis_results WHERE scope='REGULATION_ONLY' "
+                f"AND {size}>? ORDER BY league,fixture_id LIMIT ?", (MAX_PAYLOAD_BYTES, limit)).fetchall():
+            item = dict(league=league, fixture_id=fixture, bytes=nbytes, sections=[], sections_note=None)
+            if nbytes > OVERSIZED_LOAD_LIMIT:
+                item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
+            else:
                 raw = db.execute("SELECT payload FROM verified_analysis_results WHERE league=? AND fixture_id=? "
                                  "AND scope='REGULATION_ONLY'", (league, fixture)).fetchone()[0]
-                item["result_sections"] = _largest_sections(json.loads(raw))
-            records.append(item)
-    return dict(status="READ_ONLY_OVERSIZED_RECORDS", count=len(rows), records=records,
-                limit_bytes=MAX_PAYLOAD_BYTES, query_read_only=True)
+                _, item["sections"], item["sections_note"] = _sections_or_reason(raw)
+            results.append(item)
+    return dict(status="READ_ONLY_OVERSIZED_RECORDS", snapshot_count=snapshot_count, result_count=result_count,
+                snapshots=snapshots, results=results, limit_bytes=MAX_PAYLOAD_BYTES,
+                load_limit_bytes=OVERSIZED_LOAD_LIMIT, query_read_only=True)
 
 
 def _kb(n):
     return "yok" if n is None else f"{n / 1024:.0f} KB"
 
 
+def _section_text(item):
+    if item.get("sections_note"):
+        return " | " + item["sections_note"]
+    parts = []
+    for sec in item["sections"]:
+        child = ", ".join(f"{c['name']} {_kb(c['bytes'])}" for c in sec["children"])
+        parts.append(f"{sec['name']} {_kb(sec['bytes'])}" + (f" ({child})" if child else ""))
+    return (" | en büyük bölümler: " + "; ".join(parts)) if parts else ""
+
+
 def render_oversized(report):
-    if report.get("status") != "READ_ONLY_OVERSIZED_RECORDS" or not report.get("count"):
+    if report.get("status") != "READ_ONLY_OVERSIZED_RECORDS" or not (report.get("snapshot_count") or report.get("result_count")):
         return ""
-    lines = [f"Boyut sınırını aşan kayıt: {report['count']} (sınır {_kb(report['limit_bytes'])}; "
-             "salt okunur tanı, kayıtlar değiştirilmedi veya atlanmadı)"]
-    for r in report["records"]:
+    lines = [f"Boyut sınırını aşan kayıt (sınır {_kb(report['limit_bytes'])}; salt okunur tanı, kayıtlar değiştirilmedi "
+             f"veya atlanmadı): tahmin kaydı {report['snapshot_count']} · sonuç kaydı {report['result_count']}"]
+    for r in report["snapshots"]:
         teams = f"{r['home']} – {r['away']} · " if r.get("home") and r.get("away") else ""
-        line = (f"{r['league']} · {teams}fixture {str(r['fixture_id'])[:12]} · sürüm {str(r['model_digest'])[:8]} · "
-                f"tahmin kaydı {_kb(r['snapshot_bytes'])} · sonuç kaydı {_kb(r['result_bytes'])}")
-        for label, key in (("tahmin", "snapshot_sections"), ("sonuç", "result_sections")):
-            parts = []
-            for sec in r[key]:
-                child = ", ".join(f"{c['name']} {_kb(c['bytes'])}" for c in sec["children"])
-                parts.append(f"{sec['name']} {_kb(sec['bytes'])}" + (f" ({child})" if child else ""))
-            if parts:
-                line += f" | en büyük {label} bölümleri: " + "; ".join(parts)
-        lines.append(line)
-    if report["count"] > len(report["records"]):
-        lines.append(f"… gösterilmeyen {report['count'] - len(report['records'])} kayıt")
+        lines.append(f"Tahmin · {r['league']} · {teams}fixture {str(r['fixture_id'])[:12]} · sürüm "
+                     f"{str(r['model_digest'])[:8]} · {_kb(r['bytes'])}" + _section_text(r))
+    if report["snapshot_count"] > len(report["snapshots"]):
+        lines.append(f"… gösterilmeyen {report['snapshot_count'] - len(report['snapshots'])} tahmin kaydı")
+    for r in report["results"]:
+        lines.append(f"Sonuç · {r['league']} · fixture {str(r['fixture_id'])[:12]} · {_kb(r['bytes'])}" + _section_text(r))
+    if report["result_count"] > len(report["results"]):
+        lines.append(f"… gösterilmeyen {report['result_count'] - len(report['results'])} sonuç kaydı")
     return "\n".join(lines)
 
 
@@ -518,7 +546,7 @@ async def accuracy_command(update, context, league=None):
             if text:
                 value += "\n" + text
         except (
-            ValueError, KeyError, TypeError, sqlite3.Error, OSError,
+            ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, OSError,
             RuntimeError, asyncio.TimeoutError,
         ):
             value += "\nBoyut tanısı: REPORT_OVERSIZE_DIAGNOSTIC_UNAVAILABLE"
