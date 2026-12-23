@@ -17,6 +17,7 @@ from hybrid_engine.ledger_result_probe import (
     classify_result, tally, verdict_row,
 )
 from hybrid_engine.ledger_shape_diag import shape_key
+from hybrid_engine.runtime_reports import _finite_non_negative
 from live_analysis_ledger import LiveAnalysisLedger
 
 LOG = logging.getLogger(__name__)
@@ -225,11 +226,7 @@ def cohort_inventory(service):
                 scores = [
                     forecast["prediction"][side] for side in ("home", "away")
                 ]
-                if not all(
-                    type(value) in (int, float)
-                    and math.isfinite(value) and value >= 0
-                    for value in scores
-                ):
+                if not all(_finite_non_negative(value) for value in scores):
                     raise ValueError("REPORT_SCORE_REQUIRED")
             except (ValueError, KeyError, TypeError, sqlite3.Error):
                 item["invalid_snapshot_records"] += 1
@@ -295,7 +292,12 @@ def cohort_inventory(service):
 
 async def accuracy_command(update, context, league=None):
     """Accuracy reply wrapper with safe failure telemetry and separate inventory."""
-    reader = context.application.bot_data.get("ledger_reports")
+    state = context.application.bot_data
+    # Fallback only when no accuracy reader was installed at all (isolated or
+    # legacy wiring); production main() always installs one. Never by truthiness.
+    reader = state.get("accuracy_reports")
+    if reader is None:
+        reader = state.get("ledger_reports")
     if reader is None:
         exc = ValueError("PRODUCTION_LEDGER_NOT_CONFIGURED")
         code, stage = report_failure(exc)

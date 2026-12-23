@@ -63,6 +63,45 @@ def failure(exc):
     return label if re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', label) else 'REPORT_VALIDATION_FAILED'
 
 
+def _finite_non_negative(v):
+    """Non-boolean int/float, >= 0 and finite; an int too large for a float is False."""
+    if type(v) not in (int, float) or v < 0:
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def _period_matrix(value, rows, code):
+    """Reshape a stored {home: [...], away: [...]} period dict into a rows x 2 matrix.
+
+    Exact keys, exact length, finite non-negative non-boolean numbers; anything
+    else fails closed with ``code`` (never truncated, padded or coerced). None and
+    any non-dict value pass through unchanged for the pinned metrics to validate.
+    """
+    if not isinstance(value, dict):
+        return value
+    if set(value) != {'home', 'away'}:
+        raise ValueError(code)
+    sides = []
+    for side in ('home', 'away'):
+        values = value[side]
+        if not isinstance(values, (list, tuple)) or len(values) != rows:
+            raise ValueError(code)
+        for v in values:
+            if type(v) not in (int, float) or v < 0:
+                raise ValueError(code)
+            try:
+                finite = math.isfinite(v)
+            except OverflowError:            # an int too large for a float
+                raise ValueError(code) from None
+            if not finite:
+                raise ValueError(code)
+        sides.append(values)
+    return [[sides[0][i], sides[1][i]] for i in range(rows)]
+
+
 class RuntimeLedgerReports(LedgerReports):
     """Operational reader. The experiment's pinned reader remains reproducible."""
 
@@ -140,15 +179,12 @@ class RuntimeLedgerReports(LedgerReports):
             if generated is not None and (type(generated) is not int or not 0 < generated <= p['created_at_utc']):
                 raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
             scores = [p['prediction'][s] for s in ('home','away')]
-            if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in scores):
+            if not all(_finite_non_negative(v) for v in scores):
                 raise ValueError('REPORT_SCORE_REQUIRED')
             # Use the same report schema as LedgerReports without changing
             # the stored forecast or holding the SQLite read transaction.
-            quarters=p['prediction'].get('quarters');halves=p['prediction'].get('halves')
-            if isinstance(quarters,dict):
-                quarters=[[quarters['home'][i],quarters['away'][i]] for i in range(4)]
-            if isinstance(halves,dict):
-                halves=[[halves['home'][i],halves['away'][i]] for i in range(2)]
+            quarters=_period_matrix(p['prediction'].get('quarters'),4,'REPORT_QUARTER_SHAPE_INVALID')
+            halves=_period_matrix(p['prediction'].get('halves'),2,'REPORT_HALF_SHAPE_INVALID')
             item = dict(fixture_id=fixture, league=league, season=p['season'], model_version=p['model_version'],
                 model_digest=model, provider_fixture_ids=list(ids), prediction=scores, created_utc=p['created_at_utc'],
                 snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=quarters,

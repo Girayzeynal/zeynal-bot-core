@@ -235,6 +235,11 @@ def build_app() -> Application:
     app.bot_data['nba_fixture_loader']=app.bot_data['verified_analysis_service'].list_nba_games
     app.bot_data["faz17"] = Faz17Engine(os.getenv("ODDS_API_KEY"), os.getenv("ODDS_BASE"))
     app.bot_data['ledger_reports'] = production_reports()
+    # /accuracy only: the unpinned runtime reader reshapes stored {home, away}
+    # period lists into the 4x2 matrix the pinned metrics expect. It inherits the
+    # pinned native-final validation; other commands keep the pinned reader.
+    from hybrid_engine.runtime_reports import production_reports as accuracy_reports
+    app.bot_data['accuracy_reports'] = accuracy_reports()
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("analyze", analyze_command))
