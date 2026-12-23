@@ -1,8 +1,9 @@
 """Official club catalog for production Europe market lookups.
 
-Club data: the repository's captured official EuroLeague 2026 documents
-(docs/evidence/europe-provider-alias-phase956-20261117.json.gz, 20 clubs),
-unchanged except for their observation clocks. Provider events are synthetic and
+Club data: the repository's captured official 2026 documents, unchanged except
+for their observation clocks: EuroLeague (europe-provider-alias-phase956, 20
+clubs, competition E) and EuroCup (eurocup-city-alias-phase951, 32 clubs,
+competition U). Provider events are synthetic and
 use the names The Odds API showed in production ("Panathinaikos", "Žalgiris").
 No network, credentials, Telegram, production database or /data.
 """
@@ -33,10 +34,15 @@ SPORT = 'basketball_euroleague'
 EVENTS = f'https://api.the-odds-api.com/v4/sports/{SPORT}/events'
 
 
-def official_receipts(at=NOW):
-    with gzip.open(ROOT / 'docs/evidence/europe-provider-alias-phase956-20261117.json.gz', 'rt') as f:
+CAPTURED = {'EUROLEAGUE': ('europe-provider-alias-phase956-20261117.json.gz', 'official_documents'),
+            'EUROCUP': ('eurocup-city-alias-phase951-20261117.json.gz', 'documents')}
+
+
+def official_receipts(at=NOW, league='EUROLEAGUE'):
+    name, key = CAPTURED[league]
+    with gzip.open(ROOT / 'docs/evidence' / name, 'rt') as f:
         wrapper = json.load(f)
-    docs = deepcopy(wrapper['payload']['official_documents'])
+    docs = deepcopy(wrapper['payload'][key])
     for receipt in docs.values():
         if digest(receipt['document']) != receipt['document_sha256']:
             raise ValueError('CAPTURED_OFFICIAL_DOCUMENT_PIN')
@@ -48,7 +54,7 @@ class ClubSource:
     """Serves the captured official documents by URL and counts calls."""
 
     def __init__(self, fail=False):
-        self.docs = {r['source_url']: r for r in official_receipts().values()}
+        self.docs = {r['source_url']: r for league in CAPTURED for r in official_receipts(league=league).values()}
         self.calls = []
         self.fail = fail
         self.lock = threading.Lock()
@@ -61,10 +67,11 @@ class ClubSource:
         return deepcopy(self.docs[url])
 
 
-def target(home=('DUB', 'Dubai Basketball'), away=('PAN', 'Panathinaikos AKTOR Athens'), start=NOW + 7200):
+def target(home=('DUB', 'Dubai Basketball'), away=('PAN', 'Panathinaikos AKTOR Athens'), start=NOW + 7200,
+           league='EUROLEAGUE'):
     s = deepcopy(SNAPSHOT)
     s.pop('european_team_catalog', None)
-    s.update(league='EUROLEAGUE', season='2026/2027', fixture_start_utc=start, prediction_generated_at_utc=NOW,
+    s.update(league=league, season='2026/2027', fixture_start_utc=start, prediction_generated_at_utc=NOW,
              home=dict(provider_id=home[0], official_name=home[1]),
              away=dict(provider_id=away[0], official_name=away[1]))
     return s
@@ -74,8 +81,8 @@ def iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
-def provider_event(home='Dubai Basketball', away='Panathinaikos', start=NOW + 7200):
-    return dict(id='SYNTHETIC_EVENT_ONLY', sport_key=SPORT, home_team=home, away_team=away, commence_time=iso(start))
+def provider_event(home='Dubai Basketball', away='Panathinaikos', start=NOW + 7200, sport=SPORT):
+    return dict(id='SYNTHETIC_EVENT_ONLY', sport_key=sport, home_team=home, away_team=away, commence_time=iso(start))
 
 
 def discovery_receipt(events):
@@ -178,6 +185,67 @@ class CatalogTests(TestCase):
         self.assertEqual(len(source.calls), 2)                       # season + clubs, once
         self.assertTrue(all(r['current_team_identity']['status'] == 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED'
                             for r in results))
+
+
+class CoverageTests(TestCase):
+    """Both leagues: every official club still matches by its official name (no regression of
+    matches that worked before), each league uses only its own catalog, and the EuroCup
+    catalog binds its own clubs."""
+
+    def setUp(self):
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        emi.clear_cache()
+        self.addCleanup(emi.clear_cache)
+        self.source = ClubSource()
+
+    def clubs(self, league):
+        return [(r['code'], r['name']) for r in official_receipts(league=league)['clubs']['document']['data']]
+
+    def attach(self, ctx):
+        return with_official_catalog(ctx, fetcher=self.source, clock=lambda: NOW)
+
+    def test_every_official_name_still_matches_with_the_catalog(self):
+        for league in CAPTURED:
+            clubs = self.clubs(league)
+            for i, home in enumerate(clubs):
+                away = clubs[(i + 1) % len(clubs)]
+                with self.subTest(league=league, home=home[1]):
+                    ctx = self.attach(target(home, away, league=league))
+                    self.assertEqual(ctx['current_team_identity']['status'], 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+                    self.assertEqual(side_for(home[1], ctx), 'home')
+                    self.assertEqual(side_for(away[1], ctx), 'away')
+                    sport = 'basketball_eurocup' if league == 'EUROCUP' else SPORT
+                    self.assertTrue(matches(provider_event(home[1], away[1], sport=sport), ctx))
+                    other = SPORT if league == 'EUROCUP' else 'basketball_eurocup'
+                    self.assertFalse(matches(provider_event(home[1], away[1], sport=other), ctx))
+        self.assertEqual(len(self.source.calls), 4)                  # one season+clubs fetch per league
+
+    def test_eurocup_catalog_binds_eurocup_provider_names(self):
+        ctx = self.attach(target(('PAO', 'PAOK Thessaloniki'), ('BUR', 'Tofas Bursa'), league='EUROCUP'))
+        self.assertEqual(ctx['current_team_identity']['status'], 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+        self.assertEqual(side_for('PAOK', ctx), 'home')
+        self.assertEqual(side_for('Tofas', ctx), 'away')
+        self.assertTrue(any('/competitions/U/seasons/U2026' in url for _, url in self.source.calls))
+        self.assertFalse(any('/competitions/E/' in url for _, url in self.source.calls))
+
+    def test_leagues_never_share_a_catalog(self):
+        # EuroCup code PAO is PAOK; in EuroLeague, PAO is Panathinaikos' tvCode (club PAN).
+        cup = self.attach(target(('PAO', 'PAOK Thessaloniki'), ('BUR', 'Tofas Bursa'), league='EUROCUP'))
+        league = self.attach(target())
+        self.assertNotEqual(cup['european_team_catalog']['sha256'], league['european_team_catalog']['sha256'])
+        for name in ('Panathinaikos', 'Dubai Basketball'):
+            with self.subTest(name=name):
+                try:
+                    side = side_for(name, cup)
+                except (ValueError, IdentityRefusal):
+                    side = None
+                self.assertIsNone(side)
+        # A EuroLeague club presented as a EuroCup fixture attaches no catalog.
+        wrong = self.attach(target(league='EUROCUP'))
+        self.assertNotIn('european_team_catalog', wrong)
+        self.assertEqual(wrong['current_team_identity']['status'], 'CURRENT_TEAM_CATALOG_UNAVAILABLE_EXACT_NAMES_ONLY')
 
 
 class EuropeOdds:
