@@ -290,12 +290,24 @@ def cohort_inventory(service):
     )
 
 
+def _running_model_digest():
+    """MODEL_DIGEST of the code serving /analyze; read only, never recomputed here."""
+    try:
+        from verified_analysis import MODEL_DIGEST
+    except ImportError:
+        return None
+    return MODEL_DIGEST if isinstance(MODEL_DIGEST, str) and MODEL_DIGEST else None
+
+
 async def accuracy_command(update, context, league=None):
     """Accuracy reply wrapper with safe failure telemetry and separate inventory."""
     state = context.application.bot_data
     # Fallback only when no accuracy reader was installed at all (isolated or
     # legacy wiring); production main() always installs one. Never by truthiness.
     reader = state.get("accuracy_reports")
+    # The version-separated view is only for the production runtime reader;
+    # isolated/Europe/decision readers keep the pinned render_accuracy text.
+    versioned_view = reader is not None
     if reader is None:
         reader = state.get("ledger_reports")
     if reader is None:
@@ -317,7 +329,11 @@ async def accuracy_command(update, context, league=None):
             raise ValueError("REPORT_ARCHIVE_UNAVAILABLE")
         if status == "NO_VERIFIED_LIVE_SCHEMA":
             raise ValueError("REPORT_SCHEMA_UNAVAILABLE")
-        value = render_accuracy(report)
+        if versioned_view:
+            from hybrid_engine.accuracy_view import render_versioned_accuracy
+            value = render_versioned_accuracy(report, _running_model_digest())
+        else:
+            value = render_accuracy(report)
     except (
         ValueError, KeyError, TypeError, sqlite3.Error, OSError,
         asyncio.TimeoutError, RuntimeError,

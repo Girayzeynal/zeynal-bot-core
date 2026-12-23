@@ -1,0 +1,232 @@
+"""Version-separated /accuracy view: display only, never pools or relabels versions."""
+import ast
+import asyncio
+import copy
+import hashlib
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from core.team_identity import digest
+from hybrid_engine.accuracy_view import render_versioned_accuracy
+from hybrid_engine.runtime_reports import RuntimeLedgerReports
+from ledger_reports import render_accuracy
+from live_analysis_ledger import LiveAnalysisLedger
+from prediction_ledger import PredictionLedger, PredictionRecord
+from season_archive_inventory import archive_catalog
+from tests.test_accuracy_runtime_reader import DICT_PERIODS, context, update
+from tests.test_release_integration import live_payload
+from tests.test_season_archive_audit import nba, NOW, START
+
+ROOT = Path(__file__).resolve().parents[1]
+BANDS = dict(status='OK', scope='REGULATION_ONLY', scenarios=20000,
+             markets=dict(TOTAL=dict(p05=150.0, p10=160.0, p25=170.0, p50=180.0, p75=190.0, p90=200.0, p95=300.0)))
+
+
+def ledger(path, versions):
+    """versions: list of (digest_char, created_offset, with_intervals, with_quarters) on one real fixture."""
+    PredictionLedger(str(path)).record_prediction(PredictionRecord('legacy', 'NBA', START - 9999, 100, 100, None))
+    store = LiveAnalysisLedger(path)
+    with patch('time.time', return_value=NOW):
+        bundle = archive_catalog({'events': [nba()]}, provider='ESPN', observed_at_utc=NOW - 1, ingested_at_utc=NOW)
+    g = bundle['payload']['fixtures'][0]
+    for char, offset, intervals, quarters in versions:
+        p = live_payload(START)
+        p.update(fixture_id=g['canonical_id'], scope='REGULATION_ONLY', model_digest=char * 64,
+                 model_version='SYNTHETIC_V' + char,
+                 input_clocks=[dict(observed_at_utc=START - 300, ingested_at_utc=START - 299)])
+        p['prediction'] = dict(home=110.0, away=100.0, **(DICT_PERIODS if quarters else {}))
+        if intervals:
+            p['intervals'] = copy.deepcopy(BANDS)
+        p['home']['official_name'] = 'Synthetic Home'
+        p['away']['official_name'] = 'Synthetic Away'
+        with patch('time.time', return_value=START - 200 + offset):
+            store.commit(p)
+    with patch('time.time', return_value=NOW):
+        store.reconcile(bundle, trusted_sha256=bundle['sha256'])
+    return path
+
+
+def numbers(line):
+    return re.findall(r'(MAE|RMSE|Toplam MAE) ([0-9.]+)', line)
+
+
+class Base(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def report(self, versions, name='a.sqlite'):
+        self.path = ledger(self.dir / name, versions)
+        return RuntimeLedgerReports(self.path).read('NBA')
+
+
+class RunningVersionTests(Base):
+    VERSIONS = [('0', 0, True, True), ('1', 10, True, True), ('2', 20, False, False)]
+
+    def test_running_version_is_selected_by_digest_and_shown_with_its_own_numbers(self):
+        report = self.report(self.VERSIONS)
+        text = render_versioned_accuracy(report, '1' * 64)
+        self.assertIn('NBA · ÇALIŞAN SÜRÜM 11111111 · SYNTHETIC_V1', text)
+        self.assertEqual(text.count('ÇALIŞAN SÜRÜM'), 1)
+        self.assertNotIn('ÇALIŞAN SÜRÜM 0', text)
+        self.assertNotIn('ÇALIŞAN SÜRÜM 2', text)
+
+    def test_running_version_without_results_is_never_given_another_versions_results(self):
+        report = self.report(self.VERSIONS)
+        text = render_versioned_accuracy(report, 'f' * 64)
+        self.assertIn('ÇALIŞAN SÜRÜM ffffffff: henüz sonucu doğrulanmış tahmini yok. '
+                      'Aşağıdaki değerler çalışan sürümün performansı değildir.', text)
+        self.assertIn('SON SONUÇLANMIŞ ESKİ SÜRÜM 22222222 · SYNTHETIC_V2 (çalışan sürüm değil)', text)
+        for line in text.splitlines():
+            if 'ÇALIŞAN SÜRÜM' in line:
+                self.assertNotRegex(line, r'n=|MAE')
+        self.assertNotIn('ÇALIŞAN SÜRÜM 2', text)
+
+    def test_unknown_running_digest_labels_no_version_as_running(self):
+        text = render_versioned_accuracy(self.report(self.VERSIONS), None)
+        self.assertIn('ÇALIŞAN SÜRÜM belirlenemedi; hiçbir sürüm çalışan sürüm olarak gösterilmedi.', text)
+        self.assertNotRegex(text, r'ÇALIŞAN SÜRÜM [0-9a-f]{8}')
+
+    def test_past_versions_are_ordered_by_latest_archive_time_newest_first(self):
+        text = render_versioned_accuracy(self.report(self.VERSIONS), '1' * 64)
+        past = text.split('DİĞER ESKİ SÜRÜMLER')[1]
+        self.assertLess(past.index('22222222'), past.index('00000000'))
+        self.assertIn('tahmin arşiv tarihi: ', past)
+
+    def test_versions_are_kept_apart_and_never_pooled(self):
+        report = self.report(self.VERSIONS)
+        text = render_versioned_accuracy(report, '1' * 64)
+        self.assertIn('Sürüm sayısı: 3', text)
+        self.assertIn('toplanamaz', text)
+        shown = sum(int(n) for n in re.findall(r'Sonuçlanmış n=(\d+)', text))
+        self.assertEqual(shown, 1)                       # only the running block carries a detail n
+
+    def test_command_uses_the_view_with_the_live_model_digest(self):
+        from hybrid_engine import ledger_report_diagnostics as diag
+        import verified_analysis
+        self.assertEqual(diag._running_model_digest(), verified_analysis.MODEL_DIGEST)
+        report = self.report(self.VERSIONS)
+        reader = RuntimeLedgerReports(self.path)
+        sent = []
+        with patch.object(diag, '_running_model_digest', return_value='0' * 64):
+            asyncio.run(diag.accuracy_command(update(sent), context(accuracy_reports=reader), 'NBA'))
+        text = '\n'.join(sent)
+        self.assertIn('NBA · ÇALIŞAN SÜRÜM 00000000 · SYNTHETIC_V0', text)
+        self.assertEqual(report['groups'], RuntimeLedgerReports(self.path).read('NBA')['groups'])
+
+
+class DenominatorTests(Base):
+    def test_coverage_shows_both_denominators_and_pinned_counts(self):
+        report = self.report([('1', 0, True, True)])
+        text = render_versioned_accuracy(report, '1' * 64)
+        pinned = render_accuracy(report)
+        for name, label in (('P25_P75', 'P25–P75'), ('P05_P95', 'P05–P95')):
+            c = report['groups'][0]['details']['coverage']['markets']['TOTAL'][name]
+            self.assertIn(f"Toplam {label}: {c['hits']}/{c['n']} kapsandı | aralığı olan {c['n']} / sonuçlanmış 1 | "
+                          f"gözlenen {c['observed_coverage']:.3f} | Wilson95 "
+                          f"[{c['wilson_95'][0]:.3f}, {c['wilson_95'][1]:.3f}]", text)
+            self.assertIn(f"Toplam {name}: {c['hits']}/{c['n']} |", pinned)
+
+    def test_missing_intervals_are_not_shown_as_zero_coverage(self):
+        report = self.report([('1', 0, False, True)])
+        text = render_versioned_accuracy(report, '1' * 64)
+        self.assertIn('Toplam P25–P75: aralık verisi yok (sonuçlanmış 1); kapsama hesaplanmadı.', text)
+        self.assertIn('Toplam P05–P95: aralık verisi yok (sonuçlanmış 1); kapsama hesaplanmadı.', text)
+        self.assertNotRegex(text, r'0/\d+ kapsandı|gözlenen 0\.000')
+
+    def test_period_lines_carry_their_own_sample_size(self):
+        report = self.report([('1', 0, True, True)])
+        text = render_versioned_accuracy(report, '1' * 64)
+        self.assertIn('Çeyrek toplamı MAE (çeyrek tahmini olan 1 / sonuçlanmış 1): 1Q ', text)
+        no_quarters = render_versioned_accuracy(self.report([('1', 0, True, False)], 'b.sqlite'), '1' * 64)
+        self.assertIn('Çeyrek toplamı MAE: çeyrek tahmini olan kayıt yok (sonuçlanmış 1)', no_quarters)
+        unequal = copy.deepcopy(report)
+        unequal['groups'][0]['details']['period_totals']['4Q']['n'] = 0
+        self.assertIn('4Q ', render_versioned_accuracy(unequal, '1' * 64))
+        self.assertRegex(render_versioned_accuracy(unequal, '1' * 64), r'1Q [0-9.]+ \(n=1\).*4Q [0-9.]+ \(n=0\)')
+
+
+class FidelityTests(Base):
+    def test_numbers_equal_the_pinned_report(self):
+        report = self.report([('1', 0, True, True)])
+        view = render_versioned_accuracy(report, '1' * 64)
+        pinned = render_accuracy(report)
+        pinned_line = next(l for l in pinned.splitlines() if l.startswith('NBA ') and 'MAE' in l)
+        view_line = next(l for l in view.splitlines() if l.startswith('Sonuçlanmış n='))
+        self.assertEqual(numbers(pinned_line), numbers(view_line)[:3])
+        for part in ('Bias', 'Toplam RMSE', 'Çeyrek toplamı MAE', 'Toplam %90 interval skoru'):
+            p = next(l for l in pinned.splitlines() if part in l)
+            v = next(l for l in view.splitlines() if part in l)
+            self.assertEqual(re.findall(r'[0-9]+\.[0-9]+', p.split(part, 1)[1])[:4 if 'Çeyrek' in part else 1],
+                             re.findall(r'[0-9]+\.[0-9]+', v.split(part, 1)[1].split('):')[-1])[:4 if 'Çeyrek' in part else 1])
+
+    def test_error_review_section_is_identical(self):
+        report = self.report([('0', 0, True, True), ('1', 10, True, True)])
+        import hybrid_engine.forecast_error_review as fer
+        calls = []
+
+        def review(forecasts, asof_utc):
+            calls.append((forecasts, asof_utc))
+            return dict(groups=[dict(n=2)])
+        with patch('time.time', return_value=NOW + 86400), patch.object(fer, 'review', review), \
+                patch.object(fer, 'render_summary', return_value='HATA İNCELEMESİ | sentinel'):
+            view = render_versioned_accuracy(report, '1' * 64)
+            pinned = render_accuracy(report)
+        tail = 'HATA İNCELEMESİ | sentinel\n' + pinned.splitlines()[-1]
+        self.assertTrue(pinned.endswith(tail))
+        self.assertTrue(view.endswith(tail))
+        self.assertEqual(calls[0], calls[1])            # same forecasts, same clock
+        self.assertIs(calls[0][0], report['forecasts'])
+        with patch('time.time', return_value=NOW + 86400):  # real review: identical either way
+            real_view = render_versioned_accuracy(report, '1' * 64)
+            real_pinned = render_accuracy(report)
+        marker = 'HATA İNCELEMESİ'
+        self.assertEqual(real_view[real_view.index(marker):] if marker in real_view else real_view.splitlines()[-1],
+                         real_pinned[real_pinned.index(marker):] if marker in real_pinned else real_pinned.splitlines()[-1])
+
+    def test_non_verified_status_falls_back_to_the_pinned_text(self):
+        report = dict(status='NO_VERIFIED_LIVE_SCHEMA', groups=[], forecasts=[])
+        self.assertEqual(render_versioned_accuracy(report, '1' * 64), render_accuracy(report))
+
+    def test_reads_and_render_do_not_modify_the_archive(self):
+        report = self.report([('1', 0, True, True)])
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        from hybrid_engine.ledger_report_diagnostics import accuracy_command
+        for _ in range(2):
+            asyncio.run(accuracy_command(update([]), context(accuracy_reports=RuntimeLedgerReports(self.path)), 'NBA'))
+        render_versioned_accuracy(report, '1' * 64)
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+
+class PathPreservationTests(Base):
+    def test_harness_and_europe_readers_keep_the_pinned_text(self):
+        from hybrid_engine.ledger_report_diagnostics import accuracy_command
+        report = self.report([('0', 0, True, True), ('1', 10, True, True)])
+
+        class Reader:
+            def read(self, league, fixture):
+                return report
+        sent = []
+        with patch('time.time', return_value=NOW + 86400):
+            asyncio.run(accuracy_command(update(sent), context(ledger_reports=Reader()), 'NBA'))
+            expected = render_accuracy(report)
+        self.assertEqual('\n'.join(sent), expected)
+        self.assertNotIn('ÇALIŞAN SÜRÜM', expected)
+
+    def test_view_module_only_formats(self):
+        tree = ast.parse((ROOT / 'hybrid_engine/accuracy_view.py').read_text(encoding='utf-8'))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported |= {a.name for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                imported |= {f'{node.module}.{a.name}' for a in node.names}
+        self.assertEqual(imported, {'datetime.datetime', 'time', 'zoneinfo.ZoneInfo', 'ledger_reports.render_accuracy',
+                                    'hybrid_engine.forecast_error_review.review',
+                                    'hybrid_engine.forecast_error_review.render_summary'})
+        calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        self.assertFalse(calls & {'open', 'exec', 'eval'})

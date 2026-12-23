@@ -1,0 +1,149 @@
+"""Version-separated text view of an already computed /accuracy report.
+
+Display only: every number shown here is read from the report that the
+pinned reader and ``live_metrics`` produced. Nothing is predicted, measured,
+recomputed, calibrated or written. Different MODEL_DIGEST versions are never
+pooled, and another version's results are never presented as the running
+version's performance.
+"""
+from datetime import datetime
+import time
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo('Europe/Istanbul')
+MAX_PAST_VERSIONS = 10
+VERSION_NOTE = ('Sürüm ayrımı: her blok tek bir MODEL_DIGEST sürümüdür. Sürümlerin değerleri '
+                'toplanamaz ve birbirinin yerine geçmez; aynı maç birden fazla sürümde yer alabilir.')
+CLOSING = 'Araştırma backtestleri dahil değil. Bu değerler model üstünlüğü veya güven yüzdesi değildir.'
+
+
+def _day(ts):
+    return datetime.fromtimestamp(ts, IST).strftime('%d.%m.%Y')
+
+
+def _archive_range(stamps):
+    if not stamps:
+        return 'tahmin arşiv tarihi: bilinmiyor'
+    first, last = _day(min(stamps)), _day(max(stamps))
+    return f'tahmin arşiv tarihi: {first}' + ('' if first == last else f' – {last}')
+
+
+def _rows(report, group):
+    key = (group['league'], group['model_digest'])
+    return [r for r in report.get('forecasts', []) if (r.get('league'), r.get('model_digest')) == key]
+
+
+def _settled_stamps(report, group):
+    return [r['created_utc'] for r in _rows(report, group)
+            if r.get('actual') is not None and type(r.get('created_utc')) is int]
+
+
+def _pending(report, group):
+    return sum(r.get('actual') is None for r in _rows(report, group))
+
+
+def _wilson(interval):
+    try:
+        low, high = interval
+        return f'[{low:.3f}, {high:.3f}]'
+    except (TypeError, ValueError):
+        return 'yok'
+
+
+def _period_line(title, cells, settled):
+    if not cells:
+        return f'{title}: çeyrek tahmini olan kayıt yok (sonuçlanmış {settled})'
+    counts = {c['n'] for c in cells.values()}
+    if len(counts) == 1:
+        n = counts.pop()
+        values = ' | '.join(f"{k} {v['mae']:.2f}" for k, v in cells.items())
+        return f'{title} (çeyrek tahmini olan {n} / sonuçlanmış {settled}): {values}'
+    values = ' | '.join(f"{k} {v['mae']:.2f} (n={v['n']})" for k, v in cells.items())
+    return f'{title} (sonuçlanmış {settled}): {values}'
+
+
+def _detail(report, group):
+    d = group['details']
+    settled = group['n']
+    lines = [f"{_archive_range(_settled_stamps(report, group))} | sonuç bekleyen: {_pending(report, group)}",
+             f"Sonuçlanmış n={settled} | MAE {group['team_mae']:.2f} | RMSE {group['team_rmse']:.2f} | "
+             f"Toplam MAE {group['total_mae']:.2f} | Bias {d['team_scores']['bias']:+.2f} | "
+             f"Toplam RMSE {d['total']['rmse']:.2f}"]
+    if 'winner' in d:
+        w = d['winner']
+        lines.append(f"Ham olasılık ölçümü: n={w['n']} | Brier {w['brier']:.4f} | Log loss {w['log_loss']:.4f}")
+    total = d.get('coverage', {}).get('markets', {}).get('TOTAL', {})
+    for name, label in (('P25_P75', 'P25–P75'), ('P05_P95', 'P05–P95')):
+        c = total.get(name)
+        if c:
+            lines.append(f"Toplam {label}: {c['hits']}/{c['n']} kapsandı | aralığı olan {c['n']} / "
+                         f"sonuçlanmış {settled} | gözlenen {c['observed_coverage']:.3f} | "
+                         f"Wilson95 {_wilson(c.get('wilson_95'))}")
+        else:
+            lines.append(f'Toplam {label}: aralık verisi yok (sonuçlanmış {settled}); kapsama hesaplanmadı.')
+    score = d.get('interval_scores', {}).get('TOTAL', {}).get('P05_P95')
+    if score:
+        lines.append(f"Toplam %90 interval skoru {score['mean_interval_score']:.2f} (n={score['n']}; "
+                     'düşük daha iyi; güven endeksi değil)')
+    lines.append(_period_line('Takım/periyot MAE', d.get('periods') or {}, settled))
+    lines.append(_period_line('Çeyrek toplamı MAE', d.get('period_totals') or {}, settled))
+    lines.append('NOT_CALIBRATED | Kalibrasyon eğitimi yapılmadı; az örnek güven kanıtı değildir.')
+    return lines
+
+
+def _summary(report, group):
+    return (f"{group['model_digest'][:8]} · {group['model_version'][:60]} · "
+            f"{_archive_range(_settled_stamps(report, group))} · n={group['n']} | "
+            f"MAE {group['team_mae']:.2f} | RMSE {group['team_rmse']:.2f} | Toplam MAE {group['total_mae']:.2f}")
+
+
+def _latest(report, group):
+    stamps = _settled_stamps(report, group)
+    return (max(stamps) if stamps else -1, group['model_digest'])
+
+
+def render_versioned_accuracy(report, running_digest):
+    """Render ``report`` with the running MODEL_DIGEST separated from past versions."""
+    from ledger_reports import render_accuracy
+    if report.get('status') != 'VERIFIED_LIVE_REPORT':
+        return render_accuracy(report)
+    groups = report['groups']
+    lines = ['ZEYNAL | DOĞRULANMIŞ CANLI PERFORMANS | Normal süre',
+             f"Kayıtlı maç: {report['unique_fixtures']} | Sonucu beklenen tahmin: {report['pending']} | "
+             f"Sürüm sayısı: {len({(g['league'], g['model_digest']) for g in groups})}",
+             VERSION_NOTE]
+    if not groups:
+        lines.append('Doğrulanmış sonuç: 0. Başarı oranı ve kalibrasyon hesaplanamadı.')
+    leagues = list(dict.fromkeys(g['league'] for g in groups))
+    for league in leagues:
+        mine = [g for g in groups if g['league'] == league]
+        running = [g for g in mine if running_digest and g['model_digest'] == running_digest]
+        past = sorted((g for g in mine if g not in running), key=lambda g: _latest(report, g), reverse=True)
+        lines.append('')
+        if not running_digest:
+            lines.append(f'{league} · ÇALIŞAN SÜRÜM belirlenemedi; hiçbir sürüm çalışan sürüm olarak gösterilmedi.')
+        elif running:
+            for g in running:
+                lines.append(f"{league} · ÇALIŞAN SÜRÜM {g['model_digest'][:8]} · {g['model_version'][:100]}")
+                lines.extend(_detail(report, g))
+        else:
+            lines.append(f'{league} · ÇALIŞAN SÜRÜM {running_digest[:8]}: henüz sonucu doğrulanmış tahmini yok. '
+                         'Aşağıdaki değerler çalışan sürümün performansı değildir.')
+            if past:
+                g = past.pop(0)
+                lines.append(f"{league} · SON SONUÇLANMIŞ ESKİ SÜRÜM {g['model_digest'][:8]} · "
+                             f"{g['model_version'][:100]} (çalışan sürüm değil)")
+                lines.extend(_detail(report, g))
+        if past:
+            lines.append(f'{league} · DİĞER ESKİ SÜRÜMLER (son tahmin arşiv tarihine göre, en yeni üstte)')
+            lines.extend(_summary(report, g) for g in past[:MAX_PAST_VERSIONS])
+            if len(past) > MAX_PAST_VERSIONS:
+                lines.append(f'… gösterilmeyen {len(past) - MAX_PAST_VERSIONS} eski sürüm')
+    if report.get('forecasts'):
+        # Same call and text as the pinned render_accuracy, unchanged.
+        from hybrid_engine.forecast_error_review import review, render_summary
+        error_review = review(report['forecasts'], asof_utc=int(time.time()))
+        if any(g['n'] for g in error_review['groups']):
+            lines.append(render_summary(error_review))
+    lines.append(CLOSING)
+    return '\n'.join(lines)
