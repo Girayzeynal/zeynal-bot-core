@@ -217,6 +217,11 @@ def build_app() -> Application:
     # successful receipts, the cache and the model path are unchanged.
     analysis_service=app.bot_data['verified_analysis_service']
     analysis_service.transport=wrap_transport(analysis_service.transport)
+    # Europe market lookups (Odds API, IDDAA) may bind provider club names through the
+    # official EuroLeague club catalog; live catalog fetches are enabled only here.
+    from hybrid_engine.europe_market_identity import enable_live_catalog
+    from season_archive_collect import fetch_document as _catalog_fetch
+    enable_live_catalog(_catalog_fetch)
     # Disabled by default. Research-only output; production=False remains intact.
     if os.getenv('ZEYNAL_HYBRID_NBA_RESEARCH','0')=='1':
         from hybrid_engine.live_nba import PreparedBayes,LiveNBAHybridService

@@ -367,6 +367,10 @@ class Bulletin:
         if self.retry_at > now or not self.lock.acquire(blocking=False):
             return 'İddaa · Kaynak beklemede. Daha sonra tekrar deneyin.'
         try:
+            if ctx is not None and ctx.get('league') in ('EUROLEAGUE', 'EUROCUP') and ctx.get('european_team_catalog') is None:
+                # Same official club catalog as the Odds API path (shared, cached); no fuzzy match.
+                from hybrid_engine.europe_market_identity import with_official_catalog
+                ctx = with_official_catalog(ctx, clock=self.clock)
             deadline = time.monotonic() + 10
             _, competitions, cp = self.document(COMPETITIONS, 3600, deadline)
             _, config, mp = self.document(MARKETS, 3600, deadline)

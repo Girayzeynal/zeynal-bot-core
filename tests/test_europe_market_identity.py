@@ -1,0 +1,298 @@
+"""Official club catalog for production Europe market lookups.
+
+Club data: the repository's captured official EuroLeague 2026 documents
+(docs/evidence/europe-provider-alias-phase956-20261117.json.gz, 20 clubs),
+unchanged except for their observation clocks. Provider events are synthetic and
+use the names The Odds API showed in production ("Panathinaikos", "Žalgiris").
+No network, credentials, Telegram, production database or /data.
+"""
+from copy import deepcopy
+from datetime import datetime, timezone
+import gzip
+import json
+from pathlib import Path
+import threading
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from core.team_identity import IdentityRefusal, digest
+from hybrid_engine import europe_market_identity as emi
+from hybrid_engine.europe_market_identity import with_official_catalog
+from hybrid_engine.europe_provider_identity import side_for
+from hybrid_engine.iddaa_bulletin import matching
+from hybrid_engine.provider_access import ProviderAccess
+from hybrid_engine.provider_bridge import ProviderBridge, matches
+from hybrid_engine.provider_identity import bind
+from tests.test_provider_bridge import SECRET, SNAPSHOT
+from tests.test_season_archive_audit import NOW
+
+ROOT = Path(__file__).resolve().parents[1]
+SPORT = 'basketball_euroleague'
+EVENTS = f'https://api.the-odds-api.com/v4/sports/{SPORT}/events'
+
+
+def official_receipts(at=NOW):
+    with gzip.open(ROOT / 'docs/evidence/europe-provider-alias-phase956-20261117.json.gz', 'rt') as f:
+        wrapper = json.load(f)
+    docs = deepcopy(wrapper['payload']['official_documents'])
+    for receipt in docs.values():
+        if digest(receipt['document']) != receipt['document_sha256']:
+            raise ValueError('CAPTURED_OFFICIAL_DOCUMENT_PIN')
+        receipt.update(observed_at_utc=at - 1, ingested_at_utc=at)
+    return docs
+
+
+class ClubSource:
+    """Serves the captured official documents by URL and counts calls."""
+
+    def __init__(self, fail=False):
+        self.docs = {r['source_url']: r for r in official_receipts().values()}
+        self.calls = []
+        self.fail = fail
+        self.lock = threading.Lock()
+
+    def __call__(self, provider, url):
+        with self.lock:
+            self.calls.append((provider, url))
+        if self.fail or provider != 'EUROLEAGUE_LIVE' or url not in self.docs:
+            return dict(provider=provider, source_url=url, status='SOURCE_NETWORK_ERROR')
+        return deepcopy(self.docs[url])
+
+
+def target(home=('DUB', 'Dubai Basketball'), away=('PAN', 'Panathinaikos AKTOR Athens'), start=NOW + 7200):
+    s = deepcopy(SNAPSHOT)
+    s.pop('european_team_catalog', None)
+    s.update(league='EUROLEAGUE', season='2026/2027', fixture_start_utc=start, prediction_generated_at_utc=NOW,
+             home=dict(provider_id=home[0], official_name=home[1]),
+             away=dict(provider_id=away[0], official_name=away[1]))
+    return s
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def provider_event(home='Dubai Basketball', away='Panathinaikos', start=NOW + 7200):
+    return dict(id='SYNTHETIC_EVENT_ONLY', sport_key=SPORT, home_team=home, away_team=away, commence_time=iso(start))
+
+
+def discovery_receipt(events):
+    return dict(provider='THE_ODDS_API', status='DOCUMENT_RECEIVED', http_status=200, source_url=EVENTS,
+                document=events, document_sha256=digest(events), observed_at_utc=NOW, ingested_at_utc=NOW)
+
+
+class CatalogTests(TestCase):
+    def setUp(self):
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        emi.clear_cache()
+        self.addCleanup(emi.clear_cache)
+
+    def attach(self, ctx, source=None):
+        return with_official_catalog(ctx, fetcher=source or ClubSource(), clock=lambda: NOW)
+
+    def test_production_provider_names_bind_to_official_clubs(self):
+        cases = [(('DUB', 'Dubai Basketball'), ('PAN', 'Panathinaikos AKTOR Athens'), 'Dubai Basketball', 'Panathinaikos'),
+                 (('ZAL', 'Zalgiris Kaunas'), ('PAM', 'Valencia Basket'), 'Žalgiris', 'Valencia Basket')]
+        for home, away, provider_home, provider_away in cases:
+            with self.subTest(fixture=provider_home + ' - ' + provider_away):
+                ctx = self.attach(target(home, away))
+                self.assertEqual(ctx['current_team_identity']['status'], 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+                self.assertEqual(side_for(provider_home, ctx), 'home')
+                self.assertEqual(side_for(provider_away, ctx), 'away')
+
+    def test_without_the_catalog_the_production_names_do_not_match(self):
+        # The defect seen in production (NO_TEAM_PAIR_IN_RETURNED_EVENTS).
+        self.assertFalse(matches(provider_event(), target()))
+        self.assertTrue(matches(provider_event(), self.attach(target())))
+
+    def test_odds_event_binding_succeeds_only_with_the_catalog(self):
+        receipt = discovery_receipt([provider_event()])
+        with self.assertRaisesRegex(ValueError, 'OFFICIAL_TEAM_ALIAS_OR_EXACT_START_REQUIRED'):
+            bind(deepcopy(receipt), target(), asof_utc=NOW)
+        event, binding = bind(deepcopy(receipt), self.attach(target()), asof_utc=NOW)
+        self.assertEqual(event['id'], 'SYNTHETIC_EVENT_ONLY')
+        self.assertEqual(binding['payload']['delta_seconds'], 0)
+
+    def test_iddaa_matching_uses_the_same_catalog(self):
+        event = dict(d=NOW + 7200, hn='Dubai Basketball', an='Panathinaikos')
+        self.assertFalse(matching(event, target()))
+        self.assertTrue(matching(event, self.attach(target())))
+
+    def test_no_fuzzy_matching(self):
+        ctx = self.attach(target())
+        # Official variants (name, abbreviatedName, editorialName, permanent names, tvCode and
+        # city-derived forms from season_participants) are registry rules; anything else is refused.
+        for name in ('Panathinaikos B', 'Panath', 'Panathinaikos Athens BC', 'Dubai Basketball Club'):
+            with self.subTest(name=name):
+                try:
+                    side = side_for(name, ctx)
+                except (ValueError, IdentityRefusal):
+                    side = None
+                self.assertIsNone(side)
+
+    def test_source_failure_keeps_exact_names_only(self):
+        source = ClubSource(fail=True)
+        ctx = self.attach(target(), source)
+        self.assertNotIn('european_team_catalog', ctx)
+        self.assertEqual(ctx['current_team_identity']['status'], 'CURRENT_TEAM_CATALOG_UNAVAILABLE_EXACT_NAMES_ONLY')
+        self.assertFalse(matches(provider_event(), ctx))
+
+    def test_target_club_id_conflict_attaches_nothing(self):
+        ctx = self.attach(target(home=('ZAL', 'Dubai Basketball')))
+        self.assertNotIn('european_team_catalog', ctx)
+        self.assertEqual(ctx['current_team_identity']['status'], 'CURRENT_TEAM_CATALOG_UNAVAILABLE_EXACT_NAMES_ONLY')
+
+    def test_no_lookup_at_or_after_tipoff(self):
+        source = ClubSource()
+        ctx = self.attach(target(start=NOW), source)
+        self.assertEqual(source.calls, [])
+        self.assertNotIn('european_team_catalog', ctx)
+
+    def test_caller_context_is_never_modified(self):
+        original = target()
+        before = digest(original)
+        self.attach(original)
+        self.assertEqual(digest(original), before)
+        self.assertNotIn('european_team_catalog', original)
+
+    def test_nba_and_already_attached_contexts_are_untouched(self):
+        source = ClubSource()
+        nba = deepcopy(SNAPSHOT)
+        self.assertIs(with_official_catalog(nba, fetcher=source, clock=lambda: NOW), nba)
+        attached = self.attach(target())
+        self.assertIs(with_official_catalog(attached, fetcher=source, clock=lambda: NOW), attached)
+        self.assertEqual(source.calls, [])
+
+    def test_catalog_is_cached_and_fetched_once_under_concurrency(self):
+        source = ClubSource()
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.attach(target(), source))) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(source.calls), 2)                       # season + clubs, once
+        self.assertTrue(all(r['current_team_identity']['status'] == 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED'
+                            for r in results))
+
+
+class EuropeOdds:
+    """The Odds API stand-in serving a EuroLeague event named as in production."""
+
+    def __init__(self, event):
+        self.event = event
+        self.calls = []
+
+    def __call__(self, provider, url, key, *, timeout):
+        self.calls.append((provider, url))
+        path = urlsplit(url).path
+        if path.endswith('/sports/'):
+            document = [dict(key=SPORT, active=True)]
+        elif path.endswith('/events'):
+            document = [deepcopy(self.event)]
+        else:
+            document = deepcopy(self.event)
+            document['bookmakers'] = [dict(key='synthetic', title='SYNTHETIC ONLY', last_update=iso(NOW - 1), markets=[
+                dict(key='totals', outcomes=[dict(name='Over', point=170.5, price=1.9),
+                                             dict(name='Under', point=170.5, price=1.9)]),
+                dict(key='spreads', outcomes=[dict(name=self.event['home_team'], point=-1.5, price=1.9),
+                                              dict(name=self.event['away_team'], point=1.5, price=1.9)])])]
+        return dict(provider=provider, status='DOCUMENT_RECEIVED', http_status=200, source_url=url,
+                    document=document, document_sha256=digest(document), observed_at_utc=NOW, ingested_at_utc=NOW)
+
+
+class BridgeTests(TestCase):
+    def setUp(self):
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        emi.clear_cache()
+        self.addCleanup(emi.clear_cache)
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def collect(self, source):
+        odds = EuropeOdds(provider_event())
+        access = ProviderAccess({'THE_ODDS_API': SECRET}, getter=odds, clock=lambda: NOW)
+        bridge = ProviderBridge(access, Path(self.tmp.name) / 'evidence', clock=lambda: NOW)
+        snap = target()
+        before = digest(snap)
+        emi.enable_live_catalog(source)
+        try:
+            report = bridge.collect(snap)
+        finally:
+            emi.disable_live_catalog()
+        self.assertEqual(digest(snap), before)                       # caller's context unchanged
+        return report, odds
+
+    def test_production_bridge_binds_the_europe_event_and_reads_the_market(self):
+        source = ClubSource()
+        report, odds = self.collect(source)
+        odds_report = report['providers']['THE_ODDS_API']
+        self.assertEqual(report['current_team_identity']['status'], 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
+        self.assertNotEqual(odds_report['status'], 'EXACT_FIXTURE_MATCH_REQUIRED', odds_report)
+        self.assertEqual(odds_report['status'], 'OBSERVED_RULES_AND_CALIBRATION_PENDING')
+        self.assertTrue(any(urlsplit(url).path.endswith('/SYNTHETIC_EVENT_ONLY/odds') for _, url in odds.calls))
+        self.assertEqual(len(source.calls), 2)
+        self.assertNotIn(SECRET, json.dumps(report))
+
+    def test_without_a_catalog_the_bridge_refuses_exactly_as_before(self):
+        report, odds = self.collect(ClubSource(fail=True))
+        self.assertEqual(report['current_team_identity']['status'], 'CURRENT_TEAM_CATALOG_UNAVAILABLE_EXACT_NAMES_ONLY')
+        self.assertEqual(report['providers']['THE_ODDS_API']['status'], 'EXACT_FIXTURE_MATCH_REQUIRED')
+        self.assertFalse(any(urlsplit(url).path.endswith('/odds') for _, url in odds.calls))
+
+
+class IddaaHookTests(TestCase):
+    def test_review_attaches_the_catalog_for_europe_only(self):
+        from hybrid_engine.iddaa_bulletin import Bulletin, SourceError
+        with TemporaryDirectory() as tmp, patch('time.time', return_value=NOW):
+            bulletin = Bulletin(Path(tmp), clock=lambda: NOW)
+            seen = []
+
+            def spy(ctx, **kw):
+                seen.append(ctx['league'])
+                return ctx
+
+            with patch('hybrid_engine.europe_market_identity.with_official_catalog', side_effect=spy), \
+                    patch.object(Bulletin, 'document', side_effect=SourceError('SYNTHETIC_STOP')):
+                for league, ctx in (('EUROLEAGUE', target()), ('NBA', dict(SNAPSHOT))):
+                    try:
+                        bulletin.review(league, ctx)
+                    except SourceError:
+                        pass
+                    bulletin.retry_at = 0
+            self.assertEqual(seen, ['EUROLEAGUE'])
+
+
+class OptInTests(TestCase):
+    def setUp(self):
+        emi.disable_live_catalog()
+        self.addCleanup(emi.disable_live_catalog)
+
+    def test_disabled_by_default_returns_the_context_untouched(self):
+        ctx = target()
+        with patch('time.time', return_value=NOW):
+            self.assertIs(with_official_catalog(ctx, clock=lambda: NOW), ctx)
+        self.assertNotIn('current_team_identity', ctx)
+
+    def test_bridge_without_enable_behaves_exactly_as_before(self):
+        with TemporaryDirectory() as tmp, patch('time.time', return_value=NOW):
+            odds = EuropeOdds(provider_event())
+            bridge = ProviderBridge(ProviderAccess({'THE_ODDS_API': SECRET}, getter=odds, clock=lambda: NOW),
+                                    Path(tmp) / 'e', clock=lambda: NOW)
+            report = bridge.collect(target())
+        self.assertNotIn('current_team_identity', report)
+        self.assertEqual(report['providers']['THE_ODDS_API']['status'], 'EXACT_FIXTURE_MATCH_REQUIRED')
+
+    def test_production_startup_enables_the_live_catalog(self):
+        source = (ROOT / 'main.py').read_text(encoding='utf-8')
+        start = source.index('def build_app')
+        body = source[start:source.index('\ndef ', start + 1)]
+        self.assertIn('enable_live_catalog(_catalog_fetch)', body)
+        self.assertLess(body.index("app.bot_data['verified_analysis_service']=production_service()"),
+                        body.index('enable_live_catalog(_catalog_fetch)'))
