@@ -252,3 +252,44 @@ class ParsingAndRenderTests(TestCase):
         self.assertIn('NBA Cup finali', text)
         self.assertIn('bu bir normal sezon sonucu eksikliği değildir', text)
         self.assertIn('Her sonuç ayrı bir veritabanı işlemiyle tam olarak yazılır', text)
+
+
+class ProductionPathTests(Base):
+    """Production archive lives under /data, where the research scan refuses to read (local_path guard)."""
+
+    @staticmethod
+    def guard(path, **kwargs):
+        raise ValueError('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED')
+
+    def test_research_scan_refuses_the_production_archive_path(self):
+        from hybrid_engine.confirmed_nba import read_confirmed_nba
+        with self.assertRaisesRegex(ValueError, '^ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED$'):
+            read_confirmed_nba('/data/prediction_ledger.sqlite')
+
+    def test_runtime_settlement_never_uses_the_research_scan(self):
+        before = self.ledger.commit_proofs()
+        with patch('hybrid_engine.nba_ledger_settlement.read_confirmed', self.guard):
+            result = settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)
+        self.assertEqual((result['due'], result['settled'], result['pending']), (2, 2, 0))
+        self.assertEqual(self.ledger.commit_proofs(), before)
+
+    def test_default_settlement_still_uses_the_research_scan(self):
+        small = ledger_with(Path(self.ledger.path).parent / 'small.sqlite', self.events)   # no oversized record
+        with patch('hybrid_engine.nba_ledger_settlement.read_confirmed', self.guard):
+            with self.assertRaisesRegex(ValueError, '^ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED$'):
+                settle(small, fetcher=self.fetch)
+        self.assertEqual(small.integrity()['verified_results'], 0)
+
+    def test_command_works_where_the_research_scan_is_refused(self):
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply), effective_user=SimpleNamespace(id=42))
+        context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data=dict(
+            verified_analysis_service=SimpleNamespace(ledger=self.ledger, configuration_error=None))))
+        real_run = mrs.run_settlement
+        with patch.dict('os.environ', {mrs.USERS_ENV: '42'}), \
+                patch('hybrid_engine.nba_ledger_settlement.read_confirmed', self.guard), \
+                patch.object(mrs, 'run_settlement', lambda s: real_run(s, fetcher=self.fetch)):
+            asyncio.run(mrs.telegram_command(update, context))
+        text = reply.await_args_list[-1].args[0]
+        self.assertIn('Yeni yazılan sonuç: 2 | hâlâ sonuç bekleyen: 0', text)
+        self.assertNotIn('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED', text)

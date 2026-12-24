@@ -12,18 +12,24 @@ from season_archive_inventory import archive_catalog
 def settle(ledger, *, fetcher=fetch_document, reports=None):
     """``reports`` builds the validating reader (default: the pinned LedgerReports).
 
-    The manual /sonuclari_guncelle command passes the runtime reader, whose 1 MB
-    per-record limit reads the immutable oversized NBA records; every other caller
-    keeps the pinned reader unchanged. Writes always go through ledger.reconcile.
+    Default (isolated research/test ledgers): pinned reader plus read_confirmed_nba,
+    which by design refuses the production /data archive (local_path guard).
+    The manual /sonuclari_guncelle command passes the runtime reader: it is the
+    operational reader of the production archive (snapshot hash, commit receipt and
+    archive-before-tipoff checks, 1 MB per-record limit), so the due list is taken
+    from its verified forecasts instead of the research scan. Writes always go
+    through ledger.reconcile, which re-checks every fixture identity.
     """
-    if reports is None:
+    runtime=reports is not None
+    if not runtime:
         from ledger_reports import LedgerReports as reports
-        records_limit={}
-    else:
-        # The confirmed-record scan uses the same per-record limit as the given reader.
-        records_limit=dict(max_payload_bytes=reports.max_record_bytes)
     initial=reports(ledger.path).read('NBA')  # Validate native outcomes/snapshot indices before any writes.
-    records=read_confirmed(ledger.path,**records_limit)
+    if runtime:
+        records=[dict(snapshot=dict(fixture_id=r['fixture_id'],fixture_start_utc=r['fixture_start_utc'],season=r['season']),
+                      snapshot_sha256=r['snapshot_sha256'])
+                 for r in initial.get('forecasts',[]) if r.get('league')=='NBA']
+    else:
+        records=read_confirmed(ledger.path)
     now=int(time.time())
     pending={(r['fixture_id'],r['snapshot_sha256']) for r in initial.get('forecasts',[]) if r['actual'] is None}
     due=[r for r in records if r['snapshot']['fixture_start_utc']<now and
