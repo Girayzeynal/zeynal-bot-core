@@ -218,8 +218,14 @@ class ReaderExclusionTests(Base):
             performance = render_performance({'NBA': report, 'EUROLEAGUE': self.reader.read('EUROLEAGUE'),
                                               'EUROCUP': self.reader.read('EUROCUP')})
             inventory = inv.render(self.run_inventory(), A)
-        self.assertTrue(text.splitlines()[3].startswith('KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS): Bu rapor tam arşiv '
-                                                        'performansı değildir. Açık hariç tutma listesindeki 3 kayıt'))
+        lines = text.splitlines()
+        notice = next(i for i, l in enumerate(lines) if l.startswith('KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS): Bu rapor tam '
+                                                                     'arşiv performansı değildir. Açık hariç tutma listesindeki 3 kayıt'))
+        self.assertLess(notice, next(i for i, l in enumerate(lines) if 'ÇALIŞAN SÜRÜM' in l))   # before any metric
+        self.assertEqual(lines[1:5], ['Arşivdeki makbuzlu tahmin kaydı: 6 | maç: 4 | sürüm: 2',
+                                      'Rapor kapsamındaki tahmin kaydı: 3 | maç: 2 | sonucu beklenen tahmin: 0',
+                                      'Hariç tutulan tahmin kaydı: 3 | maç: 2',
+                                      'Sonuçlanmış tahmini olan sürüm: 2 (aşağıdaki metrik blokları bu sürümlerindir)'])
         self.assertIn('Hariç tutulan (lig · sürüm): NBA 3 (aaaaaaaa 2, bbbbbbbb 1)', text)
         self.assertIn('NOT_CALIBRATED', text)
         self.assertIn('KISMİ (PARTIAL_WITH_EXCLUSIONS): 3 kayıt açık hariç tutma listesiyle', performance)

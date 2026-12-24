@@ -100,7 +100,7 @@ class RunningVersionTests(Base):
     def test_versions_are_kept_apart_and_never_pooled(self):
         report = self.report(self.VERSIONS)
         text = render_versioned_accuracy(report, '1' * 64)
-        self.assertIn('Sürüm sayısı: 3', text)
+        self.assertIn('Sonuçlanmış tahmini olan sürüm: 3', text)
         self.assertIn('toplanamaz', text)
         shown = sum(int(n) for n in re.findall(r'Sonuçlanmış n=(\d+)', text))
         self.assertEqual(shown, 1)                       # only the running block carries a detail n
@@ -279,3 +279,27 @@ class ArchiveDateTests(Base):
         for r in moved['forecasts']:
             r['label_available_utc'] = r['created_utc'] + 30 * 86400
         self.assertEqual(render_versioned_accuracy(moved, '1' * 64), render_versioned_accuracy(report, '1' * 64))
+
+
+class CountLinesTests(TestCase):
+    def test_complete_report_counts(self):
+        from hybrid_engine.accuracy_view import count_lines
+        forecasts = [dict(league='NBA', fixture_id=f, model_digest=m) for f, m in (('f1', 'a'), ('f1', 'b'), ('f2', 'a'))]
+        report = dict(forecasts=forecasts, exclusions=[], pending=1, groups=[dict(league='NBA', model_digest='a')])
+        self.assertEqual(count_lines(report), [
+            'Arşivdeki makbuzlu tahmin kaydı: 3 | maç: 2 | sürüm: 2',
+            'Tamamı rapor kapsamında | sonucu beklenen tahmin: 1',
+            'Sonuçlanmış tahmini olan sürüm: 1 (aşağıdaki metrik blokları bu sürümlerindir)'])
+
+    def test_partial_report_keeps_records_and_matches_apart(self):
+        # Production-like EuroLeague shape: 6 in report (6 matches), 27 excluded records on 25 matches, 7 versions.
+        from hybrid_engine.accuracy_view import count_lines
+        forecasts = [dict(league='EUROLEAGUE', fixture_id=f'r{i}', model_digest='run') for i in range(6)]
+        excluded = [dict(league='EUROLEAGUE', fixture_id=f'x{i % 25}', model_digest=f'old{i % 6}') for i in range(27)]
+        report = dict(forecasts=forecasts, exclusions=excluded, pending=0,
+                      groups=[dict(league='EUROLEAGUE', model_digest='run')])
+        self.assertEqual(count_lines(report), [
+            'Arşivdeki makbuzlu tahmin kaydı: 33 | maç: 31 | sürüm: 7',
+            'Rapor kapsamındaki tahmin kaydı: 6 | maç: 6 | sonucu beklenen tahmin: 0',
+            'Hariç tutulan tahmin kaydı: 27 | maç: 25',
+            'Sonuçlanmış tahmini olan sürüm: 1 (aşağıdaki metrik blokları bu sürümlerindir)'])

@@ -90,7 +90,7 @@ class RecordLimitTests(TestCase):
         text = '\n'.join(sent)
         self.assertNotIn('REPORT_PAYLOAD_LIMIT', text)
         self.assertIn('DOĞRULANMIŞ CANLI PERFORMANS', text)
-        self.assertIn('Sürüm sayısı: 2', text)
+        self.assertIn('Sonuçlanmış tahmini olan sürüm: 2', text)
 
     def test_diagnostics_follow_the_reader_limit(self):
         path = ledger(self.dir / 'f.sqlite', [0, 600_000, RUNTIME_MAX_PAYLOAD_BYTES + 1])
