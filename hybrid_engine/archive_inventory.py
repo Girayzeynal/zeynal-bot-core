@@ -34,6 +34,8 @@ COMMAND = "arsiv_envanteri"
 LEAGUES = ("NBA", "EUROLEAGUE", "EUROCUP")
 EXAMPLES = 3
 TIMEOUT_SECONDS = 25
+VERIFY_TIMEOUT_SECONDS = 45
+VERIFY_CLASSES = ("ONARIMA_UYGUN", "ÇELİŞKİLİ", "KANIT_YETERSİZ")
 IST = ZoneInfo("Europe/Istanbul")
 ROW_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, sqlite3.Error)
 NATIVE_RESULT_CODES = ("REPORT_NATIVE_FINAL_REQUIRED", "REPORT_NATIVE_SCORE_CONFLICT")
@@ -382,9 +384,166 @@ def render_full_ids(report):
     return "\n".join(lines)
 
 
-def _run(reader, league):
+def _official_catalog(code, year, fetcher):
+    """Validated official season catalog payload; raises ParticipantSourceError/OSError/ValueError."""
+    import live_analysis_ledger as lal
+    from season_archive_inventory import archive_catalog
+    from verified_analysis import _europe_catalog_url
+    from verified_history import checked_fetch
+    receipt = checked_fetch(fetcher, "EUROLEAGUE_LIVE", _europe_catalog_url(code, year))
+    bundle = archive_catalog(receipt["document"], provider="EUROLEAGUE_LIVE", season_start_year=year,
+                             competition_code=resolve_league(code).competition_code,
+                             observed_at_utc=receipt["observed_at_utc"], ingested_at_utc=receipt["ingested_at_utc"])
+    return lal.validate_catalog(bundle, trusted_sha256=bundle["sha256"])
+
+
+def _verify_one(service, key, row, catalogs, fetcher):
+    """(class, reason, names) for one listed exclusion; never writes.
+
+    The forecast must pass the runtime reader's own acceptance chain
+    (RuntimeLedgerReports._forecast_item: snapshot hash, commit receipt equal to the
+    snapshot hash, archive-before-deadline, scope, generation time, scores, period
+    shapes), and the reader must reject the stored result with exactly
+    REPORT_NATIVE_FINAL_REQUIRED (the listed defect). Anything else -> KANIT_YETERSİZ.
+    """
+    from core.team_identity import digest
+    from hybrid_engine.europe_result_writer import _replay_matches
+    import json
+    league, fixture, model, forecast_sha, result_sha = key
+    if row is None:
+        return "KANIT_YETERSİZ", "LISTED_RECORD_NOT_IN_ARCHIVE", None
+    raw, outcome = row[3], row[7]
+    if raw is None or outcome is None:
+        return "KANIT_YETERSİZ", "RECORD_UNREADABLE", None
+    if row[5] is None:
+        return "KANIT_YETERSİZ", "NO_COMMIT_RECEIPT", None
+    reader_row = tuple(row[:11])
     try:
-        return inventory(reader, league)
+        _item, p = service._forecast_item(reader_row[:7] + (None, None) + reader_row[9:])
+    except ROW_ERRORS as exc:
+        return "KANIT_YETERSİZ", "FORECAST_REJECTED:" + _reason(exc), None
+    names = _names(p)
+    try:
+        service._forecast_item(reader_row)
+    except ROW_ERRORS as exc:
+        if _reason(exc) != report_exclusions.READER_CODE:
+            return "KANIT_YETERSİZ", "RESULT_REJECTED:" + _reason(exc), names
+    else:
+        return "KANIT_YETERSİZ", "RESULT_ALREADY_ACCEPTED", names
+    try:
+        r = json.loads(outcome)
+        ok = (digest(r) == result_sha and r.get("record_type") == "VERIFIED_FINAL_RESULT" and
+              r.get("scope") == "REGULATION_ONLY" and (r.get("league"), r.get("fixture_id")) == (league, fixture))
+    except ROW_ERRORS:
+        ok = False
+    if not ok:
+        return "KANIT_YETERSİZ", "RESULT_UNVERIFIED", names
+    if r.get("source_fixture") != []:
+        return "KANIT_YETERSİZ", "RESULT_SOURCE_NOT_EMPTY", names
+    try:
+        year = int(p["season"].split("/")[0])
+    except ROW_ERRORS:
+        return "KANIT_YETERSİZ", "FORECAST_SEASON_UNREADABLE", names
+    if year not in catalogs:
+        from providers.season_participants import ParticipantSourceError
+        try:
+            catalogs[year] = _official_catalog(league, year, fetcher)
+        except (ParticipantSourceError, OSError, ValueError, KeyError, TypeError) as exc:
+            catalogs[year] = "SOURCE_" + _reason(exc)
+    c = catalogs[year]
+    if isinstance(c, str):
+        return "KANIT_YETERSİZ", c, names
+    g = next((v for v in c["fixtures"] if v["canonical_id"] == fixture), None)
+    if g is None:
+        return "KANIT_YETERSİZ", "FIXTURE_NOT_IN_OFFICIAL_CATALOG", names
+    if not g["completed"] or g["periods"] is None:
+        return "KANIT_YETERSİZ", "OFFICIAL_FINAL_NOT_AVAILABLE", names
+    identity = [f for f, same in (
+        ("provider_fixture_ids", bool(set(g["provider_fixture_ids"]) & set(p["provider_fixture_ids"]))),
+        ("start_ts_utc", g["start_ts_utc"] == p["fixture_start_utc"]),
+        ("home_team_id", g["home_team_id"] == p["home"]["provider_id"]),
+        ("away_team_id", g["away_team_id"] == p["away"]["provider_id"])) if not same]
+    if identity:
+        return "ÇELİŞKİLİ", "IDENTITY_DIFFERS:" + ",".join(identity), names
+    source = [v for v in c["raw"]["data"] if isinstance(v, dict) and v.get("identifier") in g["provider_fixture_ids"]]
+    if not source:
+        return "KANIT_YETERSİZ", "OFFICIAL_SOURCE_ROW_MISSING", names
+    if not _replay_matches(source, p, g, c):
+        return "ÇELİŞKİLİ", "OFFICIAL_REPLAY_DIFFERS", names
+    actual = [sum(g["periods"][s][:4]) for s in ("home", "away")]
+    scores = [f for f, same in (("actual", r.get("actual") == actual),
+                                ("final_with_ot", r.get("final_with_ot") == g["final_scores"]),
+                                ("periods", r.get("periods") == g["periods"])) if not same]
+    if scores:
+        return "ÇELİŞKİLİ", "SCORE_DIFFERS:" + ",".join(scores), names
+    return "ONARIMA_UYGUN", "ALL_MATCH", names
+
+
+def verify_exclusions(service, league, *, fetcher=None):
+    """Read only: compare every pinned exclusion of ``league`` with the official season catalog.
+
+    ONARIMA_UYGUN only when fixture id, provider id, tipoff, both team ids, a replay of
+    the official source row and the stored regulation, final and period scores all match.
+    ÇELİŞKİLİ when the official catalog contradicts the archive; KANIT_YETERSİZ when the
+    record or the official final cannot be established. Nothing is written or repaired.
+    """
+    if not isinstance(service, RuntimeLedgerReports):
+        raise ValueError("INVENTORY_READER_UNSUPPORTED")
+    code = resolve_league(league).code
+    if code not in ("EUROLEAGUE", "EUROCUP"):
+        raise ValueError("VERIFY_LEAGUE_UNSUPPORTED")
+    if fetcher is None:
+        from season_archive_collect import fetch_document as fetcher
+    path = service.path
+    if path.resolve() != path:
+        raise ValueError("REPORT_SYMLINK_REFUSED")
+    if not path.is_file():
+        return dict(status="ARCHIVE_UNAVAILABLE", league=code)
+    listed = sorted(k for k in report_exclusions.entries() if k[0] == code)
+    read = retry_read(lambda: _read_once(path, code, service.max_record_bytes))
+    if read is None:
+        return dict(status="NO_VERIFIED_LIVE_SCHEMA", league=code)
+    rows = {(r[0], r[1], r[2], r[4], r[8]): r for r in read[0]}
+    catalogs, items = {}, []
+    for key in listed:
+        cls, reason, names = _verify_one(service, key, rows.get(key), catalogs, fetcher)
+        items.append(dict(fixture=key[1], model=key[2], cls=cls, reason=reason, names=names))
+    observed = sorted({c["observed_at_utc"] for c in catalogs.values() if isinstance(c, dict)})
+    return dict(status="READ_ONLY_EXCLUSION_VERIFICATION", league=code, items=items, observed=observed,
+                query_read_only=True)
+
+
+def render_verification(report):
+    league = report.get("league")
+    if report.get("status") != "READ_ONLY_EXCLUSION_VERIFICATION":
+        return (f"{league} hariç tutma doğrulaması üretilemedi: {report.get('status')}. "
+                "Arşiv doğrulanmadığı için karşılaştırma yapılmadı; hiçbir şey yazılmadı.")
+    items = report["items"]
+    total = len(items)
+    width = max(2, len(str(total)))
+    rows = [f"{i:0{width}d}/{total:0{width}d} {it['fixture']} {it['model'][:8]} {it['cls']} {it['reason']}"
+            + (f" · {it['names']}" if it["names"] else "") for i, it in enumerate(items, 1)]
+    summary = hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+    counts = Counter(it["cls"] for it in items)
+    when = ", ".join(datetime.fromtimestamp(t, IST).strftime("%d.%m.%Y %H:%M") for t in report["observed"]) or "kaynak okunamadı"
+    return "\n".join([
+        f"ZEYNAL | HARİÇ TUTULAN KAYIT DOĞRULAMASI | {league} | salt okunur",
+        f"Açık listedeki {total} kayıt, resmî sezon listesiyle tek tek karşılaştırıldı "
+        f"(Euroleague Basketball resmî kaynağı, api-live.euroleague.net; kaynak gözlem zamanı TSİ: {when}).",
+        " | ".join(f"{c}: {counts[c]}" for c in VERIFY_CLASSES),
+        "Sütunlar: sıra fixture_id sürüm sınıf neden · maç",
+        *rows,
+        f"TOPLAM: {total} satır | ÖZET SHA-256: {summary}",
+        "ONARIMA_UYGUN: maç kimliği, sağlayıcı numarası, başlama saati, iki takım, resmî kaynak satırının yeniden "
+        "doğrulanması, normal süre skoru, final skoru ve çeyreklerin hepsi arşivle birebir aynı. "
+        "ÇELİŞKİLİ: resmî kaynak arşivle uyuşmuyor. KANIT_YETERSİZ: kayıt veya resmî final kesin kurulamadı.",
+        "Bu yalnızca bir sınıflandırmadır: hiçbir kayıt yazılmadı, onarılmadı veya silinmedi; hariç tutma listesi ve "
+        "raporlar aynı kaldı. Onarım ayrı bir tasarım ve onay gerektirir."])
+
+
+def _run(reader, league, mode=None):
+    try:
+        return verify_exclusions(reader, league) if mode == "VERIFY" else inventory(reader, league)
     finally:
         _RUNNING.release()
 
@@ -401,10 +560,13 @@ async def telegram_command(update, context):
         await message.reply_text(f"/{COMMAND} için yetkiniz yok.")
         return
     args = [a.upper() for a in (getattr(context, "args", None) or [])]
-    if not (len(args) == 1 or (len(args) == 2 and args[1] == "TAM")) or args[0] not in LEAGUES:
-        await message.reply_text(f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP [tam]")
+    option = args[1] if len(args) == 2 else None
+    if (len(args) not in (1, 2) or args[0] not in LEAGUES or option not in (None, "TAM", "DOGRULA", "DOĞRULA")
+            or (option in ("DOGRULA", "DOĞRULA") and args[0] == "NBA")):
+        await message.reply_text(f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP [tam] | EUROLEAGUE|EUROCUP dogrula")
         return
-    full = len(args) == 2
+    full = option == "TAM"
+    verify = option in ("DOGRULA", "DOĞRULA")
     reader = context.application.bot_data.get("accuracy_reports")
     if reader is None:
         await message.reply_text(f"{args[0]} arşiv envanteri üretilemedi: PRODUCTION_LEDGER_NOT_CONFIGURED.")
@@ -414,18 +576,22 @@ async def telegram_command(update, context):
                                  "ikinci çalıştırma başlatılmadı.")
         return
     try:
-        future = asyncio.get_running_loop().run_in_executor(None, _run, reader, args[0])
+        future = asyncio.get_running_loop().run_in_executor(None, _run, reader, args[0], "VERIFY" if verify else None)
     except BaseException:
         _RUNNING.release()                   # the worker never started
         raise
     try:
         # shield: a timeout must not cancel a queued worker (it would never release).
-        report = await asyncio.wait_for(asyncio.shield(future), timeout=TIMEOUT_SECONDS)
+        limit = VERIFY_TIMEOUT_SECONDS if verify else TIMEOUT_SECONDS
+        report = await asyncio.wait_for(asyncio.shield(future), timeout=limit)
         from hybrid_engine.ledger_report_diagnostics import _running_model_digest
-        text = render_full_ids(report) if full else render(report, _running_model_digest())
+        if verify:
+            text = render_verification(report)
+        else:
+            text = render_full_ids(report) if full else render(report, _running_model_digest())
     except asyncio.TimeoutError:
         LOG.warning("archive_inventory_timeout")
-        text = (f"{args[0]} arşiv envanteri {TIMEOUT_SECONDS} saniyede bitmedi: REPORT_TIMEOUT. Kısmi sayım "
+        text = (f"{args[0]} arşiv envanteri {limit} saniyede bitmedi: REPORT_TIMEOUT. Kısmi sayım "
                 "gösterilmedi; hiçbir şey yazılmadı. Arka plandaki okuma bitene kadar yeni çalıştırma başlatılmaz.")
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error) as exc:
         LOG.warning("archive_inventory_failed", exc_info=True)

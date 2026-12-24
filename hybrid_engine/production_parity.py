@@ -348,7 +348,7 @@ async def help_command(update, context):
         "/sourceplayers — resmî Avrupa sezon kadro kimlik kaynağı (oyuncu etkisi değildir)\n"
         "/eslesme EUROLEAGUE|EUROCUP — İddaa takım adlarının resmî kulüplere eşleşme raporu (salt okunur)\n"
         "/sonuclari_guncelle NBA|EUROLEAGUE|EUROCUP — biten maçların doğrulanmış resmî final skorlarını arşive ekler (yalnızca yetkili kullanıcı; tahminleri değiştirmez)\n"
-        "/arsiv_envanteri NBA|EUROLEAGUE|EUROCUP [tam] — arşivdeki her tahminin rapora girip girmediği ve nedeni; tam: boş kaynaklı kayıtların tam kimlikleri (salt okunur; yalnızca yetkili kullanıcı)\n"
+        "/arsiv_envanteri NBA|EUROLEAGUE|EUROCUP [tam] — arşivdeki her tahminin rapora girip girmediği ve nedeni; tam: boş kaynaklı kayıtların tam kimlikleri; EUROLEAGUE|EUROCUP dogrula: hariç tutulan kayıtların resmî kaynakla karşılaştırılması (salt okunur; yalnızca yetkili kullanıcı)\n"
         "/injurynews EUROLEAGUE|EUROCUP Ev Sahibi vs Deplasman — haber kontrolü\n"
         "/features — üretim işlevleri\n"
         "/test runtime — çalışma zamanı tanısı\n"
