@@ -157,6 +157,59 @@ class RuntimeLedgerReports(LedgerReports):
                 rows.append(row)
             return rows
 
+    def _forecast_item(self, row, *, include_release=False, include_shadow=False, include_probability=False):
+        """Validate one committed forecast row exactly as read() does; return (item, decoded forecast).
+
+        Any failed check raises with its REPORT_* code (read() then fails closed for
+        the whole report). The read-only archive inventory calls this per row so it
+        classifies each record with the same checks instead of a second copy.
+        """
+        league, fixture, model, raw, pin, receipt, completed, outcome, outcome_pin, _, _ = row
+        p = LiveAnalysisLedger._decode(raw, pin, expected=(league,fixture,model))
+        if pin != receipt or not p['created_at_utc'] <= completed < p.get('record_deadline_utc',p['fixture_start_utc']):
+            raise ValueError('REPORT_COMMIT_PROOF_CONFLICT')
+        if p.get('scope') != 'REGULATION_ONLY':
+            raise ValueError('REPORT_FORECAST_SCOPE')
+        ids = p['provider_fixture_ids']
+        start = p['fixture_start_utc']
+        if league == 'NBA':
+            identity = dict(provider='ESPN', league='NBA', season_start_year=int(p['season'].split('/')[0]),
+                            start_ts_utc=start, home_team_id=p['home']['provider_id'],
+                            away_team_id=p['away']['provider_id'])
+            if digest(identity)!=fixture or not ids or any(not isinstance(v,str) or not v.isascii() or not v.isdigit() for v in ids):
+                raise ValueError('REPORT_NATIVE_FIXTURE_IDENTITY')
+        generated = p.get('prediction_generated_at_utc')
+        if generated is not None and (type(generated) is not int or not 0 < generated <= p['created_at_utc']):
+            raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
+        scores = [p['prediction'][s] for s in ('home','away')]
+        if not all(_finite_non_negative(v) for v in scores):
+            raise ValueError('REPORT_SCORE_REQUIRED')
+        # Use the same report schema as LedgerReports without changing
+        # the stored forecast or holding the SQLite read transaction.
+        quarters=_period_matrix(p['prediction'].get('quarters'),4,'REPORT_QUARTER_SHAPE_INVALID')
+        halves=_period_matrix(p['prediction'].get('halves'),2,'REPORT_HALF_SHAPE_INVALID')
+        item = dict(fixture_id=fixture, league=league, season=p['season'], model_version=p['model_version'],
+            model_digest=model, provider_fixture_ids=list(ids), prediction=scores, created_utc=p['created_at_utc'],
+            snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=quarters,
+            winner=p['prediction'].get('winner'), intervals=p.get('intervals'), predicted_halves=halves,
+            uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
+            prediction_generated_at_utc=generated, parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),
+            first_archived_at_utc=completed, home=p['home'].get('official_name',p['home']['provider_id']),
+            away=p['away'].get('official_name',p['away']['provider_id']))
+        if include_release:
+            item['release_sha']=p.get('release_sha')
+        if include_shadow:
+            item['europe_player_shadow']=p['prediction'].get('components',{}).get('europe_player_shadow')
+        if include_probability:
+            item['probability_candidate']=p['prediction'].get('probability_candidate')
+        if outcome is not None:
+            result = self._result(outcome, outcome_pin, p)
+            if result['observed_at_utc'] <= start:
+                raise ValueError('REPORT_FINAL_BEFORE_TIPOFF')
+            item.update(actual=result['actual'], actual_periods=result['periods'], final_with_ot=result['final_with_ot'],
+                        label_available_utc=result['ingested_at_utc'])
+        return item, p
+
     def read(self, league=None, fixture_id=None, *, fit=None, archived_by=None, settled_only=False, summarize=True, include_release=False, include_shadow=False, include_probability=False):
         code = resolve_league(league).code if league is not None else None
         if fixture_id is not None and (not isinstance(fixture_id,str) or not 1<=len(fixture_id)<=128 or any(c.isspace() for c in fixture_id)):
@@ -170,52 +223,12 @@ class RuntimeLedgerReports(LedgerReports):
             return dict(status='NO_VERIFIED_LIVE_SCHEMA', groups=[], forecasts=[])
         # Closing the read transaction releases its lock before hashing or parsing.
         forecasts, cohorts, fixtures = [], defaultdict(list), set()
-        for league, fixture, model, raw, pin, receipt, completed, outcome, outcome_pin, _, _ in rows:
-            p = LiveAnalysisLedger._decode(raw, pin, expected=(league,fixture,model))
-            if pin != receipt or not p['created_at_utc'] <= completed < p.get('record_deadline_utc',p['fixture_start_utc']):
-                raise ValueError('REPORT_COMMIT_PROOF_CONFLICT')
-            if p.get('scope') != 'REGULATION_ONLY':
-                raise ValueError('REPORT_FORECAST_SCOPE')
-            ids = p['provider_fixture_ids']
-            start = p['fixture_start_utc']
-            if league == 'NBA':
-                identity = dict(provider='ESPN', league='NBA', season_start_year=int(p['season'].split('/')[0]),
-                                start_ts_utc=start, home_team_id=p['home']['provider_id'],
-                                away_team_id=p['away']['provider_id'])
-                if digest(identity)!=fixture or not ids or any(not isinstance(v,str) or not v.isascii() or not v.isdigit() for v in ids):
-                    raise ValueError('REPORT_NATIVE_FIXTURE_IDENTITY')
-            generated = p.get('prediction_generated_at_utc')
-            if generated is not None and (type(generated) is not int or not 0 < generated <= p['created_at_utc']):
-                raise ValueError('REPORT_GENERATION_AFTER_SNAPSHOT')
-            scores = [p['prediction'][s] for s in ('home','away')]
-            if not all(_finite_non_negative(v) for v in scores):
-                raise ValueError('REPORT_SCORE_REQUIRED')
-            # Use the same report schema as LedgerReports without changing
-            # the stored forecast or holding the SQLite read transaction.
-            quarters=_period_matrix(p['prediction'].get('quarters'),4,'REPORT_QUARTER_SHAPE_INVALID')
-            halves=_period_matrix(p['prediction'].get('halves'),2,'REPORT_HALF_SHAPE_INVALID')
-            item = dict(fixture_id=fixture, league=league, season=p['season'], model_version=p['model_version'],
-                model_digest=model, provider_fixture_ids=list(ids), prediction=scores, created_utc=p['created_at_utc'],
-                snapshot_sha256=pin, actual=None, fixture_start_utc=start, predicted_quarters=quarters,
-                winner=p['prediction'].get('winner'), intervals=p.get('intervals'), predicted_halves=halves,
-                uncorrected_quarters=p['prediction'].get('components',{}).get('uncorrected_quarters'),
-                prediction_generated_at_utc=generated, parameter_fit_cutoff_utc=p.get('parameter_fit_cutoff_utc'),
-                first_archived_at_utc=completed, home=p['home'].get('official_name',p['home']['provider_id']),
-                away=p['away'].get('official_name',p['away']['provider_id']))
-            if include_release:
-                item['release_sha']=p.get('release_sha')
-            if include_shadow:
-                item['europe_player_shadow']=p['prediction'].get('components',{}).get('europe_player_shadow')
-            if include_probability:
-                item['probability_candidate']=p['prediction'].get('probability_candidate')
-            if outcome is not None:
-                result = self._result(outcome, outcome_pin, p)
-                if result['observed_at_utc'] <= start:
-                    raise ValueError('REPORT_FINAL_BEFORE_TIPOFF')
-                item.update(actual=result['actual'], actual_periods=result['periods'], final_with_ot=result['final_with_ot'],
-                            label_available_utc=result['ingested_at_utc'])
-                if summarize:
-                    cohorts[(league,p['season'],model,p['model_version'])].append(item)
+        for row in rows:
+            item, p = self._forecast_item(row, include_release=include_release, include_shadow=include_shadow,
+                                          include_probability=include_probability)
+            league, fixture, model = row[0], row[1], row[2]
+            if row[7] is not None and summarize:
+                cohorts[(league,p['season'],model,p['model_version'])].append(item)
             forecasts.append(item)
             fixtures.add((league,fixture))
         groups = []
