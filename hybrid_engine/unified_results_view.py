@@ -81,6 +81,18 @@ def render_league(report, league, now, *, all_matches=False):
     return lines
 
 
+def exclusion_lines(normalized):
+    """Explicit report exclusions are named, never silently dropped (one line per league)."""
+    lines = []
+    for league in LEAGUES:
+        report = normalized[league]
+        if report.get("exclusions_present"):
+            lines.append(f"KISMİ RAPOR ({report.get('report_completeness')}) · {league}: "
+                         f"{report.get('excluded_count')} kayıt açık hariç tutma listesiyle bu listeye alınmadı "
+                         "(sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.")
+    return lines
+
+
 def render_all(reports, *, now, detail=True, source_label="İzole test arşivi, üretim değil"):
     if any(k not in reports for k in LEAGUES):
         raise ValueError("UNIFIED_THREE_LEAGUE_REPORTS_REQUIRED")
@@ -92,6 +104,7 @@ def render_all(reports, *, now, detail=True, source_label="İzole test arşivi, 
         lines.append(f"{row['league']}: {row['matched']} doğrulanmış FINAL ile eşleşmiş "
                      f"| {row['started_unverified']} başlamış, FINAL henüz doğrulanmamış")
     lines.append("TOPLAM: "+str(sum(r["matched"] for r in totals))+" eşleşmiş FINAL")
+    lines.extend(exclusion_lines(normalized))
     if detail:
         for league in LEAGUES:
             lines.append("")

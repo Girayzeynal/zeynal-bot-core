@@ -69,3 +69,15 @@ def test_wrong_league_never_counted():
     else:
         raise AssertionError("wrong league was accepted")
     assert unwrap(dict(report=dict(report=bad)))==bad
+
+
+def test_exclusions_are_named_in_the_results_list():
+    empty=lambda **kw: dict(status='VERIFIED_LIVE_REPORT',forecasts=[],groups=[],**kw)
+    data={'NBA':empty(),'EUROLEAGUE':empty(exclusions_present=True,excluded_count=27,report_completeness='PARTIAL_WITH_EXCLUSIONS'),
+          'EUROCUP':empty(exclusions_present=True,excluded_count=10,report_completeness='PARTIAL_WITH_EXCLUSIONS')}
+    lines=render_all(data,now=1000).splitlines()
+    partial=[l for l in lines if l.startswith('KISMİ RAPOR')]
+    assert partial==['KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS) · EUROLEAGUE: 27 kayıt açık hariç tutma listesiyle bu listeye alınmadı (sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.',
+                     'KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS) · EUROCUP: 10 kayıt açık hariç tutma listesiyle bu listeye alınmadı (sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.']
+    assert lines.index(partial[0])==lines.index('TOPLAM: 0 eşleşmiş FINAL')+1
+    assert 'KISMİ' not in render_all({k:empty() for k in LEAGUES},now=1000)

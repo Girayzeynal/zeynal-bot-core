@@ -130,7 +130,10 @@ async def results_command(update, context):
         await _send(update, "Kullanım: /results all")
         return
     try:
-        reports = await _all(context)
+        # Same runtime reader as /accuracy (1 MB per record, pinned validation, explicit
+        # exclusions shown as KISMİ): the pinned reader's 512 KB limit refuses the whole
+        # three-league view because of seven 534-578 KB NBA records (#261).
+        reports = await _all(context, accuracy=True)
         value = await asyncio.to_thread(render_all, reports, now=int(time.time()), detail=True, source_label="Doğrulanmış üretim arşivi")
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Üç ligde doğrulanmış üretim FINAL arşivi tam okunamadı; sonuç veya performans uydurulmadı."

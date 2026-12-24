@@ -120,3 +120,40 @@ class ProductionParityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResultsReaderTests(unittest.TestCase):
+    """/results all reads through the runtime reader, like /accuracy (512 KB pinned limit, #261)."""
+
+    def test_results_prefers_the_accuracy_reader(self):
+        acc, pinned = Reader("VERIFIED_LIVE_REPORT"), Reader("VERIFIED_LIVE_REPORT")
+        message = Message()
+        context = SimpleNamespace(args=["all"], application=SimpleNamespace(
+            bot_data={"ledger_reports": pinned, "accuracy_reports": acc}))
+        asyncio.run(parity.results_command(SimpleNamespace(effective_message=message), context))
+        self.assertEqual([league for league, _ in acc.calls], list(parity.LEAGUES))
+        self.assertEqual(pinned.calls, [])
+
+    def test_production_sized_record_no_longer_blocks_results(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import hybrid_engine.report_exclusions as rx
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        from ledger_reports import LedgerReports
+        from tests.test_runtime_reader_record_limit import ledger
+        with TemporaryDirectory() as tmp, patch.object(rx, "_LISTS", ()), \
+                patch.object(rx, "EXPECTED_COUNTS", {}), patch.object(rx, "EXPECTED_TOTAL", 0):
+            path = ledger(Path(tmp) / "a.sqlite", [0, 600_000])   # 600 KB, like the seven NBA records
+            def run(bot_data):
+                message = Message()
+                context = SimpleNamespace(args=["all"], application=SimpleNamespace(bot_data=bot_data))
+                asyncio.run(parity.results_command(SimpleNamespace(effective_message=message), context))
+                return "\n".join(message.sent)
+            old = run({"ledger_reports": LedgerReports(path)})
+            self.assertIn("tam okunamadı", old)                          # pinned 512 KB limit refuses all
+            new = run({"ledger_reports": LedgerReports(path), "accuracy_reports": RuntimeLedgerReports(path)})
+            self.assertIn("ZEYNAL | 3 LİG", new)
+            self.assertIn("NBA: 1 doğrulanmış FINAL ile eşleşmiş", new)
+            self.assertEqual(new.count("SYNTHETIC_V"), 2)                # both versions listed, none dropped
+            self.assertNotIn("KISMİ", new)
