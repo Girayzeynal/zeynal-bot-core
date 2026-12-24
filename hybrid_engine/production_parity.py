@@ -348,6 +348,7 @@ async def help_command(update, context):
         "/sourceplayers — resmî Avrupa sezon kadro kimlik kaynağı (oyuncu etkisi değildir)\n"
         "/eslesme EUROLEAGUE|EUROCUP — İddaa takım adlarının resmî kulüplere eşleşme raporu (salt okunur)\n"
         "/sonuclari_guncelle NBA — biten maçların doğrulanmış resmî final skorlarını arşive ekler (yalnızca yetkili kullanıcı; tahminleri değiştirmez)\n"
+        "/arsiv_envanteri NBA|EUROLEAGUE|EUROCUP — arşivdeki her tahminin rapora girip girmediği ve nedeni (salt okunur; yalnızca yetkili kullanıcı)\n"
         "/injurynews EUROLEAGUE|EUROCUP Ev Sahibi vs Deplasman — haber kontrolü\n"
         "/features — üretim işlevleri\n"
         "/test runtime — çalışma zamanı tanısı\n"
@@ -370,6 +371,8 @@ def install(app):
     app.add_handler(iddaa_coverage_handler())
     from hybrid_engine.manual_result_settlement import command_handler as result_settlement_handler
     app.add_handler(result_settlement_handler())
+    from hybrid_engine.archive_inventory import command_handler as archive_inventory_handler
+    app.add_handler(archive_inventory_handler())
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("result", result_command))
