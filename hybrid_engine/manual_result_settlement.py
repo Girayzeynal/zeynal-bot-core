@@ -1,4 +1,8 @@
-"""/sonuclari_guncelle NBA — user-triggered settlement of verified NBA finals.
+"""/sonuclari_guncelle NBA|EUROLEAGUE|EUROCUP — user-triggered settlement of verified finals.
+
+EUROLEAGUE / EUROCUP use hybrid_engine.europe_settlement, which writes only through
+the existing Europe result writer (identifier-only selection, replay, per-fixture
+refusal); see that module. The NBA description follows.
 
 Runs only when an authorised user sends the command: no loop, no background task.
 It reuses the existing writer chain (nba_ledger_settlement.settle →
@@ -100,6 +104,54 @@ def run_settlement(service, *, fetcher=None):
         raise SettlementFailed(exc, counted.written) from exc
 
 
+def run_europe_settlement(service, league, *, fetcher=None):
+    """Same contract as run_settlement for one Europe league; written count survives a later error."""
+    from hybrid_engine.europe_settlement import settle_europe
+    ledger = _ledger(service)
+    if ledger is None:
+        return dict(status="ABSTAIN", league=league, reason="EXISTING_VERIFIED_LEDGER_NOT_AVAILABLE")
+    progress = {}
+    kwargs = {} if fetcher is None else dict(fetcher=fetcher)
+    try:
+        return settle_europe(ledger, league, progress=progress, **kwargs)
+    except ERRORS as exc:
+        raise SettlementFailed(exc, progress.get("written", 0)) from exc
+
+
+EUROPE_NAMES = {"EUROLEAGUE": "EuroLeague", "EUROCUP": "EuroCup"}
+EUROPE_SOURCE = "Euroleague Basketball resmî kaynağı, api-live.euroleague.net"
+
+
+def render_europe(result):
+    league = result.get("league")
+    name = EUROPE_NAMES.get(league, league)
+    if result.get("status") == "ABSTAIN":
+        return f"{league} sonuç güncellemesi yapılmadı: {result.get('reason')}. Arşive yazılmadı."
+    lines = [f"{league} SONUÇ GÜNCELLEMESİ | yalnızca doğrulanmış {name} resmî final skorları ({EUROPE_SOURCE})",
+             f"Kontrol edilen tahmin kaydı: {result['checked']} | maç saati geçmiş ve sonucu beklenen: {result['due']}",
+             f"Yeni yazılan sonuç: {result['settled']} | hâlâ sonuç bekleyen: {result['pending']}"]
+    if result["due"] == 0:
+        lines.append("Doğrulanmış arşiv kontrol edildi; başlama saati geçmiş ve sonucu beklenen maç yok. "
+                     "Resmî kaynağa istek yapılmadı.")
+    refusals = result.get("refusals") or []
+    lines.append(f"Reddedilen maç (yazılmadı): {len(refusals)}")
+    for item in refusals:
+        label = item.get("match") or ("maç kimliği " + str(item["fixture_id"])[:8])
+        lines.append(f"  {label} · {item['reason']} · {item['records']} tahmin kaydı")
+    for item in result.get("unavailable_seasons") or []:
+        lines.append(f"Kaynağa ulaşılamayan sezon: {item['season']} ({item['reason']}); bu sezon için hiçbir şey yazılmadı.")
+    if result.get("excluded_count"):
+        lines.append(f"Açık hariç tutma listesindeki {result['excluded_count']} eski kayıt bu sayımlara girmez ve değiştirilmedi.")
+    lines.append(f"Durum: {result['status']}")
+    lines.append("Sonuçlar yalnızca mevcut Avrupa sonuç yazıcısıyla yazılır: maç kimliği, başlama saati, takımlar, final ve "
+                 "çeyrekler resmî kaynaktan yeniden doğrulanır; kaynağı boş veya doğrulanamayan maç yazılmaz.")
+    lines.append("Tahmin kayıtları ve mevcut sonuçlar değiştirilmedi. Aynı sonuç ikinci kez yazılmaz. Her sezon kataloğu "
+                 "tek bir işlemde yazılır: bir sezonda çelişen sonuç varsa o sezonun hiçbir sonucu yazılmaz (yarım kayıt "
+                 "oluşmaz), ancak aynı çalıştırmada daha önce işlenen sezonların sonuçları geri alınmaz. Bitmemiş veya "
+                 "doğrulanamayan maçlar bekleyen olarak kalır.")
+    return "\n".join(lines)
+
+
 def render(result):
     if result.get("status") == "ABSTAIN":
         return f"NBA sonuç güncellemesi yapılmadı: {result.get('reason')}. Arşive yazılmadı."
@@ -137,11 +189,27 @@ async def telegram_command(update, context):
         await message.reply_text(f"/{COMMAND} için yetkiniz yok. Arşive yazılmadı.")
         return
     args = [a.upper() for a in (getattr(context, "args", None) or [])]
-    if args != ["NBA"]:
-        await message.reply_text(f"Kullanım: /{COMMAND} NBA (şimdilik yalnızca NBA).")
+    if len(args) != 1 or args[0] not in ("NBA", "EUROLEAGUE", "EUROCUP"):
+        await message.reply_text(f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP")
         return
+    league = args[0]
     if _LOCK.locked():
-        await message.reply_text("NBA sonuç güncellemesi zaten çalışıyor; ikinci çalıştırma başlatılmadı.")
+        await message.reply_text(f"{league} sonuç güncellemesi zaten çalışıyor; ikinci çalıştırma başlatılmadı.")
+        return
+    if league != "NBA":
+        async with _LOCK:
+            await message.reply_text(f"{league} sonuç güncellemesi başladı; {EUROPE_NAMES[league]} resmî final skorları "
+                                     f"kontrol ediliyor ({EUROPE_SOURCE})…")
+            service = context.application.bot_data.get("verified_analysis_service")
+            try:
+                text = render_europe(await asyncio.to_thread(run_europe_settlement, service, league))
+            except SettlementFailed as exc:
+                LOG.warning("manual_result_settlement_failed", exc_info=True)
+                text = (f"{league} sonuç güncellemesi tamamlanamadı: {exc} ({type(exc.cause).__name__}). "
+                        f"Bu çalıştırmanın hata öncesi tam olarak yazdığı sonuç: {exc.written} (her sezon kataloğu tek "
+                        "işlemde yazılır: hatalı sezondan hiçbir şey yazılmadı, daha önce tamamlanan sezonların sonuçları "
+                        "geçerli kalır). Tahmin kayıtları değiştirilmedi.")
+        await message.reply_text(text)
         return
     async with _LOCK:
         await message.reply_text("NBA sonuç güncellemesi başladı; ESPN resmî final skorları kontrol ediliyor…")
