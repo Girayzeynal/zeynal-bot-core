@@ -1,5 +1,6 @@
 """/sonuclari_guncelle NBA: authorised, user-triggered, existing writer chain, forecasts untouched."""
 import asyncio
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -152,17 +153,63 @@ class CommandTests(Base):
             asyncio.run(mrs.telegram_command(update, context))
         text = reply.await_args_list[-1].args[0]
         self.assertIn('SETTLEMENT_ALL_NATIVE_DATES_INVALID', text)
+        self.assertIn('Hata öncesi tam olarak yazılmış sonuç: 0', text)
         self.assertIn('Tahmin kayıtları değiştirilmedi.', text)
         self.assertEqual(self.ledger.commit_proofs(), before)
         self.assertEqual(self.ledger.integrity()['verified_results'], 0)
 
 
+class PartialWriteTests(Base):
+    def test_error_after_committed_results_reports_how_many_were_written(self):
+        real = LiveAnalysisLedger.reconcile
+        calls = []
+
+        def reconcile(ledger, catalog, *, trusted_sha256):
+            calls.append(1)
+            if len(calls) == 2:                                      # second ESPN date: database failure
+                raise sqlite3.OperationalError('disk I/O error')
+            return real(ledger, catalog, trusted_sha256=trusted_sha256)
+        before = self.ledger.commit_proofs()
+        service = SimpleNamespace(ledger=self.ledger, configuration_error=None)
+        with patch.object(LiveAnalysisLedger, 'reconcile', reconcile):
+            with self.assertRaises(mrs.SettlementFailed) as caught:
+                mrs.run_settlement(service, fetcher=self.fetch)
+        self.assertEqual(caught.exception.written, 2)
+        self.assertIsInstance(caught.exception.cause, sqlite3.OperationalError)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 2)    # complete rows only
+        self.assertEqual(self.ledger.commit_proofs(), before)
+
+    def test_command_message_states_the_committed_count(self):
+        real = LiveAnalysisLedger.reconcile
+        calls = []
+
+        def reconcile(ledger, catalog, *, trusted_sha256):
+            calls.append(1)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError('disk I/O error')
+            return real(ledger, catalog, trusted_sha256=trusted_sha256)
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply), effective_user=SimpleNamespace(id=42))
+        context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data=dict(
+            verified_analysis_service=SimpleNamespace(ledger=self.ledger, configuration_error=None))))
+        real_run = mrs.run_settlement
+        with patch.dict('os.environ', {mrs.USERS_ENV: '42'}), patch.object(LiveAnalysisLedger, 'reconcile', reconcile), \
+                patch.object(mrs, 'run_settlement', lambda s: real_run(s, fetcher=self.fetch)):
+            asyncio.run(mrs.telegram_command(update, context))
+        text = reply.await_args_list[-1].args[0]
+        self.assertIn('tamamlanamadı: disk I/O error (OperationalError)', text)
+        self.assertIn('Hata öncesi tam olarak yazılmış sonuç: 2 (her sonuç ayrı işlemde yazılır; yarım kayıt oluşmaz)', text)
+
+
 class ParsingAndRenderTests(TestCase):
     def test_user_id_parsing_fails_closed(self):
-        self.assertEqual(mrs.authorised_user_ids('42, 99'), frozenset({42, 99}))
-        for raw in ('', ' ', '42,abc', '-5', '0', '42;99', '4.2'):
-            self.assertEqual(mrs.authorised_user_ids(raw) if raw.strip() else mrs.authorised_user_ids(raw), frozenset()
-                             if raw.strip() not in ('',) else frozenset(), raw)
+        self.assertEqual(mrs.authorised_user_ids('42'), frozenset({42}))
+        self.assertEqual(mrs.authorised_user_ids(' 42 , 99 '), frozenset({42, 99}))
+        self.assertEqual(mrs.authorised_user_ids(''), frozenset())                    # unconfigured
+        for raw in ('42,,99', '42,', ',42', ' , ', '42;99', '42 99', '-5', '+5', '0', '00', '4.2', 'abc',
+                    '42,abc', '\u00b2', '\u0664\u0662', '\uff14\uff12', '42\t', '1' * 21):
+            with self.subTest(raw=raw):
+                self.assertEqual(mrs.authorised_user_ids(raw), frozenset())          # never raises
 
     def test_render_states_sources_and_scope(self):
         text = mrs.render(dict(checked=10, due=4, settled=3, pending=1, unavailable_dates=['2026-12-23'],
@@ -171,3 +218,4 @@ class ParsingAndRenderTests(TestCase):
         self.assertIn('Geçersiz ESPN belgesi gelen tarihler: 2026-12-24 (ValueError)', text)
         self.assertIn('NBA Cup finali', text)
         self.assertIn('bu bir normal sezon sonucu eksikliği değildir', text)
+        self.assertIn('Her sonuç ayrı bir veritabanı işlemiyle tam olarak yazılır', text)

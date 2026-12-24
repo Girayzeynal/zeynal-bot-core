@@ -9,26 +9,37 @@ runtime reader with its 1 MB per-record limit, so the immutable oversized NBA
 records do not block settlement. Unconfigured authorisation keeps it disabled.
 """
 import asyncio
+from contextlib import closing
 import logging
 import os
+import re
 import sqlite3
 
 LOG = logging.getLogger(__name__)
 COMMAND = "sonuclari_guncelle"
 USERS_ENV = "ZEYNAL_RESULT_SETTLEMENT_USER_IDS"
+# One run at a time inside this bot process (production runs one process on one
+# machine). Across processes the database still refuses duplicates/conflicts.
 _LOCK = asyncio.Lock()
 ERRORS = (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error)
 
 
+_USER_ID = re.compile(r"[0-9]{1,20}")
+
+
 def authorised_user_ids(raw=None):
-    """Positive integer Telegram user ids from the env; anything malformed disables the command."""
+    """Positive ASCII-digit Telegram user ids, comma separated (spaces around ids allowed).
+
+    Fail closed: an empty part (``42,,99``, ``42,``), a non-ASCII digit, a sign, a
+    separator other than a comma or any other malformed part disables the command.
+    """
     raw = os.getenv(USERS_ENV, "") if raw is None else raw
+    if not raw.strip():
+        return frozenset()
     ids = set()
     for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if not part.isdigit() or int(part) <= 0:
+        part = part.strip(" ")
+        if not _USER_ID.fullmatch(part) or int(part) <= 0:
             return frozenset()
         ids.add(int(part))
     return frozenset(ids)
@@ -44,7 +55,30 @@ def _ledger(service):
     return ledger
 
 
+def _nba_result_count(ledger):
+    """Read-only count of stored NBA regulation results; None when it cannot be read."""
+    try:
+        path = ledger.path
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("PRAGMA query_only=ON")
+            return db.execute("SELECT COUNT(*) FROM verified_analysis_results "
+                              "WHERE league='NBA' AND scope='REGULATION_ONLY'").fetchone()[0]
+    except (AttributeError, OSError, sqlite3.Error):
+        return None
+
+
+class SettlementFailed(RuntimeError):
+    """settle() stopped; ``written`` results were already committed before the error."""
+
+    def __init__(self, cause, written):
+        super().__init__(str(cause)[:120] or type(cause).__name__)
+        self.cause, self.written = cause, written
+
+
 def run_settlement(service, *, fetcher=None):
+    """Each result is committed in its own transaction (per ESPN date), as in the
+    existing writer: a later error never leaves a half-written result, but results
+    committed before it stay. The count written before an error is reported."""
     from hybrid_engine.nba_ledger_settlement import settle
     from hybrid_engine.runtime_reports import RuntimeLedgerReports
     ledger = _ledger(service)
@@ -53,7 +87,13 @@ def run_settlement(service, *, fetcher=None):
     kwargs = dict(reports=RuntimeLedgerReports)
     if fetcher is not None:
         kwargs["fetcher"] = fetcher
-    return settle(ledger, **kwargs)
+    before = _nba_result_count(ledger)
+    try:
+        return settle(ledger, **kwargs)
+    except ERRORS as exc:
+        after = _nba_result_count(ledger)
+        written = after - before if before is not None and after is not None else None
+        raise SettlementFailed(exc, written) from exc
 
 
 def render(result):
@@ -68,6 +108,8 @@ def render(result):
         lines.append("Geçersiz ESPN belgesi gelen tarihler: "
                      + ", ".join(f"{d['date']} ({d['error_type']})" for d in result["invalid_dates"]))
     lines.append(f"Durum: {result['status']}")
+    lines.append("Her sonuç ayrı bir veritabanı işlemiyle tam olarak yazılır; bir ESPN tarihi hata verirse "
+                 "diğer tarihlerin sonuçları geçerli kalır.")
     lines.append("Tahmin kayıtları değiştirilmedi. Aynı sonuç ikinci kez yazılmaz; çelişen sonuç reddedilir. "
                  "Bitmemiş, ertelenmiş veya normal sezon dışı maçlar (ör. NBA Cup finali) bekleyen olarak kalır; "
                  "bu bir normal sezon sonucu eksikliği değildir.")
@@ -100,6 +142,12 @@ async def telegram_command(update, context):
         try:
             result = await asyncio.to_thread(run_settlement, service)
             text = render(result)
+        except SettlementFailed as exc:
+            LOG.warning("manual_result_settlement_failed", exc_info=True)
+            written = ("belirlenemedi" if exc.written is None else str(exc.written))
+            text = (f"NBA sonuç güncellemesi tamamlanamadı: {exc} ({type(exc.cause).__name__}). "
+                    f"Hata öncesi tam olarak yazılmış sonuç: {written} (her sonuç ayrı işlemde yazılır; yarım kayıt "
+                    "oluşmaz). Tahmin kayıtları değiştirilmedi.")
         except ERRORS as exc:
             LOG.warning("manual_result_settlement_failed", exc_info=True)
             text = (f"NBA sonuç güncellemesi tamamlanamadı: {str(exc)[:120] or type(exc).__name__} "
