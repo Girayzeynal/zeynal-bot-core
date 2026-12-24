@@ -151,6 +151,12 @@ def _sections_or_reason(raw):
     return payload, _largest_sections(payload), None
 
 
+def _record_limit(service):
+    """Per-record limit of the reader that produced the report (pinned: 512 KB)."""
+    value = getattr(service, "max_record_bytes", MAX_PAYLOAD_BYTES)
+    return value if type(value) is int and value > 0 else MAX_PAYLOAD_BYTES
+
+
 def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
     """Read-only list of stored snapshots and results above the report payload limit.
 
@@ -159,8 +165,9 @@ def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
     each kind are fetched. Nothing is skipped, repaired or written.
     """
     from pathlib import Path
+    record_limit = _record_limit(service)
     empty = dict(status="ARCHIVE_UNAVAILABLE", snapshot_count=0, result_count=0, snapshots=[], results=[],
-                 limit_bytes=MAX_PAYLOAD_BYTES, load_limit_bytes=OVERSIZED_LOAD_LIMIT)
+                 limit_bytes=record_limit, load_limit_bytes=OVERSIZED_LOAD_LIMIT)
     raw_path = getattr(service, "path", None)
     if raw_path is None:
         return empty
@@ -176,14 +183,14 @@ def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
         deadline = time.monotonic() + 3
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         snapshot_count = db.execute(
-            f"SELECT COUNT(*) FROM live_analysis_snapshots WHERE {size}>?", (MAX_PAYLOAD_BYTES,)).fetchone()[0]
+            f"SELECT COUNT(*) FROM live_analysis_snapshots WHERE {size}>?", (record_limit,)).fetchone()[0]
         result_count = db.execute(
             f"SELECT COUNT(*) FROM verified_analysis_results WHERE scope='REGULATION_ONLY' AND {size}>?",
-            (MAX_PAYLOAD_BYTES,)).fetchone()[0]
+            (record_limit,)).fetchone()[0]
         snapshots = []
         for league, fixture, model, nbytes in db.execute(
                 f"SELECT league,fixture_id,model_digest,{size} FROM live_analysis_snapshots WHERE {size}>? "
-                "ORDER BY league,fixture_id,model_digest LIMIT ?", (MAX_PAYLOAD_BYTES, limit)).fetchall():
+                "ORDER BY league,fixture_id,model_digest LIMIT ?", (record_limit, limit)).fetchall():
             item = dict(league=league, fixture_id=fixture, model_digest=model, bytes=nbytes,
                         home=None, away=None, sections=[], sections_note=None)
             if nbytes > OVERSIZED_LOAD_LIMIT:
@@ -197,7 +204,7 @@ def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
         results = []
         for league, fixture, nbytes in db.execute(
                 f"SELECT league,fixture_id,{size} FROM verified_analysis_results WHERE scope='REGULATION_ONLY' "
-                f"AND {size}>? ORDER BY league,fixture_id LIMIT ?", (MAX_PAYLOAD_BYTES, limit)).fetchall():
+                f"AND {size}>? ORDER BY league,fixture_id LIMIT ?", (record_limit, limit)).fetchall():
             item = dict(league=league, fixture_id=fixture, bytes=nbytes, sections=[], sections_note=None)
             if nbytes > OVERSIZED_LOAD_LIMIT:
                 item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
@@ -207,7 +214,7 @@ def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
                 _, item["sections"], item["sections_note"] = _sections_or_reason(raw)
             results.append(item)
     return dict(status="READ_ONLY_OVERSIZED_RECORDS", snapshot_count=snapshot_count, result_count=result_count,
-                snapshots=snapshots, results=results, limit_bytes=MAX_PAYLOAD_BYTES,
+                snapshots=snapshots, results=results, limit_bytes=record_limit,
                 load_limit_bytes=OVERSIZED_LOAD_LIMIT, query_read_only=True)
 
 
@@ -245,6 +252,7 @@ def render_oversized(report):
 
 def cohort_inventory(service):
     """Bounded mode=ro LEFT JOIN inventory; no writes, repair, or network calls."""
+    record_limit = _record_limit(service)
     from pathlib import Path
 
     raw_path = getattr(service, "path", None)
@@ -283,10 +291,10 @@ def cohort_inventory(service):
 
         sql = f"""
             SELECT s.league,s.fixture_id,s.model_digest,
-                   CASE WHEN length(CAST(s.payload AS BLOB)) <= {MAX_PAYLOAD_BYTES}
+                   CASE WHEN length(CAST(s.payload AS BLOB)) <= {record_limit}
                         THEN s.payload END,
                    s.sha256,r.snapshot_sha256,r.completed_utc,
-                   CASE WHEN length(CAST(o.payload AS BLOB)) <= {MAX_PAYLOAD_BYTES}
+                   CASE WHEN length(CAST(o.payload AS BLOB)) <= {record_limit}
                         THEN o.payload END,
                    o.sha256,length(CAST(s.payload AS BLOB)),
                    length(CAST(o.payload AS BLOB))
@@ -310,7 +318,7 @@ def cohort_inventory(service):
                 continue
             item = empty[league]
             item["total_forecasts"] += 1
-            if size is None or size > MAX_PAYLOAD_BYTES:
+            if size is None or size > record_limit:
                 item["invalid_snapshot_records"] += 1
                 continue
             if receipt_pin is None:
@@ -372,7 +380,7 @@ def cohort_inventory(service):
                 item["quarter_shapes"].get(shape, 0) + 1
             )
 
-            if outcome_size is not None and outcome_size > MAX_PAYLOAD_BYTES:
+            if outcome_size is not None and outcome_size > record_limit:
                 verdict = (
                     "invalid", "REPORT_PAYLOAD_LIMIT",
                     {"at": "ledger_report_diagnostics:cohort_inventory"},

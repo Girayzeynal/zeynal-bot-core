@@ -11,11 +11,18 @@ import time
 from core.league_identity import resolve_league
 from core.team_identity import digest
 from hybrid_engine.live_metrics import metrics
-from ledger_reports import LedgerReports, MAX_PAYLOAD_BYTES, MAX_ROWS
+from ledger_reports import LedgerReports, MAX_ROWS
 from hybrid_engine.sqlite_read_guard import BUSY_SECONDS,bounded_rows,retry_read
 from live_analysis_ledger import LiveAnalysisLedger
 
 MAX_READ_BYTES = 48 * 1024 * 1024
+# Per-record limit for this operational reader only; the pinned LedgerReports keeps
+# 512 KB. Seven NBA snapshots archived on 23/24 Dec 2026 are 534-578 KB because
+# every market quote carried the analysis context (fixed at the source in #260).
+# The archive is immutable, so they stay that size; 1 MB reads them while every
+# other bound (MAX_ROWS, MAX_READ_BYTES, read-only, busy timeout) is unchanged
+# and anything larger still fails closed with REPORT_PAYLOAD_LIMIT.
+RUNTIME_MAX_PAYLOAD_BYTES = 1024 * 1024
 REPORT_ERRORS = (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RuntimeError)
 
 
@@ -105,6 +112,8 @@ def _period_matrix(value, rows, code):
 class RuntimeLedgerReports(LedgerReports):
     """Operational reader. The experiment's pinned reader remains reproducible."""
 
+    max_record_bytes = RUNTIME_MAX_PAYLOAD_BYTES
+
     def _read_rows(self, league, fixture_id, fit, archived_by, settled_only):
         return retry_read(lambda:self._read_rows_once(league,fixture_id,fit,archived_by,settled_only))
 
@@ -129,9 +138,9 @@ class RuntimeLedgerReports(LedgerReports):
                 where.append("o.fixture_id IS NOT NULL")
             clause = ' WHERE ' + ' AND '.join(where) if where else ''
             sql = f'''SELECT s.league,s.fixture_id,s.model_digest,
-                CASE WHEN length(CAST(s.payload AS BLOB))<={MAX_PAYLOAD_BYTES} THEN s.payload END,
+                CASE WHEN length(CAST(s.payload AS BLOB))<={RUNTIME_MAX_PAYLOAD_BYTES} THEN s.payload END,
                 s.sha256,r.snapshot_sha256,r.completed_utc,
-                CASE WHEN length(CAST(o.payload AS BLOB))<={MAX_PAYLOAD_BYTES} THEN o.payload END,
+                CASE WHEN length(CAST(o.payload AS BLOB))<={RUNTIME_MAX_PAYLOAD_BYTES} THEN o.payload END,
                 o.sha256,length(CAST(s.payload AS BLOB)),length(CAST(o.payload AS BLOB))
                 FROM live_analysis_snapshots s JOIN live_analysis_commit_receipts r USING(league,fixture_id,model_digest)
                 LEFT JOIN verified_analysis_results o ON o.league=s.league AND o.fixture_id=s.fixture_id AND o.scope='REGULATION_ONLY'
@@ -140,7 +149,7 @@ class RuntimeLedgerReports(LedgerReports):
             for row in bounded_rows(db,sql,[*params, MAX_ROWS+1]):
                 if len(rows) >= MAX_ROWS:
                     raise ValueError('REPORT_SCAN_LIMIT')
-                if row[-2] > MAX_PAYLOAD_BYTES or (row[-1] or 0) > MAX_PAYLOAD_BYTES:
+                if row[-2] > RUNTIME_MAX_PAYLOAD_BYTES or (row[-1] or 0) > RUNTIME_MAX_PAYLOAD_BYTES:
                     raise ValueError('REPORT_PAYLOAD_LIMIT')
                 size += row[-2] + (row[-1] or 0)
                 if size > MAX_READ_BYTES:
