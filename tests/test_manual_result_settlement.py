@@ -337,6 +337,16 @@ class ArchiveStatusTests(Base):
         calls = []
         result = settle(self.ledger, fetcher=lambda p, u: calls.append(u), reports=RuntimeLedgerReports)
         self.assertEqual((result['due'], result['settled'], result['status'], calls), (0, 0, 'CHECKED', []))
-        self.assertIn("Doğrulanmış arşiv kontrol edildi; sonucu bekleyen maç yok. ESPN'e istek yapılmadı.",
-                      mrs.render(result))
-        self.assertNotIn('sonucu bekleyen maç yok', mrs.render(dict(result, due=1)))
+        self.assertIn("Doğrulanmış arşiv kontrol edildi; başlama saati geçmiş ve sonucu beklenen maç yok. "
+                      "ESPN'e istek yapılmadı.", mrs.render(result))
+        self.assertNotIn('başlama saati geçmiş ve sonucu beklenen maç yok', mrs.render(dict(result, due=1)))
+
+    def test_games_not_started_are_pending_but_not_due(self):
+        calls = []
+        with patch('time.time', return_value=START - 1):                   # both games still in the future
+            result = settle(self.ledger, fetcher=lambda p, u: calls.append(u), reports=RuntimeLedgerReports)
+        self.assertEqual((result['due'], result['pending'], result['settled'], calls), (0, 2, 0, []))
+        text = mrs.render(result)
+        self.assertIn('hâlâ sonuç bekleyen: 2', text)
+        self.assertIn('başlama saati geçmiş ve sonucu beklenen maç yok', text)
+        self.assertNotIn('sonucu bekleyen maç yok', text)
