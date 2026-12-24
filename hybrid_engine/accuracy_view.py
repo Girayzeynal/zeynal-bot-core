@@ -121,16 +121,38 @@ def exclusion_lines(report):
             f"Hariç tutulan (lig · sürüm): {detail}"]
 
 
+def count_lines(report):
+    """Archive, in-report and excluded counts kept apart (records and matches separately).
+
+    'Archive' means the committed (receipt-confirmed) forecasts the reader reads: the
+    ones in the report plus the explicit exclusions. Counting only; metrics untouched.
+    """
+    forecasts = report.get('forecasts') or []
+    excluded = report.get('exclusions') or []
+    groups = report.get('groups') or []
+    in_fix = {(f['league'], f['fixture_id']) for f in forecasts}
+    ex_fix = {(e['league'], e['fixture_id']) for e in excluded}
+    versions = {(f['league'], f['model_digest']) for f in forecasts} | {(e['league'], e['model_digest']) for e in excluded}
+    settled_versions = len({(g['league'], g['model_digest']) for g in groups})
+    lines = [f"Arşivdeki makbuzlu tahmin kaydı: {len(forecasts) + len(excluded)} | maç: {len(in_fix | ex_fix)} | "
+             f"sürüm: {len(versions)}"]
+    if excluded:
+        lines.append(f"Rapor kapsamındaki tahmin kaydı: {len(forecasts)} | maç: {len(in_fix)} | "
+                     f"sonucu beklenen tahmin: {report['pending']}")
+        lines.append(f"Hariç tutulan tahmin kaydı: {len(excluded)} | maç: {len(ex_fix)}")
+    else:
+        lines.append(f"Tamamı rapor kapsamında | sonucu beklenen tahmin: {report['pending']}")
+    lines.append(f"Sonuçlanmış tahmini olan sürüm: {settled_versions} (aşağıdaki metrik blokları bu sürümlerindir)")
+    return lines
+
+
 def render_versioned_accuracy(report, running_digest):
     """Render ``report`` with the running MODEL_DIGEST separated from past versions."""
     from ledger_reports import render_accuracy
     if report.get('status') != 'VERIFIED_LIVE_REPORT':
         return render_accuracy(report)
     groups = report['groups']
-    lines = ['ZEYNAL | DOĞRULANMIŞ CANLI PERFORMANS | Normal süre',
-             f"Kayıtlı maç: {report['unique_fixtures']} | Sonucu beklenen tahmin: {report['pending']} | "
-             f"Sürüm sayısı: {len({(g['league'], g['model_digest']) for g in groups})}",
-             VERSION_NOTE]
+    lines = ['ZEYNAL | DOĞRULANMIŞ CANLI PERFORMANS | Normal süre', *count_lines(report), VERSION_NOTE]
     lines.extend(exclusion_lines(report))
     if not groups:
         lines.append('Doğrulanmış sonuç: 0. Başarı oranı ve kalibrasyon hesaplanamadı.')
