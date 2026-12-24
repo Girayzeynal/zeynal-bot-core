@@ -306,3 +306,37 @@ class ReaderTypeTests(Base):
                 with self.assertRaisesRegex(ValueError, '^SETTLEMENT_READER_UNSUPPORTED$'):
                     settle(self.ledger, fetcher=lambda p, u: self.fail('no fetch before the reader check'), reports=reader)
         self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+
+class ArchiveStatusTests(Base):
+    def test_unverified_archive_fails_closed_with_its_own_status(self):
+        for status in ('ARCHIVE_UNAVAILABLE', 'NO_VERIFIED_LIVE_SCHEMA'):
+            with self.subTest(status=status), \
+                    patch.object(RuntimeLedgerReports, 'read', lambda self_, *a, **k: dict(status=status, groups=[], forecasts=[])):
+                with self.assertRaisesRegex(ValueError, f'^SETTLEMENT_ARCHIVE_NOT_VERIFIED:{status}$'):
+                    settle(self.ledger, fetcher=lambda p, u: self.fail('no fetch'), reports=RuntimeLedgerReports)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+    def test_missing_archive_file_is_reported_not_checked(self):
+        missing = SimpleNamespace(path=Path(self.ledger.path).parent / 'missing.sqlite',
+                                  reconcile=lambda *a, **k: self.fail('no write'))
+        with self.assertRaisesRegex(ValueError, '^SETTLEMENT_ARCHIVE_NOT_VERIFIED:ARCHIVE_UNAVAILABLE$'):
+            settle(missing, fetcher=lambda p, u: self.fail('no fetch'), reports=RuntimeLedgerReports)
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply), effective_user=SimpleNamespace(id=42))
+        context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data=dict(
+            verified_analysis_service=SimpleNamespace(ledger=missing, configuration_error=None))))
+        with patch.dict('os.environ', {mrs.USERS_ENV: '42'}):
+            asyncio.run(mrs.telegram_command(update, context))
+        text = reply.await_args_list[-1].args[0]
+        self.assertIn('SETTLEMENT_ARCHIVE_NOT_VERIFIED:ARCHIVE_UNAVAILABLE', text)
+        self.assertNotIn('CHECKED', text)
+
+    def test_verified_archive_with_nothing_due_says_so(self):
+        settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)          # settle both games first
+        calls = []
+        result = settle(self.ledger, fetcher=lambda p, u: calls.append(u), reports=RuntimeLedgerReports)
+        self.assertEqual((result['due'], result['settled'], result['status'], calls), (0, 0, 'CHECKED', []))
+        self.assertIn("Doğrulanmış arşiv kontrol edildi; sonucu bekleyen maç yok. ESPN'e istek yapılmadı.",
+                      mrs.render(result))
+        self.assertNotIn('sonucu bekleyen maç yok', mrs.render(dict(result, due=1)))

@@ -35,6 +35,10 @@ def settle(ledger, *, fetcher=fetch_document, reports=None):
     if not runtime:
         from ledger_reports import LedgerReports as reports
     initial=reports(ledger.path).read('NBA')  # Validate native outcomes/snapshot indices before any writes.
+    if runtime and initial.get('status')!='VERIFIED_LIVE_REPORT':
+        # An unavailable archive or missing schema is not "nothing to settle":
+        # fail closed before any fetch or write, keeping the reader's own status.
+        raise ValueError('SETTLEMENT_ARCHIVE_NOT_VERIFIED:'+str(initial.get('status')))
     if runtime:
         records=[dict(snapshot=dict(fixture_id=r['fixture_id'],fixture_start_utc=r['fixture_start_utc'],season=r['season']),
                       snapshot_sha256=r['snapshot_sha256'])
