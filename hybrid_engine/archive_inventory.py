@@ -201,8 +201,12 @@ def inventory(service, league, *, now=None):
     # The verdict comes from the authoritative reader itself (same exclusions, same checks).
     try:
         official = service.read(code, summarize=False)
-        verdict = dict(ok=True, completeness=official.get("report_completeness"),
-                       excluded=official.get("excluded_count", 0))
+        status = official.get("status") if isinstance(official, dict) else None
+        if status != "VERIFIED_LIVE_REPORT":            # e.g. ARCHIVE_UNAVAILABLE / NO_VERIFIED_LIVE_SCHEMA
+            verdict = dict(ok=False, code=str(status) if status else "REPORT_STATUS_MISSING")
+        else:
+            verdict = dict(ok=True, completeness=official.get("report_completeness"),
+                           excluded=official.get("excluded_count", 0))
     except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RuntimeError) as exc:
         verdict = dict(ok=False, code=_reason(exc))
     try:

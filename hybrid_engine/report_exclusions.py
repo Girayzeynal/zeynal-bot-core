@@ -13,6 +13,11 @@ SHA-256 over the numbered lines is pinned below and re-checked by ``entries()``;
 edit, loss, reorder or addition makes the list invalid and the reader refuses to
 report (REPORT_EXCLUSION_LIST_INVALID) instead of excluding anything.
 
+Validation is deliberately per read, not at import: an import-time failure would stop
+the whole bot (main imports the runtime reader), including /analyze. Instead every
+RuntimeLedgerReports.read() calls entries() first, so a broken list refuses every
+report while unrelated commands keep running.
+
 Only the reader's unfiltered league (or all-league) reads apply the list, and there
 every entry of the leagues in scope must be matched exactly once
 (REPORT_EXCLUSION_NOT_CONSUMED otherwise). The pinned LedgerReports, the archive and

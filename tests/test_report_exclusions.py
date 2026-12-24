@@ -226,3 +226,16 @@ class ReaderExclusionTests(Base):
         self.assertIn('NOT_CALIBRATED', performance)
         self.assertIn('üretilebilir — KISMİ (PARTIAL_WITH_EXCLUSIONS): 3 kayıt açık hariç tutma listesiyle dışarıda', inventory)
         self.assertIn(f'{rx.CODE} · sonuç · 3 · açık listede 3', inventory)
+
+    def test_inventory_never_reports_producible_without_a_verified_report(self):
+        for status in ('NO_VERIFIED_LIVE_SCHEMA', 'ARCHIVE_UNAVAILABLE', None):
+            with self.subTest(status=status), self.nba_list(), \
+                    patch.object(type(self.reader), 'read', lambda *a, **k: dict(status=status, groups=[], forecasts=[])):
+                text = inv.render(self.run_inventory(), A)
+            self.assertIn(f"ÜRETİLEMEZ — okuyucu hatası {status or 'REPORT_STATUS_MISSING'}", text)
+            self.assertNotIn('üretilebilir', text)
+
+    def test_inventory_verdict_when_the_reader_raises(self):
+        text = inv.render(self.run_inventory(), A)                            # no list: the reader stops
+        self.assertIn('ÜRETİLEMEZ — okuyucu hatası REPORT_NATIVE_FINAL_REQUIRED', text)
+        self.assertNotIn('üretilebilir', text)
