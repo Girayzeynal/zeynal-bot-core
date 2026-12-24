@@ -106,6 +106,9 @@ def render(result):
     lines = ["NBA SONUÇ GÜNCELLEMESİ | yalnızca doğrulanmış resmî final skorları",
              f"Kontrol edilen tahmin kaydı: {result['checked']} | maç saati geçmiş ve sonucu beklenen: {result['due']}",
              f"Yeni yazılan sonuç: {result['settled']} | hâlâ sonuç bekleyen: {result['pending']}"]
+    if result['due'] == 0:
+        lines.append("Doğrulanmış arşiv kontrol edildi; başlama saati geçmiş ve sonucu beklenen maç yok. "
+                     "ESPN'e istek yapılmadı.")
     if result.get("unavailable_dates"):
         lines.append("Kaynağa ulaşılamayan ESPN tarihleri: " + ", ".join(result["unavailable_dates"]))
     if result.get("invalid_dates"):

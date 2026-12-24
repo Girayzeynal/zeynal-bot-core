@@ -252,3 +252,101 @@ class ParsingAndRenderTests(TestCase):
         self.assertIn('NBA Cup finali', text)
         self.assertIn('bu bir normal sezon sonucu eksikliği değildir', text)
         self.assertIn('Her sonuç ayrı bir veritabanı işlemiyle tam olarak yazılır', text)
+
+
+class ProductionPathTests(Base):
+    """Production archive lives under /data, where the research scan refuses to read (local_path guard)."""
+
+    @staticmethod
+    def guard(path, **kwargs):
+        raise ValueError('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED')
+
+    def test_research_scan_refuses_the_production_archive_path(self):
+        from hybrid_engine.confirmed_nba import read_confirmed_nba
+        with self.assertRaisesRegex(ValueError, '^ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED$'):
+            read_confirmed_nba('/data/prediction_ledger.sqlite')
+
+    def test_runtime_settlement_never_uses_the_research_scan(self):
+        before = self.ledger.commit_proofs()
+        with patch('hybrid_engine.nba_ledger_settlement.read_confirmed', self.guard):
+            result = settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)
+        self.assertEqual((result['due'], result['settled'], result['pending']), (2, 2, 0))
+        self.assertEqual(self.ledger.commit_proofs(), before)
+
+    def test_default_settlement_still_uses_the_research_scan(self):
+        small = ledger_with(Path(self.ledger.path).parent / 'small.sqlite', self.events)   # no oversized record
+        with patch('hybrid_engine.nba_ledger_settlement.read_confirmed', self.guard):
+            with self.assertRaisesRegex(ValueError, '^ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED$'):
+                settle(small, fetcher=self.fetch)
+        self.assertEqual(small.integrity()['verified_results'], 0)
+
+    def test_command_works_where_the_research_scan_is_refused(self):
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply), effective_user=SimpleNamespace(id=42))
+        context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data=dict(
+            verified_analysis_service=SimpleNamespace(ledger=self.ledger, configuration_error=None))))
+        real_run = mrs.run_settlement
+        with patch.dict('os.environ', {mrs.USERS_ENV: '42'}), \
+                patch('hybrid_engine.nba_ledger_settlement.read_confirmed', self.guard), \
+                patch.object(mrs, 'run_settlement', lambda s: real_run(s, fetcher=self.fetch)):
+            asyncio.run(mrs.telegram_command(update, context))
+        text = reply.await_args_list[-1].args[0]
+        self.assertIn('Yeni yazılan sonuç: 2 | hâlâ sonuç bekleyen: 0', text)
+        self.assertNotIn('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED', text)
+
+
+class ReaderTypeTests(Base):
+    def test_only_none_or_the_runtime_reader_is_accepted(self):
+        from ledger_reports import LedgerReports
+
+        class Subclass(RuntimeLedgerReports):
+            pass
+        for reader in (LedgerReports, Subclass, object, 'RuntimeLedgerReports'):
+            with self.subTest(reader=reader):
+                with self.assertRaisesRegex(ValueError, '^SETTLEMENT_READER_UNSUPPORTED$'):
+                    settle(self.ledger, fetcher=lambda p, u: self.fail('no fetch before the reader check'), reports=reader)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+
+class ArchiveStatusTests(Base):
+    def test_unverified_archive_fails_closed_with_its_own_status(self):
+        for status in ('ARCHIVE_UNAVAILABLE', 'NO_VERIFIED_LIVE_SCHEMA'):
+            with self.subTest(status=status), \
+                    patch.object(RuntimeLedgerReports, 'read', lambda self_, *a, **k: dict(status=status, groups=[], forecasts=[])):
+                with self.assertRaisesRegex(ValueError, f'^SETTLEMENT_ARCHIVE_NOT_VERIFIED:{status}$'):
+                    settle(self.ledger, fetcher=lambda p, u: self.fail('no fetch'), reports=RuntimeLedgerReports)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+    def test_missing_archive_file_is_reported_not_checked(self):
+        missing = SimpleNamespace(path=Path(self.ledger.path).parent / 'missing.sqlite',
+                                  reconcile=lambda *a, **k: self.fail('no write'))
+        with self.assertRaisesRegex(ValueError, '^SETTLEMENT_ARCHIVE_NOT_VERIFIED:ARCHIVE_UNAVAILABLE$'):
+            settle(missing, fetcher=lambda p, u: self.fail('no fetch'), reports=RuntimeLedgerReports)
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply), effective_user=SimpleNamespace(id=42))
+        context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data=dict(
+            verified_analysis_service=SimpleNamespace(ledger=missing, configuration_error=None))))
+        with patch.dict('os.environ', {mrs.USERS_ENV: '42'}):
+            asyncio.run(mrs.telegram_command(update, context))
+        text = reply.await_args_list[-1].args[0]
+        self.assertIn('SETTLEMENT_ARCHIVE_NOT_VERIFIED:ARCHIVE_UNAVAILABLE', text)
+        self.assertNotIn('CHECKED', text)
+
+    def test_verified_archive_with_nothing_due_says_so(self):
+        settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)          # settle both games first
+        calls = []
+        result = settle(self.ledger, fetcher=lambda p, u: calls.append(u), reports=RuntimeLedgerReports)
+        self.assertEqual((result['due'], result['settled'], result['status'], calls), (0, 0, 'CHECKED', []))
+        self.assertIn("Doğrulanmış arşiv kontrol edildi; başlama saati geçmiş ve sonucu beklenen maç yok. "
+                      "ESPN'e istek yapılmadı.", mrs.render(result))
+        self.assertNotIn('başlama saati geçmiş ve sonucu beklenen maç yok', mrs.render(dict(result, due=1)))
+
+    def test_games_not_started_are_pending_but_not_due(self):
+        calls = []
+        with patch('time.time', return_value=START - 1):                   # both games still in the future
+            result = settle(self.ledger, fetcher=lambda p, u: calls.append(u), reports=RuntimeLedgerReports)
+        self.assertEqual((result['due'], result['pending'], result['settled'], calls), (0, 2, 0, []))
+        text = mrs.render(result)
+        self.assertIn('hâlâ sonuç bekleyen: 2', text)
+        self.assertIn('başlama saati geçmiş ve sonucu beklenen maç yok', text)
+        self.assertNotIn('sonucu bekleyen maç yok', text)
