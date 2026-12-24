@@ -15,8 +15,17 @@ LABELS=dict(TOTAL='Toplam',HOME='Ev toplamı',AWAY='Dep toplamı',HOME_HANDICAP=
 PARTS=dict(zip(PERIODS,('Maç','İlk yarı','İkinci yarı','1. çeyrek','2. çeyrek','3. çeyrek','4. çeyrek')))
 
 
+# Fixture-context fields never read from a quote payload by any consumer (model,
+# admission, evidence, UI). Copying them into every quote stored the model's whole
+# input-receipt list and both team dicts once per quote, twice per record
+# (market_snapshot and v341_evidence.market), pushing NBA records past 512 KB.
+# The record keeps its own top-level input_clocks/home/away unchanged.
+QUOTE_CONTEXT_EXCLUDED = ('input_clocks', 'home', 'away')
+
+
 def wrap(target, source, book, kind, period, line, prices, observed, ingested, evidence, **extra):
-    p=dict(target,market=kind,period=period,line=line,bookmaker=book,source_provider=source,
+    context={k:v for k,v in target.items() if k not in QUOTE_CONTEXT_EXCLUDED}
+    p=dict(context,market=kind,period=period,line=line,bookmaker=book,source_provider=source,
            observed_at_utc=observed,ingested_at_utc=ingested,prices=prices,settlement_scope='UNKNOWN',
            source_evidence_sha256=evidence,**extra)
     return dict(payload=p,sha256=digest(p))

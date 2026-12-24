@@ -110,8 +110,14 @@ class ExplicitIddaaNameTests(TestCase):
                                    normalized_markets=[market])])
         quotes = iddaa_quotes(record, self.ctx(TOFAS, NAPOLI), base, NOW)
         self.assertEqual(len(quotes), 1)
-        self.assertEqual(quotes[0]['payload']['home']['official_name'], 'Tofas Bursa')
-        self.assertEqual(quotes[0]['payload']['away']['official_name'], 'Napoli Basketball')
+        # The accepted quote is bound to the official target by fixture identity; the
+        # team dicts themselves are no longer copied into every quote (see
+        # tests/test_market_quote_context.py).
+        payload = quotes[0]['payload']
+        self.assertEqual((payload['league'], payload['fixture_id'], payload['fixture_start_utc'], payload['source_provider']),
+                         ('EUROCUP', base['fixture_id'], START, 'IDDAA'))
+        self.assertNotIn('home', payload)
+        self.assertNotIn('away', payload)
 
 
 class ExhaustiveSideTests(TestCase):
