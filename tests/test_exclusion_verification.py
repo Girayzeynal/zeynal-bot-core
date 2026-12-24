@@ -99,6 +99,59 @@ class VerificationTests(Base):
         self.assertTrue(verify_listing(text))
         self.assertIn('hiçbir kayıt yazılmadı, onarılmadı veya silinmedi', text)
 
+    def forge(self, key_line_fields):
+        """Add one hand-made line to the pinned list (renumbered, fresh summary)."""
+        rows = list(rx._LISTS[0][1]) + [' '.join(['00/00', *key_line_fields, rx.CODE])]
+        n = len(rows)
+        rows = tuple(f"{i:02d}/{n:02d} " + r.split(' ', 1)[1] for i, r in enumerate(rows, 1))
+        return patch.multiple(rx, _LISTS=(('EUROLEAGUE', rows, hashlib.sha256('\n'.join(rows).encode()).hexdigest()),),
+                              EXPECTED_COUNTS={'EUROLEAGUE': n}, EXPECTED_TOTAL=n)
+
+    def insert_forecast(self, model, receipt_sha=None, with_receipt=True):
+        """A valid forecast for the 'ok' match under another model; optional / mismatched receipt."""
+        from tests.test_release_integration import live_payload
+        start = self.ok['start_ts_utc']
+        p = live_payload(start)
+        p.update(league='EUROLEAGUE', season='2026/2027', fixture_id=self.ok['canonical_id'], scope='REGULATION_ONLY',
+                 model_digest=model, model_version='SYNTHETIC_ONLY', provider_fixture_ids=list(self.ok['provider_fixture_ids']),
+                 fixture_start_utc=start, created_at_utc=start - 100, cutoff_utc=start - 100,
+                 input_clocks=[dict(observed_at_utc=start - 102, ingested_at_utc=start - 101)])
+        p['home'], p['away'] = dict(provider_id=self.ok['home_team_id']), dict(provider_id=self.ok['away_team_id'])
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO live_analysis_snapshots VALUES(?,?,?,?,?,?)',
+                       ('EUROLEAGUE', p['fixture_id'], model, start - 100, json.dumps(p, sort_keys=True), digest(p)))
+            if with_receipt:
+                db.execute('INSERT INTO live_analysis_commit_receipts VALUES(?,?,?,?,?)',
+                           ('EUROLEAGUE', p['fixture_id'], model, receipt_sha or digest(p), start - 99))
+            result_sha = db.execute("SELECT sha256 FROM verified_analysis_results WHERE fixture_id=?",
+                                    (p['fixture_id'],)).fetchone()[0]
+        return ['EUROLEAGUE', p['fixture_id'], model, digest(p), result_sha]
+
+    def test_forecast_must_pass_the_readers_acceptance_chain(self):
+        cases = (('c' * 64, dict(receipt_sha='0' * 64), 'FORECAST_REJECTED:REPORT_COMMIT_PROOF_CONFLICT'),
+                 ('d' * 64, dict(with_receipt=False), 'NO_COMMIT_RECEIPT'))
+        for model, kwargs, reason in cases:
+            with self.subTest(reason=reason):
+                fields = self.insert_forecast(model, **kwargs)
+                with self.forge(fields):
+                    report = inv.verify_exclusions(self.reader, 'EUROLEAGUE', fetcher=self.fetch)
+                self.assertEqual([(it['cls'], it['reason']) for it in report['items'] if it['model'] == model],
+                                 [('KANIT_YETERSİZ', reason)])
+
+    def test_reader_must_reject_the_result_with_exactly_the_listed_code(self):
+        fixture = completed(europe_bundle(self.document), 'E2026_10')
+        commit_snapshot(self.path, fixture)
+        empty_source_result(self.path, fixture)
+        with sqlite3.connect(self.path) as db:                               # stored seal no longer matches the payload
+            db.execute('DROP TRIGGER IF EXISTS analysis_result_no_update')
+            db.execute("UPDATE verified_analysis_results SET sha256=? WHERE fixture_id=?", ('9' * 64, fixture['canonical_id']))
+            forecast_sha = db.execute("SELECT sha256 FROM live_analysis_snapshots WHERE fixture_id=?",
+                                      (fixture['canonical_id'],)).fetchone()[0]
+        with self.forge(['EUROLEAGUE', fixture['canonical_id'], '0' * 64, forecast_sha, '9' * 64]):
+            report = inv.verify_exclusions(self.reader, 'EUROLEAGUE', fetcher=self.fetch)
+        self.assertEqual(self.classes(report)[fixture['canonical_id']],
+                         ('KANIT_YETERSİZ', 'RESULT_REJECTED:REPORT_RESULT_PIN_OR_SCOPE'))
+
     def test_official_replay_must_reproduce_the_match(self):
         with patch('hybrid_engine.europe_result_writer._replay_matches', return_value=False):
             report = inv.verify_exclusions(self.reader, 'EUROLEAGUE', fetcher=self.fetch)

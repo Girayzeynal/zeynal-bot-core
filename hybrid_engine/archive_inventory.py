@@ -397,8 +397,15 @@ def _official_catalog(code, year, fetcher):
     return lal.validate_catalog(bundle, trusted_sha256=bundle["sha256"])
 
 
-def _verify_one(key, row, catalogs, fetcher):
-    """(class, reason, names) for one listed exclusion; never writes."""
+def _verify_one(service, key, row, catalogs, fetcher):
+    """(class, reason, names) for one listed exclusion; never writes.
+
+    The forecast must pass the runtime reader's own acceptance chain
+    (RuntimeLedgerReports._forecast_item: snapshot hash, commit receipt equal to the
+    snapshot hash, archive-before-deadline, scope, generation time, scores, period
+    shapes), and the reader must reject the stored result with exactly
+    REPORT_NATIVE_FINAL_REQUIRED (the listed defect). Anything else -> KANIT_YETERSİZ.
+    """
     from core.team_identity import digest
     from hybrid_engine.europe_result_writer import _replay_matches
     import json
@@ -408,11 +415,21 @@ def _verify_one(key, row, catalogs, fetcher):
     raw, outcome = row[3], row[7]
     if raw is None or outcome is None:
         return "KANIT_YETERSİZ", "RECORD_UNREADABLE", None
+    if row[5] is None:
+        return "KANIT_YETERSİZ", "NO_COMMIT_RECEIPT", None
+    reader_row = tuple(row[:11])
     try:
-        p = LiveAnalysisLedger._decode(raw, forecast_sha, expected=(league, fixture, model))
-    except ROW_ERRORS:
-        return "KANIT_YETERSİZ", "FORECAST_UNVERIFIED", None
+        _item, p = service._forecast_item(reader_row[:7] + (None, None) + reader_row[9:])
+    except ROW_ERRORS as exc:
+        return "KANIT_YETERSİZ", "FORECAST_REJECTED:" + _reason(exc), None
     names = _names(p)
+    try:
+        service._forecast_item(reader_row)
+    except ROW_ERRORS as exc:
+        if _reason(exc) != report_exclusions.READER_CODE:
+            return "KANIT_YETERSİZ", "RESULT_REJECTED:" + _reason(exc), names
+    else:
+        return "KANIT_YETERSİZ", "RESULT_ALREADY_ACCEPTED", names
     try:
         r = json.loads(outcome)
         ok = (digest(r) == result_sha and r.get("record_type") == "VERIFIED_FINAL_RESULT" and
@@ -489,7 +506,7 @@ def verify_exclusions(service, league, *, fetcher=None):
     rows = {(r[0], r[1], r[2], r[4], r[8]): r for r in read[0]}
     catalogs, items = {}, []
     for key in listed:
-        cls, reason, names = _verify_one(key, rows.get(key), catalogs, fetcher)
+        cls, reason, names = _verify_one(service, key, rows.get(key), catalogs, fetcher)
         items.append(dict(fixture=key[1], model=key[2], cls=cls, reason=reason, names=names))
     observed = sorted({c["observed_at_utc"] for c in catalogs.values() if isinstance(c, dict)})
     return dict(status="READ_ONLY_EXCLUSION_VERIFICATION", league=code, items=items, observed=observed,
