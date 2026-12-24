@@ -19,7 +19,18 @@ def settle(ledger, *, fetcher=fetch_document, reports=None):
     archive-before-tipoff checks, 1 MB per-record limit), so the due list is taken
     from its verified forecasts instead of the research scan. Writes always go
     through ledger.reconcile, which re-checks every fixture identity.
+
+    Only two readers are accepted: None (research path) or exactly
+    RuntimeLedgerReports (production path); anything else is refused, so a future
+    caller can never silently select the production path with another reader.
+    Known, intended difference: the runtime reader accepts a forecast whose optional
+    prediction_generated_at_utc is missing (older records) and checks it only when
+    present, while read_confirmed_nba requires it. The due list only selects which
+    ESPN dates to fetch; reconcile() decides every write.
     """
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    if reports is not None and reports is not RuntimeLedgerReports:
+        raise ValueError('SETTLEMENT_READER_UNSUPPORTED')
     runtime=reports is not None
     if not runtime:
         from ledger_reports import LedgerReports as reports

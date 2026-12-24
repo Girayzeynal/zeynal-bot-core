@@ -293,3 +293,16 @@ class ProductionPathTests(Base):
         text = reply.await_args_list[-1].args[0]
         self.assertIn('Yeni yazılan sonuç: 2 | hâlâ sonuç bekleyen: 0', text)
         self.assertNotIn('ISOLATED_LOCAL_RESEARCH_PATH_REQUIRED', text)
+
+
+class ReaderTypeTests(Base):
+    def test_only_none_or_the_runtime_reader_is_accepted(self):
+        from ledger_reports import LedgerReports
+
+        class Subclass(RuntimeLedgerReports):
+            pass
+        for reader in (LedgerReports, Subclass, object, 'RuntimeLedgerReports'):
+            with self.subTest(reader=reader):
+                with self.assertRaisesRegex(ValueError, '^SETTLEMENT_READER_UNSUPPORTED$'):
+                    settle(self.ledger, fetcher=lambda p, u: self.fail('no fetch before the reader check'), reports=reader)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
