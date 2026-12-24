@@ -191,3 +191,54 @@ class MultiSeasonAtomicityTests(Base):
             settle_europe(self.ledger, 'EUROLEAGUE', fetcher=self.fetch, progress=progress)
         self.assertEqual(progress['written'], 3)                          # the earlier season stays committed
         self.assertEqual(len(self.calls), 2)
+
+
+def season_2027(document):
+    """The synthetic 2026 EuroLeague document moved one season forward (identifiers, season, dates)."""
+    from copy import deepcopy
+    from datetime import datetime, timedelta, timezone
+    doc = deepcopy(document)
+    for row in doc['data']:
+        row['identifier'] = row['identifier'].replace('E2026_', 'E2027_')
+        row['season'] = dict(row['season'], code='E2027', year=2027, alias='2027-28')
+        start = datetime.strptime(row['utcDate'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        row['utcDate'] = (start + timedelta(days=364)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return doc
+
+
+class RealTwoSeasonAtomicityTests(TestCase):
+    """Real Europe writer, real SQLite: season 2026 commits, season 2027 fails with the writer's own conflict."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'europe.sqlite'
+        for name, value in (('_LISTS', ()), ('EXPECTED_COUNTS', {}), ('EXPECTED_TOTAL', 0)):
+            p = patch.object(rx, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.doc26 = europe_document('unrelated-id', with_id=True)
+        self.doc27 = season_2027(self.doc26)
+        self.f26 = completed(europe_bundle(self.doc26), 'E2026_2')
+        with patch('time.time', return_value=NOW + 364 * 86400):
+            from season_archive_inventory import archive_catalog
+            bundle27 = archive_catalog(self.doc27, provider='EUROLEAGUE_LIVE', competition_code='E', season_start_year=2027,
+                                       observed_at_utc=NOW + 364 * 86400 - 2, ingested_at_utc=NOW + 364 * 86400 - 1)
+        self.f27 = next(g for g in bundle27['payload']['fixtures'] if 'E2027_2' in g['provider_fixture_ids'])
+        commit_snapshot(self.path, self.f26)
+        # Season 2027 forecast archived with a wrong home club: the real writer must raise RESULT_FIXTURE_CONFLICT.
+        commit_snapshot(self.path, self.f27, season='2027/28', home=dict(provider_id='WRONG_CLUB'))
+        self.now = self.f27['start_ts_utc'] + 86400
+
+    def test_earlier_season_stays_committed_and_failing_season_writes_nothing(self):
+        def fetch(provider, url):
+            doc = self.doc27 if url.endswith('/seasons/E2027/games') else self.doc26
+            return receipt(doc, url, provider='EUROLEAGUE_LIVE', clock=self.now)
+        progress = {}
+        with patch('time.time', return_value=self.now), \
+                self.assertRaisesRegex(ValueError, '^RESULT_FIXTURE_CONFLICT$'):
+            settle_europe(LiveAnalysisLedger(self.path), 'EUROLEAGUE', fetcher=fetch, progress=progress)
+        self.assertEqual(progress['written'], 1)
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute('SELECT fixture_id FROM verified_analysis_results').fetchall()
+        self.assertEqual(rows, [(self.f26['canonical_id'],)])          # 2026 committed, nothing from 2027
