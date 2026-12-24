@@ -250,9 +250,9 @@ class CommandTests(Base):
         self.assertIn('ARŞİV ENVANTERİ', self.run_command(['NBA'], user_id=42))
 
     def test_usage_and_unconfigured(self):
-        for args in ([], ['ALL'], ['NBA', 'X']):
+        for args in ([], ['ALL'], ['NBA', 'X'], ['TAM'], ['NBA', 'tam', 'x']):
             with self.subTest(args=args):
-                self.assertEqual(self.run_command(args), 'Kullanım: /arsiv_envanteri NBA|EUROLEAGUE|EUROCUP')
+                self.assertEqual(self.run_command(args), 'Kullanım: /arsiv_envanteri NBA|EUROLEAGUE|EUROCUP [tam]')
         self.assertIn('PRODUCTION_LEDGER_NOT_CONFIGURED', self.run_command(['NBA'], reader=None))
 
     def test_report_and_controlled_failure(self):
@@ -306,3 +306,102 @@ class CommandTests(Base):
             time.sleep(0.01)
         self.assertFalse(inv._RUNNING.locked())                             # the queued job ran and released
         loop.run_until_complete(loop.shutdown_default_executor())
+
+
+def empty_source_result(test, pid, team_base, models):
+    """A committed match (one forecast per model) whose stored result has an empty native source."""
+    event = nba(pid)
+    for i, t in enumerate(event['competitions'][0]['competitors']):
+        t['team']['id'] = str(i + team_base)
+    with patch('time.time', return_value=NOW):
+        g = archive_catalog({'events': [event]}, provider='ESPN', observed_at_utc=NOW - 1,
+                            ingested_at_utc=NOW)['payload']['fixtures'][0]
+    for model in models:
+        test.commit(g, model)
+    r = dict(record_type='VERIFIED_FINAL_RESULT', league='NBA', fixture_id=g['canonical_id'], scope='REGULATION_ONLY',
+             actual=[115, 109], final_with_ot=[115, 109], periods=dict(home=[25, 30, 30, 30], away=[25, 28, 28, 28]),
+             source_catalog_sha256='0' * 64, observed_at_utc=NOW - 1, ingested_at_utc=NOW,
+             source_fixture=[], source_fixture_sha256=digest([]))
+    raw_insert(test.path, 'INSERT INTO verified_analysis_results VALUES(?,?,?,?,?)',
+               ('NBA', g['canonical_id'], 'REGULATION_ONLY', json.dumps(r, sort_keys=True), digest(r)))
+    return g
+
+
+def verify_listing(text):
+    """What the reviewer does with a pasted listing: numbering, totals and summary hash."""
+    lines = text.splitlines()
+    rows = [l for l in lines if l[:1].isdigit() and '/' in l.split(' ', 1)[0]]
+    total_line = next(l for l in lines if l.startswith('TOPLAM: '))
+    total = int(total_line.split()[1])
+    summary = total_line.rsplit(' ', 1)[1]
+    numbers = [l.split(' ', 1)[0] for l in rows]
+    width = max(2, len(str(total)))
+    expected = [f"{i:0{width}d}/{total:0{width}d}" for i in range(1, total + 1)]
+    return numbers == expected and hashlib.sha256('\n'.join(rows).encode()).hexdigest() == summary
+
+
+class FullIdsTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.settle()
+        self.g1 = empty_source_result(self, '401000125', 7, (A, B))
+        self.g2 = empty_source_result(self, '401000126', 11, (A,))
+        # An excluded record with another code (stored hash does not match): counted, never listed.
+        p = payload_for(self.games[1], 'c' * 64)
+        p.update(created_at_utc=START - 100, cutoff_utc=START - 100)
+        raw_insert(self.path, 'INSERT INTO live_analysis_snapshots VALUES(?,?,?,?,?,?)',
+                   ('NBA', p['fixture_id'], 'c' * 64, START - 100, json.dumps(p, sort_keys=True), 'f' * 64))
+        raw_insert(self.path, 'INSERT INTO live_analysis_commit_receipts VALUES(?,?,?,?,?)',
+                   ('NBA', p['fixture_id'], 'c' * 64, 'f' * 64, START - 99))
+
+    def test_lists_exact_code_records_with_stored_hashes(self):
+        text = inv.render_full_ids(self.run_inventory())
+        with sqlite3.connect(self.path) as db:
+            stored = {(f, m): (s, o) for f, m, s, o in db.execute(
+                "SELECT s.fixture_id,s.model_digest,s.sha256,o.sha256 FROM live_analysis_snapshots s "
+                "JOIN verified_analysis_results o USING(league,fixture_id) WHERE o.scope='REGULATION_ONLY'")}
+        expected = sorted([(self.g1['canonical_id'], A), (self.g1['canonical_id'], B), (self.g2['canonical_id'], A)])
+        rows = [l for l in text.splitlines() if l[:3] in ('01/', '02/', '03/')]
+        self.assertEqual(len(rows), 3)
+        for i, (row, key) in enumerate(zip(rows, expected), 1):
+            self.assertEqual(row.split(), [f'{i:02d}/03', 'NBA', key[0], key[1], *stored[key], inv.EMPTY_PAYLOAD_CODE])
+        self.assertIn('Başka kodla rapor dışı kalan ve listelenmeyen kayıt: LIVE_SNAPSHOT_HASH_MISMATCH=1', text)
+        self.assertNotIn('c' * 64, text)
+        self.assertTrue(verify_listing(text))
+
+    def test_lost_repeated_or_reordered_lines_are_detectable(self):
+        text = inv.render_full_ids(self.run_inventory())
+        lines = text.splitlines()
+        rows = [i for i, l in enumerate(lines) if l[:3] in ('01/', '02/', '03/')]
+        lost = lines[:rows[1]] + lines[rows[1] + 1:]
+        repeated = lines[:rows[1]] + [lines[rows[1]]] + lines[rows[1]:]
+        swapped = list(lines)
+        swapped[rows[0]], swapped[rows[1]] = swapped[rows[1]], swapped[rows[0]]
+        edited = list(lines)
+        edited[rows[2]] = edited[rows[2]].replace(edited[rows[2]].split()[4], '0' * 64)
+        for name, variant in (('lost', lost), ('repeated', repeated), ('swapped', swapped), ('edited', edited)):
+            with self.subTest(name):
+                self.assertFalse(verify_listing('\n'.join(variant)))
+
+    def test_rows_are_never_split_across_messages(self):
+        from hybrid_engine.predictions_command import split_plain
+        report = self.run_inventory()
+        row = next(r for r in report['records'] if r['reason'] == inv.EMPTY_PAYLOAD_CODE)
+        report = dict(report, records=[dict(row, model=f'{i:064x}') for i in range(37)])
+        text = inv.render_full_ids(report)
+        chunks = list(split_plain(text))
+        self.assertGreater(len(chunks), 1)
+        rows = [l for l in text.splitlines() if l[:1].isdigit()]
+        for r in rows:
+            self.assertEqual(sum(r in c.splitlines() for c in chunks), 1)
+        self.assertTrue(verify_listing(''.join(chunks)))
+
+    def test_unverified_archive_lists_nothing(self):
+        text = inv.render_full_ids(dict(status='NO_VERIFIED_LIVE_SCHEMA', league='EUROLEAGUE'))
+        self.assertEqual(text, 'EUROLEAGUE tam kimlik çıktısı üretilemedi: NO_VERIFIED_LIVE_SCHEMA. '
+                               'Arşiv doğrulanmadığı için kayıt listelenmedi; hiçbir şey yazılmadı.')
+
+    def test_command_option(self):
+        text = CommandTests.run_command(self, ['NBA', 'tam'])
+        self.assertIn('ZEYNAL | TAM KİMLİK ÇIKTISI | NBA | salt okunur', text)
+        self.assertTrue(verify_listing(text))
