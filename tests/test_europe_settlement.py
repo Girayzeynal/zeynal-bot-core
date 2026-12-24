@@ -119,12 +119,16 @@ class CommandTests(Base):
 
     def test_authorised_run_reports_written_and_refused(self):
         sent = self.run_command(['euroleague'])
-        self.assertEqual(sent[0], 'EUROLEAGUE sonuç güncellemesi başladı; EuroLeague resmî final skorları kontrol ediliyor…')
+        self.assertEqual(sent[0], 'EUROLEAGUE sonuç güncellemesi başladı; EuroLeague resmî final skorları kontrol ediliyor '
+                                  '(Euroleague Basketball resmî kaynağı, api-live.euroleague.net)…')
+        self.assertIn('yalnızca doğrulanmış EuroLeague resmî final skorları', sent[1])
+        self.assertIn('bir sezonda çelişen sonuç varsa o sezonun hiçbir sonucu yazılmaz', sent[1])
+        self.assertIn('daha önce işlenen sezonların sonuçları geri alınmaz', sent[1])
         self.assertIn('Yeni yazılan sonuç: 1 | hâlâ sonuç bekleyen: 0', sent[1])
         self.assertIn('Reddedilen maç (yazılmadı): 0', sent[1])
         self.assertIn('Durum: CHECKED', sent[1])
         again = self.run_command(['EUROLEAGUE'])[1]
-        self.assertIn('başlama saati geçmiş ve sonucu beklenen maç yok. EuroLeague kaynağına istek yapılmadı.', again)
+        self.assertIn('başlama saati geçmiş ve sonucu beklenen maç yok. Resmî kaynağa istek yapılmadı.', again)
 
     def test_refusal_is_listed(self):
         with patch('live_analysis_ledger.validate_catalog', breaking('E2026_2', 'missing')):
@@ -139,8 +143,15 @@ class CommandTests(Base):
         with patch('hybrid_engine.europe_settlement.settle_europe', side_effect=sqlite3.OperationalError('database is locked')):
             text = self.run_command(['EUROCUP'])[1]
         self.assertIn('EUROCUP sonuç güncellemesi tamamlanamadı', text)
+        self.assertIn('hatalı sezondan hiçbir şey yazılmadı', text)
         self.assertIn('hata öncesi tam olarak yazdığı sonuç: 0', text)
         self.assertEqual(self.stored(), [])
+
+    def test_eurocup_names_its_own_competition(self):
+        sent = self.run_command(['EUROCUP'])
+        self.assertTrue(sent[0].startswith('EUROCUP sonuç güncellemesi başladı; EuroCup resmî final skorları'))
+        self.assertIn('EUROCUP SONUÇ GÜNCELLEMESİ | yalnızca doğrulanmış EuroCup resmî final skorları', sent[1])
+        self.assertNotIn('EuroLeague resmî final', '\n'.join(sent))
 
 
 class ProductionListOnSyntheticArchiveTests(TestCase):
@@ -155,3 +166,28 @@ class ProductionListOnSyntheticArchiveTests(TestCase):
                 self.assertRaisesRegex(ValueError, '^REPORT_EXCLUSION_NOT_CONSUMED$'):
             settle_europe(LiveAnalysisLedger(path), 'EUROLEAGUE', fetcher=lambda p, u: calls.append(u))
         self.assertEqual(calls, [])
+
+
+class MultiSeasonAtomicityTests(Base):
+    def test_a_failing_later_season_keeps_the_earlier_season_and_reports_it(self):
+        # Same fixture archived for two seasons' worth of due forecasts: season 2026 settles, 2027 fails.
+        import hybrid_engine.europe_settlement as es
+        seasons = []
+        def fake_reconcile(ledger, catalog, *, trusted_sha256, refusals):
+            seasons.append(catalog['payload'].get('season_start_year', len(seasons)))
+            if len(seasons) == 2:
+                raise ValueError('CONFLICTING_VERIFIED_FINAL_RESULT')
+            return 3
+        report = dict(status='VERIFIED_LIVE_REPORT', pending=2, excluded_count=0, forecasts=[
+            dict(league='EUROLEAGUE', fixture_id='a' * 64, actual=None, fixture_start_utc=NOW - 10, season='2026/27',
+                 home='H', away='A'),
+            dict(league='EUROLEAGUE', fixture_id='b' * 64, actual=None, fixture_start_utc=NOW - 10, season='2027/28',
+                 home='H', away='A')])
+        progress = {}
+        with patch.object(RuntimeLedgerReports, 'read', lambda *a, **k: report), \
+                patch('hybrid_engine.europe_result_writer.reconcile_europe', fake_reconcile), \
+                patch.object(es, 'archive_catalog', lambda *a, **k: dict(sha256='0' * 64, payload=dict(fixtures=[]))), \
+                self.assertRaisesRegex(ValueError, '^CONFLICTING_VERIFIED_FINAL_RESULT$'):
+            settle_europe(self.ledger, 'EUROLEAGUE', fetcher=self.fetch, progress=progress)
+        self.assertEqual(progress['written'], 3)                          # the earlier season stays committed
+        self.assertEqual(len(self.calls), 2)

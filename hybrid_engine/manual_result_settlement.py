@@ -118,16 +118,21 @@ def run_europe_settlement(service, league, *, fetcher=None):
         raise SettlementFailed(exc, progress.get("written", 0)) from exc
 
 
+EUROPE_NAMES = {"EUROLEAGUE": "EuroLeague", "EUROCUP": "EuroCup"}
+EUROPE_SOURCE = "Euroleague Basketball resmî kaynağı, api-live.euroleague.net"
+
+
 def render_europe(result):
     league = result.get("league")
+    name = EUROPE_NAMES.get(league, league)
     if result.get("status") == "ABSTAIN":
         return f"{league} sonuç güncellemesi yapılmadı: {result.get('reason')}. Arşive yazılmadı."
-    lines = [f"{league} SONUÇ GÜNCELLEMESİ | yalnızca doğrulanmış resmî final skorları (EuroLeague resmî kaynağı)",
+    lines = [f"{league} SONUÇ GÜNCELLEMESİ | yalnızca doğrulanmış {name} resmî final skorları ({EUROPE_SOURCE})",
              f"Kontrol edilen tahmin kaydı: {result['checked']} | maç saati geçmiş ve sonucu beklenen: {result['due']}",
              f"Yeni yazılan sonuç: {result['settled']} | hâlâ sonuç bekleyen: {result['pending']}"]
     if result["due"] == 0:
         lines.append("Doğrulanmış arşiv kontrol edildi; başlama saati geçmiş ve sonucu beklenen maç yok. "
-                     "EuroLeague kaynağına istek yapılmadı.")
+                     "Resmî kaynağa istek yapılmadı.")
     refusals = result.get("refusals") or []
     lines.append(f"Reddedilen maç (yazılmadı): {len(refusals)}")
     for item in refusals:
@@ -140,8 +145,10 @@ def render_europe(result):
     lines.append(f"Durum: {result['status']}")
     lines.append("Sonuçlar yalnızca mevcut Avrupa sonuç yazıcısıyla yazılır: maç kimliği, başlama saati, takımlar, final ve "
                  "çeyrekler resmî kaynaktan yeniden doğrulanır; kaynağı boş veya doğrulanamayan maç yazılmaz.")
-    lines.append("Tahmin kayıtları ve mevcut sonuçlar değiştirilmedi. Aynı sonuç ikinci kez yazılmaz; çelişen sonuç işlemin "
-                 "tamamını iptal eder (yarım kayıt oluşmaz). Bitmemiş veya doğrulanamayan maçlar bekleyen olarak kalır.")
+    lines.append("Tahmin kayıtları ve mevcut sonuçlar değiştirilmedi. Aynı sonuç ikinci kez yazılmaz. Her sezon kataloğu "
+                 "tek bir işlemde yazılır: bir sezonda çelişen sonuç varsa o sezonun hiçbir sonucu yazılmaz (yarım kayıt "
+                 "oluşmaz), ancak aynı çalıştırmada daha önce işlenen sezonların sonuçları geri alınmaz. Bitmemiş veya "
+                 "doğrulanamayan maçlar bekleyen olarak kalır.")
     return "\n".join(lines)
 
 
@@ -191,7 +198,8 @@ async def telegram_command(update, context):
         return
     if league != "NBA":
         async with _LOCK:
-            await message.reply_text(f"{league} sonuç güncellemesi başladı; EuroLeague resmî final skorları kontrol ediliyor…")
+            await message.reply_text(f"{league} sonuç güncellemesi başladı; {EUROPE_NAMES[league]} resmî final skorları "
+                                     f"kontrol ediliyor ({EUROPE_SOURCE})…")
             service = context.application.bot_data.get("verified_analysis_service")
             try:
                 text = render_europe(await asyncio.to_thread(run_europe_settlement, service, league))
@@ -199,7 +207,8 @@ async def telegram_command(update, context):
                 LOG.warning("manual_result_settlement_failed", exc_info=True)
                 text = (f"{league} sonuç güncellemesi tamamlanamadı: {exc} ({type(exc.cause).__name__}). "
                         f"Bu çalıştırmanın hata öncesi tam olarak yazdığı sonuç: {exc.written} (her sezon kataloğu tek "
-                        "işlemde yazılır; yarım kayıt oluşmaz). Tahmin kayıtları değiştirilmedi.")
+                        "işlemde yazılır: hatalı sezondan hiçbir şey yazılmadı, daha önce tamamlanan sezonların sonuçları "
+                        "geçerli kalır). Tahmin kayıtları değiştirilmedi.")
         await message.reply_text(text)
         return
     async with _LOCK:

@@ -5,7 +5,10 @@ No new write logic: results are written only by hybrid_engine.europe_result_writ
 #246. It selects the native row by ``identifier``, replays it exactly as the report
 reader will, re-checks fixture identity (provider ids, tipoff, both team ids), refuses
 an empty or non-replayable source per fixture, never updates an existing result and
-aborts the whole call (one transaction) on a conflicting result or fixture.
+aborts that call (one transaction per season catalog) on a conflicting result or
+fixture. Atomicity is per season catalog: when several seasons are due, results of a
+season already committed stay if a later season fails; the command reports the count
+committed before the error.
 
 This module only decides whether a fetch is needed and which season catalog to fetch:
 the due list comes from the runtime reader's verified forecasts of that league
