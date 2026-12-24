@@ -16,6 +16,7 @@ from contextlib import closing
 from datetime import datetime
 import logging
 import sqlite3
+import threading
 import time
 from zoneinfo import ZoneInfo
 
@@ -35,7 +36,10 @@ IST = ZoneInfo("Europe/Istanbul")
 ROW_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, sqlite3.Error)
 NATIVE_RESULT_CODES = ("REPORT_NATIVE_FINAL_REQUIRED", "REPORT_NATIVE_SCORE_CONFLICT")
 IDENTITY_FIELDS = ("season", "fixture_start_utc", "home_provider_id", "away_provider_id", "provider_fixture_ids")
-_LOCK = asyncio.Lock()
+# Held by the worker thread itself and released only when its read finishes. A
+# timeout stops waiting but cannot stop the thread, so a new run is refused until
+# the previous read has really ended (no overlapping reads after a timeout).
+_RUNNING = threading.Lock()
 
 SETTLED, PENDING, EXCLUDED, UNCONFIRMED = "SETTLED", "PENDING", "EXCLUDED", "UNCONFIRMED"
 
@@ -196,6 +200,7 @@ def inventory(service, league, *, now=None):
                 settled_versions_per_result=Counter(settled_versions[f] for f in result_fixtures if settled_versions[f]),
                 results_not_in_report=hidden, results_without_committed_forecast=orphan,
                 identity_mismatches=mismatches, provider_ids_shared=shared,
+                identity_unavailable=sum(1 for r in records if r["identity"] is None),
                 hidden_reasons={f: sorted({r["reason"] or r["status"] for r in by_fixture[f]}) for f in hidden},
                 query_read_only=True)
 
@@ -287,6 +292,9 @@ def render(report, running_digest=None):
     for m in mismatches[:EXAMPLES]:
         lines.append(f"  FIXTURE_IDENTITY_MISMATCH · {m['names'] or 'maç kimliği ' + m['fixture'][:8]} · "
                      f"farklı alanlar: {', '.join(m['fields'])}")
+    if report["identity_unavailable"]:
+        lines.append(f"Kimliği karşılaştırılamayan kayıt (kayıt çözümlenemedi): {report['identity_unavailable']} "
+                     "— bu kayıtlar kimlik denetimine girmedi; nedenleri rapor dışı listesinde.")
     shared = report["provider_ids_shared"]
     lines.append(f"Birden fazla maç kimliğine bağlı sağlayıcı maç numarası: {len(shared)}")
     for pid in shared[:EXAMPLES]:
@@ -300,8 +308,24 @@ def render(report, running_digest=None):
     return "\n".join(lines)
 
 
+def _run(reader, league):
+    try:
+        return inventory(reader, league)
+    finally:
+        _RUNNING.release()
+
+
 async def telegram_command(update, context):
+    from hybrid_engine.manual_result_settlement import USERS_ENV, authorised_user_ids
     message = update.effective_message
+    user_id = getattr(getattr(update, "effective_user", None), "id", None)
+    allowed = authorised_user_ids()          # same fail-closed list as /sonuclari_guncelle
+    if not allowed:
+        await message.reply_text(f"/{COMMAND} kapalı: yetkili kullanıcı yapılandırılmadı ({USERS_ENV}).")
+        return
+    if user_id not in allowed:
+        await message.reply_text(f"/{COMMAND} için yetkiniz yok.")
+        return
     args = [a.upper() for a in (getattr(context, "args", None) or [])]
     if len(args) != 1 or args[0] not in LEAGUES:
         await message.reply_text(f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP")
@@ -310,18 +334,28 @@ async def telegram_command(update, context):
     if reader is None:
         await message.reply_text(f"{args[0]} arşiv envanteri üretilemedi: PRODUCTION_LEDGER_NOT_CONFIGURED.")
         return
-    if _LOCK.locked():
-        await message.reply_text("Arşiv envanteri zaten çalışıyor; ikinci çalıştırma başlatılmadı.")
+    if not _RUNNING.acquire(blocking=False):
+        await message.reply_text("Arşiv envanteri zaten çalışıyor (önceki okuma henüz bitmedi); "
+                                 "ikinci çalıştırma başlatılmadı.")
         return
-    async with _LOCK:
-        try:
-            report = await asyncio.wait_for(asyncio.to_thread(inventory, reader, args[0]), timeout=TIMEOUT_SECONDS)
-            from hybrid_engine.ledger_report_diagnostics import _running_model_digest
-            text = render(report, _running_model_digest())
-        except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error, asyncio.TimeoutError) as exc:
-            LOG.warning("archive_inventory_failed", exc_info=True)
-            text = (f"{args[0]} arşiv envanteri üretilemedi: {_reason(exc)}. "
-                    "Kısmi sayım gösterilmedi; hiçbir şey yazılmadı.")
+    try:
+        future = asyncio.get_running_loop().run_in_executor(None, _run, reader, args[0])
+    except BaseException:
+        _RUNNING.release()                   # the worker never started
+        raise
+    try:
+        # shield: a timeout must not cancel a queued worker (it would never release).
+        report = await asyncio.wait_for(asyncio.shield(future), timeout=TIMEOUT_SECONDS)
+        from hybrid_engine.ledger_report_diagnostics import _running_model_digest
+        text = render(report, _running_model_digest())
+    except asyncio.TimeoutError:
+        LOG.warning("archive_inventory_timeout")
+        text = (f"{args[0]} arşiv envanteri {TIMEOUT_SECONDS} saniyede bitmedi: REPORT_TIMEOUT. Kısmi sayım "
+                "gösterilmedi; hiçbir şey yazılmadı. Arka plandaki okuma bitene kadar yeni çalıştırma başlatılmaz.")
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error) as exc:
+        LOG.warning("archive_inventory_failed", exc_info=True)
+        text = (f"{args[0]} arşiv envanteri üretilemedi: {_reason(exc)}. "
+                "Kısmi sayım gösterilmedi; hiçbir şey yazılmadı.")
     from hybrid_engine.predictions_command import split_plain
     for chunk in split_plain(text):
         await message.reply_text(chunk, disable_web_page_preview=True)

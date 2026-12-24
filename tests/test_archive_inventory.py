@@ -3,6 +3,8 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import threading
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -137,6 +139,8 @@ class ExclusionTests(Base):
         text = inv.render(report, A)
         self.assertIn('ÜRETİLEMEZ — 1 geçersiz kayıt raporun tamamını durdurur', text)
         self.assertIn(f'{official.exception} · tahmin · 1', text)
+        self.assertEqual(report['identity_unavailable'], 1)                 # undecodable: not identity-compared
+        self.assertIn('Kimliği karşılaştırılamayan kayıt (kayıt çözümlenemedi): 1', text)
 
     def test_result_failing_native_check_is_listed_with_detail(self):
         self.settle()
@@ -222,13 +226,28 @@ class FailClosedTests(Base):
 
 
 class CommandTests(Base):
-    def run_command(self, args, reader='default'):
+    def run_command(self, args, reader='default', user_id=42, env='42', loop=None):
         reply = AsyncMock()
-        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply))
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply),
+                                 effective_user=SimpleNamespace(id=user_id))
         data = {} if reader is None else dict(accuracy_reports=self.reader if reader == 'default' else reader)
         context = SimpleNamespace(args=args, application=SimpleNamespace(bot_data=data))
-        asyncio.run(inv.telegram_command(update, context))
+        import os
+        with patch.dict('os.environ', {}, clear=False):
+            os.environ.pop('ZEYNAL_RESULT_SETTLEMENT_USER_IDS', None)
+            if env is not None:
+                os.environ['ZEYNAL_RESULT_SETTLEMENT_USER_IDS'] = env
+            if loop is None:
+                asyncio.run(inv.telegram_command(update, context))
+            else:                                                       # one long-lived loop, as in the bot
+                loop.run_until_complete(inv.telegram_command(update, context))
         return '\n'.join(c.args[0] for c in reply.await_args_list)
+
+    def test_only_authorised_users(self):
+        self.assertIn('/arsiv_envanteri kapalı: yetkili kullanıcı yapılandırılmadı', self.run_command(['NBA'], env=None))
+        self.assertIn('/arsiv_envanteri kapalı', self.run_command(['NBA'], env='42,'))     # malformed list: closed
+        self.assertEqual(self.run_command(['NBA'], user_id=7), '/arsiv_envanteri için yetkiniz yok.')
+        self.assertIn('ARŞİV ENVANTERİ', self.run_command(['NBA'], user_id=42))
 
     def test_usage_and_unconfigured(self):
         for args in ([], ['ALL'], ['NBA', 'X']):
@@ -241,3 +260,49 @@ class CommandTests(Base):
         text = self.run_command(['NBA'], reader=LedgerReports(self.path))
         self.assertIn('arşiv envanteri üretilemedi: INVENTORY_READER_UNSUPPORTED', text)
         self.assertIn('hiçbir şey yazılmadı', text)
+        self.assertFalse(inv._RUNNING.locked())                             # released after a failure too
+
+    def test_timeout_blocks_new_runs_until_the_read_really_ends(self):
+        gate, started = threading.Event(), threading.Event()
+        real = inv.inventory
+        def slow(reader, league, **kw):
+            started.set()
+            gate.wait(5)
+            return real(reader, league, **kw)
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        with patch.object(inv, 'inventory', slow), patch.object(inv, 'TIMEOUT_SECONDS', 0.05):
+            first = self.run_command(['NBA'], loop=loop)
+            self.assertTrue(started.is_set())
+            self.assertIn('REPORT_TIMEOUT', first)
+            self.assertIn('Arka plandaki okuma bitene kadar yeni çalıştırma başlatılmaz', first)
+            self.assertIn('zaten çalışıyor (önceki okuma henüz bitmedi)', self.run_command(['NBA'], loop=loop))
+            gate.set()
+            for _ in range(200):
+                if not inv._RUNNING.locked():
+                    break
+                time.sleep(0.01)
+        self.assertFalse(inv._RUNNING.locked())
+        self.assertIn('ARŞİV ENVANTERİ', self.run_command(['NBA'], loop=loop))
+        loop.run_until_complete(loop.shutdown_default_executor())
+
+    def test_timeout_while_queued_still_releases_the_guard(self):
+        # Executor saturated: the inventory job is queued, not running, when the
+        # timeout fires. It must not be cancelled (its finally would never release).
+        from concurrent.futures import ThreadPoolExecutor
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        pool = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(pool)
+        gate = threading.Event()
+        pool.submit(gate.wait, 5)                                           # occupies the only worker
+        with patch.object(inv, 'TIMEOUT_SECONDS', 0.05):
+            self.assertIn('REPORT_TIMEOUT', self.run_command(['NBA'], loop=loop))
+        self.assertTrue(inv._RUNNING.locked())
+        gate.set()
+        for _ in range(300):
+            if not inv._RUNNING.locked():
+                break
+            time.sleep(0.01)
+        self.assertFalse(inv._RUNNING.locked())                             # the queued job ran and released
+        loop.run_until_complete(loop.shutdown_default_executor())
