@@ -103,9 +103,9 @@ class CommandTests(Base):
         self.assertEqual(sent, ['/sonuclari_guncelle için yetkiniz yok. Arşive yazılmadı.'])
         self.assertEqual(self.ledger.integrity()['verified_results'], 0)
 
-    def test_only_nba_is_accepted(self):
-        for args in ([], ['EUROLEAGUE'], ['NBA', 'X']):
-            self.assertEqual(self.run_command(args), ['Kullanım: /sonuclari_guncelle NBA (şimdilik yalnızca NBA).'])
+    def test_only_supported_leagues_are_accepted(self):
+        for args in ([], ['ALL'], ['NBA', 'X'], ['EUROLEAGUE', 'EUROCUP']):
+            self.assertEqual(self.run_command(args), ['Kullanım: /sonuclari_guncelle NBA|EUROLEAGUE|EUROCUP'])
         self.assertEqual(self.ledger.integrity()['verified_results'], 0)
 
     def test_authorised_run_writes_verified_finals_once(self):
