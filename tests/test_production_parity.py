@@ -115,7 +115,7 @@ class ProductionParityTests(unittest.TestCase):
         app=App()
         parity.install(app)
         commands={cmd for h in app.handlers for cmd in h.commands}
-        self.assertEqual(commands, {"help","history","result","features","models","predictions","results","sources","sourceplayers","eslesme","injurynews","test"})
+        self.assertEqual(commands, {"help","history","result","features","models","predictions","results","sources","sourceplayers","eslesme","sonuclari_guncelle","injurynews","test"})
 
 
 if __name__ == "__main__":

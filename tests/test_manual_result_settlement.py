@@ -1,0 +1,173 @@
+"""/sonuclari_guncelle NBA: authorised, user-triggered, existing writer chain, forecasts untouched."""
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import AsyncMock, patch
+
+import hybrid_engine.manual_result_settlement as mrs
+from hybrid_engine.nba_ledger_settlement import settle
+from hybrid_engine.runtime_reports import RuntimeLedgerReports
+from live_analysis_ledger import LiveAnalysisLedger
+from season_archive_inventory import archive_catalog
+from tests.test_handoff_hardening import receipt
+from tests.test_release_integration import live_payload
+from tests.test_season_archive_audit import nba, NOW, START
+
+
+def ledger_with(path, events, oversized=()):
+    """Pending NBA forecasts for ``events``; event ids in ``oversized`` carry a ~600 KB section (like production)."""
+    ledger = LiveAnalysisLedger(path)
+    with patch('time.time', return_value=NOW):
+        c = archive_catalog({'events': events}, provider='ESPN', observed_at_utc=NOW - 1, ingested_at_utc=NOW)
+    for g in c['payload']['fixtures']:
+        p = live_payload(START)
+        p.update(fixture_id=g['canonical_id'], scope='REGULATION_ONLY', model_digest='a' * 64,
+                 prediction_generated_at_utc=START - 101,
+                 input_clocks=[dict(observed_at_utc=START - 103, ingested_at_utc=START - 102)])
+        p['home']['provider_id'], p['away']['provider_id'] = g['home_team_id'], g['away_team_id']
+        p['provider_fixture_ids'] = g['provider_fixture_ids']
+        if set(g['provider_fixture_ids']) & set(oversized):
+            p['evidence_diagnostics'] = dict(market=dict(blob='x' * 600_000))
+        with patch('time.time', return_value=START - 100):
+            ledger.commit(p)
+    return ledger
+
+
+class Base(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.events = [nba('401000123'), nba('401000124')]
+        for i, t in enumerate(self.events[1]['competitions'][0]['competitors']):
+            t['team']['id'] = str(i + 3)
+        self.ledger = ledger_with(Path(tmp.name) / 'nba.sqlite', self.events, oversized={'401000123'})
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def fetch(self, provider, url):
+        return receipt({'events': self.events}, url)
+
+
+class SettlementReaderTests(Base):
+    def test_default_reader_is_still_the_pinned_one(self):
+        with self.assertRaisesRegex(ValueError, '^REPORT_PAYLOAD_LIMIT$'):   # 600 KB record, pinned 512 KB
+            settle(self.ledger, fetcher=self.fetch)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)    # nothing written
+
+    def test_runtime_reader_settles_through_the_existing_writer(self):
+        before = self.ledger.commit_proofs()
+        first = settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)
+        self.assertEqual((first['due'], first['settled'], first['pending'], first['status']), (2, 2, 0, 'CHECKED'))
+        again = settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)
+        self.assertEqual(again['settled'], 0)                                 # idempotent
+        self.assertEqual(self.ledger.commit_proofs(), before)                 # forecasts untouched
+        self.assertEqual(self.ledger.integrity()['verified_results'], 2)
+
+    def test_game_without_verified_final_periods_stays_pending(self):
+        for t in self.events[1]['competitions'][0]['competitors']:       # same pattern as test_handoff_hardening
+            t.pop('linescores')
+        result = settle(self.ledger, fetcher=self.fetch, reports=RuntimeLedgerReports)
+        self.assertEqual((result['settled'], result['pending']), (1, 1))
+
+
+class CommandTests(Base):
+    def run_command(self, args, user_id=42, env='42', service='default'):
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply),
+                                 effective_user=SimpleNamespace(id=user_id))
+        if service == 'default':
+            service = SimpleNamespace(ledger=self.ledger, configuration_error=None)
+        context = SimpleNamespace(args=args, application=SimpleNamespace(bot_data=dict(verified_analysis_service=service)))
+        real = mrs.run_settlement
+        with patch.dict('os.environ', {mrs.USERS_ENV: env} if env is not None else {}, clear=False), \
+                patch.object(mrs, 'run_settlement', lambda s: real(s, fetcher=self.fetch)):
+            if env is None:
+                import os
+                os.environ.pop(mrs.USERS_ENV, None)
+            asyncio.run(mrs.telegram_command(update, context))
+        return [c.args[0] for c in reply.await_args_list]
+
+    def test_disabled_without_configured_users_and_shows_own_id(self):
+        sent = self.run_command(['NBA'], env=None)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('kapalı: yetkili kullanıcı yapılandırılmadı', sent[0])
+        self.assertIn('Telegram kullanıcı kimliğiniz: 42', sent[0])
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+    def test_unauthorised_user_is_refused(self):
+        sent = self.run_command(['NBA'], user_id=7)
+        self.assertEqual(sent, ['/sonuclari_guncelle için yetkiniz yok. Arşive yazılmadı.'])
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+    def test_only_nba_is_accepted(self):
+        for args in ([], ['EUROLEAGUE'], ['NBA', 'X']):
+            self.assertEqual(self.run_command(args), ['Kullanım: /sonuclari_guncelle NBA (şimdilik yalnızca NBA).'])
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+    def test_authorised_run_writes_verified_finals_once(self):
+        before = self.ledger.commit_proofs()
+        sent = self.run_command(['nba'])
+        self.assertEqual(len(sent), 2)
+        self.assertIn('Yeni yazılan sonuç: 2 | hâlâ sonuç bekleyen: 0', sent[1])
+        self.assertIn('Durum: CHECKED', sent[1])
+        self.assertIn('Yeni yazılan sonuç: 0', self.run_command(['NBA'])[1])
+        self.assertEqual(self.ledger.commit_proofs(), before)
+
+    def test_second_run_while_one_is_running_is_refused(self):
+        async def scenario():
+            await mrs._LOCK.acquire()
+            try:
+                reply = AsyncMock()
+                update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply),
+                                         effective_user=SimpleNamespace(id=42))
+                context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data={}))
+                with patch.dict('os.environ', {mrs.USERS_ENV: '42'}):
+                    await mrs.telegram_command(update, context)
+                return [c.args[0] for c in reply.await_args_list]
+            finally:
+                mrs._LOCK.release()
+        mrs._LOCK = asyncio.Lock()
+        self.assertEqual(asyncio.run(scenario()),
+                         ['NBA sonuç güncellemesi zaten çalışıyor; ikinci çalıştırma başlatılmadı.'])
+
+    def test_missing_service_abstains_without_writing(self):
+        sent = self.run_command(['NBA'], service=None)
+        self.assertIn('NBA sonuç güncellemesi yapılmadı: EXISTING_VERIFIED_LEDGER_NOT_AVAILABLE', sent[1])
+
+    def test_settlement_error_is_reported_and_forecasts_untouched(self):
+        before = self.ledger.commit_proofs()
+
+        def bad(provider, url):
+            return dict(receipt({'events': self.events}, url), provider='OTHER')
+        reply = AsyncMock()
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply), effective_user=SimpleNamespace(id=42))
+        context = SimpleNamespace(args=['NBA'], application=SimpleNamespace(bot_data=dict(
+            verified_analysis_service=SimpleNamespace(ledger=self.ledger, configuration_error=None))))
+        real = mrs.run_settlement
+        with patch.dict('os.environ', {mrs.USERS_ENV: '42'}), \
+                patch.object(mrs, 'run_settlement', lambda s: real(s, fetcher=bad)):
+            asyncio.run(mrs.telegram_command(update, context))
+        text = reply.await_args_list[-1].args[0]
+        self.assertIn('SETTLEMENT_ALL_NATIVE_DATES_INVALID', text)
+        self.assertIn('Tahmin kayıtları değiştirilmedi.', text)
+        self.assertEqual(self.ledger.commit_proofs(), before)
+        self.assertEqual(self.ledger.integrity()['verified_results'], 0)
+
+
+class ParsingAndRenderTests(TestCase):
+    def test_user_id_parsing_fails_closed(self):
+        self.assertEqual(mrs.authorised_user_ids('42, 99'), frozenset({42, 99}))
+        for raw in ('', ' ', '42,abc', '-5', '0', '42;99', '4.2'):
+            self.assertEqual(mrs.authorised_user_ids(raw) if raw.strip() else mrs.authorised_user_ids(raw), frozenset()
+                             if raw.strip() not in ('',) else frozenset(), raw)
+
+    def test_render_states_sources_and_scope(self):
+        text = mrs.render(dict(checked=10, due=4, settled=3, pending=1, unavailable_dates=['2026-12-23'],
+                               invalid_dates=[dict(date='2026-12-24', error_type='ValueError')], status='SOURCE_INCOMPLETE'))
+        self.assertIn('Kaynağa ulaşılamayan ESPN tarihleri: 2026-12-23', text)
+        self.assertIn('Geçersiz ESPN belgesi gelen tarihler: 2026-12-24 (ValueError)', text)
+        self.assertIn('NBA Cup finali', text)
+        self.assertIn('bu bir normal sezon sonucu eksikliği değildir', text)
