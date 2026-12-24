@@ -100,7 +100,7 @@ class RunningVersionTests(Base):
     def test_versions_are_kept_apart_and_never_pooled(self):
         report = self.report(self.VERSIONS)
         text = render_versioned_accuracy(report, '1' * 64)
-        self.assertIn('Sonuçlanmış tahmini olan sürüm: 3', text)
+        self.assertIn('Sonuçlanmış tahmini olan lig·sürüm çifti: 3', text)
         self.assertIn('toplanamaz', text)
         shown = sum(int(n) for n in re.findall(r'Sonuçlanmış n=(\d+)', text))
         self.assertEqual(shown, 1)                       # only the running block carries a detail n
@@ -287,9 +287,20 @@ class CountLinesTests(TestCase):
         forecasts = [dict(league='NBA', fixture_id=f, model_digest=m) for f, m in (('f1', 'a'), ('f1', 'b'), ('f2', 'a'))]
         report = dict(forecasts=forecasts, exclusions=[], pending=1, groups=[dict(league='NBA', model_digest='a')])
         self.assertEqual(count_lines(report), [
-            'Arşivdeki makbuzlu tahmin kaydı: 3 | maç: 2 | sürüm: 2',
+            'Arşivdeki makbuzlu tahmin kaydı: 3 | maç: 2 | lig·sürüm çifti: 2',
             'Tamamı rapor kapsamında | sonucu beklenen tahmin: 1',
-            'Sonuçlanmış tahmini olan sürüm: 1 (aşağıdaki metrik blokları bu sürümlerindir)'])
+            'Sonuçlanmış tahmini olan lig·sürüm çifti: 1 (aşağıdaki metrik blokları bu çiftlerindir; aynı MODEL_DIGEST her ligde ayrı sayılır)'])
+
+    def test_same_digest_in_two_leagues_is_two_pairs(self):
+        # Production shape: de69ca82 appears in both EUROCUP and EUROLEAGUE exclusions.
+        from hybrid_engine.accuracy_view import count_lines
+        forecasts = [dict(league='EUROLEAGUE', fixture_id='e1', model_digest='same'),
+                     dict(league='EUROCUP', fixture_id='c1', model_digest='same')]
+        report = dict(forecasts=forecasts, exclusions=[], pending=0,
+                      groups=[dict(league='EUROLEAGUE', model_digest='same'), dict(league='EUROCUP', model_digest='same')])
+        lines = count_lines(report)
+        self.assertEqual(lines[0], 'Arşivdeki makbuzlu tahmin kaydı: 2 | maç: 2 | lig·sürüm çifti: 2')
+        self.assertTrue(lines[2].startswith('Sonuçlanmış tahmini olan lig·sürüm çifti: 2 '))
 
     def test_partial_report_keeps_records_and_matches_apart(self):
         # Production-like EuroLeague shape: 6 in report (6 matches), 27 excluded records on 25 matches, 7 versions.
@@ -299,7 +310,7 @@ class CountLinesTests(TestCase):
         report = dict(forecasts=forecasts, exclusions=excluded, pending=0,
                       groups=[dict(league='EUROLEAGUE', model_digest='run')])
         self.assertEqual(count_lines(report), [
-            'Arşivdeki makbuzlu tahmin kaydı: 33 | maç: 31 | sürüm: 7',
+            'Arşivdeki makbuzlu tahmin kaydı: 33 | maç: 31 | lig·sürüm çifti: 7',
             'Rapor kapsamındaki tahmin kaydı: 6 | maç: 6 | sonucu beklenen tahmin: 0',
             'Hariç tutulan tahmin kaydı: 27 | maç: 25',
-            'Sonuçlanmış tahmini olan sürüm: 1 (aşağıdaki metrik blokları bu sürümlerindir)'])
+            'Sonuçlanmış tahmini olan lig·sürüm çifti: 1 (aşağıdaki metrik blokları bu çiftlerindir; aynı MODEL_DIGEST her ligde ayrı sayılır)'])

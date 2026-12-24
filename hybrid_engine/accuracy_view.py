@@ -135,14 +135,14 @@ def count_lines(report):
     versions = {(f['league'], f['model_digest']) for f in forecasts} | {(e['league'], e['model_digest']) for e in excluded}
     settled_versions = len({(g['league'], g['model_digest']) for g in groups})
     lines = [f"Arşivdeki makbuzlu tahmin kaydı: {len(forecasts) + len(excluded)} | maç: {len(in_fix | ex_fix)} | "
-             f"sürüm: {len(versions)}"]
+             f"lig·sürüm çifti: {len(versions)}"]
     if excluded:
         lines.append(f"Rapor kapsamındaki tahmin kaydı: {len(forecasts)} | maç: {len(in_fix)} | "
                      f"sonucu beklenen tahmin: {report['pending']}")
         lines.append(f"Hariç tutulan tahmin kaydı: {len(excluded)} | maç: {len(ex_fix)}")
     else:
         lines.append(f"Tamamı rapor kapsamında | sonucu beklenen tahmin: {report['pending']}")
-    lines.append(f"Sonuçlanmış tahmini olan sürüm: {settled_versions} (aşağıdaki metrik blokları bu sürümlerindir)")
+    lines.append(f"Sonuçlanmış tahmini olan lig·sürüm çifti: {settled_versions} (aşağıdaki metrik blokları bu çiftlerindir; aynı MODEL_DIGEST her ligde ayrı sayılır)")
     return lines
 
 
