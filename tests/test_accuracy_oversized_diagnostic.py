@@ -21,7 +21,7 @@ from tests.test_season_archive_audit import nba, NOW, START
 
 
 def ledger(path, digests, big=()):
-    """One real NBA fixture, one snapshot per digest; digests in ``big`` carry a ~600 KB section."""
+    """One real NBA fixture, one snapshot per digest; digests in ``big`` carry a ~1.1 MB section."""
     PredictionLedger(str(path)).record_prediction(PredictionRecord('legacy', 'NBA', START - 9999, 100, 100, None))
     store = LiveAnalysisLedger(path)
     with patch('time.time', return_value=NOW):
@@ -36,7 +36,8 @@ def ledger(path, digests, big=()):
         p['home']['official_name'] = 'Synthetic Home'
         p['away']['official_name'] = 'Synthetic Away'
         if char in big:
-            p['evidence_diagnostics'] = dict(market=dict(iddaa_failure=dict(blob='x' * 600_000)), roster={})
+            # Above the runtime reader's 1 MB per-record limit (the diagnostic follows the reader's limit).
+            p['evidence_diagnostics'] = dict(market=dict(iddaa_failure=dict(blob='x' * 1_100_000)), roster={})
         with patch('time.time', return_value=START - 200 + i):
             store.commit(p)
     with patch('time.time', return_value=NOW):
@@ -62,7 +63,7 @@ class OversizedTests(TestCase):
         self.assertEqual(top['name'], 'evidence_diagnostics')
         self.assertEqual(top['children'][0]['name'], 'market')
         text = render_oversized(report)
-        self.assertIn('Boyut sınırını aşan kayıt (sınır 512 KB; salt okunur tanı, kayıtlar değiştirilmedi veya '
+        self.assertIn('Boyut sınırını aşan kayıt (sınır 1024 KB; salt okunur tanı, kayıtlar değiştirilmedi veya '
                       'atlanmadı): tahmin kaydı 1 · sonuç kaydı 0', text)
         self.assertIn('Tahmin · NBA · Synthetic Home – Synthetic Away · fixture ', text)
         self.assertIn('sürüm 22222222', text)
