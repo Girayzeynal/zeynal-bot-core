@@ -109,6 +109,10 @@ def render_performance(reports):
         report = unwrap(reports[league])
         groups = report.get("groups", [])
         lines.append(f"{league}: {len(groups)} model kohortu")
+        if report.get("exclusions_present"):
+            lines.append(f"  KISMİ ({report.get('report_completeness')}): {report.get('excluded_count')} kayıt açık "
+                         "hariç tutma listesiyle hesaplamaya alınmadı (sonuç satırında resmî maç verisi boş); "
+                         "tam arşiv performansı değildir.")
         for row in groups:
             lines.append(f"  {row['model_version']} | N={row['n']} "
                          f"| Takım MAE {row['team_mae']:.2f} | Toplam MAE {row['total_mae']:.2f}")

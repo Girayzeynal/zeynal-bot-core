@@ -137,7 +137,8 @@ class ExclusionTests(Base):
         self.assertEqual([(r['reason'], r['stage']) for r in bad], [(str(official.exception), 'tahmin')])
         self.assertEqual(len(self.by(report, inv.PENDING)), 3)              # every other record still classified
         text = inv.render(report, A)
-        self.assertIn('ÜRETİLEMEZ — 1 geçersiz kayıt raporun tamamını durdurur', text)
+        self.assertIn(f'ÜRETİLEMEZ — okuyucu hatası {official.exception} (rapor hiçbir kaydı sessizce atlamaz); '
+                      'rapor dışı 1 kayıt, açık listede 0.', text)
         self.assertIn(f'{official.exception} · tahmin · 1', text)
         self.assertEqual(report['identity_unavailable'], 1)                 # undecodable: not identity-compared
         self.assertIn('Kimliği karşılaştırılamayan kayıt (kayıt çözümlenemedi): 1', text)

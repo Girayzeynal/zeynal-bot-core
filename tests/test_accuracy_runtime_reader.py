@@ -53,9 +53,16 @@ def ledger(path, periods=None, models=1):
     return path
 
 
+# The runtime reader's explicit-exclusion fields; on these archives they must say "complete".
+RUNTIME_COMPLETE = dict(exclusions_present=False, excluded_count=0, exclusions=[], report_completeness='COMPLETE')
+
+
 def comparable(report):
-    """Everything the report shows; the runtime-only carried field is set aside."""
+    """Everything the report shows; the runtime-only carried fields are set aside."""
     out = dict(report)
+    for key, value in RUNTIME_COMPLETE.items():
+        if key in out:
+            assert out.pop(key) == value, key
     out['forecasts'] = [{k: v for k, v in f.items() if k != 'uncorrected_quarters'} for f in report['forecasts']]
     return json.loads(json.dumps(out, sort_keys=True, default=str))
 
