@@ -15,16 +15,19 @@ LABELS=dict(TOTAL='Toplam',HOME='Ev toplamı',AWAY='Dep toplamı',HOME_HANDICAP=
 PARTS=dict(zip(PERIODS,('Maç','İlk yarı','İkinci yarı','1. çeyrek','2. çeyrek','3. çeyrek','4. çeyrek')))
 
 
-# Fixture-context fields never read from a quote payload by any consumer (model,
-# admission, evidence, UI). Copying them into every quote stored the model's whole
-# input-receipt list and both team dicts once per quote, twice per record
-# (market_snapshot and v341_evidence.market), pushing NBA records past 512 KB.
-# The record keeps its own top-level input_clocks/home/away unchanged.
-QUOTE_CONTEXT_EXCLUDED = ('input_clocks', 'home', 'away')
+# A quote carries fixture identity only, never the analysis context. Copying the
+# whole target stored the model's input receipts (input_clocks), both team dicts
+# and, on the European context path, the forecast bands once per quote and twice
+# per record (market_snapshot and v341_evidence.market), pushing NBA records past
+# 512 KB. Explicit allowlist: a new context field can never leak into quotes.
+# Provider-specific values (prices, orientation, native ids, publisher clocks)
+# arrive through wrap()'s own arguments, not through the target.
+QUOTE_IDENTITY_FIELDS = ('league', 'season', 'fixture_id', 'provider_fixture_ids', 'provider_fixture_id',
+                         'home_team_id', 'away_team_id', 'fixture_start_utc', 'model_version', 'model_digest')
 
 
 def wrap(target, source, book, kind, period, line, prices, observed, ingested, evidence, **extra):
-    context={k:v for k,v in target.items() if k not in QUOTE_CONTEXT_EXCLUDED}
+    context={k:target[k] for k in QUOTE_IDENTITY_FIELDS if k in target}
     p=dict(context,market=kind,period=period,line=line,bookmaker=book,source_provider=source,
            observed_at_utc=observed,ingested_at_utc=ingested,prices=prices,settlement_scope='UNKNOWN',
            source_evidence_sha256=evidence,**extra)

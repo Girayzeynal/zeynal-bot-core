@@ -1,4 +1,4 @@
-"""Quote payloads carry fixture identity, not the whole analysis context.
+"""Quote payloads carry fixture identity only (explicit allowlist), not the analysis context.
 
 Production 24 Dec 2026: NBA records reached 534-578 KB because wrap() copied the
 model's input receipts (input_clocks, ~11 KB) and both team dicts into every quote,
@@ -16,6 +16,7 @@ from tests.test_iddaa_full_review_path import NOW, START, bulletin, ctx
 
 IDENTITY = ('league', 'season', 'fixture_id', 'provider_fixture_ids', 'home_team_id', 'away_team_id',
             'fixture_start_utc', 'model_version', 'model_digest')
+CONTEXT_ONLY = ('input_clocks', 'home', 'away')
 
 
 def production_like_target():
@@ -38,7 +39,7 @@ def quotes(target):
 
 
 def old_quotes(target):
-    with patch.object(pm, 'QUOTE_CONTEXT_EXCLUDED', ()):     # the previous wrap(): whole target copied
+    with patch.object(pm, 'QUOTE_IDENTITY_FIELDS', tuple(target)):   # the previous wrap(): whole target copied
         return quotes(target)
 
 
@@ -51,7 +52,7 @@ class QuoteContextTests(TestCase):
         target = production_like_target()
         for row in quotes(target):
             p = row['payload']
-            for key in pm.QUOTE_CONTEXT_EXCLUDED:
+            for key in CONTEXT_ONLY:
                 self.assertNotIn(key, p)
             for key in IDENTITY:
                 self.assertEqual(p[key], target[key], key)
@@ -61,7 +62,7 @@ class QuoteContextTests(TestCase):
         new, old = quotes(target), old_quotes(target)
         self.assertEqual(len(new), len(old))
         for a, b in zip(new, old):
-            expected = {k: v for k, v in b['payload'].items() if k not in pm.QUOTE_CONTEXT_EXCLUDED}
+            expected = {k: v for k, v in b['payload'].items() if k not in target or k in pm.QUOTE_IDENTITY_FIELDS}
             self.assertEqual(a['payload'], expected)
             for key in ('market', 'period', 'line', 'prices', 'source_provider', 'bookmaker', 'observed_at_utc',
                         'ingested_at_utc', 'handicap_orientation_verified', 'source_evidence_sha256', 'native_market_id'):
@@ -90,8 +91,17 @@ class QuoteContextTests(TestCase):
     def test_shared_wrapper_used_by_odds_and_api_paths(self):
         target = dict(production_like_target(), provider_fixture_id='401900001', tipoff_utc=START)
         row = pm.wrap(target, 'THE_ODDS_API', 'Book', 'TOTAL', 'FULL', 221.5, dict(over=1.9, under=1.9),
-                      NOW - 5, NOW - 4, 'e' * 64, handicap_orientation_verified=False)
+                      NOW - 5, NOW - 4, 'e' * 64, handicap_orientation_verified=False, published_at_utc=NOW - 6)
         p = row['payload']
-        self.assertEqual({k for k in pm.QUOTE_CONTEXT_EXCLUDED if k in p}, set())
-        self.assertEqual((p['provider_fixture_id'], p['tipoff_utc']), ('401900001', START))   # other keys kept
+        self.assertEqual({k for k in CONTEXT_ONLY + ('tipoff_utc',) if k in p}, set())
+        self.assertEqual(p['provider_fixture_id'], '401900001')                      # identity kept
+        self.assertEqual((p['published_at_utc'], p['handicap_orientation_verified']), (NOW - 6, False))  # provider extras kept
         self.assertEqual(row['sha256'], pm.digest(p))
+
+    def test_new_context_fields_never_leak_into_quotes(self):
+        # European context path: forecast bands and archive metadata are context, not quote identity.
+        target = dict(production_like_target(), intervals=dict(markets=dict(TOTAL=dict(p05=1, p95=2))),
+                      format='EUROPE_ARCHIVED_FORECAST_VIEW_CONTEXT_V1', prediction_generated_at_utc=NOW,
+                      first_archived_at_utc=NOW, original_forecast_sha256='f' * 64, some_future_blob='x' * 50_000)
+        for row in quotes(target):
+            self.assertEqual(set(row['payload']) & set(target), {k for k in pm.QUOTE_IDENTITY_FIELDS if k in target})

@@ -119,6 +119,17 @@ class ExplicitIddaaNameTests(TestCase):
         self.assertNotIn('home', payload)
         self.assertNotIn('away', payload)
 
+    def test_quote_parser_rejects_a_label_outside_the_explicit_table(self):
+        from hybrid_engine.production_markets import iddaa_quotes
+        base = target(TOFAS, NAPOLI, start=START, league='EUROCUP')
+        market = dict(native_market_id=1, period='FULL', market='WINNER', line=None,
+                      prices=dict(home=1.9, away=1.9), include_overtime=True)
+        for home, away in (('Tofaş', 'Napoli Basket Club'), ('Tofas Spor', 'Napoli Basket'), ('Napoli Basket', 'Tofaş')):
+            record = dict(platform='İddaa', league='EUROCUP', fixture_id=base['fixture_id'], observed_at_utc=NOW,
+                          events=[dict(id=7, home=home, away=away, start=START, quotes=[], normalized_markets=[market])])
+            with self.subTest(home=home, away=away), self.assertRaisesRegex(ValueError, '^IDDAA_FIXTURE_OR_CLOCK$'):
+                iddaa_quotes(record, self.ctx(TOFAS, NAPOLI), base, NOW)
+
 
 class ExhaustiveSideTests(TestCase):
     """Every ordered pair of the 32 official EuroCup clubs: a mapped label may only
