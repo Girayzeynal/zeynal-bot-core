@@ -9,7 +9,6 @@ runtime reader with its 1 MB per-record limit, so the immutable oversized NBA
 records do not block settlement. Unconfigured authorisation keeps it disabled.
 """
 import asyncio
-from contextlib import closing
 import logging
 import os
 import re
@@ -55,16 +54,23 @@ def _ledger(service):
     return ledger
 
 
-def _nba_result_count(ledger):
-    """Read-only count of stored NBA regulation results; None when it cannot be read."""
-    try:
-        path = ledger.path
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only=ON")
-            return db.execute("SELECT COUNT(*) FROM verified_analysis_results "
-                              "WHERE league='NBA' AND scope='REGULATION_ONLY'").fetchone()[0]
-    except (AttributeError, OSError, sqlite3.Error):
-        return None
+class _RunCountingLedger:
+    """Passes settle() the real ledger, counting only what this run's reconcile calls
+    committed. reconcile() returns the rows it inserted; a reconcile that raises rolls
+    its own transaction back (sqlite3 ``with db``), so it contributes nothing. Results
+    written by any other process are never attributed to this run."""
+
+    def __init__(self, ledger):
+        self._ledger, self.written = ledger, 0
+
+    @property
+    def path(self):
+        return self._ledger.path
+
+    def reconcile(self, catalog, *, trusted_sha256):
+        inserted = self._ledger.reconcile(catalog, trusted_sha256=trusted_sha256)
+        self.written += inserted
+        return inserted
 
 
 class SettlementFailed(RuntimeError):
@@ -78,7 +84,7 @@ class SettlementFailed(RuntimeError):
 def run_settlement(service, *, fetcher=None):
     """Each result is committed in its own transaction (per ESPN date), as in the
     existing writer: a later error never leaves a half-written result, but results
-    committed before it stay. The count written before an error is reported."""
+    committed before it stay. The count this run committed before an error is reported."""
     from hybrid_engine.nba_ledger_settlement import settle
     from hybrid_engine.runtime_reports import RuntimeLedgerReports
     ledger = _ledger(service)
@@ -87,13 +93,11 @@ def run_settlement(service, *, fetcher=None):
     kwargs = dict(reports=RuntimeLedgerReports)
     if fetcher is not None:
         kwargs["fetcher"] = fetcher
-    before = _nba_result_count(ledger)
+    counted = _RunCountingLedger(ledger)
     try:
-        return settle(ledger, **kwargs)
+        return settle(counted, **kwargs)
     except ERRORS as exc:
-        after = _nba_result_count(ledger)
-        written = after - before if before is not None and after is not None else None
-        raise SettlementFailed(exc, written) from exc
+        raise SettlementFailed(exc, counted.written) from exc
 
 
 def render(result):
@@ -144,10 +148,10 @@ async def telegram_command(update, context):
             text = render(result)
         except SettlementFailed as exc:
             LOG.warning("manual_result_settlement_failed", exc_info=True)
-            written = ("belirlenemedi" if exc.written is None else str(exc.written))
+            written = "belirlenemedi" if exc.written is None else str(exc.written)
             text = (f"NBA sonuç güncellemesi tamamlanamadı: {exc} ({type(exc.cause).__name__}). "
-                    f"Hata öncesi tam olarak yazılmış sonuç: {written} (her sonuç ayrı işlemde yazılır; yarım kayıt "
-                    "oluşmaz). Tahmin kayıtları değiştirilmedi.")
+                    f"Bu çalıştırmanın hata öncesi tam olarak yazdığı sonuç: {written} (her sonuç ayrı işlemde yazılır; "
+                    "yarım kayıt oluşmaz). Tahmin kayıtları değiştirilmedi.")
         except ERRORS as exc:
             LOG.warning("manual_result_settlement_failed", exc_info=True)
             text = (f"NBA sonuç güncellemesi tamamlanamadı: {str(exc)[:120] or type(exc).__name__} "

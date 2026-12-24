@@ -153,7 +153,7 @@ class CommandTests(Base):
             asyncio.run(mrs.telegram_command(update, context))
         text = reply.await_args_list[-1].args[0]
         self.assertIn('SETTLEMENT_ALL_NATIVE_DATES_INVALID', text)
-        self.assertIn('Hata öncesi tam olarak yazılmış sonuç: 0', text)
+        self.assertIn('Bu çalıştırmanın hata öncesi tam olarak yazdığı sonuç: 0', text)
         self.assertIn('Tahmin kayıtları değiştirilmedi.', text)
         self.assertEqual(self.ledger.commit_proofs(), before)
         self.assertEqual(self.ledger.integrity()['verified_results'], 0)
@@ -198,7 +198,40 @@ class PartialWriteTests(Base):
             asyncio.run(mrs.telegram_command(update, context))
         text = reply.await_args_list[-1].args[0]
         self.assertIn('tamamlanamadı: disk I/O error (OperationalError)', text)
-        self.assertIn('Hata öncesi tam olarak yazılmış sonuç: 2 (her sonuç ayrı işlemde yazılır; yarım kayıt oluşmaz)', text)
+        self.assertIn('Bu çalıştırmanın hata öncesi tam olarak yazdığı sonuç: 2 (her sonuç ayrı işlemde yazılır; '
+                      'yarım kayıt oluşmaz)', text)
+
+
+class ConcurrentWriterTests(TestCase):
+    def test_results_written_by_another_process_are_not_attributed_to_this_run(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        events = [nba('401000123'), nba('401000124'), nba('401000125')]
+        for n, event in ((1, events[1]), (2, events[2])):
+            for i, t in enumerate(event['competitions'][0]['competitors']):
+                t['team']['id'] = str(2 * n + i + 1)
+        ledger = ledger_with(Path(tmp.name) / 'nba.sqlite', events)
+        clock = patch('time.time', return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        with patch('time.time', return_value=NOW):
+            third = archive_catalog({'events': [events[2]]}, provider='ESPN', observed_at_utc=NOW - 1, ingested_at_utc=NOW)
+        real = LiveAnalysisLedger.reconcile
+        calls = []
+
+        def reconcile(self_, catalog, *, trusted_sha256):
+            calls.append(1)
+            if len(calls) == 1:   # another process settles the third game first, on its own connection
+                real(LiveAnalysisLedger(ledger.path), third, trusted_sha256=third['sha256'])
+            if len(calls) == 2:
+                raise sqlite3.OperationalError('disk I/O error')
+            return real(self_, catalog, trusted_sha256=trusted_sha256)
+        service = SimpleNamespace(ledger=ledger, configuration_error=None)
+        with patch.object(LiveAnalysisLedger, 'reconcile', reconcile):
+            with self.assertRaises(mrs.SettlementFailed) as caught:
+                mrs.run_settlement(service, fetcher=lambda p, u: receipt({'events': events}, u))
+        self.assertEqual(ledger.integrity()['verified_results'], 3)     # table grew by 3 ...
+        self.assertEqual(caught.exception.written, 2)                    # ... this run committed 2
 
 
 class ParsingAndRenderTests(TestCase):
