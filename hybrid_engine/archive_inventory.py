@@ -11,6 +11,7 @@ from the network. Leagues are inventoried separately. Results are stored per mat
 versions forecast each settled match rather than a result-to-version link.
 """
 import asyncio
+import hashlib
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime
@@ -35,6 +36,8 @@ TIMEOUT_SECONDS = 25
 IST = ZoneInfo("Europe/Istanbul")
 ROW_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, sqlite3.Error)
 NATIVE_RESULT_CODES = ("REPORT_NATIVE_FINAL_REQUIRED", "REPORT_NATIVE_SCORE_CONFLICT")
+# The only reason the full-identity listing (step 1 of an explicit exclusion list) shows.
+EMPTY_PAYLOAD_CODE = "REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH:EMPTY_PAYLOAD"
 IDENTITY_FIELDS = ("season", "fixture_start_utc", "home_provider_id", "away_provider_id", "provider_fixture_ids")
 # Held by the worker thread itself and released only when its read finishes. A
 # timeout stops waiting but cannot stop the thread, so a new run is refused until
@@ -102,7 +105,8 @@ def _names(p):
 def _classify(service, row, limit, now):
     league, fixture, model, raw, pin, receipt, completed, outcome, outcome_pin, size, outcome_size, created = row
     rec = dict(fixture=fixture, model=model, created=created, status=None, stage=None, reason=None,
-               names=None, start=None, identity=None)
+               names=None, start=None, identity=None, league=league,
+               snapshot_sha256=pin, result_sha256=outcome_pin)
     decoded = None
     if raw is not None:
         try:
@@ -308,6 +312,45 @@ def render(report, running_digest=None):
     return "\n".join(lines)
 
 
+def render_full_ids(report):
+    """Full stored identities of records excluded with exactly EMPTY_PAYLOAD_CODE.
+
+    Each line: league, fixture_id, model_digest, the forecast's stored sha256 and the
+    result row's stored sha256 (both canonical-JSON SHA-256 written with the row and
+    re-verified by the reader before this code can be reached), then the exact code.
+    Lines are numbered NN/TOTAL; the summary SHA-256 covers the numbered lines joined
+    by a newline, so a lost, repeated or reordered line is detectable.
+    """
+    league = report.get("league")
+    if report.get("status") != "READ_ONLY_ARCHIVE_INVENTORY":
+        return (f"{league} tam kimlik çıktısı üretilemedi: {report.get('status')}. "
+                "Arşiv doğrulanmadığı için kayıt listelenmedi; hiçbir şey yazılmadı.")
+    excluded = [r for r in report["records"] if r["status"] == EXCLUDED]
+    chosen = sorted((r for r in excluded if r["reason"] == EMPTY_PAYLOAD_CODE),
+                    key=lambda r: (r["fixture"], r["model"]))
+    others = Counter(r["reason"] for r in excluded if r["reason"] != EMPTY_PAYLOAD_CODE)
+    total = len(chosen)
+    width = max(2, len(str(total)))
+    rows = [f"{i:0{width}d}/{total:0{width}d} {r['league']} {r['fixture']} {r['model']} "
+            f"{r['snapshot_sha256']} {r['result_sha256']} {r['reason']}"
+            for i, r in enumerate(chosen, 1)]
+    summary = hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+    lines = [f"ZEYNAL | TAM KİMLİK ÇIKTISI | {league} | salt okunur",
+             f"Yalnızca okuyucunun tam olarak {EMPTY_PAYLOAD_CODE} koduyla rapor dışı bıraktığı kayıtlar.",
+             "Sütunlar: sıra lig fixture_id model_digest tahmin_sha256 sonuç_sha256 neden_kodu "
+             "(hash'ler kayıtla birlikte saklanan, okuyucunun yeniden doğruladığı değerlerdir).",
+             *rows,
+             f"TOPLAM: {total} satır | ÖZET SHA-256: {summary}",
+             "Özet, numaralı satırların aralarında tek satır sonu ile birleştirilmiş UTF-8 metninin SHA-256'sıdır."]
+    if others:
+        lines.append("Başka kodla rapor dışı kalan ve listelenmeyen kayıt: "
+                     + ", ".join(f"{k}={v}" for k, v in sorted(others.items())))
+    else:
+        lines.append("Başka kodla rapor dışı kalan kayıt: 0")
+    lines.append("Salt okunur: hiçbir kayıt yazılmadı, onarılmadı veya silinmedi; ağ isteği yapılmadı.")
+    return "\n".join(lines)
+
+
 def _run(reader, league):
     try:
         return inventory(reader, league)
@@ -327,9 +370,10 @@ async def telegram_command(update, context):
         await message.reply_text(f"/{COMMAND} için yetkiniz yok.")
         return
     args = [a.upper() for a in (getattr(context, "args", None) or [])]
-    if len(args) != 1 or args[0] not in LEAGUES:
-        await message.reply_text(f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP")
+    if not (len(args) == 1 or (len(args) == 2 and args[1] == "TAM")) or args[0] not in LEAGUES:
+        await message.reply_text(f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP [tam]")
         return
+    full = len(args) == 2
     reader = context.application.bot_data.get("accuracy_reports")
     if reader is None:
         await message.reply_text(f"{args[0]} arşiv envanteri üretilemedi: PRODUCTION_LEDGER_NOT_CONFIGURED.")
@@ -347,7 +391,7 @@ async def telegram_command(update, context):
         # shield: a timeout must not cancel a queued worker (it would never release).
         report = await asyncio.wait_for(asyncio.shield(future), timeout=TIMEOUT_SECONDS)
         from hybrid_engine.ledger_report_diagnostics import _running_model_digest
-        text = render(report, _running_model_digest())
+        text = render_full_ids(report) if full else render(report, _running_model_digest())
     except asyncio.TimeoutError:
         LOG.warning("archive_inventory_timeout")
         text = (f"{args[0]} arşiv envanteri {TIMEOUT_SECONDS} saniyede bitmedi: REPORT_TIMEOUT. Kısmi sayım "
