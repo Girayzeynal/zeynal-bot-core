@@ -8,9 +8,12 @@ import re
 import sqlite3
 import time
 
+import json
+
 from core.league_identity import resolve_league
 from core.team_identity import digest
 from hybrid_engine.live_metrics import metrics
+from hybrid_engine import report_exclusions
 from ledger_reports import LedgerReports, MAX_ROWS
 from hybrid_engine.sqlite_read_guard import BUSY_SECONDS,bounded_rows,retry_read
 from live_analysis_ledger import LiveAnalysisLedger
@@ -107,6 +110,17 @@ def _period_matrix(value, rows, code):
                 raise ValueError(code)
         sides.append(values)
     return [[sides[0][i], sides[1][i]] for i in range(rows)]
+
+
+def _empty_native_source(raw):
+    """True only for a stored result whose native source list is exactly empty."""
+    if raw is None:
+        return False
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(record, dict) and record.get('source_fixture') == []
 
 
 class RuntimeLedgerReports(LedgerReports):
@@ -223,9 +237,26 @@ class RuntimeLedgerReports(LedgerReports):
             return dict(status='NO_VERIFIED_LIVE_SCHEMA', groups=[], forecasts=[])
         # Closing the read transaction releases its lock before hashing or parsing.
         forecasts, cohorts, fixtures = [], defaultdict(list), set()
+        # Explicit exclusions (report_exclusions): validated on every read; applied only
+        # to unfiltered league/all-league reads, where every listed entry of the leagues
+        # in scope must be matched exactly once. Filtered reads stop at the first error.
+        pinned = report_exclusions.entries()
+        unfiltered = fixture_id is None and fit is None and archived_by is None
+        expected = {k for k in pinned if code is None or k[0] == code} if unfiltered else set()
+        used, excluded = set(), []
         for row in rows:
-            item, p = self._forecast_item(row, include_release=include_release, include_shadow=include_shadow,
-                                          include_probability=include_probability)
+            try:
+                item, p = self._forecast_item(row, include_release=include_release, include_shadow=include_shadow,
+                                              include_probability=include_probability)
+            except ValueError as exc:
+                key = (row[0], row[1], row[2], row[4], row[8])
+                if not (str(exc) == report_exclusions.READER_CODE and key in expected and key not in used
+                        and _empty_native_source(row[7])):
+                    raise
+                used.add(key)
+                excluded.append(dict(league=row[0], fixture_id=row[1], model_digest=row[2], snapshot_sha256=row[4],
+                                     result_sha256=row[8], reason=report_exclusions.CODE))
+                continue
             league, fixture, model = row[0], row[1], row[2]
             if row[7] is not None and summarize:
                 cohorts[(league,p['season'],model,p['model_version'])].append(item)
@@ -238,9 +269,14 @@ class RuntimeLedgerReports(LedgerReports):
                 n=len(values), details=detail, team_mae=detail['team_scores']['mae'],
                 team_rmse=detail['team_scores']['rmse'], total_mae=detail['total']['mae'],
                 claim='DESCRIPTIVE_ONLY_NOT_MODEL_SUPERIORITY'))
+        if used != expected:
+            raise ValueError('REPORT_EXCLUSION_NOT_CONSUMED')
+        completeness = 'PARTIAL_WITH_EXCLUSIONS' if excluded else ('COMPLETE' if unfiltered else 'FILTERED_QUERY')
         return dict(status='VERIFIED_LIVE_REPORT', scope='REGULATION_ONLY', groups=groups, forecasts=forecasts,
             unique_fixtures=len(fixtures), pending=sum(r['actual'] is None for r in forecasts),
-            research_backtests_included=False, query_read_only=True)
+            research_backtests_included=False, query_read_only=True,
+            exclusions_present=bool(excluded), excluded_count=len(excluded), exclusions=excluded,
+            report_completeness=completeness)
 
 
 def production_reports():

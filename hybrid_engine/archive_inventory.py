@@ -22,6 +22,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from core.league_identity import resolve_league
+from hybrid_engine import report_exclusions
 from hybrid_engine.ledger_result_probe import classify_result
 from hybrid_engine.runtime_reports import MAX_READ_BYTES, RuntimeLedgerReports, failure
 from hybrid_engine.sqlite_read_guard import BUSY_SECONDS, bounded_rows, retry_read
@@ -197,6 +198,24 @@ def inventory(service, league, *, now=None):
     committed = {r["fixture"] for r in records if r["status"] != UNCONFIRMED}
     settled_versions = Counter(r["fixture"] for r in records if r["status"] == SETTLED)
     hidden = sorted(f for f in result_fixtures if f in committed and settled_versions[f] == 0)
+    # The verdict comes from the authoritative reader itself (same exclusions, same checks).
+    try:
+        official = service.read(code, summarize=False)
+        status = official.get("status") if isinstance(official, dict) else None
+        if status != "VERIFIED_LIVE_REPORT":            # e.g. ARCHIVE_UNAVAILABLE / NO_VERIFIED_LIVE_SCHEMA
+            verdict = dict(ok=False, code=str(status) if status else "REPORT_STATUS_MISSING")
+        else:
+            verdict = dict(ok=True, completeness=official.get("report_completeness"),
+                           excluded=official.get("excluded_count", 0))
+    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RuntimeError) as exc:
+        verdict = dict(ok=False, code=_reason(exc))
+    try:
+        pinned = report_exclusions.entries()
+    except ValueError:
+        pinned = None
+    for rec in records:
+        rec["listed"] = pinned is not None and rec["status"] == EXCLUDED and (
+            rec["league"], rec["fixture"], rec["model"], rec["snapshot_sha256"], rec["result_sha256"]) in pinned
     orphan = sorted(f for f in result_fixtures if f not in committed)
     return dict(status="READ_ONLY_ARCHIVE_INVENTORY", league=code, records=records,
                 fixtures=len(by_fixture), versions_per_fixture=Counter(len(v) for v in by_fixture.values()),
@@ -206,6 +225,7 @@ def inventory(service, league, *, now=None):
                 identity_mismatches=mismatches, provider_ids_shared=shared,
                 identity_unavailable=sum(1 for r in records if r["identity"] is None),
                 hidden_reasons={f: sorted({r["reason"] or r["status"] for r in by_fixture[f]}) for f in hidden},
+                report_verdict=verdict, exclusion_list_valid=pinned is not None,
                 query_read_only=True)
 
 
@@ -235,9 +255,19 @@ def render(report, running_digest=None):
     pending_due = sum(1 for r in records if r["status"] == PENDING and r["stage"] == "saati geçmiş")
     if pending_due:
         lines.append(f"Maç saati geçmiş ve sonucu henüz yazılmamış tahmin: {pending_due}")
-    lines.append(f"Doğrulanmış performans raporu ({league}): "
-                 + ("üretilebilir; rapora giren her kayıt doğrulamadan geçti." if not excluded else
-                    f"ÜRETİLEMEZ — {len(excluded)} geçersiz kayıt raporun tamamını durdurur (rapor hiçbir kaydı sessizce atlamaz)."))
+    verdict = report["report_verdict"]
+    listed = sum(1 for r in excluded if r["listed"])
+    if not verdict["ok"]:
+        state = (f"ÜRETİLEMEZ — okuyucu hatası {verdict['code']} (rapor hiçbir kaydı sessizce atlamaz); "
+                 f"rapor dışı {len(excluded)} kayıt, açık listede {listed}.")
+    elif verdict["excluded"]:
+        state = (f"üretilebilir — KISMİ ({verdict['completeness']}): {verdict['excluded']} kayıt açık hariç tutma "
+                 "listesiyle dışarıda; tam arşiv performansı değildir.")
+    else:
+        state = "üretilebilir; rapora giren her kayıt doğrulamadan geçti."
+    lines.append(f"Doğrulanmış performans raporu ({league}): {state}")
+    if not report["exclusion_list_valid"]:
+        lines.append("Açık hariç tutma listesi doğrulanamadı (REPORT_EXCLUSION_LIST_INVALID); hiçbir kayıt hariç tutulmaz.")
     if counts[UNCONFIRMED]:
         lines.append("Kayıt makbuzu olmayan tahminler maç saatinden önce kalıcı kayıt kanıtı alamadı; "
                      "tasarım gereği hiçbir rapora girmez.")
@@ -266,7 +296,8 @@ def render(report, running_digest=None):
         for r in excluded:
             groups[(r["reason"], r["stage"])].append(r)
         for (reason, stage), recs in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            lines.append(f"{reason} · {stage} · {len(recs)}")
+            in_list = sum(1 for r in recs if r["listed"])
+            lines.append(f"{reason} · {stage} · {len(recs)}" + (f" · açık listede {in_list}" if in_list else ""))
             lines.extend("  " + _example(r) for r in recs[:EXAMPLES])
             if len(recs) > EXAMPLES:
                 lines.append(f"  … {len(recs) - EXAMPLES} kayıt daha")

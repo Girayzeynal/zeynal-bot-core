@@ -103,6 +103,24 @@ def _latest(report, group):
     return (max(stamps) if stamps else -1, group['model_digest'])
 
 
+def exclusion_lines(report):
+    """Explicit-exclusion notice; empty when the report is complete. Shown before any metric."""
+    if not report.get('exclusions_present'):
+        return []
+    rows = report.get('exclusions') or []
+    per_league = {}
+    for r in rows:
+        per_league.setdefault(r['league'], {}).setdefault(r['model_digest'][:8], 0)
+        per_league[r['league']][r['model_digest'][:8]] += 1
+    detail = ' | '.join(
+        f"{league} {sum(v.values())} (" + ', '.join(f'{m} {n}' for m, n in sorted(v.items(), key=lambda kv: (-kv[1], kv[0]))) + ')'
+        for league, v in sorted(per_league.items()))
+    return [f"KISMİ RAPOR ({report.get('report_completeness')}): Bu rapor tam arşiv performansı değildir. "
+            f"Açık hariç tutma listesindeki {report.get('excluded_count')} kayıt hesaplamaya alınmadı: sonuç satırında "
+            "resmî maç verisi boş (REPORT_NATIVE_FINAL_REQUIRED/NO_FIXTURE_MATCH:EMPTY_PAYLOAD); kayıtlar değiştirilmedi.",
+            f"Hariç tutulan (lig · sürüm): {detail}"]
+
+
 def render_versioned_accuracy(report, running_digest):
     """Render ``report`` with the running MODEL_DIGEST separated from past versions."""
     from ledger_reports import render_accuracy
@@ -113,6 +131,7 @@ def render_versioned_accuracy(report, running_digest):
              f"Kayıtlı maç: {report['unique_fixtures']} | Sonucu beklenen tahmin: {report['pending']} | "
              f"Sürüm sayısı: {len({(g['league'], g['model_digest']) for g in groups})}",
              VERSION_NOTE]
+    lines.extend(exclusion_lines(report))
     if not groups:
         lines.append('Doğrulanmış sonuç: 0. Başarı oranı ve kalibrasyon hesaplanamadı.')
     leagues = list(dict.fromkeys(g['league'] for g in groups))
