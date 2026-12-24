@@ -110,8 +110,25 @@ class ExplicitIddaaNameTests(TestCase):
                                    normalized_markets=[market])])
         quotes = iddaa_quotes(record, self.ctx(TOFAS, NAPOLI), base, NOW)
         self.assertEqual(len(quotes), 1)
-        self.assertEqual(quotes[0]['payload']['home']['official_name'], 'Tofas Bursa')
-        self.assertEqual(quotes[0]['payload']['away']['official_name'], 'Napoli Basketball')
+        # The accepted quote is bound to the official target by fixture identity; the
+        # team dicts themselves are no longer copied into every quote (see
+        # tests/test_market_quote_context.py).
+        payload = quotes[0]['payload']
+        self.assertEqual((payload['league'], payload['fixture_id'], payload['fixture_start_utc'], payload['source_provider']),
+                         ('EUROCUP', base['fixture_id'], START, 'IDDAA'))
+        self.assertNotIn('home', payload)
+        self.assertNotIn('away', payload)
+
+    def test_quote_parser_rejects_a_label_outside_the_explicit_table(self):
+        from hybrid_engine.production_markets import iddaa_quotes
+        base = target(TOFAS, NAPOLI, start=START, league='EUROCUP')
+        market = dict(native_market_id=1, period='FULL', market='WINNER', line=None,
+                      prices=dict(home=1.9, away=1.9), include_overtime=True)
+        for home, away in (('Tofaş', 'Napoli Basket Club'), ('Tofas Spor', 'Napoli Basket'), ('Napoli Basket', 'Tofaş')):
+            record = dict(platform='İddaa', league='EUROCUP', fixture_id=base['fixture_id'], observed_at_utc=NOW,
+                          events=[dict(id=7, home=home, away=away, start=START, quotes=[], normalized_markets=[market])])
+            with self.subTest(home=home, away=away), self.assertRaisesRegex(ValueError, '^IDDAA_FIXTURE_OR_CLOCK$'):
+                iddaa_quotes(record, self.ctx(TOFAS, NAPOLI), base, NOW)
 
 
 class ExhaustiveSideTests(TestCase):
