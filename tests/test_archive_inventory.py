@@ -251,9 +251,9 @@ class CommandTests(Base):
         self.assertIn('ARŞİV ENVANTERİ', self.run_command(['NBA'], user_id=42))
 
     def test_usage_and_unconfigured(self):
-        for args in ([], ['ALL'], ['NBA', 'X'], ['TAM'], ['NBA', 'tam', 'x']):
+        for args in ([], ['ALL'], ['NBA', 'X'], ['TAM'], ['NBA', 'tam', 'x'], ['NBA', 'dogrula']):
             with self.subTest(args=args):
-                self.assertEqual(self.run_command(args), 'Kullanım: /arsiv_envanteri NBA|EUROLEAGUE|EUROCUP [tam]')
+                self.assertEqual(self.run_command(args), 'Kullanım: /arsiv_envanteri NBA|EUROLEAGUE|EUROCUP [tam] | EUROLEAGUE|EUROCUP dogrula')
         self.assertIn('PRODUCTION_LEDGER_NOT_CONFIGURED', self.run_command(['NBA'], reader=None))
 
     def test_report_and_controlled_failure(self):
