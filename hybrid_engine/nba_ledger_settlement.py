@@ -9,10 +9,21 @@ from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 
 
-def settle(ledger, *, fetcher=fetch_document):
-    from ledger_reports import LedgerReports
-    initial=LedgerReports(ledger.path).read('NBA')  # Validate native outcomes/snapshot indices before any writes.
-    records=read_confirmed(ledger.path)
+def settle(ledger, *, fetcher=fetch_document, reports=None):
+    """``reports`` builds the validating reader (default: the pinned LedgerReports).
+
+    The manual /sonuclari_guncelle command passes the runtime reader, whose 1 MB
+    per-record limit reads the immutable oversized NBA records; every other caller
+    keeps the pinned reader unchanged. Writes always go through ledger.reconcile.
+    """
+    if reports is None:
+        from ledger_reports import LedgerReports as reports
+        records_limit={}
+    else:
+        # The confirmed-record scan uses the same per-record limit as the given reader.
+        records_limit=dict(max_payload_bytes=reports.max_record_bytes)
+    initial=reports(ledger.path).read('NBA')  # Validate native outcomes/snapshot indices before any writes.
+    records=read_confirmed(ledger.path,**records_limit)
     now=int(time.time())
     pending={(r['fixture_id'],r['snapshot_sha256']) for r in initial.get('forecasts',[]) if r['actual'] is None}
     due=[r for r in records if r['snapshot']['fixture_start_utc']<now and
@@ -59,8 +70,7 @@ def settle(ledger, *, fetcher=fetch_document):
             invalid.append(dict(date=day.isoformat(),error_type=type(exc).__name__))
     if invalid and not valid_days:
         raise ValueError('SETTLEMENT_ALL_NATIVE_DATES_INVALID')
-    from ledger_reports import LedgerReports
-    report=LedgerReports(ledger.path).read('NBA')
+    report=reports(ledger.path).read('NBA')
     return dict(checked=len(records),due=len(due),settled=inserted,pending=report.get('pending'),
                 unavailable_dates=unavailable,invalid_dates=invalid,
                 status='SOURCE_INCOMPLETE' if unavailable or invalid else 'CHECKED')
