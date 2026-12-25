@@ -67,6 +67,9 @@ MARKET_HELP = {
     (2,776): '-0-ceyrek-sonucu-24602',
 }
 # Only explicit native city labels. Never use prefixes or an unordered team match.
+# 'Oklahoma' was observed in the live bulletin on 25.12.2026 ("Minnesota – Oklahoma", same start
+# as the fixture); it is used only for NBA fixtures, per side, with the exact start and the
+# other team also matching (Oklahoma City Thunder is the only NBA team in Oklahoma).
 NBA_CITIES = dict(pair.split('|') for pair in (
     'Atlanta|Atlanta Hawks', 'Boston|Boston Celtics', 'Brooklyn|Brooklyn Nets',
     'Charlotte|Charlotte Hornets', 'Chicago|Chicago Bulls', 'Cleveland|Cleveland Cavaliers',
@@ -75,6 +78,7 @@ NBA_CITIES = dict(pair.split('|') for pair in (
     'LA Clippers|Los Angeles Clippers', 'LA Lakers|Los Angeles Lakers', 'Memphis|Memphis Grizzlies',
     'Miami|Miami Heat', 'Milwaukee|Milwaukee Bucks', 'Minnesota|Minnesota Timberwolves',
     'New Orleans|New Orleans Pelicans', 'New York|New York Knicks', 'Oklahoma City|Oklahoma City Thunder',
+    'Oklahoma|Oklahoma City Thunder',
     'Orlando|Orlando Magic', 'Philadelphia|Philadelphia 76ers', 'Phoenix|Phoenix Suns',
     'Portland|Portland Trail Blazers', 'Sacramento|Sacramento Kings', 'San Antonio|San Antonio Spurs',
     'Toronto|Toronto Raptors', 'Utah|Utah Jazz', 'Washington|Washington Wizards'))
