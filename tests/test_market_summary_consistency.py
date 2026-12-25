@@ -546,3 +546,67 @@ class CardRosterLimitTests(unittest.TestCase):
         self.card5(snap)
         _sections(snap, TIMELINE)
         self.assertEqual(digest(snap), before)
+
+
+class MalformedRosterRowTests(unittest.TestCase):
+    """A stored roster row that is not a dict must not crash the whole /analyze reply; it is
+    counted and shown, never rendered or dropped silently."""
+
+    GOOD = {"player": "Cason Wallace", "team_abbreviation": "OKC", "status": "OUT", "sources": ["ESPN"],
+            "source_status": "SINGLE_SOURCE_UNCONFIRMED", "delta_seconds": 1}
+
+    def render(self, pre_signals, records):
+        snap = iddaa_snapshot()
+        snap["roster_evidence"]["pre_signals"] = pre_signals
+        snap["roster_evidence"]["records"] = records
+        return _five_card_blocks(snap, TIMELINE)[4], _sections(snap, TIMELINE)["roster"], snap
+
+    def test_rows_of_another_shape_are_counted_not_rendered(self):
+        card5, roster, _ = self.render([dict(self.GOOD), "x", None], ["not-a-record", 5,
+                                       {"player_name": "Record A", "status": "OUT", "source": "ESPN"}])
+        self.assertEqual(card5.count("Ön Sinyal · "), 1)
+        self.assertIn("Oyuncu: Record A · OUT", card5)
+        self.assertIn("Geçersiz biçimli kayıt gösterilmedi: ön sinyal 2 · kadro 2 · model etkisi YOK", card5)
+        self.assertEqual(roster.count("ÖN SİNYAL · "), 1)
+        self.assertIn("Ön sinyal havuzu: 1 |", roster)
+        self.assertIn("Geçersiz biçimli ön sinyal kaydı: 2 · gösterilmedi, sayılmadı · model etkisi YOK", roster)
+        self.assertIn("model_input=False", card5)
+
+    def test_a_container_of_another_shape_does_not_crash(self):
+        for value in ("text", 5, {"a": 1}):
+            with self.subTest(value=value):
+                card5, roster, _ = self.render(value, value)
+                self.assertIn("Geçersiz biçimli kayıt gösterilmedi: ön sinyal 1 · kadro 1", card5)
+                self.assertIn("Geçersiz biçimli ön sinyal kaydı: 1", roster)
+                self.assertIn("Oyuncu / ön sinyal kaydı: VERİ YOK", card5)
+
+    def test_source_names_of_another_shape_do_not_crash(self):
+        odd = [dict(self.GOOD, sources=["ESPN", None, 3]), dict(self.GOOD, player="B", sources="ESPN"),
+               dict(self.GOOD, player="C", sources=None)]
+        card5, roster, _ = self.render(odd, [])
+        self.assertIn("kaynak ESPN, None, 3", card5)
+        self.assertIn("Ön Sinyal · B (OKC) · OUT · SINGLE_SOURCE_UNCONFIRMED · kaynak VERİ YOK", card5)
+        self.assertEqual(roster.count("ÖN SİNYAL · "), 3)
+
+    def test_valid_rows_render_exactly_as_before_and_nothing_extra_appears(self):
+        card5, roster, _ = self.render([dict(self.GOOD)], [])
+        self.assertIn("Ön Sinyal · Cason Wallace (OKC) · OUT · SINGLE_SOURCE_UNCONFIRMED · kaynak ESPN · "
+                      "model etkisi YOK", card5)
+        self.assertIn("ÖN SİNYAL · Cason Wallace (OKC) | OUT | SINGLE_SOURCE_UNCONFIRMED | kaynak ESPN | Δt 1 sn | "
+                      "model etkisi YOK", roster)
+        self.assertNotIn("Geçersiz biçimli", card5 + roster)
+        card5, roster, _ = self.render([], [])
+        self.assertNotIn("Geçersiz biçimli", card5 + roster)
+
+    def test_whole_presentation_survives_and_the_record_is_unchanged(self):
+        from core.team_identity import digest
+        from hybrid_engine.universal_premium_ui import present
+        snap = iddaa_snapshot()
+        snap["roster_evidence"]["pre_signals"] = ["x", dict(self.GOOD)]
+        snap["roster_evidence"]["records"] = [None]
+        before = digest(snap)
+        cache = {}
+        present({"status": "ANALYSIS_OK", "snapshot": snap, "html": "old"}, cache, 123)
+        entry = next(iter(cache.values()))
+        self.assertIn("Geçersiz biçimli kayıt gösterilmedi", entry["summary"])
+        self.assertEqual(digest(snap), before)
