@@ -272,7 +272,8 @@ class CoreGuardBehaviourTests(TestCase):
                 try:
                     db.execute(f'INSERT INTO {table} VALUES({marks})', original)
                     db.commit()
-                    core_table_guard.apply(path)
+                    core_table_guard.apply(path, release=None,
+                                           expected_token=core_table_guard.inspect(path)['token'])
                     db.execute('PRAGMA recursive_triggers=OFF')     # SQLite default; the guard must not need it
                     statements = (
                         (f'INSERT OR REPLACE INTO {table} VALUES({marks})', replacement),

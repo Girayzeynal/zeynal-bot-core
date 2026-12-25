@@ -14,11 +14,20 @@ Key columns are NOT NULL without defaults and there is no other UNIQUE index (ch
 live_analysis_ledger.py), so one EXISTS over the primary key covers every conflict a replace
 could resolve; ``apply`` checks both on the database itself and refuses otherwise.
 
-Applying writes the schema (three sqlite_schema rows; no table row changes). Nothing in the
-bot calls ``apply``: running it on the production database is a separate, explicit decision.
-``verify`` is read-only.
+Applying writes the schema (three sqlite_schema rows; no table row changes). The only caller
+is the authorised operator command /cekirdek_koruma (hybrid_engine.core_guard_command), whose
+apply step must quote the snapshot token of the read-only check; the token is recomputed in
+the write transaction and a change to any of its inputs in between refuses. ``verify`` and
+``inspect`` are read-only.
+
+Schema check scope (_check_schema): the core tables and the six existing triggers present,
+exact primary keys, strict key columns, no other UNIQUE index, no same-name guard trigger with
+another body. It is not an allowlist: other indexes or triggers already present are not
+refused; schema_fingerprint only proves they did not change between check and apply.
 """
 from contextlib import closing
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
 
@@ -37,6 +46,13 @@ NAMES = {
     'live_analysis_commit_receipts': 'live_receipt_no_overwrite',
     'verified_analysis_results': 'analysis_result_no_overwrite',
 }
+# Refusal codes raised by this module; only these are shown to the operator by name.
+KNOWN_CODES = frozenset({
+    'CORE_GUARD_SYMLINK_REFUSED', 'CORE_GUARD_DATABASE_REQUIRED', 'CORE_GUARD_SCHEMA_REQUIRED',
+    'CORE_GUARD_PRIMARY_KEY_CHANGED', 'CORE_GUARD_KEY_COLUMN_NOT_STRICT', 'CORE_GUARD_EXTRA_UNIQUE_INDEX',
+    'CORE_GUARD_TRIGGER_MISMATCH', 'CORE_GUARD_ROWS_CHANGED', 'CORE_GUARD_SNAPSHOT_CHANGED',
+    'CORE_GUARD_UNKNOWN_STORAGE_CLASS',
+})
 # The six triggers created by live_analysis_ledger.py; their presence proves the real schema.
 EXISTING_TRIGGERS = frozenset({
     'live_receipt_no_update', 'live_receipt_no_delete', 'live_analysis_no_update',
@@ -89,22 +105,106 @@ def _check_schema(db, triggers):
                 raise ValueError('CORE_GUARD_EXTRA_UNIQUE_INDEX')
 
 
+def _typed(value):
+    """SQLite storage class + value, so NULL, INTEGER, REAL, TEXT and BLOB never collide."""
+    if value is None:
+        return ['N']
+    if type(value) is int:
+        return ['I', str(value)]
+    if type(value) is float:
+        return ['R', value.hex()]
+    if type(value) is str:
+        return ['T', value]
+    if type(value) is bytes:
+        return ['B', value.hex()]
+    raise TypeError('CORE_GUARD_UNKNOWN_STORAGE_CLASS')
+
+
+def row_digests(db):
+    """Row count and SHA-256 over every row of each core table, in primary-key order.
+
+    Each value is encoded with its storage class (see _typed). The evidence that applying the
+    guard changed no stored row: taken before and after, inside the same transaction, the two
+    must be identical."""
+    out = {}
+    for table, key in TABLE_KEYS.items():
+        digest, count = hashlib.sha256(), 0
+        for row in db.execute(f'SELECT * FROM {table} ORDER BY {",".join(key)}'):
+            line = json.dumps([_typed(v) for v in row], separators=(',', ':'), ensure_ascii=False)
+            digest.update(line.encode() + b'\n')
+            count += 1
+        out[table] = dict(rows=count, sha256=digest.hexdigest())
+    return out
+
+
+def schema_fingerprint(db):
+    """SHA-256 over the stored definition of every schema object on the three core tables
+    (the tables, all their indexes including automatic ones, all their triggers), sorted."""
+    names = ','.join('?' * len(TABLE_KEYS))
+    rows = db.execute(f'SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name IN ({names}) '
+                      'ORDER BY type, name', tuple(TABLE_KEYS)).fetchall()
+    return hashlib.sha256(json.dumps(rows, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+
+
+def snapshot_token(sqlite_version, release, schema, guard, tables, definitions):
+    """Full SHA-256 over library, release, schema verdict, guard state, every table's row digest
+    and the schema fingerprint (stored definitions of the core tables, indexes and triggers).
+
+    A deterministic fingerprint, not a secret and not authentication (authorisation is the
+    operator user list). It binds an apply to one database snapshot: the apply proceeds only
+    if the token recomputed inside the write transaction equals the quoted one."""
+    material = dict(sqlite_version=sqlite_version, release=release, schema=schema, guard=guard, tables=tables,
+                    definitions=definitions)
+    return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _guard_state(missing, mismatched):
+    status = 'MISMATCH' if mismatched else ('MISSING' if missing else 'GUARDED')
+    return dict(status=status, missing=missing, mismatched=mismatched)
+
+
+def inspect(path, release=None):
+    """Read-only report for the operator: SQLite version, schema check, guard state, row
+    evidence and the snapshot token an apply must quote. When the schema check fails, rows are
+    not read (a table may be missing) and no token is issued: apply would refuse anyway."""
+    path = _path(path)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.execute('BEGIN')                                  # one consistent snapshot for all reads
+        triggers, missing, mismatched = _state(db)
+        try:
+            _check_schema(db, triggers)
+            schema = 'OK'
+        except ValueError as exc:
+            schema = str(exc)
+        tables = row_digests(db) if schema == 'OK' else None
+        definitions = schema_fingerprint(db)
+        journal = db.execute('PRAGMA journal_mode').fetchone()[0]
+    guard = _guard_state(missing, mismatched)
+    token = (snapshot_token(sqlite3.sqlite_version, release, schema, guard, tables, definitions)
+             if tables is not None else None)
+    return dict(sqlite_version=sqlite3.sqlite_version, journal_mode=journal, schema=schema, guard=guard,
+                tables=tables, definitions=definitions, token=token)
+
+
 def verify(path):
     """Read-only: GUARDED only when all three triggers exist with exactly the expected body."""
     path = _path(path)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
         db.execute('PRAGMA query_only=ON')
         _, missing, mismatched = _state(db)
-    status = 'MISMATCH' if mismatched else ('MISSING' if missing else 'GUARDED')
-    return dict(status=status, missing=missing, mismatched=mismatched)
+    return _guard_state(missing, mismatched)
 
 
-def apply(path):
+def apply(path, *, expected_token, release):
     """Create the missing guard triggers in one IMMEDIATE transaction; never touch a row.
 
     Refuses (and changes nothing) when the database lacks the real core schema, when a
     primary key differs, when another UNIQUE index exists, or when a guard trigger of the
-    same name has a different body. Row counts are compared inside the transaction.
+    same name has a different body, or when the snapshot token recomputed inside the
+    IMMEDIATE transaction differs from ``expected_token`` (the token of the check the operator
+    read). Row digests (count + SHA-256) are taken before and after inside the same
+    transaction and must be identical; both are returned as evidence.
     """
     path = _path(path)
     with closing(sqlite3.connect(path, isolation_level=None, timeout=5)) as db:
@@ -114,11 +214,16 @@ def apply(path):
             _check_schema(db, triggers)
             if mismatched:
                 raise ValueError('CORE_GUARD_TRIGGER_MISMATCH')
-            counts = {t: db.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] for t in TABLE_KEYS}
+            before = row_digests(db)
+            current = snapshot_token(sqlite3.sqlite_version, release, 'OK', _guard_state(missing, mismatched), before,
+                                     schema_fingerprint(db))
+            if expected_token != current:
+                raise ValueError('CORE_GUARD_SNAPSHOT_CHANGED')
             for name in missing:
                 db.execute(GUARD_TRIGGERS[name])
-            if {t: db.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] for t in TABLE_KEYS} != counts:
-                raise ValueError('CORE_GUARD_ROW_COUNT_CHANGED')
+            after = row_digests(db)
+            if after != before:
+                raise ValueError('CORE_GUARD_ROWS_CHANGED')
             _, still_missing, still_mismatched = _state(db)
             if still_missing or still_mismatched:
                 raise ValueError('CORE_GUARD_TRIGGER_MISMATCH')
@@ -127,4 +232,4 @@ def apply(path):
             if db.in_transaction:
                 db.execute('ROLLBACK')
             raise
-    return dict(created=missing, already=sorted(set(GUARD_TRIGGERS) - set(missing)))
+    return dict(created=missing, already=sorted(set(GUARD_TRIGGERS) - set(missing)), before=before, after=after)

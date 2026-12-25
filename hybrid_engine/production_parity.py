@@ -417,6 +417,8 @@ def install(app):
     app.add_handler(result_settlement_handler())
     from hybrid_engine.archive_inventory import command_handler as archive_inventory_handler
     app.add_handler(archive_inventory_handler())
+    from hybrid_engine.core_guard_command import command_handler as core_guard_handler
+    app.add_handler(core_guard_handler())
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("result", result_command))
