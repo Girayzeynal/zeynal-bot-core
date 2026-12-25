@@ -465,3 +465,84 @@ class PairedLegacyTests(unittest.TestCase):
         market = _sections(snap, TIMELINE)["market"]
         self.assertIn("Toplam · Model 176.07 | Piyasa medyanı 173.50", market)
         self.assertNotIn("TARAFINDA", market)
+
+
+class CardRosterLimitTests(unittest.TestCase):
+    """25.12 Timberwolves–Thunder: pool 9, card showed 8 and said nothing about Cason Wallace."""
+
+    PLAYERS = [("Donte DiVincenzo", "MIN"), ("Terrence Shannon Jr.", "MIN"), ("Bones Hyland", "MIN"),
+               ("Joan Beringer", "MIN"), ("Jaylin Williams", "OKC"), ("Ajay Mitchell", "OKC"),
+               ("Jalen Williams", "OKC"), ("Thomas Sorber", "OKC"), ("Cason Wallace", "OKC")]
+
+    def snap(self, players, records=()):
+        snap = iddaa_snapshot()
+        snap["roster_evidence"]["pre_signals"] = [
+            {"player": name, "team_abbreviation": team, "status": "OUT", "sources": ["ESPN"],
+             "source_status": "SINGLE_SOURCE_UNCONFIRMED", "delta_seconds": 24782} for name, team in players]
+        snap["roster_evidence"]["records"] = list(records)
+        return snap
+
+    def card5(self, snap):
+        return _five_card_blocks(snap, TIMELINE)[4]
+
+    def test_the_live_case_names_the_hidden_pre_signal(self):
+        snap = self.snap(self.PLAYERS)
+        card5 = self.card5(snap)
+        self.assertEqual(card5.count("Ön Sinyal · "), 8)
+        self.assertNotIn("Ön Sinyal · Cason Wallace", card5)
+        self.assertIn("Gösterilen ön sinyal 8/9 · gösterilmeyen 1: Cason Wallace (OKC) · tamamı KADRO bölümünde"
+                      " · model etkisi YOK", card5)
+        self.assertIn("model_input=False", card5)
+
+    def test_the_detail_section_shows_every_pre_signal(self):
+        many = [(f"Player {i:02d}", "AAA") for i in range(15)]
+        roster = _sections(self.snap(many), TIMELINE)["roster"]
+        self.assertEqual(roster.count("ÖN SİNYAL · "), 15)
+        self.assertIn("ÖN SİNYAL · Player 14 (AAA)", roster)
+        self.assertEqual(roster.count("model etkisi YOK"), 15)
+
+    def test_at_most_five_names_then_plus_n(self):
+        many = [(f"Player {i:02d}", "AAA") for i in range(15)]
+        card5 = self.card5(self.snap(many))
+        self.assertIn("Gösterilen ön sinyal 8/15 · gösterilmeyen 7: Player 08 (AAA), Player 09 (AAA), "
+                      "Player 10 (AAA), Player 11 (AAA), Player 12 (AAA) +2 · tamamı KADRO bölümünde", card5)
+        self.assertNotIn("Player 13", card5)
+
+    def test_no_notice_when_everything_fits(self):
+        for n in (0, 1, 8):
+            with self.subTest(n=n):
+                card5 = self.card5(self.snap(self.PLAYERS[:n]))
+                self.assertNotIn("Gösterilen ön sinyal", card5)
+                self.assertNotIn("gösterilmeyen", card5)
+                self.assertEqual(card5.count("Ön Sinyal · "), n)
+
+    def test_records_beyond_the_card_limit_are_counted_separately(self):
+        records = [{"player_name": f"Record {i}", "status": "OUT", "source": "ESPN"} for i in range(4)]
+        card5 = self.card5(self.snap(self.PLAYERS[:6], records))
+        self.assertEqual(card5.count("Ön Sinyal · "), 6)
+        self.assertEqual(card5.count("Oyuncu: Record"), 2)
+        self.assertIn("kart sınırı nedeniyle gösterilmeyen kadro kaydı: 2 · model etkisi YOK", card5)
+        self.assertNotIn("Gösterilen ön sinyal", card5)
+        card5 = self.card5(self.snap(self.PLAYERS, records))
+        self.assertIn("Gösterilen ön sinyal 8/9 · gösterilmeyen 1: Cason Wallace (OKC) · tamamı KADRO bölümünde · "
+                      "kart sınırı nedeniyle gösterilmeyen kadro kaydı: 4 · model etkisi YOK", card5)
+
+    def test_a_record_repeating_a_hidden_pre_signal_is_not_counted_as_a_separate_record(self):
+        records = [{"player_name": "Cason Wallace", "status": "OUT", "source": "ESPN"}]
+        card5 = self.card5(self.snap(self.PLAYERS, records))
+        self.assertNotIn("kadro kaydı", card5)
+        self.assertNotIn("Oyuncu: Cason Wallace", card5)
+
+    def test_hidden_names_are_escaped(self):
+        players = self.PLAYERS[:8] + [("<b>X</b>", "<i>")]
+        card5 = self.card5(self.snap(players))
+        self.assertIn("gösterilmeyen 1: &lt;b&gt;X&lt;/b&gt; (&lt;i&gt;)", card5)
+        self.assertNotIn("<b>X</b>", card5)
+
+    def test_rendering_does_not_change_the_record(self):
+        from core.team_identity import digest
+        snap = self.snap(self.PLAYERS)
+        before = digest(snap)
+        self.card5(snap)
+        _sections(snap, TIMELINE)
+        self.assertEqual(digest(snap), before)
