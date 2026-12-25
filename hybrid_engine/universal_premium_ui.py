@@ -164,9 +164,52 @@ def _delivered_inventory(snapshot):
     return roles, unknown, invalid
 
 
-def _source_count_text(names):
-    """Distinct upstream count and names; the evidence cap is shown separately, never as a denominator."""
-    unique = _unique_upstreams(names)
+# İddaa status (evidence_diagnostics.market.iddaa_status) -> inventory label when İddaa gave no
+# accepted quote. Closed list: a code not named here (including codes where the bulletin may not
+# have been read at all, an ambiguous cutoff, or a legacy coarse code) adds nothing. "bülten
+# okundu" never claims a new HTTP request: the bulletin may come from its 45-60 s cache.
+IDDAA_NO_DATA = "IDDAA (bülten okundu, eşleşen veri yok)"
+IDDAA_CONFLICT = "IDDAA (bülten okundu, kimlik/bağlama çelişkisi)"
+IDDAA_FAILED = "IDDAA (erişim/işlem hatası — teklif doğrulanmadı)"
+_IDDAA_STATUS_LABELS = {
+    **dict.fromkeys(("IDDAA_LEAGUE_HAS_NO_PREMATCH_EVENTS", "IDDAA_TEAMS_NOT_FOUND",
+                     "IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED", "IDDAA_TEAMS_NOT_FOUND_CATALOG_UNAVAILABLE",
+                     "IDDAA_TEAMS_FOUND_START_DIFFERS", "IDDAA_FIXTURE_HAS_NO_SUPPORTED_MARKET",
+                     "NO_EXACT_IDDAA_QUOTES"), IDDAA_NO_DATA),
+    **dict.fromkeys(("CONFLICT", "IDDAA_FIXTURE_MATCH_AMBIGUOUS", "IDDAA_LEAGUE_IDENTITY_CONFLICT"),
+                    IDDAA_CONFLICT),
+    **dict.fromkeys(("IDDAA_HTTP_ERROR", "IDDAA_SOURCE_RESPONSE_INVALID", "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE",
+                     "IDDAA_LOCAL_ARCHIVE_CAPACITY"), IDDAA_FAILED),
+}
+_IDDAA_STATUS_PREFIXES = (("IDDAA_QUOTE_CHECK_", IDDAA_CONFLICT), ("IDDAA_HTTP_", IDDAA_FAILED),
+                          ("IDDAA_SCHEMA_OR_TRANSPORT_ERROR_", IDDAA_FAILED), ("IDDAA_UNEXPECTED_", IDDAA_FAILED))
+
+
+def _iddaa_inventory_label(snapshot):
+    """Label for İddaa in the queried-source lines, or None (not read, unknown, or already listed)."""
+    market = (snapshot.get("evidence_diagnostics") or {}).get("market") or {}
+    code = market.get("iddaa_status") if isinstance(market, dict) else None
+    if type(code) is not str or not re.fullmatch(r"[A-Z0-9_]{1,100}", code):
+        return None
+    if code in _IDDAA_STATUS_LABELS:
+        return _IDDAA_STATUS_LABELS[code]
+    for prefix, label in _IDDAA_STATUS_PREFIXES:
+        if code.startswith(prefix) and len(code) > len(prefix):
+            return label
+    return None
+
+
+def _queried_label(snapshot, names):
+    """İddaa's label when it was read but is not in the recorded inventory (no accepted quote).
+    The recorded status label is never recomputed; delivered-source counts are unaffected."""
+    label = _iddaa_inventory_label(snapshot)
+    return label if label and "IDDAA" not in _unique_upstreams(names) else None
+
+
+def _source_count_text(names, extra=None):
+    """Distinct upstream count and names; the evidence cap is shown separately, never as a denominator.
+    ``extra`` is an already-final label (not normalised) appended after the recorded names."""
+    unique = _unique_upstreams(names) + ([extra] if extra else [])
     if not unique:
         return "VERİ YOK"
     return f"{len(unique)} kaynak · " + html.escape(", ".join(unique))
@@ -798,7 +841,8 @@ def _sections(snapshot, timeline_info):
              + "Model tarihsel girdileri: " + html.escape(str(model_sources.get("status", "VERİ YOK")))
              + " | " + _source_count_text(model_sources.get("sources"))
              + "\nÇok kaynaklı kanıt havuzu: " + html.escape(str(evidence_sources.get("status", "VERİ YOK")))
-             + " | " + _source_count_text(evidence_sources.get("sources"))
+             + " | " + _source_count_text(evidence_sources.get("sources"),
+                                          _queried_label(snapshot, evidence_sources.get("sources")))
              + " · veri vermeyenler dahil; bağımsız doğrulama değildir"
              + f"\nKaynak sayım üst sınırı: {MAX_EVIDENCE_SOURCES} · sorgulanan kaynak listesi değildir"
              + "\nVeri veren kaynaklar: " + _delivered_text(snapshot)
@@ -1017,8 +1061,10 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     card5.append("Kalibrasyon: "+html.escape(str(snapshot.get("calibration_status") or "NOT_CALIBRATED")))
     evidence=(snapshot.get("evidence_diagnostics") or {}).get("sources") or {}
     inventory=_unique_upstreams(evidence.get("sources") or [])
+    iddaa_label=_queried_label(snapshot, inventory)
     card5.append("Veri veren kaynaklar: "+_delivered_text(snapshot))
-    card5.append("Sorgulanan kaynak envanteri: "+(_source_count_text(inventory)+f" (sayım üst sınırı {MAX_EVIDENCE_SOURCES})" if inventory else "VERİ YOK")
+    card5.append("Sorgulanan kaynak envanteri: "+(_source_count_text(inventory, iddaa_label)+f" (sayım üst sınırı {MAX_EVIDENCE_SOURCES})"
+                                                 if inventory or iddaa_label else "VERİ YOK")
         +" · veri vermeyenler dahil; bağımsız doğrulama değildir")
     card5.extend(["<b>İLK TAHMİN — ARŞİV MÜHRÜ</b>","Snapshot SHA-256: "+html.escape(digest(snapshot)),
         html.escape(timeline_info) if timeline_info else "İlk arşiv zamanı / değişmez commit makbuzu: VERİ YOK"])
