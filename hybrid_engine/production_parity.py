@@ -297,9 +297,20 @@ def render_result(rows, day, home, away, *, fit_count=None, audit_count=None):
     return "\n".join(lines)
 
 
+def _reasons(report):
+    """Rejection codes as counted by the history reader, e.g. ' (REPORT_PAYLOAD_LIMIT 3)'."""
+    reasons = report.get("rejected_reasons")
+    if not isinstance(reasons, dict) or not reasons:
+        return " (neden kaydedilmedi)"
+    return " (" + ", ".join(f"{code} {count}" for code, count in sorted(reasons.items())) + ")"
+
+
 async def _read_history(context, league="NBA"):
     """Read per-fixture verified history without changing aggregate report semantics."""
-    reader=_reader(context)
+    # Same runtime reader as /accuracy, /results and /predictions: with the pinned 512 KB
+    # limit a match holding one of the seven 534-578 KB NBA records (#261) was hidden and
+    # counted as failing seal/proof verification, which it does not.
+    reader=_reader(context, accuracy=True)
     read_history=getattr(reader,"read_history",None)
     if not callable(read_history):
         from hybrid_engine.history_reports import read_history as isolated_history_read
@@ -318,7 +329,7 @@ async def history_command(update, context):
         report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_history, report)
         if report.get("rejected_fixture_groups"):
-            value += "\nUyarı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar gösterilmedi."
+            value += "\nUyarı: " + str(report["rejected_fixture_groups"]) + " maç grubu doğrulamadan geçmedi" + _reasons(report) + "; bu kayıtlar gösterilmedi."
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Mühürlü tahmin arşivi doğrulanamadı; kayıtlar değiştirilmedi."
     await _send(update, value)
@@ -330,7 +341,7 @@ async def result_command(update, context):
         report = await _read_history(context, "NBA")
         value = await asyncio.to_thread(render_result, report.get("forecasts") or [], day, home, away)
         if report.get("rejected_fixture_groups"):
-            value += "\nArşiv uyarısı: " + str(report["rejected_fixture_groups"]) + " maç grubu mühür/kanıt doğrulamasından geçmedi; bu kayıtlar karşılaştırmaya alınmadı."
+            value += "\nArşiv uyarısı: " + str(report["rejected_fixture_groups"]) + " maç grubu doğrulamadan geçmedi" + _reasons(report) + "; bu kayıtlar karşılaştırmaya alınmadı."
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):
         value = "Sonuç sorgusu geçersiz veya arşiv doğrulanamadı; tahmin karşılaştırması üretilmedi."
     await _send(update, value)
