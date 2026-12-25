@@ -219,3 +219,85 @@ class HistoryReaderTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertNotIn("arşiv doğrulanamadı", text)
         self.assertNotIn("Arşiv uyarısı", text)
+
+
+class ResultQuarterShapeTests(unittest.TestCase):
+    """/result renders quarters from the runtime reader's 4 x 2 matrix (live crash 25.12 after #275)."""
+
+    def row(self, quarters):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        start = int(datetime(2026, 12, 24, 6, 30, tzinfo=ZoneInfo("Europe/Istanbul")).timestamp())
+        return dict(fixture_start_utc=start, home="LA Clippers", away="Golden State Warriors", created_utc=start - 20000,
+                    prediction_generated_at_utc=start - 20002, prediction=[110.7, 115.5], snapshot_sha256="a" * 64,
+                    actual=[114, 109], predicted_quarters=quarters,
+                    actual_periods={"home": [28, 30, 26, 30], "away": [27, 25, 29, 28]})
+
+    def render(self, quarters):
+        return parity.render_result([self.row(quarters)], "2026-12-24", "LA Clippers", "Golden State Warriors")
+
+    def test_runtime_matrix_and_pinned_dict_render_the_same_quarters(self):
+        matrix = [[27.5, 28.9], [27.4, 28.7], [27.2, 28.6], [28.6, 29.3]]
+        as_dict = {"home": [27.5, 27.4, 27.2, 28.6], "away": [28.9, 28.7, 28.6, 29.3]}
+        text = self.render(matrix)
+        self.assertEqual(text, self.render(as_dict))
+        self.assertIn("1Q · Tahmin 27.50–28.90 | Gerçek 28–27", text)
+        self.assertIn("4Q · Tahmin 28.60–29.30 | Gerçek 30–28", text)
+
+    def test_missing_quarters_render_without_quarter_lines(self):
+        self.assertNotIn("1Q ·", self.render(None))
+
+    def test_unknown_quarter_shape_is_refused(self):
+        good = [27.5, 27.4, 27.2, 28.6]
+        cases = {
+            "flat_list": [27.5, 28.9, 27.4, 28.7],
+            "empty_matrix": [],
+            "three_rows": [[27.5, 28.9], [27.4, 28.7], [27.2, 28.6]],
+            "five_rows": [[27.5, 28.9]] * 5,
+            "row_of_three": [[27.5, 28.9, 1.0]] * 4,
+            "dict_missing_away": {"home": good},
+            "dict_extra_key": {"home": good, "away": good, "ot": [5.0]},
+            "dict_three_quarters": {"home": good[:3], "away": good},
+            "dict_five_quarters": {"home": good, "away": good + [1.0]},
+            "negative": {"home": [-1.0, 27.4, 27.2, 28.6], "away": good},
+            "not_finite": [[float("nan"), 28.9]] + [[27.4, 28.7]] * 3,
+            "boolean": {"home": [True, 27.4, 27.2, 28.6], "away": good},
+            "text": {"home": ["27.5", 27.4, 27.2, 28.6], "away": good},
+        }
+        for name, quarters in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "^RESULT_QUARTER_SHAPE_INVALID$"):
+                self.render(quarters)
+
+    def test_invalid_shape_reaches_the_user_as_a_refusal_not_silence(self):
+        message = Message()
+        class Reader:
+            def read_history(inner, league):
+                return {"status": "VERIFIED_LIVE_REPORT", "query_read_only": True,
+                        "forecasts": [self.row([[27.5, 28.9]] * 3)], "rejected_fixture_groups": 0}
+        context = SimpleNamespace(args=["NBA", "2026-12-24", "LA", "Clippers", "vs", "Golden", "State", "Warriors"],
+                                  application=SimpleNamespace(bot_data={"accuracy_reports": Reader()}))
+        asyncio.run(parity.result_command(SimpleNamespace(effective_message=message), context))
+        self.assertEqual(message.sent, ["Sonuç sorgusu geçersiz veya arşiv doğrulanamadı; tahmin karşılaştırması üretilmedi."])
+
+    def test_result_command_end_to_end_with_production_quarter_shape(self):
+        # Production stores quarters as {home: [4], away: [4]} (test_accuracy_runtime_reader);
+        # the runtime reader returns them as the 4 x 2 matrix that crashed /result on 25.12.
+        from datetime import datetime
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from zoneinfo import ZoneInfo
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        from tests.test_accuracy_runtime_reader import DICT_PERIODS, ledger
+        with TemporaryDirectory() as tmp:
+            path = ledger(Path(tmp) / "dict.sqlite", DICT_PERIODS)
+            first = RuntimeLedgerReports(path).read("NBA")["forecasts"][0]
+            self.assertEqual(first["predicted_quarters"], [[27.5, 25.0], [27.0, 24.5], [28.0, 25.5], [27.5, 25.0]])
+            day = datetime.fromtimestamp(first["fixture_start_utc"], ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d")
+            message = Message()
+            context = SimpleNamespace(args=["NBA", day, "Synthetic", "Home", "vs", "Synthetic", "Away"],
+                                      application=SimpleNamespace(bot_data={"accuracy_reports": RuntimeLedgerReports(path)}))
+            asyncio.run(parity.result_command(SimpleNamespace(effective_message=message), context))
+        text = "\n".join(message.sent)
+        self.assertIn("ZEYNAL | İLK TAHMİN vs. GERÇEK MAÇ SONUCU", text)
+        self.assertIn("1Q · Tahmin 27.50–25.00 | Gerçek", text)
+        self.assertIn("4Q · Tahmin 27.50–25.00 | Gerçek", text)

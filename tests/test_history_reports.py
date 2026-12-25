@@ -112,3 +112,16 @@ def test_runtime_reader_still_rejects_a_broken_seal_and_names_it():
     assert [row["fixture_id"] for row in report["forecasts"]] == [game["canonical_id"]]
     assert report["rejected_fixture_groups"] == 1
     assert report["rejected_reasons"] == {"LIVE_SNAPSHOT_HASH_MISMATCH": 1}
+
+
+def test_pinned_reader_rejects_production_quarter_shape_and_names_it():
+    # The live 25.12 /history cause: production dict quarters make the pinned metrics raise
+    # TypeError, so every settled match was hidden; the runtime reader shows them.
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    from tests.test_accuracy_runtime_reader import DICT_PERIODS, ledger
+    with TemporaryDirectory() as tmp:
+        path = ledger(Path(tmp) / "dict.sqlite", DICT_PERIODS)
+        pinned = read_history(LedgerReports(path), "NBA")
+        runtime = read_history(RuntimeLedgerReports(path), "NBA")
+    assert (pinned["rejected_fixture_groups"], pinned["rejected_reasons"], pinned["forecasts"]) == (1, {"TypeError": 1}, [])
+    assert (runtime["rejected_fixture_groups"], runtime["rejected_reasons"], len(runtime["forecasts"])) == (0, {}, 1)

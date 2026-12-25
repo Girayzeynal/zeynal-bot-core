@@ -4,6 +4,7 @@ Never reads test credentials, executes research fits, mutates archives, or turns
 82 candidate URLs into player injury claims. All views use the production
 application's own verified ledger, if that ledger has the required schema.
 """
+import math
 import asyncio
 import json
 import logging
@@ -256,6 +257,33 @@ def parse_result_args(args):
     return day, home.strip(), away.strip()
 
 
+def _quarter_sides(predicted):
+    """Predicted quarters as (home, away) lists of exactly four numbers each.
+
+    The runtime reader returns the validated 4 x 2 matrix [[home, away], ...] (the shape
+    live_metrics uses); the pinned reader returned the stored {home: [4], away: [4]}.
+    None means no quarter forecast (no quarter lines). Anything else - other keys, other
+    lengths, an empty list, non-finite, negative or non-numeric values - is refused,
+    never padded, truncated or guessed.
+    """
+    if predicted is None:
+        return [], []
+    if isinstance(predicted, dict):
+        if set(predicted) != {"home", "away"}:
+            raise ValueError("RESULT_QUARTER_SHAPE_INVALID")
+        home, away = predicted["home"], predicted["away"]
+    elif isinstance(predicted, (list, tuple)) and len(predicted) == 4 and all(
+            isinstance(row, (list, tuple)) and len(row) == 2 for row in predicted):
+        home, away = [row[0] for row in predicted], [row[1] for row in predicted]
+    else:
+        raise ValueError("RESULT_QUARTER_SHAPE_INVALID")
+    for side in (home, away):
+        if not isinstance(side, (list, tuple)) or len(side) != 4 or any(
+                type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in side):
+            raise ValueError("RESULT_QUARTER_SHAPE_INVALID")
+    return list(home), list(away)
+
+
 def render_result(rows, day, home, away, *, fit_count=None, audit_count=None):
     """Render one immutable earliest forecast and its independently verified result."""
     from core.league_identity import normalize_name
@@ -284,9 +312,8 @@ def render_result(rows, day, home, away, *, fit_count=None, audit_count=None):
         lines.extend([f"Doğrulanmış final: {ah:.0f} – {aa:.0f}",
             f"Takım hatası (tahmin − gerçek): Ev {ph-ah:+.2f} | Dep {pa-aa:+.2f}",
             f"Toplam hata: {ph+pa-ah-aa:+.2f} | Marj hatası: {(ph-pa)-(ah-aa):+.2f}"])
-        predicted = first.get("predicted_quarters") or {}
         periods = first.get("actual_periods") or {}
-        qh, qa = predicted.get("home") or [], predicted.get("away") or []
+        qh, qa = _quarter_sides(first.get("predicted_quarters"))
         rh, ra = periods.get("home") or [], periods.get("away") or []
         for i in range(min(4, len(qh), len(qa), len(rh), len(ra))):
             lines.append(f"{i+1}Q · Tahmin {float(qh[i]):.2f}–{float(qa[i]):.2f} | Gerçek {rh[i]}–{ra[i]}")
