@@ -11,6 +11,8 @@ import secrets
 import time
 
 from core.team_identity import digest
+from hybrid_engine.evidence_consensus import MAX_EVIDENCE_SOURCES
+from urllib.parse import urlsplit
 from hybrid_engine.elite_render import split_blocks
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
@@ -72,7 +74,7 @@ def _canonical_market_label(snapshot):
 _UPSTREAM = {
     "EUROLEAGUE_LIVE": "EUROLEAGUE_LIVE", "API-LIVE.EUROLEAGUE.NET": "EUROLEAGUE_LIVE",
     "ESPN": "ESPN", "SITE.API.ESPN.COM": "ESPN", "SPORTS.CORE.API.ESPN.COM": "ESPN",
-    "SITE.WEB.API.ESPN.COM": "ESPN", "CDN.ESPN.COM": "ESPN",
+    "SITE.WEB.API.ESPN.COM": "ESPN", "CDN.ESPN.COM": "ESPN", "ESPN.COM": "ESPN",
     "API_BASKETBALL": "API_SPORTS", "V1.BASKETBALL.API-SPORTS.IO": "API_SPORTS",
     "THE_ODDS_API": "THE_ODDS_API", "API.THE-ODDS-API.COM": "THE_ODDS_API",
     "IDDAA": "IDDAA", "SPORTSBOOKV2.IDDAA.COM": "IDDAA",
@@ -94,33 +96,96 @@ def _unique_upstreams(names):
     return seen
 
 
-def _delivered_sources(snapshot):
-    """Sources that actually supplied data to this record (history, quotes, roster rows)."""
+# Roster publishers known by domain. Matching is on the exact domain or a subdomain boundary
+# (fake-espn.com is not ESPN). Classification is display only: it proves neither reliability
+# nor independence, and an unknown publisher is shown, never hidden.
+_ROSTER_PUBLISHERS = (("espn.com", "ESPN"), ("nba.com", "NBA_OFFICIAL_PDF"))
+UNKNOWN_PUBLISHER = "TANIMSIZ YAYINCI"
+INVALID_SOURCE_URL = "KAYNAK URL'Sİ GEÇERSİZ/EKSİK"
+
+
+def _roster_publisher(url):
+    """(known name, None) | (None, unknown host) | (None, None) for an invalid or missing URL."""
+    if not isinstance(url, str):
+        return None, None
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return None, None
+    if parts.scheme != "https" or not host:
+        return None, None
+    for domain, name in _ROSTER_PUBLISHERS:
+        if host == domain or host.endswith("." + domain):
+            return name, None
+    return None, host
+
+
+def _delivered_inventory(snapshot):
+    """Sources that supplied data to this record, plus unknown roster hosts and invalid-URL records."""
     diagnostics = snapshot.get("evidence_diagnostics") or {}
-    rows = []
+    rows, unknown, invalid = [], [], 0
     for name in (diagnostics.get("model_sources") or {}).get("sources") or []:
         rows.append((_upstream(name), "geçmiş"))
     for quote in snapshot.get("market_snapshot") or []:
         provider = (quote.get("payload") or {}).get("source_provider") if isinstance(quote, dict) else None
         if provider:
             rows.append((_upstream(provider), "piyasa"))
-    for record in (snapshot.get("roster_evidence") or {}).get("records") or []:
-        if isinstance(record, dict) and record.get("source"):
+    roster = snapshot.get("roster_evidence") or {}
+    for record in roster.get("records") or []:
+        if not isinstance(record, dict):
+            continue
+        named = isinstance(record.get("source"), str) and bool(record["source"].strip())
+        if named:
             rows.append((_upstream(record["source"]), "kadro"))
+        urls = record.get("source_urls") if isinstance(record.get("source_urls"), list) else [record.get("source_url")]
+        bad = False
+        for url in urls:
+            if url is None and named:
+                continue
+            known, host = _roster_publisher(url)
+            if known:
+                rows.append((known, "kadro"))
+            elif host:
+                if host not in unknown:
+                    unknown.append(host)
+            else:
+                bad = True
+        invalid += bad
+    # Pre-signals are stored on the record but never reach the model: named separately.
+    for item in roster.get("pre_signals") or []:
+        for name in (item.get("sources") if isinstance(item, dict) and isinstance(item.get("sources"), list) else []):
+            if isinstance(name, str):
+                rows.append((_upstream(name), "kadro ön sinyali"))
     roles = {}
     for name, role in rows:
         if name and role not in roles.setdefault(name, []):
             roles[name].append(role)
-    return roles
+    return roles, unknown, invalid
+
+
+def _source_count_text(names):
+    """Distinct upstream count and names; the evidence cap is shown separately, never as a denominator."""
+    unique = _unique_upstreams(names)
+    if not unique:
+        return "VERİ YOK"
+    return f"{len(unique)} kaynak · " + html.escape(", ".join(unique))
 
 
 def _delivered_text(snapshot):
-    roles = _delivered_sources(snapshot)
-    if not roles:
+    roles, unknown, invalid = _delivered_inventory(snapshot)
+    if not roles and not unknown and not invalid:
         return "VERİ YOK"
     market = sum(1 for r in roles.values() if "piyasa" in r)
-    return (f"{len(roles)} · " + ", ".join(html.escape(name) + " (" + "/".join(r) + ")" for name, r in roles.items())
-            + f" · farklı veri türleri; bağımsız piyasa sağlayıcısı: {market}")
+    text = (f"{len(roles)} · " + ", ".join(html.escape(name) + " (" + "/".join(r) + ")" for name, r in roles.items())
+            if roles else "0 tanımlı kaynak")
+    text += f" · farklı veri türleri; bağımsız piyasa sağlayıcısı: {market}"
+    if unknown:
+        text += (f" · {UNKNOWN_PUBLISHER}: {len(unknown)} (" + html.escape(", ".join(unknown))
+                 + "; kadro; güvenilirlik veya bağımsızlık kanıtı değildir)")
+    if invalid:
+        text += f" · {html.escape(INVALID_SOURCE_URL)}: {invalid} kadro kaydı"
+    return text
 
 
 def _direction_text(delta):
@@ -731,11 +796,11 @@ def _sections(snapshot, timeline_info):
              f"Lig: {html.escape(league)}\nModel: {html.escape(model)}\n"
              f"Model SHA: {html.escape(model_digest)}\nFixture sağlayıcısı: {html.escape(source)}\n"
              + "Model tarihsel girdileri: " + html.escape(str(model_sources.get("status", "VERİ YOK")))
-             + f" | {model_sources.get('source_count', 0)}/16 | "
-             + html.escape(", ".join(model_sources.get("sources") or []) or "VERİ YOK")
+             + " | " + _source_count_text(model_sources.get("sources"))
              + "\nÇok kaynaklı kanıt havuzu: " + html.escape(str(evidence_sources.get("status", "VERİ YOK")))
-             + f" | {evidence_sources.get('source_count', 0)}/16 | "
-             + html.escape(", ".join(evidence_sources.get("sources") or []) or "VERİ YOK")
+             + " | " + _source_count_text(evidence_sources.get("sources"))
+             + " · veri vermeyenler dahil; bağımsız doğrulama değildir"
+             + f"\nKaynak sayım üst sınırı: {MAX_EVIDENCE_SOURCES} · sorgulanan kaynak listesi değildir"
              + "\nVeri veren kaynaklar: " + _delivered_text(snapshot)
              + "\nModel güveni: NOT_CALIBRATED · 100 fit + 100 ayrık audit tamamlanmadan güven endeksi üretilmez.\n"
              + "Risk görünümü: periyot varyansı ve P05–P95 dağılım genişliği ham tanı metrikleridir; kalibre risk olasılığı değildir.\n"
@@ -953,7 +1018,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     evidence=(snapshot.get("evidence_diagnostics") or {}).get("sources") or {}
     inventory=_unique_upstreams(evidence.get("sources") or [])
     card5.append("Veri veren kaynaklar: "+_delivered_text(snapshot))
-    card5.append("Sorgulanan kaynak envanteri: "+(f"{len(inventory)}/16 · "+html.escape(", ".join(inventory)) if inventory else "VERİ YOK")
+    card5.append("Sorgulanan kaynak envanteri: "+(_source_count_text(inventory)+f" (sayım üst sınırı {MAX_EVIDENCE_SOURCES})" if inventory else "VERİ YOK")
         +" · veri vermeyenler dahil; bağımsız doğrulama değildir")
     card5.extend(["<b>İLK TAHMİN — ARŞİV MÜHRÜ</b>","Snapshot SHA-256: "+html.escape(digest(snapshot)),
         html.escape(timeline_info) if timeline_info else "İlk arşiv zamanı / değişmez commit makbuzu: VERİ YOK"])
