@@ -3,6 +3,7 @@
 For isolated Telegram only. Read from existing report services; never fetch,
 settle, refit, fabricate historical predictions or combine incompatible cohorts.
 """
+import re
 from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -43,6 +44,20 @@ def summary(report, league, now):
                 started_unverified=unverified_started, not_started=pending)
 
 
+def version_labels(rows):
+    """Short MODEL_DIGEST per row: 8 hex like /accuracy, longer only if two digests share it.
+
+    Archived digests are SHA-256 hex (core.team_identity.digest); anything else is refused
+    rather than shown as a version id."""
+    digests = [row.get("model_digest") for row in rows]
+    if any(type(d) is not str or not re.fullmatch(r"[0-9a-f]{64}", d) for d in digests):
+        raise ValueError("UNIFIED_MODEL_DIGEST_REQUIRED")
+    width = 8
+    while len({d[:width] for d in set(digests)}) < len(set(digests)):
+        width += 4
+    return [d[:width] for d in digests]
+
+
 def render_league(report, league, now, *, all_matches=False):
     fixtures = normalized_rows(report, league)
     counters = summary(report, league, now)
@@ -59,10 +74,10 @@ def render_league(report, league, now, *, all_matches=False):
             continue
         ts = datetime.fromtimestamp(first["fixture_start_utc"], TSI).strftime("%d.%m %H:%M")
         lines.append(f"{ts} TSİ | {first['home']} – {first['away']} | FINAL")
-        for row in paired:
+        for row, version in zip(paired, version_labels(paired)):
             p = row["prediction"]
             a = row["actual"]
-            lines.append(f"  {row['model_version']}: {p[0]:.1f}–{p[1]:.1f} "
+            lines.append(f"  {version} · {row['model_version']}: {p[0]:.1f}–{p[1]:.1f} "
                          f"→ {a[0]}–{a[1]} | Toplam hata {sum(p)-sum(a):+.2f}")
             q = row.get("predicted_quarters")
             periods = row.get("actual_periods")
