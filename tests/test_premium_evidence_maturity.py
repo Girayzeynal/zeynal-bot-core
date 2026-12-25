@@ -616,5 +616,45 @@ class ProviderFailureFallbackDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("yedek anahtar durumu:", rendered)
 
 
+
+class OddsApiReasonLabelTests(unittest.TestCase):
+    """HTTP 401 from The Odds API: show the provider's documented reason (live 25.12: credits ran out)."""
+
+    def render(self, error_code, *, status="AUTHENTICATION_FAILED"):
+        snapshot = PremiumEvidenceMaturityPresentationTests()._snapshot()
+        market = snapshot["evidence_diagnostics"]["market"]
+        market.update(
+            status="VERIFIED_PREMATCH_QUOTES", error_code=None, provider_status=status, http_status=401,
+            auth_fallback_status="NO_APPROVED_FALLBACK_CONFIGURED",
+            provider_failures=[{"provider": "THE_ODDS_API", "status": status, "error_code": error_code,
+                                "http_status": 401, "auth_fallback_status": "NO_APPROVED_FALLBACK_CONFIGURED"}],
+            source_summary={"status": "SINGLE_SOURCE_UNCONFIRMED", "source_count": 1, "sources": ["ESPN"]})
+        snapshot["market_snapshot"] = [
+            {"payload": {"source_provider": "ESPN", "period": "FULL", "market": "TOTAL", "line": 208.5}}]
+        return _sections(snapshot, "test")["market"]
+
+    def test_exhausted_credits_are_named_not_reported_as_an_authentication_failure(self):
+        market = self.render("OUT_OF_USAGE_CREDITS")
+        self.assertIn("THE_ODDS_API: OUT_OF_USAGE_CREDITS · Sağlayıcı hesabının kullanım kredisi bitmiş (HTTP 401)", market)
+        self.assertIn("The Odds API durumu: OUT_OF_USAGE_CREDITS · Sağlayıcı hesabının kullanım kredisi bitmiş", market)
+        self.assertNotIn("AUTHENTICATION_FAILED (HTTP 401)", market)
+        # a fallback key on another account may still have credits: its status stays visible
+        self.assertIn("The Odds API yedek anahtar durumu: NO_APPROVED_FALLBACK_CONFIGURED", market)
+        self.assertIn("LEAN — PLAY DEĞİL", market)
+
+    def test_other_documented_reasons_are_named_too(self):
+        for code in ("INVALID_KEY", "DEACTIVATED_KEY", "MISSING_KEY", "PROVIDER_REPORTED_ZERO_REMAINING"):
+            with self.subTest(code):
+                self.assertIn(f"THE_ODDS_API: {code} · ", self.render(code))
+
+    def test_without_a_documented_reason_the_status_is_unchanged(self):
+        for code in (None, "AUTHENTICATION_FAILED", "SOME_PROVIDER_TEXT"):
+            with self.subTest(code):
+                market = self.render(code)
+                self.assertIn("THE_ODDS_API: AUTHENTICATION_FAILED (HTTP 401)", market)
+                self.assertIn("The Odds API durumu: AUTHENTICATION_FAILED", market)
+                self.assertNotIn("SOME_PROVIDER_TEXT", market)
+
+
 if __name__ == "__main__":
     unittest.main()
