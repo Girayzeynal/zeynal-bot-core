@@ -242,6 +242,99 @@ class SourceLabelHonestyTests(unittest.TestCase):
         self.assertNotIn("<script>", card5)
 
 
+class IddaaQueriedInventoryTests(unittest.TestCase):
+    """İddaa read but no accepted quote: shown in the queried-source lines, never as a data source."""
+
+    def snap(self, code, sources=("ESPN", "API_BASKETBALL", "THE_ODDS_API"), status="SOURCE_INVENTORY_ONLY",
+             set_code=True):
+        snap = iddaa_snapshot()
+        snap["market_snapshot"] = [{"payload": {"source_provider": "ESPN", "period": "FULL", "market": "TOTAL",
+                                                "line": 173.5, "fixture_id": "fx", "fixture_start_utc": 2000}}]
+        snap["evidence_diagnostics"]["sources"] = {"status": status, "source_count": len(sources),
+                                                   "sources": list(sources)}
+        if set_code:
+            snap["evidence_diagnostics"]["market"]["iddaa_status"] = code
+        else:
+            snap["evidence_diagnostics"]["market"].pop("iddaa_status", None)
+        return snap
+
+    def lines(self, snap):
+        card5 = _five_card_blocks(snap, TIMELINE)[4]
+        audit = _sections(snap, TIMELINE)["audit"]
+        inventory = next(l for l in card5.splitlines() if l.startswith("Sorgulanan kaynak envanteri: "))
+        pool = next(l for l in audit.splitlines() if l.startswith("Çok kaynaklı kanıt havuzu: "))
+        delivered = next(l for l in card5.splitlines() if l.startswith("Veri veren kaynaklar: "))
+        return inventory, pool, delivered
+
+    GROUPS = {
+        "IDDAA (bülten okundu, eşleşen veri yok)": (
+            "IDDAA_LEAGUE_HAS_NO_PREMATCH_EVENTS", "IDDAA_TEAMS_NOT_FOUND", "IDDAA_TEAMS_NOT_FOUND_CATALOG_VERIFIED",
+            "IDDAA_TEAMS_NOT_FOUND_CATALOG_UNAVAILABLE", "IDDAA_TEAMS_FOUND_START_DIFFERS",
+            "IDDAA_FIXTURE_HAS_NO_SUPPORTED_MARKET", "NO_EXACT_IDDAA_QUOTES"),
+        "IDDAA (bülten okundu, kimlik/bağlama çelişkisi)": (
+            "CONFLICT", "IDDAA_FIXTURE_MATCH_AMBIGUOUS", "IDDAA_LEAGUE_IDENTITY_CONFLICT",
+            "IDDAA_QUOTE_CHECK_IDDAA_TOTAL_LINE_INVALID", "IDDAA_QUOTE_CHECK_KEYERROR"),
+        "IDDAA (erişim/işlem hatası — teklif doğrulanmadı)": (
+            "IDDAA_HTTP_403_ACCESS_DENIED", "IDDAA_HTTP_429_RATE_LIMITED", "IDDAA_HTTP_401_AUTHENTICATION_FAILED",
+            "IDDAA_HTTP_ERROR", "IDDAA_SOURCE_RESPONSE_INVALID", "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE",
+            "IDDAA_LOCAL_ARCHIVE_CAPACITY", "IDDAA_SCHEMA_OR_TRANSPORT_ERROR_KEYERROR", "IDDAA_UNEXPECTED_RUNTIMEERROR"),
+    }
+
+    def test_each_known_code_gets_its_group_label_in_both_lines_and_is_not_a_data_source(self):
+        for label, codes in self.GROUPS.items():
+            for code in codes:
+                with self.subTest(code=code):
+                    inventory, pool, delivered = self.lines(self.snap(code))
+                    self.assertIn(f"4 kaynak · ESPN, API_SPORTS, THE_ODDS_API, {label} (sayım üst sınırı 16)", inventory)
+                    self.assertIn(f"SOURCE_INVENTORY_ONLY | 4 kaynak · ESPN, API_SPORTS, THE_ODDS_API, {label} · "
+                                  "veri vermeyenler dahil; bağımsız doğrulama değildir", pool)
+                    self.assertEqual(delivered, "Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), ESPN (piyasa) · "
+                                                "farklı veri türleri; bağımsız piyasa sağlayıcısı: 1")
+
+    def test_not_read_ambiguous_legacy_or_unknown_codes_add_nothing(self):
+        for code in ("NOT_CONFIGURED", "IDDAA_REQUEST_CONTEXT_INVALID", "IDDAA_COOLDOWN_OR_BUSY",
+                     "IDDAA_PREMATCH_CUTOFF", "IDDAA_NO_EXACT_FIXTURE", "IDDAA_NO_VERIFIED_EXACT_QUOTE",
+                     "IDDAA_COMPARISON_INDEX_NOT_INSTALLED", "IDDAA_SOMETHING_NEW", "IDDAA_HTTP_",
+                     "IDDAA_QUOTE_CHECK_", "iddaa_http_403", "IDDAA_HTTP_<b>", "", None, 5, ["IDDAA_HTTP_ERROR"],
+                     "IDDAA_QUOTES_VERIFIED"):
+            with self.subTest(code=code):
+                inventory, pool, _ = self.lines(self.snap(code))
+                self.assertIn("3 kaynak · ESPN, API_SPORTS, THE_ODDS_API (sayım üst sınırı 16)", inventory)
+                self.assertNotIn("IDDAA", inventory + pool)
+        inventory, pool, _ = self.lines(self.snap(None, set_code=False))               # legacy: field absent
+        self.assertNotIn("IDDAA", inventory + pool)
+
+    def test_never_claims_a_new_request(self):
+        for label, codes in self.GROUPS.items():
+            inventory, pool, _ = self.lines(self.snap(codes[0]))
+            self.assertNotIn("sorgulandı", inventory + pool)
+
+    def test_recorded_status_label_is_kept_and_listed_iddaa_is_not_duplicated(self):
+        inventory, pool, _ = self.lines(self.snap("IDDAA_TEAMS_NOT_FOUND", sources=("ESPN",),
+                                                  status="SINGLE_SOURCE_UNCONFIRMED"))
+        self.assertIn("Çok kaynaklı kanıt havuzu: SINGLE_SOURCE_UNCONFIRMED | 2 kaynak · ESPN, "
+                      "IDDAA (bülten okundu, eşleşen veri yok)", pool)
+        # İddaa already recorded (it gave quotes): no second, conflicting label
+        inventory, pool, _ = self.lines(self.snap("IDDAA_TEAMS_NOT_FOUND", sources=("ESPN", "IDDAA")))
+        self.assertIn("2 kaynak · ESPN, IDDAA (sayım üst sınırı 16)", inventory)
+        self.assertNotIn("bülten okundu", inventory + pool)
+
+    def test_only_a_read_iddaa_with_an_empty_recorded_inventory(self):
+        inventory, pool, _ = self.lines(self.snap("IDDAA_TEAMS_NOT_FOUND", sources=()))
+        self.assertIn("Sorgulanan kaynak envanteri: 1 kaynak · IDDAA (bülten okundu, eşleşen veri yok) "
+                      "(sayım üst sınırı 16)", inventory)
+        inventory, _, _ = self.lines(self.snap("NOT_CONFIGURED", sources=()))
+        self.assertEqual(inventory, "Sorgulanan kaynak envanteri: VERİ YOK · veri vermeyenler dahil; "
+                                    "bağımsız doğrulama değildir")
+
+    def test_rendering_does_not_change_the_record(self):
+        from core.team_identity import digest
+        snap = self.snap("IDDAA_TEAMS_NOT_FOUND")
+        before = digest(snap)
+        self.lines(snap)
+        self.assertEqual(digest(snap), before)
+
+
 class LabelCleanupTests(unittest.TestCase):
     def test_odds_api_status_is_named_and_fallback_shown_only_on_auth_failure(self):
         market = _sections(iddaa_snapshot(), TIMELINE)["market"]
