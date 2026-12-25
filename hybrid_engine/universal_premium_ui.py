@@ -79,6 +79,8 @@ _UPSTREAM = {
     "THE_ODDS_API": "THE_ODDS_API", "API.THE-ODDS-API.COM": "THE_ODDS_API",
     "IDDAA": "IDDAA", "SPORTSBOOKV2.IDDAA.COM": "IDDAA",
 }
+CARD_ROSTER_LIMIT = 8        # 5/5 card is one Telegram block; the paginated KADRO section shows every pre-signal
+CARD_HIDDEN_NAMES = 5
 _SUMMARY_MARKET_LABELS = {"TEK KAYNAK", "ÇOKLU KAYNAK DOĞRULANDI"}
 
 
@@ -779,7 +781,7 @@ def _sections(snapshot, timeline_info):
                + " | " + html.escape(str(maturity.get("status", "VERİ YOK")))
                + " | " + html.escape(str(maturity.get("tier", "NO_OBSERVATION")))
                + " | maça kalan Δt " + str(maturity.get("delta_seconds", "VERİ YOK")) + " sn")
-    for item in pre_signals[:12]:
+    for item in pre_signals:                     # every pre-signal; this section is paginated by line
         team_label = item.get("team_abbreviation") or item.get("team_name") or "TAKIM BİLİNMİYOR"
         roster += ("\nÖN SİNYAL · " + html.escape(str(item.get("player") or "Oyuncu kimliği yok"))
             + " (" + html.escape(str(team_label)) + ")"
@@ -1008,8 +1010,10 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     records=roster.get("records") or [];pre_signals=roster.get("pre_signals") or []
     card5=["<b>5/5 · 🏥 KADRO / SAKATLIK / KALİBRASYON</b>","Oyuncu uygunluğu: "+html.escape(str(assessment.get("status","UNVERIFIED_NO_PLAYER_INPUTS")))]
     listed=0
-    signal_keys=set()
-    for item in pre_signals[:8]:
+    # A record repeating any pre-signal (shown or not) is not a separate entry.
+    signal_keys={(str(item.get("player") or "Oyuncu kimliği yok").casefold(), str(item.get("status") or "DURUM YOK").upper())
+                 for item in pre_signals}
+    for item in pre_signals[:CARD_ROSTER_LIMIT]:
         player=str(item.get("player") or "Oyuncu kimliği yok")
         status=str(item.get("status") or "DURUM YOK").upper()
         sources=", ".join(item.get("sources") or []) or "VERİ YOK"
@@ -1017,8 +1021,8 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         team_label=item.get("team_abbreviation") or item.get("team_name") or "TAKIM BİLİNMİYOR"
         card5.append("Ön Sinyal · "+html.escape(player)+" ("+html.escape(str(team_label))+") · "+html.escape(status)
             +" · "+html.escape(source_status)+" · kaynak "+html.escape(sources)+" · model etkisi YOK")
-        signal_keys.add((player.casefold(),status))
         listed+=1
+    skipped_records=0
     for item in records:
         status=str(item.get("status") or "").upper()
         raw_player=item.get("player_name") or item.get("player")
@@ -1026,10 +1030,26 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
             continue
         player=str(raw_player or "Oyuncu kimliği yok")
         if status in {"OUT","DOUBTFUL","QUESTIONABLE","PROBABLE","GTD","DAY-TO-DAY"} and (player.casefold(),status) not in signal_keys:
+            if listed>=CARD_ROSTER_LIMIT:
+                skipped_records+=1
+                continue
             card5.append("Oyuncu: "+html.escape(player)+" · "+html.escape(status)+" · kaynak "+html.escape(str(item.get("source") or "VERİ YOK")))
             listed+=1
-            if listed>=8:break
     if listed==0:card5.append("Oyuncu / ön sinyal kaydı: VERİ YOK")
+    hidden=pre_signals[CARD_ROSTER_LIMIT:]
+    if hidden or skipped_records:
+        # The card keeps its limit (one Telegram block); what it leaves out is said, never dropped silently.
+        parts=[]
+        if hidden:
+            names=[html.escape(str(item.get("player") or "Oyuncu kimliği yok"))+" ("
+                   +html.escape(str(item.get("team_abbreviation") or item.get("team_name") or "TAKIM BİLİNMİYOR"))+")"
+                   for item in hidden[:CARD_HIDDEN_NAMES]]
+            more=len(hidden)-CARD_HIDDEN_NAMES
+            parts.append(f"Gösterilen ön sinyal {CARD_ROSTER_LIMIT}/{len(pre_signals)} · gösterilmeyen {len(hidden)}: "
+                         +", ".join(names)+(f" +{more}" if more>0 else "")+" · tamamı KADRO bölümünde")
+        if skipped_records:
+            parts.append(f"kart sınırı nedeniyle gösterilmeyen kadro kaydı: {skipped_records}")
+        card5.append(" · ".join(parts)+" · model etkisi YOK")
     adjustment=layer.get("injury_rotation") or {}
     effects=[]
     for side in ("home","away"):
