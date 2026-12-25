@@ -127,3 +127,16 @@ def test_result_command_uses_fixture_isolated_verified_reader():
     asyncio.run(result_command(update,context))
     assert "108.25 – 103.25" in message.sent[0]
     assert "DOĞRULANMIŞ SONUÇ YOK" in message.sent[0]
+
+
+def test_history_warning_names_reasons_not_a_seal_failure():
+    message=_CommandMessage()
+    report={"status":"VERIFIED_LIVE_REPORT","query_read_only":True,"forecasts":[forecast(actual=None)],
+        "rejected_fixture_groups":3,"rejected_reasons":{"REPORT_PAYLOAD_LIMIT":2,"REPORT_NATIVE_FINAL_REQUIRED":1}}
+    class Reader:
+        def read_history(self,league): return report
+    asyncio.run(history_command(SimpleNamespace(effective_message=message),
+        SimpleNamespace(application=SimpleNamespace(bot_data={"ledger_reports":Reader()}))))
+    assert ("Uyarı: 3 maç grubu doğrulamadan geçmedi (REPORT_NATIVE_FINAL_REQUIRED 1, REPORT_PAYLOAD_LIMIT 2); "
+            "bu kayıtlar gösterilmedi.") in message.sent[0]
+    assert "mühür/kanıt" not in message.sent[0]

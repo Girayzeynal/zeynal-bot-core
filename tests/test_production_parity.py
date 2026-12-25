@@ -168,3 +168,54 @@ class PredictionsReaderChoiceTests(unittest.TestCase):
         asyncio.run(parity.predictions_command(SimpleNamespace(effective_message=message), context))
         self.assertEqual([league for league, _ in acc.calls], ["EUROCUP"])
         self.assertEqual(pinned.calls, [])
+
+
+class HistoryReaderTests(unittest.TestCase):
+    """/history and /result read per match through the runtime reader (512 KB pinned limit, #261)."""
+
+    def run_command(self, command, bot_data, args=()):
+        message = Message()
+        context = SimpleNamespace(args=list(args), application=SimpleNamespace(bot_data=bot_data))
+        asyncio.run(command(SimpleNamespace(effective_message=message), context))
+        return "\n".join(message.sent)
+
+    def scratch(self, tmp, pad):
+        from pathlib import Path
+        from tests.test_runtime_reader_record_limit import ledger
+        return ledger(Path(tmp) / f"h{pad}.sqlite", [0, pad])
+
+    def test_production_sized_record_is_shown_not_reported_as_seal_failure(self):
+        from tempfile import TemporaryDirectory
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        from ledger_reports import LedgerReports
+        with TemporaryDirectory() as tmp:
+            path = self.scratch(tmp, 600_000)
+            old = self.run_command(parity.history_command, {"ledger_reports": LedgerReports(path)})
+            self.assertIn("Uyarı: 1 maç grubu doğrulamadan geçmedi (REPORT_PAYLOAD_LIMIT 1)", old)   # pinned 512 KB limit, now named
+            new = self.run_command(parity.history_command, {"ledger_reports": LedgerReports(path),
+                                                            "accuracy_reports": RuntimeLedgerReports(path)})
+        lines = new.splitlines()
+        self.assertEqual(lines[0], "ZEYNAL | MÜHÜRLÜ İLK TAHMİN GEÇMİŞİ")
+        self.assertEqual(sum(" | İlk tahmin " in l for l in lines), 2)          # both versions of the match
+        self.assertNotIn("Uyarı", new)
+        self.assertNotIn("geçmedi", new)
+
+    def test_result_uses_the_same_reader(self):
+        from tempfile import TemporaryDirectory
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        from ledger_reports import LedgerReports
+        with TemporaryDirectory() as tmp:
+            path = self.scratch(tmp, 600_000)
+            bot = {"ledger_reports": LedgerReports(path), "accuracy_reports": RuntimeLedgerReports(path)}
+            calls = []
+            original = RuntimeLedgerReports.read
+            def spy(reader, *args, **kwargs):
+                calls.append(args)
+                return original(reader, *args, **kwargs)
+            from unittest.mock import patch
+            with patch.object(RuntimeLedgerReports, "read", spy), \
+                    patch.object(LedgerReports, "read", side_effect=AssertionError("pinned reader used")):
+                text = self.run_command(parity.result_command, bot, ["NBA", "2026-10-26", "1", "vs", "2"])
+        self.assertTrue(calls)
+        self.assertNotIn("arşiv doğrulanamadı", text)
+        self.assertNotIn("Arşiv uyarısı", text)
