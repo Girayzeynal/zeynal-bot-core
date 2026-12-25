@@ -30,6 +30,8 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
+import time
 
 TABLE_KEYS = {
     'live_analysis_snapshots': ('league', 'fixture_id', 'model_digest'),
@@ -194,6 +196,52 @@ def verify(path):
         db.execute('PRAGMA query_only=ON')
         _, missing, mismatched = _state(db)
     return _guard_state(missing, mismatched)
+
+
+INTEGRITY_MAX_MESSAGES = 20
+INTEGRITY_MAX_SECONDS = 20.0      # below the command timeout, so a reply always comes and the read lock ends
+
+
+def integrity(path, *, max_seconds=INTEGRITY_MAX_SECONDS, max_messages=INTEGRITY_MAX_MESSAGES):
+    """Read-only PRAGMA integrity_check over the whole database file.
+
+    It reads every page and holds a shared lock while it runs; in the production rollback
+    journal mode, writers (the ledger waits 1 s) cannot commit meanwhile. So it is a separate,
+    explicitly requested step, stopped at ``max_seconds`` two ways (a progress handler, and a timer
+    calling interrupt() in case the SQLite build does not call the handler inside the page check):
+    the result is then INTERRUPTED_TIME_LIMIT (not verified), never OK. Only the first ``max_messages`` messages
+    are kept, each truncated; nothing is written and nothing is repaired."""
+    path = _path(path)
+    size = path.stat().st_size
+    started = time.monotonic()
+    deadline = started + float(max_seconds)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+        db.execute('PRAGMA query_only=ON')
+        journal = db.execute('PRAGMA journal_mode').fetchone()[0]
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        page_count = db.execute('PRAGMA page_count').fetchone()[0]
+        db.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), db.interrupt)
+        timer.daemon = True
+        timer.start()
+        try:
+            rows = db.execute(f'PRAGMA integrity_check({int(max_messages)})').fetchall()
+        except sqlite3.OperationalError as exc:
+            if 'interrupt' not in str(exc).lower():
+                raise
+            rows = None
+        finally:
+            timer.cancel()
+            db.set_progress_handler(None, 0)
+    seconds = round(time.monotonic() - started, 3)
+    if rows is None:
+        status, messages = 'INTERRUPTED_TIME_LIMIT', []
+    else:
+        messages = [str(row[0])[:200] for row in rows]
+        status = 'OK' if messages == ['ok'] else 'FAILED'
+    return dict(status=status, messages=messages, seconds=seconds, size_bytes=size, page_size=page_size,
+                page_count=page_count, journal_mode=journal, sqlite_version=sqlite3.sqlite_version,
+                max_seconds=float(max_seconds))
 
 
 def apply(path, *, expected_token, release):

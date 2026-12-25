@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -20,7 +21,8 @@ def file_sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-class CommandTests(Base):
+class Harness(Base):
+    """Scratch archive and a fake Telegram update; holds no tests itself."""
     def setUp(self):
         super().setUp()
         self.settle()
@@ -49,6 +51,9 @@ class CommandTests(Base):
     def apply_args(self, confirm=cmd.CONFIRM_TOKEN, token=None):
         return ['uygula', confirm, token or self.check_token()]
 
+
+
+class CommandTests(Harness):
     # --- access and usage -------------------------------------------------------------
     def test_only_authorised_users(self):
         self.assertIn('/cekirdek_koruma kapalı: yetkili kullanıcı yapılandırılmadı', self.run_command(['kontrol'], env=None))
@@ -201,3 +206,207 @@ class CommandTests(Base):
                 loop.run_until_complete(asyncio.sleep(0.02))
         self.assertFalse(cmd._RUNNING.locked())
         self.assertIn('Şema: OK', self.run_command(['kontrol']))
+
+
+def corrupt_copy(directory, rows=300):
+    """A scratch file whose index no longer matches its table: integrity_check reports rows, it does not raise."""
+    path = Path(directory) / 'corrupt.sqlite'
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE t(a INTEGER, b TEXT)')
+    db.execute('CREATE INDEX ti ON t(b)')
+    db.executemany('INSERT INTO t VALUES(?,?)', [(i, 'v%05d' % (rows - i)) for i in range(rows)])
+    db.commit()
+    db.execute('PRAGMA writable_schema=ON')
+    db.execute("UPDATE sqlite_schema SET sql='CREATE INDEX ti ON t(a)' WHERE name='ti'")
+    db.commit()
+    db.close()
+    return path
+
+
+class IntegrityCommandTests(Harness):
+    """/cekirdek_koruma butunluk: separate, read-only, time-limited integrity_check."""
+
+    def test_integrity_is_read_only_and_separate_from_kontrol(self):
+        before = (file_sha(self.path), self.path.stat().st_mtime_ns)
+        text = self.run_command(['butunluk'])
+        self.assertIn('ZEYNAL | ÇEKİRDEK TABLO KORUMASI | bütünlük | salt okunur', text)
+        self.assertIn('integrity_check: ok', text)
+        self.assertRegex(text, r'Dosya: \d+\.\d\d MB \(\d+ bayt\) \| sayfa \d+ × \d+ bayt')
+        self.assertRegex(text, r'Süre: \d+\.\d{3} sn')
+        self.assertIn('Kontrol süresince arşiv yazımı bekler; maç analizi sürerken çalıştırmayın.', text)
+        self.assertIn('Salt okunur: hiçbir kayıt veya şema yazılmadı.', text)
+        self.assertNotIn('Kontrol belirteci', text)
+        self.assertNotIn('Uygulamak için', text)
+        self.assertEqual((file_sha(self.path), self.path.stat().st_mtime_ns), before)
+        self.assertFalse(cmd._RUNNING.locked())
+        # kontrol itself does not run the integrity check
+        with patch.object(guard, 'integrity', side_effect=AssertionError('not here')):
+            self.assertIn('Şema: OK', self.run_command(['kontrol']))
+
+    def test_usage_and_access(self):
+        self.assertIn(f'/cekirdek_koruma butunluk', cmd.USAGE)
+        self.assertEqual(self.run_command(['butunluk', 'x']), cmd.USAGE)
+        self.assertEqual(self.run_command(['butunluk'], user_id=7), '/cekirdek_koruma için yetkiniz yok.')
+        self.assertIn('PRODUCTION_LEDGER_NOT_CONFIGURED', self.run_command(['butunluk'], reader=None))
+
+    def test_damaged_file_is_reported_with_capped_messages_and_nothing_repaired(self):
+        path = corrupt_copy(self.path.parent)
+        before = file_sha(path)
+        report = guard.integrity(path)
+        self.assertEqual(report['status'], 'FAILED')
+        self.assertEqual(len(report['messages']), guard.INTEGRITY_MAX_MESSAGES)
+        self.assertIn('missing from index ti', report['messages'][0])
+        self.assertEqual(file_sha(path), before)
+        text = cmd.render_integrity(report, RELEASE)
+        self.assertIn('integrity_check: HATALI', text)
+        self.assertIn('İlk 20 ileti (en fazla 20):', text)
+        self.assertIn('· row 1 missing from index ti', text)
+        self.assertIn('Hiçbir onarım yapılmadı.', text)
+        self.assertNotIn('integrity_check: ok', text)
+
+    def test_time_limit_stops_the_check_and_never_reports_ok(self):
+        path = Path(self.path.parent) / 'healthy.sqlite'
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE t(a INTEGER, b TEXT)')
+        db.execute('CREATE INDEX ti ON t(b)')
+        db.executemany('INSERT INTO t VALUES(?,?)', [(i, 'v%07d' % i) for i in range(20000)])
+        db.commit()
+        db.close()
+        self.assertEqual(guard.integrity(path)['status'], 'OK')
+        report = guard.integrity(path, max_seconds=0)
+        self.assertEqual(report['status'], 'INTERRUPTED_TIME_LIMIT')
+        self.assertEqual(report['messages'], [])
+        text = cmd.render_integrity(report, RELEASE)
+        self.assertIn('integrity_check: DOĞRULANAMADI (süre sınırı 0 sn doldu)', text)
+        self.assertNotIn('integrity_check: ok', text)
+        self.assertNotIn('HATALI', text)
+        self.assertLess(guard.INTEGRITY_MAX_SECONDS, cmd.TIMEOUT_SECONDS)
+
+    def test_a_failure_to_run_is_reported_without_claiming_a_result(self):
+        with patch.object(guard, 'integrity', side_effect=sqlite3.OperationalError('database is locked')):
+            text = self.run_command(['butunluk'])
+        self.assertEqual(text, '/cekirdek_koruma bütünlük kontrolü yapılamadı: OperationalError. Hiçbir şey yazılmadı.')
+        self.assertFalse(cmd._RUNNING.locked())
+
+    def test_messages_are_truncated_by_integrity(self):
+        class Rows:
+            def fetchall(self):
+                return [('y' * 500,)]
+        real_connect = sqlite3.connect
+        def connect(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            class Wrapped:
+                def __getattr__(self, name):
+                    return getattr(db, name)
+                def execute(self, sql, *rest):
+                    return Rows() if sql.startswith('PRAGMA integrity_check') else db.execute(sql, *rest)
+            return Wrapped()
+        with patch.object(guard.sqlite3, 'connect', connect):
+            report = guard.integrity(self.path)
+        self.assertEqual(report['status'], 'FAILED')
+        self.assertEqual(report['messages'], ['y' * 200])
+
+
+class IntegrityStopAndLockTests(Harness):
+    """The timer/interrupt stop on its own, and what a running check means for an archive write."""
+
+    def big_healthy(self, rows=200000):
+        path = Path(self.path.parent) / 'big.sqlite'
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE t(a INTEGER, b TEXT)')
+        db.execute('CREATE INDEX ti ON t(b)')
+        db.executemany('INSERT INTO t VALUES(?,?)', ((i, 'v%07d' % i) for i in range(rows)))
+        db.commit()
+        db.close()
+        return path
+
+    def test_interrupt_timer_alone_stops_the_check(self):
+        """As if the SQLite build never called the progress handler: the timer's interrupt still stops it."""
+        path = self.big_healthy()
+        real_connect = sqlite3.connect
+        handlers = []
+
+        def connect(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+
+            class NoProgressHandler:
+                def __getattr__(self, name):
+                    return getattr(db, name)
+
+                def set_progress_handler(self, handler, n):
+                    handlers.append(handler)          # recorded, never installed
+
+            return NoProgressHandler()
+
+        class EagerTimer:
+            """Calls interrupt() repeatedly from another thread until cancelled (no timing guesswork)."""
+            created = []
+
+            def __init__(self, interval, function):
+                self.interval, self.function, self.stop = interval, function, threading.Event()
+                self.thread = threading.Thread(target=self.loop, daemon=True)
+                EagerTimer.created.append(self)
+
+            def loop(self):
+                while not self.stop.wait(0.001):
+                    self.function()
+
+            def start(self):
+                self.thread.start()
+
+            def cancel(self):
+                self.stop.set()
+                self.thread.join(1)
+
+        with patch.object(guard.sqlite3, 'connect', connect), patch.object(guard.threading, 'Timer', EagerTimer):
+            report = guard.integrity(path)
+        self.assertEqual(report['status'], 'INTERRUPTED_TIME_LIMIT')
+        self.assertTrue(handlers and handlers[0] is not None)          # it tried to install one; it was ignored
+        timer = EagerTimer.created[0]
+        self.assertTrue(timer.stop.is_set())
+        self.assertFalse(timer.thread.is_alive())
+        self.assertIn('DOĞRULANAMADI', cmd.render_integrity(report, RELEASE))
+
+    def test_real_timer_gets_the_remaining_time_and_is_cancelled(self):
+        made = []
+
+        class RecordingTimer:
+            def __init__(self, interval, function):
+                self.interval, self.function, self.cancelled, self.daemon = interval, function, False, False
+                made.append(self)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                self.cancelled = True
+
+        with patch.object(guard.threading, 'Timer', RecordingTimer):
+            report = guard.integrity(self.path, max_seconds=7)
+        self.assertEqual(report['status'], 'OK')
+        self.assertEqual(len(made), 1)
+        self.assertTrue(0 < made[0].interval <= 7)
+        self.assertTrue(made[0].daemon)
+        self.assertTrue(made[0].cancelled)
+
+    def test_an_archive_write_during_a_read_lock_fails_cleanly_and_succeeds_after(self):
+        """Why the output warns: with journal=delete a reader's shared lock blocks the writer's commit;
+        the ledger waits 1 s, then the whole write is rolled back (no partial row), and it works once the
+        reader is gone. Scratch archive only."""
+        count = lambda: sqlite3.connect(self.path).execute('SELECT count(*) FROM live_analysis_snapshots').fetchone()[0]
+        before_rows, before_sha = count(), file_sha(self.path)
+        reader = sqlite3.connect(self.path, isolation_level=None)
+        self.assertEqual(reader.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+        reader.execute('BEGIN')
+        reader.execute('SELECT count(*) FROM live_analysis_snapshots').fetchone()
+        started = time.monotonic()
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            self.commit(self.games[1], 'c' * 64)
+        waited = time.monotonic() - started
+        self.assertIn('locked', str(caught.exception))
+        self.assertGreaterEqual(waited, 0.9)
+        reader.execute('COMMIT')
+        reader.close()
+        self.assertEqual((count(), file_sha(self.path)), (before_rows, before_sha))
+        self.commit(self.games[1], 'c' * 64)
+        self.assertEqual(count(), before_rows + 1)

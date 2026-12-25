@@ -4,6 +4,13 @@
       Read-only. Running release, SQLite version, journal mode, schema check, guard state
       and per-table row count + SHA-256 (one consistent read snapshot).
 
+  /cekirdek_koruma butunluk
+      Read-only PRAGMA integrity_check over the whole file (core_table_guard.integrity):
+      result, first messages, duration, file size. Separate from kontrol on purpose: it
+      reads every page and, in the rollback journal mode, archive writes (which wait 1 s) cannot
+      commit while it runs, so run it when no analysis is being archived. It stops itself at
+      INTEGRITY_MAX_SECONDS and then reports "not verified", never OK. Repairs nothing.
+
   /cekirdek_koruma uygula APPLY-CORE-GUARD <snapshot_token>
       Writes the schema only (three guard triggers; no stored row changes), through
       hybrid_engine.core_table_guard.apply in one IMMEDIATE transaction. The token is the full
@@ -42,7 +49,7 @@ LOG = logging.getLogger(__name__)
 COMMAND = "cekirdek_koruma"
 CONFIRM_TOKEN = "APPLY-CORE-GUARD"
 TIMEOUT_SECONDS = 30
-USAGE = (f"Kullanım: /{COMMAND} kontrol | /{COMMAND} uygula {CONFIRM_TOKEN} <kontrol_belirteci>")
+USAGE = (f"Kullanım: /{COMMAND} kontrol | /{COMMAND} butunluk | /{COMMAND} uygula {CONFIRM_TOKEN} <kontrol_belirteci>")
 ERRORS = (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error)
 _RUNNING = threading.Lock()
 
@@ -78,6 +85,27 @@ def render_check(report, release):
     return "\n".join(lines)
 
 
+def render_integrity(report, release):
+    status = report["status"]
+    verdict = {"OK": "ok", "FAILED": "HATALI",
+               "INTERRUPTED_TIME_LIMIT": f"DOĞRULANAMADI (süre sınırı {report['max_seconds']:g} sn doldu)"}[status]
+    size = report["size_bytes"]
+    lines = [f"ZEYNAL | ÇEKİRDEK TABLO KORUMASI | bütünlük | salt okunur",
+             f"Çalışan sürüm: {release or 'BİLİNMİYOR'}",
+             f"SQLite: {report['sqlite_version']} | journal: {report['journal_mode']}",
+             f"Dosya: {size / (1024 * 1024):.2f} MB ({size} bayt) | sayfa {report['page_count']} × {report['page_size']} bayt",
+             f"integrity_check: {verdict}",
+             f"Süre: {report['seconds']:.3f} sn"]
+    if status == "FAILED":
+        shown = report["messages"]
+        lines.append(f"İlk {len(shown)} ileti (en fazla {core_table_guard.INTEGRITY_MAX_MESSAGES}):")
+        lines.extend("· " + text for text in shown)
+        lines.append("Hiçbir onarım yapılmadı. Bu sonuçla şema veya kayıt değişikliği yapmayın; önce birlikte inceleyin.")
+    lines.append("Kontrol süresince arşiv yazımı bekler; maç analizi sürerken çalıştırmayın.")
+    lines.append("Salt okunur: hiçbir kayıt veya şema yazılmadı.")
+    return "\n".join(lines)
+
+
 def render_apply(result, release):
     lines = [f"ZEYNAL | ÇEKİRDEK TABLO KORUMASI | uygulandı",
              f"Çalışan sürüm: {release}",
@@ -98,8 +126,10 @@ def render_apply(result, release):
     return "\n".join(lines)
 
 
-def _run(path, apply, release, token=None):
+def _run(path, apply, release, token=None, mode=None):
     try:
+        if mode == "butunluk":
+            return core_table_guard.integrity(path)
         if not apply:
             return core_table_guard.inspect(path, release=release)
         result = core_table_guard.apply(path, expected_token=token, release=release)   # committed past here
@@ -125,7 +155,7 @@ async def telegram_command(update, context):
         return
     args = list(getattr(context, "args", None) or [])
     mode = args[0].lower() if args else None
-    if not ((mode == "kontrol" and len(args) == 1) or (mode == "uygula" and len(args) == 3)):
+    if not ((mode in ("kontrol", "butunluk") and len(args) == 1) or (mode == "uygula" and len(args) == 3)):
         await message.reply_text(USAGE)
         return
     apply = mode == "uygula"
@@ -151,13 +181,14 @@ async def telegram_command(update, context):
         await message.reply_text(f"/{COMMAND} zaten çalışıyor; ikinci çalıştırma başlatılmadı.")
         return
     try:
-        future = asyncio.get_running_loop().run_in_executor(None, _run, path, apply, release, token)
+        future = asyncio.get_running_loop().run_in_executor(None, _run, path, apply, release, token, mode)
     except BaseException:
         _RUNNING.release()
         raise
     try:
         result = await asyncio.wait_for(asyncio.shield(future), timeout=TIMEOUT_SECONDS)
-        text = render_apply(result, release) if apply else render_check(result, release)
+        text = (render_apply(result, release) if apply else
+                render_integrity(result, release) if mode == "butunluk" else render_check(result, release))
     except asyncio.TimeoutError:
         LOG.warning("core_guard_timeout")
         text = (f"/{COMMAND} {TIMEOUT_SECONDS} saniyede bitmedi: REPORT_TIMEOUT. Sonuç bilinmiyor; "
@@ -165,7 +196,8 @@ async def telegram_command(update, context):
     except ERRORS as exc:                          # raised by inspect, or by apply before/at its commit
         LOG.warning("core_guard_failed", exc_info=True)
         if not apply:
-            text = f"/{COMMAND} kontrol edilemedi: {_reason(exc)}. Hiçbir şey yazılmadı."
+            what = "bütünlük kontrolü yapılamadı" if mode == "butunluk" else "kontrol edilemedi"
+            text = f"/{COMMAND} {what}: {_reason(exc)}. Hiçbir şey yazılmadı."
         elif _reason(exc) == "CORE_GUARD_SNAPSHOT_CHANGED":
             text = (f"/{COMMAND} uygulanmadı: CORE_GUARD_SNAPSHOT_CHANGED. Kontrolden bu yana veritabanı, sürüm veya "
                     f"SQLite değişti (örneğin yeni bir tahmin yazıldı). Hiçbir şey yazılmadı; /{COMMAND} kontrol ile "
