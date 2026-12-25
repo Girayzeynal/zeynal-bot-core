@@ -245,3 +245,93 @@ class ReaderExclusionTests(Base):
         text = inv.render(self.run_inventory(), A)                            # no list: the reader stops
         self.assertIn('ÜRETİLEMEZ — okuyucu hatası REPORT_NATIVE_FINAL_REQUIRED', text)
         self.assertNotIn('üretilebilir', text)
+
+
+class PredictionsReaderTests(Base):
+    """/predictions reads through the runtime reader and names the explicit exclusions."""
+
+    def setUp(self):
+        super().setUp()
+        self.settle()
+        self.g1 = empty_source_result(self, '401000125', 7, (A, B))
+        self.g2 = empty_source_result(self, '401000126', 11, (A,))
+        self.rows, self.summary = listing(inv.render_full_ids(self.run_inventory()))
+
+    def nba_list(self):
+        return pinned([('NBA', self.rows, self.summary)], {'NBA': len(self.rows)})
+
+    def run_predictions(self, bot_data, args=('NBA',)):
+        import asyncio
+        from types import SimpleNamespace
+        from hybrid_engine import production_parity as parity
+        sent = []
+        async def reply_text(text, **kwargs):
+            sent.append(text)
+        update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply_text))
+        context = SimpleNamespace(args=list(args), application=SimpleNamespace(bot_data=bot_data))
+        asyncio.run(parity.predictions_command(update, context))
+        return '\n'.join(sent)
+
+    def test_pinned_reader_stops_at_a_listed_exclusion(self):
+        from ledger_reports import LedgerReports
+        with self.nba_list():
+            with self.assertRaisesRegex(ValueError, '^REPORT_NATIVE_FINAL_REQUIRED$'):
+                LedgerReports(self.path).read('NBA')                    # the live /predictions failure
+            text = self.run_predictions({'ledger_reports': LedgerReports(self.path)})
+        self.assertEqual(text, 'Doğrulanmış üretim tahmin arşivi okunamadı. Kayıt uydurulmadı veya değiştirilmedi.')
+
+    def test_runtime_reader_lists_and_names_the_exclusions(self):
+        from ledger_reports import LedgerReports
+        with self.nba_list():
+            text = self.run_predictions({'ledger_reports': LedgerReports(self.path), 'accuracy_reports': self.reader})
+        lines = text.splitlines()
+        self.assertEqual(lines[0], 'ZEYNAL | KAYITLI NBA TAHMİNLERİ | Normal süre')
+        self.assertEqual(lines[1], 'Maç: 2 | Tahmin: 3 | Sonuç bekleyen: 0')          # the 3 valid records only
+        self.assertEqual(lines[3], 'KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS): 3 kayıt açık hariç tutma listesiyle '
+                                   'bu listeye alınmadı (sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.')
+        self.assertEqual(text.count('Durum: SONUÇ DOĞRULANDI'), 3)
+        self.assertNotIn(self.g1['canonical_id'], text)
+        self.assertNotIn(self.g2['canonical_id'], text)
+
+    def test_no_partial_line_without_exclusions(self):
+        # Same archive minus the empty-source rows: the plain three-record report.
+        from hybrid_engine.predictions_command import render_predictions
+        with self.nba_list():
+            report = self.reader.read('NBA')
+        report = dict(report, exclusions_present=False, excluded_count=0, exclusions=[], report_completeness='COMPLETE')
+        self.assertNotIn('KISMİ', '\n'.join(render_predictions(report, 1, 'NBA')))
+
+
+class PredictionsPartialRenderTests(TestCase):
+    """Render boundaries of the KISMİ line in /predictions (behaviour of render_predictions only)."""
+
+    PARTIAL = dict(status='VERIFIED_LIVE_REPORT', pending=0, exclusions_present=True,
+                   report_completeness='PARTIAL_WITH_EXCLUSIONS')
+
+    @staticmethod
+    def row(i):
+        return dict(fixture_start_utc=1_800_000_000 + i, fixture_id=f'f{i}', model_digest='a' * 64,
+                    provider_fixture_ids=[f'E2026_{i + 1}'], home='Home', away='Away', created_utc=1_799_999_000,
+                    first_archived_at_utc=1_799_999_001, prediction_generated_at_utc=1_799_999_000,
+                    prediction=[100.0, 99.0], model_version='M', actual=[101, 98], final_with_ot=None)
+
+    def test_partial_line_is_on_every_page(self):
+        from hybrid_engine.predictions_command import render_predictions
+        report = dict(self.PARTIAL, excluded_count=27, forecasts=[self.row(i) for i in range(30)], unique_fixtures=30)
+        expected = ('KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS): 27 kayıt açık hariç tutma listesiyle bu listeye alınmadı '
+                    '(sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.')
+        for page in (1, 2):
+            lines = '\n'.join(render_predictions(report, page, 'EUROLEAGUE')).splitlines()
+            self.assertEqual(lines[2], f'Sayfa {page}/2 | Salt okunur arşiv; yeni tahmin üretilmedi.')
+            self.assertEqual(lines[3], expected)
+
+    def test_all_excluded_shows_partial_line_and_empty_list(self):
+        from hybrid_engine.predictions_command import render_predictions
+        report = dict(self.PARTIAL, excluded_count=10, forecasts=[], unique_fixtures=0)
+        self.assertEqual('\n'.join(render_predictions(report, 1, 'EUROCUP')).splitlines(), [
+            'ZEYNAL | KAYITLI EUROCUP TAHMİNLERİ | Normal süre',
+            'Maç: 0 | Tahmin: 0 | Sonuç bekleyen: 0',
+            'Sayfa 1/1 | Salt okunur arşiv; yeni tahmin üretilmedi.',
+            'KISMİ RAPOR (PARTIAL_WITH_EXCLUSIONS): 10 kayıt açık hariç tutma listesiyle bu listeye alınmadı '
+            '(sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.',
+            'Doğrulanmış, kalıcı EUROCUP tahmini bulunamadı.'])

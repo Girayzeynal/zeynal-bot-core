@@ -70,6 +70,9 @@ def render_predictions(report,page=1,league='NBA'):
     lines=[f'ZEYNAL | KAYITLI {league} TAHMİNLERİ | Normal süre',
         f"Maç: {report['unique_fixtures']} | Tahmin: {len(rows)} | Sonuç bekleyen: {report['pending']}",
         f'Sayfa {page}/{pages} | Salt okunur arşiv; yeni tahmin üretilmedi.']
+    if report.get('exclusions_present'):
+        lines.append(f"KISMİ RAPOR ({report.get('report_completeness')}): {report.get('excluded_count')} kayıt açık hariç tutma "
+                     "listesiyle bu listeye alınmadı (sonuç satırında resmî maç verisi boş); kayıtlar değiştirilmedi.")
     if not rows:lines.append(f'Doğrulanmış, kalıcı {league} tahmini bulunamadı.')
     for r in rows[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
         ids=r['provider_fixture_ids']
