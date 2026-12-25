@@ -113,8 +113,8 @@ class SourceCountTests(unittest.TestCase):
     def test_delivered_sources_are_separate_from_the_queried_inventory(self):
         card5 = _five_card_blocks(iddaa_snapshot(), TIMELINE)[4]
         self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", card5)
-        self.assertIn("Sorgulanan kaynak envanteri: 4/16 · EUROLEAGUE_LIVE, API_SPORTS, THE_ODDS_API, IDDAA"
-                      " · veri vermeyenler dahil; bağımsız doğrulama değildir", card5)
+        self.assertIn("Sorgulanan kaynak envanteri: 4 kaynak · EUROLEAGUE_LIVE, API_SPORTS, THE_ODDS_API, IDDAA"
+                      " (sayım üst sınırı 16) · veri vermeyenler dahil; bağımsız doğrulama değildir", card5)
         self.assertNotIn("Aktif kanıt kapsamı", card5)
         audit = _sections(iddaa_snapshot(), TIMELINE)["audit"]
         self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", audit)
@@ -126,8 +126,120 @@ class SourceCountTests(unittest.TestCase):
             "SPORTS.CORE.API.ESPN.COM", "API_BASKETBALL", "V1.BASKETBALL.API-SPORTS.IO", "IDDAA"]
         snap["evidence_diagnostics"]["model_sources"]["sources"] = ["EUROLEAGUE_LIVE", "API-LIVE.EUROLEAGUE.NET"]
         card5 = _five_card_blocks(snap, TIMELINE)[4]
-        self.assertIn("Sorgulanan kaynak envanteri: 4/16 · EUROLEAGUE_LIVE, ESPN, API_SPORTS, IDDAA", card5)
+        self.assertIn("Sorgulanan kaynak envanteri: 4 kaynak · EUROLEAGUE_LIVE, ESPN, API_SPORTS, IDDAA (sayım üst sınırı 16)", card5)
         self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa) · farklı veri türleri; bağımsız piyasa sağlayıcısı: 1", card5)
+
+
+class SourceLabelHonestyTests(unittest.TestCase):
+    """25.12 live output: raw API_BASKETBALL in one card and API_SPORTS in another, a "/16" read as
+    "out of 16 sources", and an ESPN injury pre-signal missing from the delivered-source line."""
+
+    def all_text(self, snap):
+        sections = _sections(snap, TIMELINE)
+        return "\n".join(_five_card_blocks(snap, TIMELINE)) + "\n" + "\n".join(str(v) for v in sections.values())
+
+    def test_one_provider_name_in_every_card_and_no_sixteen_denominator(self):
+        snap = iddaa_snapshot()
+        audit = _sections(snap, TIMELINE)["audit"]
+        card5 = _five_card_blocks(snap, TIMELINE)[4]
+        self.assertIn("Çok kaynaklı kanıt havuzu: SOURCE_INVENTORY_ONLY | 4 kaynak · EUROLEAGUE_LIVE, API_SPORTS, "
+                      "THE_ODDS_API, IDDAA · veri vermeyenler dahil; bağımsız doğrulama değildir", audit)
+        self.assertIn("API_SPORTS", card5)
+        self.assertIn("Kaynak sayım üst sınırı: 16 · sorgulanan kaynak listesi değildir", audit)
+        text = self.all_text(snap)
+        self.assertNotIn("API_BASKETBALL", text)
+        self.assertNotIn("/16", text)
+
+    def test_single_source_status_is_kept_exactly_as_recorded(self):
+        snap = iddaa_snapshot()
+        audit = _sections(snap, TIMELINE)["audit"]
+        self.assertIn("Model tarihsel girdileri: SINGLE_SOURCE_UNCONFIRMED | 1 kaynak · EUROLEAGUE_LIVE", audit)
+        # endpoints of one upstream are shown once, but the recorded status is never rewritten
+        snap["evidence_diagnostics"]["model_sources"] = {"status": "SINGLE_SOURCE_UNCONFIRMED", "source_count": 2,
+                                                         "sources": ["ESPN", "SITE.API.ESPN.COM"]}
+        audit = _sections(snap, TIMELINE)["audit"]
+        self.assertIn("Model tarihsel girdileri: SINGLE_SOURCE_UNCONFIRMED | 1 kaynak · ESPN", audit)
+        snap["evidence_diagnostics"]["model_sources"] = {}
+        self.assertIn("Model tarihsel girdileri: VERİ YOK | VERİ YOK", _sections(snap, TIMELINE)["audit"])
+
+    def test_rendering_does_not_change_the_stored_record(self):
+        from core.team_identity import digest
+        snap = iddaa_snapshot()
+        snap["roster_evidence"]["pre_signals"] = [{"player": "Amari Williams", "status": "OUT", "sources": ["ESPN"]}]
+        before = digest(snap)
+        self.all_text(snap)
+        self.assertEqual(before, digest(snap))
+
+    def test_injury_pre_signal_is_named_as_such_never_as_model_input(self):
+        snap = iddaa_snapshot()
+        snap["roster_evidence"]["pre_signals"] = [{"player": "Amari Williams", "status": "OUT",
+                                                   "sources": ["ESPN"], "source_status": "SINGLE_SOURCE_UNCONFIRMED"}]
+        card5 = _five_card_blocks(snap, TIMELINE)[4]
+        self.assertIn("Veri veren kaynaklar: 3 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa), ESPN (kadro ön sinyali)", card5)
+        self.assertIn("bağımsız piyasa sağlayıcısı: 1", card5)
+        self.assertIn("model etkisi YOK", card5)
+
+    def roster_card(self, records):
+        snap = iddaa_snapshot()
+        snap["roster_evidence"]["records"] = records
+        return _five_card_blocks(snap, TIMELINE)[4]
+
+    def test_known_publishers_match_only_on_a_domain_boundary(self):
+        def rec(url):
+            return {"team_id": "1", "player_id": "p", "status": "OUT", "source_url": url}
+        card5 = self.roster_card([rec("https://www.espn.com/nba/injuries"), rec("https://espn.com/x"),
+                                  rec("https://ak-static.cms.nba.com/referee/injury/r.pdf")])
+        self.assertIn("Veri veren kaynaklar: 4 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa), ESPN (kadro), "
+                      "NBA_OFFICIAL_PDF (kadro) · farklı veri türleri", card5)
+        self.assertNotIn("TANIMSIZ YAYINCI", card5)
+        for lookalike in ("https://fake-espn.com/x", "https://espn.com.evil.net/x", "https://notnba.com/x",
+                          "https://nba.com-injury.org/x"):
+            with self.subTest(lookalike):
+                card5 = self.roster_card([rec(lookalike)])
+                self.assertIn("Veri veren kaynaklar: 2 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa)", card5)
+                self.assertIn("TANIMSIZ YAYINCI: 1 (", card5)
+                self.assertNotIn("ESPN (kadro)", card5)
+                self.assertNotIn("NBA_OFFICIAL_PDF", card5)
+
+    def test_unknown_publishers_are_shown_separately_never_hidden(self):
+        card5 = self.roster_card([
+            {"team_id": "1", "player_id": "p1", "status": "OUT", "source_url": "https://www.rotowire.com/a"},
+            {"team_id": "1", "player_id": "p2", "status": "OUT", "source_url": "https://www.espn.com/b",
+             "source_urls": ["https://www.espn.com/b", "https://news.example.org/c", "https://www.rotowire.com/d"]}])
+        self.assertIn("Veri veren kaynaklar: 3 · EUROLEAGUE_LIVE (geçmiş), IDDAA (piyasa), ESPN (kadro)", card5)
+        self.assertIn("TANIMSIZ YAYINCI: 2 (www.rotowire.com, news.example.org; kadro; "
+                      "güvenilirlik veya bağımsızlık kanıtı değildir)", card5)
+
+    def test_invalid_or_missing_urls_are_counted_not_dropped(self):
+        records = [{"team_id": "1", "player_id": "p1", "status": "OUT", "source_url": "http://www.espn.com/a"},
+                   {"team_id": "1", "player_id": "p2", "status": "OUT"},
+                   {"team_id": "1", "player_id": "p3", "status": "OUT", "source_url": "https:///nohost"},
+                   {"team_id": "1", "player_id": "p4", "status": "OUT", "source_url": "https://[bad"},
+                   {"team_id": "1", "player_id": "p5", "status": "OUT", "source_url": 42}]
+        card5 = self.roster_card(records)
+        self.assertIn("KAYNAK URL&#x27;Sİ GEÇERSİZ/EKSİK: 5 kadro kaydı", card5)
+        self.assertNotIn("ESPN (kadro)", card5)
+        card5 = self.roster_card(records[:1])
+        self.assertIn("KAYNAK URL&#x27;Sİ GEÇERSİZ/EKSİK: 1 kadro kaydı", card5)
+
+    def test_legacy_named_record_and_only_unclassified_roster(self):
+        card5 = self.roster_card([{"team_id": "2", "player_id": "p4", "status": "OUT", "source": "LEGACY_FEED"}])
+        self.assertIn("LEGACY_FEED (kadro)", card5)
+        self.assertNotIn("GEÇERSİZ", card5)
+        snap = iddaa_snapshot()
+        snap["evidence_diagnostics"]["model_sources"] = {}
+        snap["market_snapshot"] = []
+        snap["roster_evidence"]["records"] = [{"team_id": "1", "player_id": "p", "status": "OUT",
+                                               "source_url": "https://www.rotowire.com/a"}]
+        card5 = _five_card_blocks(snap, TIMELINE)[4]
+        self.assertIn("Veri veren kaynaklar: 0 tanımlı kaynak · farklı veri türleri; bağımsız piyasa sağlayıcısı: 0"
+                      " · TANIMSIZ YAYINCI: 1 (www.rotowire.com;", card5)
+
+    def test_hostile_host_text_is_escaped(self):
+        card5 = self.roster_card([{"team_id": "1", "player_id": "p", "status": "OUT",
+                                   "source_url": "https://<script>.example/a"}])
+        self.assertIn("TANIMSIZ YAYINCI: 1 (&lt;script&gt;.example;", card5)
+        self.assertNotIn("<script>", card5)
 
 
 class LabelCleanupTests(unittest.TestCase):

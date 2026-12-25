@@ -145,7 +145,7 @@ class UniversalProductionPremiumUITests(unittest.TestCase):
         present({"status": "ANALYSIS_OK", "snapshot": snapshot, "html": "old"}, cache, 123)
         sections = next(iter(cache.values()))["sections"]
         self.assertIn("Fixture sağlayıcısı: VERIFIED_PROVIDER", sections["audit"])
-        self.assertIn("Çok kaynaklı kanıt havuzu: MULTI_SOURCE | 3/16", sections["audit"])
+        self.assertIn("Çok kaynaklı kanıt havuzu: MULTI_SOURCE | 3 kaynak · ESPN, NBA_OFFICIAL_PDF, THE_ODDS_API", sections["audit"])
         self.assertIn("Model güveni: NOT_CALIBRATED", sections["audit"])
         self.assertIn("gözlenen fark varyansı 18.25", sections["period"])
         self.assertIn("Dağılım riski · P05–P95 genişliği", sections["ranges"])
