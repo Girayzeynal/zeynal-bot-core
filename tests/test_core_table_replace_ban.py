@@ -255,11 +255,60 @@ class SqliteBehaviourTests(TestCase):
                     db.close()
 
 
+
+class CoreGuardBehaviourTests(TestCase):
+    """Option (b): with hybrid_engine.core_table_guard applied, REPLACE semantics cannot overwrite a row,
+    even with SQLite's default recursive_triggers=OFF. Scratch copies of the real schema only."""
+
+    def test_every_overwrite_form_is_refused_and_the_row_survives(self):
+        from hybrid_engine import core_table_guard
+        for table, message, original, replacement, column in SqliteBehaviourTests.TABLES:
+            with self.subTest(table=table), TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'scratch.sqlite'
+                LiveAnalysisLedger(path)
+                db = sqlite3.connect(path)
+                marks = ','.join('?' * len(original))
+                key = ','.join(core_table_guard.TABLE_KEYS[table])
+                try:
+                    db.execute(f'INSERT INTO {table} VALUES({marks})', original)
+                    db.commit()
+                    core_table_guard.apply(path)
+                    db.execute('PRAGMA recursive_triggers=OFF')     # SQLite default; the guard must not need it
+                    statements = (
+                        (f'INSERT OR REPLACE INTO {table} VALUES({marks})', replacement),
+                        (f'REPLACE INTO {table} VALUES({marks})', replacement),
+                        (f'INSERT OR REPLACE INTO {table} VALUES({marks}),({marks})', replacement + replacement),
+                        (f'INSERT OR REPLACE INTO {table} SELECT * FROM {table}', ()),
+                        (f'INSERT INTO {table} VALUES({marks}) ON CONFLICT({key}) DO UPDATE SET {column}=excluded.{column}',
+                         replacement),
+                        (f"UPDATE OR REPLACE {table} SET {column}='x'", ()),
+                    )
+                    for sql, params in statements:
+                        before = db.total_changes
+                        with self.assertRaisesRegex(sqlite3.IntegrityError, f'^{message}$', msg=sql):
+                            db.execute(sql, params)
+                        db.rollback()
+                        self.assertEqual(db.total_changes, before, sql)
+                        self.assertEqual(db.execute(f'SELECT * FROM {table}').fetchall(), [original], sql)
+                finally:
+                    db.close()
+
+    def test_sqlite_version_under_test_is_recorded(self):
+        # CI also runs this file inside the image built from the production Dockerfile
+        # (Dockerfile.test over python:3.11-slim), so the guard is exercised on the SQLite library
+        # a deploy of the same commit would ship. The version is emitted as a warning so it shows
+        # in the CI log's warnings summary (pytest -q hides print). It is recorded, not pinned:
+        # the running production process is a separate, read-only check.
+        import warnings
+        self.assertRegex(sqlite3.sqlite_version, r'^3\.\d+\.\d+$')
+        warnings.warn(f'core guard tested on SQLite {sqlite3.sqlite_version}', UserWarning)
+
+
 class ScanScopeTests(TestCase):
     def test_forbidden_sql_in_this_file_lives_only_in_its_test_cases(self):
         source = Path(__file__).read_text(encoding='utf-8')
         tree = ast.parse(source)
-        places = ('_scan_text', 'RepositoryScanTests', 'ScannerTests', 'SqliteBehaviourTests')
+        places = ('_scan_text', 'RepositoryScanTests', 'ScannerTests', 'SqliteBehaviourTests', 'CoreGuardBehaviourTests')
         allowed = [range(n.lineno, n.end_lineno + 1) for n in tree.body
                    if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in places]
         allowed.append(range(tree.body[0].lineno, tree.body[0].end_lineno + 1))   # module docstring
