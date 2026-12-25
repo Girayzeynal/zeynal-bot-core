@@ -463,6 +463,19 @@ def _ranges(snapshot):
     return "\n".join(lines)
 
 
+
+def _provider_label(status, error_code):
+    """Name the provider's own documented reason when it explains the HTTP status class.
+
+    The Odds API answers HTTP 401 both for a bad key and for an exhausted credit balance;
+    the status class alone (AUTHENTICATION_FAILED) would misstate the second. Only fixed,
+    documented codes are shown (never provider text); otherwise the status is unchanged."""
+    from hybrid_engine.provider_access import PROVIDER_ERROR_CODES
+    from hybrid_engine.market_turkish import message
+    if (error_code in PROVIDER_ERROR_CODES or error_code == "PROVIDER_REPORTED_ZERO_REMAINING") and error_code != status:
+        return str(error_code) + " · " + message(error_code)
+    return status
+
 def _sections(snapshot, timeline_info):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
@@ -551,12 +564,16 @@ def _sections(snapshot, timeline_info):
         # A provider failure is not the current market-step failure when a
         # valid fallback quote set completed the step.
         current_error = market_diag.get("error_code") if market_result in failure_states else None
+        odds_reason = next((f.get("error_code") for f in market_diag.get("provider_failures") or []
+                            if isinstance(f, dict) and f.get("provider") == "THE_ODDS_API"),
+                           market_diag.get("error_code"))
         if not current_error and market_result in failure_states:
             current_error = market_result
         market += ("\n<b>SAĞLAYICI / EŞLEŞME TANISI</b>"
                    + "\nAşama: " + html.escape(str(market_diag.get("stage", "MARKET_QUOTES")))
                    + " | piyasa sonucu: " + html.escape(market_result)
-                   + (" | The Odds API durumu: " + html.escape(str(market_diag.get("provider_status") or "NOT_RECORDED"))
+                   + (" | The Odds API durumu: " + html.escape(str(_provider_label(
+                          market_diag.get("provider_status") or "NOT_RECORDED", odds_reason)))
                       if "provider_status" in market_diag else "")
                    + (" | mevcut adım hatası: " + html.escape(str(current_error)) if current_error else "")
                    + (" | HTTP: " + str(market_diag.get("http_status"))
@@ -571,7 +588,8 @@ def _sections(snapshot, timeline_info):
             market += "\nTeklif kaynağı: " + html.escape(", ".join(quote_sources))
         for failure in market_diag.get("provider_failures") or []:
             provider = str(failure.get("provider") or "UNKNOWN")
-            status = str(failure.get("status") or failure.get("error_code") or "PROVIDER_ERROR")
+            status = str(_provider_label(failure.get("status") or failure.get("error_code") or "PROVIDER_ERROR",
+                                         failure.get("error_code")))
             http = failure.get("http_status")
             market += "\n" + html.escape(provider) + ": " + html.escape(status)
             if type(http) is int:
