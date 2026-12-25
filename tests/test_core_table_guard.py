@@ -18,6 +18,11 @@ from tests.test_archive_inventory import Base
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def apply_now(path, release=None):
+    """The operator flow: read-only check, then apply quoting that check's token."""
+    return guard.apply(path, expected_token=guard.inspect(path, release=release)['token'], release=release)
+
+
 def file_sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -43,8 +48,11 @@ class ApplyOnRealArchiveTests(Base):
         before = rows_sha(self.path)
         self.assertTrue(all(n > 0 for n, _ in before.values()))
         self.assertEqual(guard.verify(self.path)['status'], 'MISSING')
-        result = guard.apply(self.path)
-        self.assertEqual(result, dict(created=sorted(guard.GUARD_TRIGGERS), already=[]))
+        report = guard.inspect(self.path)
+        result = apply_now(self.path)
+        self.assertEqual((result['created'], result['already']), (sorted(guard.GUARD_TRIGGERS), []))
+        self.assertEqual(result['before'], result['after'])                   # evidence taken in the transaction
+        self.assertEqual(result['before'], report['tables'])                  # inspect sees the same rows
         self.assertEqual(rows_sha(self.path), before)
         with sqlite3.connect(self.path) as db:
             stored = dict(db.execute("SELECT name, sql FROM sqlite_schema WHERE type='trigger'").fetchall())
@@ -53,13 +61,14 @@ class ApplyOnRealArchiveTests(Base):
         self.assertEqual(guard.verify(self.path), dict(status='GUARDED', missing=[], mismatched=[]))
 
     def test_apply_is_idempotent(self):
-        guard.apply(self.path)
+        apply_now(self.path)
         before = rows_sha(self.path)
-        self.assertEqual(guard.apply(self.path), dict(created=[], already=sorted(guard.GUARD_TRIGGERS)))
+        result = apply_now(self.path)
+        self.assertEqual((result['created'], result['already']), ([], sorted(guard.GUARD_TRIGGERS)))
         self.assertEqual(rows_sha(self.path), before)
 
     def test_legitimate_new_keys_still_write_after_apply(self):
-        guard.apply(self.path)
+        apply_now(self.path)
         before = rows_sha(self.path)
         self.commit(self.games[1], 'c' * 64)                 # new forecast + receipt through the real writer
         after = rows_sha(self.path)
@@ -68,7 +77,7 @@ class ApplyOnRealArchiveTests(Base):
         self.assertEqual(after['verified_analysis_results'], before['verified_analysis_results'])
 
     def test_existing_key_is_refused_whatever_the_plain_or_ignore_clause(self):
-        guard.apply(self.path)
+        apply_now(self.path)
         before = rows_sha(self.path)
         with sqlite3.connect(self.path) as db:
             row = db.execute('SELECT * FROM live_analysis_snapshots LIMIT 1').fetchone()
@@ -80,7 +89,7 @@ class ApplyOnRealArchiveTests(Base):
         self.assertEqual(rows_sha(self.path), before)
 
     def test_settling_again_after_apply_writes_nothing_and_raises_nothing(self):
-        guard.apply(self.path)
+        apply_now(self.path)
         before = rows_sha(self.path)
         self.settle()                                        # results already written: writer skips them
         self.assertEqual(rows_sha(self.path), before)
@@ -98,7 +107,7 @@ class RefusalTests(TestCase):
         path = path or self.path
         before = file_sha(path) if Path(path).exists() else None
         with self.assertRaisesRegex(ValueError, f'^{code}$'):
-            guard.apply(path)
+            guard.apply(path, expected_token='0' * 64, release=None)
         self.assertEqual(file_sha(path) if Path(path).exists() else None, before)
 
     def test_same_name_with_another_body_is_refused_and_nothing_is_created(self):
@@ -126,6 +135,7 @@ class RefusalTests(TestCase):
         # Any error inside the IMMEDIATE transaction leaves no trigger behind and raises the
         # original error, not a secondary ROLLBACK error.
         from unittest.mock import patch
+        token = guard.inspect(self.path)['token']
         real = guard._state
         calls = []
         def failing_second_state(db):
@@ -133,8 +143,11 @@ class RefusalTests(TestCase):
             if len(calls) == 2:
                 raise ValueError('CORE_GUARD_TRIGGER_MISMATCH')
             return real(db)
-        with patch.object(guard, '_state', failing_second_state):
-            self.assert_refused('CORE_GUARD_TRIGGER_MISMATCH')
+        before = file_sha(self.path)
+        with patch.object(guard, '_state', failing_second_state), \
+                self.assertRaisesRegex(ValueError, '^CORE_GUARD_TRIGGER_MISMATCH$'):
+            guard.apply(self.path, expected_token=token, release=None)
+        self.assertEqual(file_sha(self.path), before)
         self.assertEqual(len(calls), 2)                     # failed after the triggers were created
         self.assertEqual(guard.verify(self.path)['status'], 'MISSING')
 
@@ -158,15 +171,188 @@ class RefusalTests(TestCase):
         os.symlink(self.path, link)
         self.assert_refused('CORE_GUARD_SYMLINK_REFUSED', link)
 
+    def test_a_column_added_to_an_empty_core_table_refuses(self):
+        # Empty tables: row digests cannot see it, the schema fingerprint does.
+        token = guard.inspect(self.path, release='r1')['token']
+        with sqlite3.connect(self.path) as db:
+            db.execute('ALTER TABLE verified_analysis_results ADD COLUMN note TEXT')
+        before = file_sha(self.path)
+        with self.assertRaisesRegex(ValueError, '^CORE_GUARD_SNAPSHOT_CHANGED$'):
+            guard.apply(self.path, expected_token=token, release='r1')
+        self.assertEqual(file_sha(self.path), before)
+
     def test_verify_is_read_only(self):
         before = file_sha(self.path)
         self.assertEqual(guard.verify(self.path)['status'], 'MISSING')
         self.assertEqual(file_sha(self.path), before)
 
 
+class SnapshotTokenTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.settle()
+
+    def test_a_new_row_after_the_check_refuses_and_writes_nothing(self):
+        token = guard.inspect(self.path, release='r1')['token']
+        self.commit(self.games[1], 'c' * 64)                 # a new forecast arrives in between
+        before = file_sha(self.path)
+        with self.assertRaisesRegex(ValueError, '^CORE_GUARD_SNAPSHOT_CHANGED$'):
+            guard.apply(self.path, expected_token=token, release='r1')
+        self.assertEqual(file_sha(self.path), before)
+        self.assertEqual(guard.verify(self.path)['status'], 'MISSING')
+
+    def test_another_release_or_a_made_up_token_refuses(self):
+        token = guard.inspect(self.path, release='r1')['token']
+        for release, quoted in (('r2', token), ('r1', 'f' * 64)):
+            with self.subTest(release=release), self.assertRaisesRegex(ValueError, '^CORE_GUARD_SNAPSHOT_CHANGED$'):
+                guard.apply(self.path, expected_token=quoted, release=release)
+        self.assertEqual(guard.verify(self.path)['status'], 'MISSING')
+        guard.apply(self.path, expected_token=token, release='r1')   # the matching token still works
+        self.assertEqual(guard.verify(self.path)['status'], 'GUARDED')
+
+    def test_a_schema_change_after_the_check_refuses_even_when_rows_are_identical(self):
+        changes = {
+            'non_unique_index': 'CREATE INDEX extra_lookup ON live_analysis_snapshots(created_utc)',
+            'trigger_on_core_table': ("CREATE TRIGGER extra_note AFTER INSERT ON verified_analysis_results "
+                                      "BEGIN SELECT 1; END"),
+        }
+        for name, ddl in changes.items():
+            with self.subTest(name), TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'copy.sqlite'
+                with sqlite3.connect(self.path) as src, sqlite3.connect(path) as dst:
+                    src.backup(dst)
+                token = guard.inspect(path, release='r1')['token']
+                rows = rows_sha(path)
+                with sqlite3.connect(path) as db:
+                    db.execute(ddl)
+                self.assertEqual(rows_sha(path), rows)                      # rows identical ...
+                before = file_sha(path)
+                with self.assertRaisesRegex(ValueError, '^CORE_GUARD_SNAPSHOT_CHANGED$'):
+                    guard.apply(path, expected_token=token, release='r1')   # ... yet refused
+                self.assertEqual(file_sha(path), before)
+
+    def test_an_unrelated_table_does_not_invalidate_the_token(self):
+        token = guard.inspect(self.path, release='r1')['token']
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE unrelated_runtime_state (k TEXT PRIMARY KEY, v TEXT)')
+        guard.apply(self.path, expected_token=token, release='r1')
+        self.assertEqual(guard.verify(self.path)['status'], 'GUARDED')
+
+    def test_token_changes_with_the_guard_state(self):
+        before = guard.inspect(self.path)['token']
+        apply_now(self.path)
+        self.assertNotEqual(guard.inspect(self.path)['token'], before)
+
+
+class TypedDigestTests(TestCase):
+    def test_storage_classes_never_collide_and_blobs_are_supported(self):
+        values = [None, 1, 1.0, '1', b'1', 0, '', b'']
+        encoded = [guard._typed(v) for v in values]
+        self.assertEqual(len({repr(e) for e in encoded}), len(values))
+        with self.assertRaisesRegex(TypeError, '^CORE_GUARD_UNKNOWN_STORAGE_CLASS$'):
+            guard._typed(object())
+
+    def test_row_digest_distinguishes_text_from_integer_and_blob(self):
+        digests = []
+        for value in ('1', 1, b'1'):
+            with sqlite3.connect(':memory:') as db:
+                for table, key in guard.TABLE_KEYS.items():
+                    db.execute(f'CREATE TABLE {table} ({", ".join(key)}, v)')
+                db.execute('INSERT INTO live_analysis_snapshots VALUES (?,?,?,?)', ('NBA', 'f', 'm', value))
+                digests.append(guard.row_digests(db)['live_analysis_snapshots']['sha256'])
+        self.assertEqual(len(set(digests)), 3)
+
+
+class InspectTests(Base):
+    def test_inspect_is_read_only_and_reports_everything_the_operator_needs(self):
+        self.settle()
+        before = file_sha(self.path)
+        report = guard.inspect(self.path)
+        self.assertEqual(file_sha(self.path), before)
+        self.assertEqual(report['sqlite_version'], sqlite3.sqlite_version)
+        self.assertEqual(report['schema'], 'OK')
+        self.assertEqual(report['guard']['status'], 'MISSING')
+        self.assertEqual(set(report['tables']), set(guard.TABLE_KEYS))
+        self.assertEqual({t: v['rows'] for t, v in report['tables'].items()},
+                         {t: n for t, (n, _) in rows_sha(self.path).items()})
+        self.assertIn(report['journal_mode'], {'delete', 'wal', 'truncate', 'persist', 'memory', 'off'})
+
+    def test_inspect_reports_a_schema_problem_instead_of_raising(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE UNIQUE INDEX extra ON live_analysis_snapshots(sha256)')
+        report = guard.inspect(self.path)
+        self.assertEqual((report['schema'], report['tables'], report['token']),
+                         ('CORE_GUARD_EXTRA_UNIQUE_INDEX', None, None))
+
+    def test_token_is_a_full_sha256(self):
+        self.assertRegex(guard.inspect(self.path)['token'], r'^[0-9a-f]{64}$')
+
+
+def copy_schema(src, dst, *, drop_table=None, edit=None):
+    """The real schema copied object by object, optionally without one table (and its triggers)
+    or with one CREATE statement edited; tables first so triggers can attach."""
+    with sqlite3.connect(src) as a, sqlite3.connect(dst) as b:
+        rows = a.execute("SELECT type, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL "
+                         "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END").fetchall()
+        for kind, table, sql in rows:
+            if table == drop_table:
+                continue
+            b.execute(edit(sql) if edit else sql)
+
+
+class BrokenSchemaTests(TestCase):
+    """inspect reports, never crashes; apply refuses; nothing is written."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.real = self.dir / 'real.sqlite'
+        LiveAnalysisLedger(self.real)
+
+    def check(self, path, code):
+        before = file_sha(path)
+        report = guard.inspect(path)
+        self.assertEqual((report['schema'], report['tables'], report['token']), (code, None, None))
+        with self.assertRaisesRegex(ValueError, f'^{code}$'):
+            guard.apply(path, expected_token='0' * 64, release=None)
+        self.assertEqual(file_sha(path), before)
+
+    def test_missing_table(self):
+        path = self.dir / 'missing_table.sqlite'
+        copy_schema(self.real, path, drop_table='verified_analysis_results')
+        self.check(path, 'CORE_GUARD_SCHEMA_REQUIRED')
+
+    def test_missing_key_column(self):
+        path = self.dir / 'missing_column.sqlite'
+        copy_schema(self.real, path, edit=lambda sql: sql.replace(
+            'scope TEXT NOT NULL,\n                payload', 'payload').replace('PRIMARY KEY(league,fixture_id,scope)',
+                                                                           'PRIMARY KEY(league,fixture_id)'))
+        self.check(path, 'CORE_GUARD_PRIMARY_KEY_CHANGED')
+
+    def test_missing_existing_triggers(self):
+        path = self.dir / 'no_triggers.sqlite'
+        copy_schema(self.real, path, edit=lambda sql: 'SELECT 1' if sql.startswith('CREATE TRIGGER') else sql)
+        self.check(path, 'CORE_GUARD_SCHEMA_REQUIRED')
+
+    def test_unknown_storage_class_is_refused_by_code(self):
+        class FakeDb:
+            def execute(self, sql):
+                return iter([(object(),)])
+        with self.assertRaisesRegex(TypeError, '^CORE_GUARD_UNKNOWN_STORAGE_CLASS$'):
+            guard.row_digests(FakeDb())
+
+    def test_known_codes_cover_every_refusal(self):
+        import re
+        source = (ROOT / 'hybrid_engine' / 'core_table_guard.py').read_text(encoding='utf-8')
+        raised = set(re.findall(r"raise (?:ValueError|TypeError)\('(CORE_GUARD_[A-Z_]+)'\)", source))
+        self.assertTrue(raised)
+        self.assertEqual(raised, set(guard.KNOWN_CODES))
+
+
 class NotWiredTests(TestCase):
-    def test_no_production_module_imports_the_guard(self):
-        # Applying it to production is a separate decision: nothing outside tests may call it yet.
+    def test_only_the_operator_command_imports_the_guard(self):
+        # The guard is applied only through /cekirdek_koruma uygula (typed confirmation).
         users = []
         for path in ROOT.rglob('*.py'):
             parts = path.relative_to(ROOT).parts
@@ -177,7 +363,15 @@ class NotWiredTests(TestCase):
             modules = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
             if 'core_table_guard' in ' '.join(names | modules):
                 users.append(str(path.relative_to(ROOT)))
-        self.assertEqual(users, [])
+        self.assertEqual(users, ['hybrid_engine/core_guard_command.py'])
+
+    def test_apply_is_called_only_in_the_confirmed_branch(self):
+        tree = ast.parse((ROOT / 'hybrid_engine' / 'core_guard_command.py').read_text(encoding='utf-8'))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == 'apply' and getattr(n.func.value, 'id', None) == 'core_table_guard']
+        self.assertEqual(len(calls), 1)
+        run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_run')
+        self.assertIn(calls[0], list(ast.walk(run)))
 
     def test_pinned_ledger_file_does_not_define_the_guard(self):
         source = (ROOT / 'live_analysis_ledger.py').read_text(encoding='utf-8')
