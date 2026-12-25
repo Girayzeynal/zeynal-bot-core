@@ -117,7 +117,10 @@ async def predictions_command(update, context):
         return
     page = int(args[1]) if len(args) == 2 else 1
     try:
-        report = await _read(context, league)
+        # Same runtime reader as /accuracy and /results: the pinned reader's 512 KB limit
+        # (seven 534-578 KB NBA records, #261) and its lack of the explicit exclusion list
+        # (37 Europe records, #266) refuse every league.
+        report = await _read(context, league, accuracy=True)
         parts = await asyncio.to_thread(render_predictions, report, page, league)
         value = "\n".join(parts)
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, asyncio.TimeoutError, RuntimeError):

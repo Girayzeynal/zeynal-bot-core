@@ -157,3 +157,14 @@ class ResultsReaderTests(unittest.TestCase):
             self.assertIn("NBA: 1 doğrulanmış FINAL ile eşleşmiş", new)
             self.assertEqual(new.count("SYNTHETIC_V"), 2)                # both versions listed, none dropped
             self.assertNotIn("KISMİ", new)
+
+
+class PredictionsReaderChoiceTests(unittest.TestCase):
+    def test_predictions_prefers_the_accuracy_reader(self):
+        acc, pinned = Reader("VERIFIED_LIVE_REPORT"), Reader("VERIFIED_LIVE_REPORT")
+        message = Message()
+        context = SimpleNamespace(args=["EUROCUP"], application=SimpleNamespace(
+            bot_data={"ledger_reports": pinned, "accuracy_reports": acc}))
+        asyncio.run(parity.predictions_command(SimpleNamespace(effective_message=message), context))
+        self.assertEqual([league for league, _ in acc.calls], ["EUROCUP"])
+        self.assertEqual(pinned.calls, [])
