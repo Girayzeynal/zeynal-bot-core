@@ -52,6 +52,7 @@ def failing_release(url, receipt, result=None, error=None, delay=0.0):
 
 class AnalyzeCommandDiagnosticsTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        pause = patch.object(diagnostics, 'RETRY_PAUSE_SECONDS', (0, 0)); pause.start(); self.addCleanup(pause.stop)
         self.main = load_main()
         self.delivered = []
         delivery = patch.object(self.main, 'reply_analysis',
@@ -69,7 +70,9 @@ class AnalyzeCommandDiagnosticsTests(IsolatedAsyncioTestCase):
         ctx = context_for(release)
         await self.main.analyze_command(update, ctx)
         html = self.delivered[0]['html']
-        self.assertEqual(html, 'Fikstür doğrulanamadı.\nESPN tanısı: FIXTURE_LOOKUP | SOURCE_NETWORK_ERROR | ConnectTimeout')
+        # A transient network failure is retried once inside the analysis; the label says so.
+        self.assertEqual(html, 'Fikstür doğrulanamadı.\nESPN tanısı: FIXTURE_LOOKUP | SOURCE_NETWORK_ERROR | ConnectTimeout'
+                               ' | yeniden denendi')
         self.assertEqual(ctx.application.bot_data['last_analysis_failure']['NBA']['stage'], 'FIXTURE_LOOKUP')
         self.assert_closed()
 
@@ -132,8 +135,9 @@ class AnalyzeCommandDiagnosticsTests(IsolatedAsyncioTestCase):
         await asyncio.gather(self.main.analyze_command(u1, context_for(first)),
                              self.main.analyze_command(u2, context_for(second)))
         by_html = {r['html'].split('\n')[0]: r['html'] for r in self.delivered}
-        self.assertEqual(by_html['A'], 'A\nESPN tanısı: FIXTURE_LOOKUP | SOURCE_NETWORK_ERROR | ConnectTimeout')
-        self.assertEqual(by_html['B'], 'B\nESPN tanısı: GAME_SUMMARY | SOURCE_ACCESS_DENIED | HTTP 403')
+        self.assertEqual(by_html['A'], 'A\nESPN tanısı: FIXTURE_LOOKUP | SOURCE_NETWORK_ERROR | ConnectTimeout'
+                                       ' | yeniden denendi')
+        self.assertEqual(by_html['B'], 'B\nESPN tanısı: GAME_SUMMARY | SOURCE_ACCESS_DENIED | HTTP 403')   # never retried
         self.assert_closed()
 
 
@@ -142,6 +146,7 @@ class RealServiceChainTests(IsolatedAsyncioTestCase):
     then wrapped by runtime_identity.ObservedAnalysis, driven through analyze_command."""
 
     async def asyncSetUp(self):
+        pause = patch.object(diagnostics, 'RETRY_PAUSE_SECONDS', (0, 0)); pause.start(); self.addCleanup(pause.stop)
         from tests.test_season_archive_audit import NOW
         clock = patch('time.time', return_value=NOW)
         clock.start()
@@ -184,8 +189,12 @@ class RealServiceChainTests(IsolatedAsyncioTestCase):
         else:
             text = message.reply_text.await_args.args[0]
         self.assertIn('ESPN tanısı: FIXTURE_LOOKUP | SOURCE_NETWORK_ERROR | ConnectTimeout', text)
-        scoreboard_calls = [u for u in calls if '/scoreboard?' in u]
-        self.assertEqual(len(scoreboard_calls), len(set(scoreboard_calls)))  # no retry of a failed request
+        self.assertIn('| yeniden denendi', text)
+        # A failed request is retried at most once, and at most MAX_RETRIES_PER_ANALYSIS times per analysis.
+        from collections import Counter
+        repeats = Counter(u for u in calls if '/scoreboard?' in u)
+        self.assertTrue(all(n <= 2 for n in repeats.values()), repeats)
+        self.assertTrue(1 <= sum(n - 1 for n in repeats.values()) <= diagnostics.MAX_RETRIES_PER_ANALYSIS, repeats)
         self.assertIsNone(diagnostics._active_failures.get())
 
 
@@ -205,16 +214,31 @@ class BuildAppOrderTests(TestCase):
         between = text[target:observe]
         self.assertNotIn("app.bot_data['verified_analysis_service']=", between)   # no replacement in between
 
-    def test_wrapper_never_retries_and_returns_the_same_receipt(self):
+    def test_wrapper_retries_a_transient_failure_once_and_returns_the_final_receipt(self):
         calls = []
         receipt = dict(status='SOURCE_NETWORK_ERROR')
         wrapped = wrap_transport(lambda provider, url: calls.append(url) or receipt)
         token = diagnostics.begin_analysis_diagnostics()
         try:
-            self.assertIs(wrapped('ESPN', SCOREBOARD), receipt)
+            with patch.object(diagnostics, 'RETRY_PAUSE_SECONDS', (0, 0)):
+                self.assertIs(wrapped('ESPN', SCOREBOARD), receipt)
         finally:
             diagnostics.finish_analysis_diagnostics(token)
-        self.assertEqual(calls, [SCOREBOARD])
+        self.assertEqual(calls, [SCOREBOARD, SCOREBOARD])
+
+    def test_wrapper_never_retries_a_denied_request_or_outside_an_analysis(self):
+        calls = []
+        denied = dict(status='SOURCE_ACCESS_DENIED', http_status=403)
+        wrapped = wrap_transport(lambda provider, url: calls.append(url) or denied)
+        token = diagnostics.begin_analysis_diagnostics()
+        try:
+            self.assertIs(wrapped('ESPN', SCOREBOARD), denied)
+        finally:
+            diagnostics.finish_analysis_diagnostics(token)
+        flaky = dict(status='SOURCE_NETWORK_ERROR')
+        outside = wrap_transport(lambda provider, url: calls.append(url) or flaky)
+        self.assertIs(outside('ESPN', SUMMARY), flaky)                     # no /analyze scope: no retry
+        self.assertEqual(calls, [SCOREBOARD, SUMMARY])
 
     def test_capture_outside_an_analysis_is_a_no_op(self):
         self.assertIsNone(diagnostics._active_failures.get())
