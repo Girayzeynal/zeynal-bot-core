@@ -217,6 +217,10 @@ def build_app() -> Application:
     # successful receipts, the cache and the model path are unchanged.
     analysis_service=app.bot_data['verified_analysis_service']
     analysis_service.transport=wrap_transport(analysis_service.transport)
+    # Participant snapshots on the raw (diagnostics-wrapped) transport, not through the
+    # service's 240 s document cache: their receipts count toward the 300 s freshness limit.
+    from providers.season_participants import bind_uncached_participants
+    bind_uncached_participants(analysis_service)
     # Europe market lookups (Odds API, IDDAA) may bind provider club names through the
     # official EuroLeague club catalog; live catalog fetches are enabled only here.
     from hybrid_engine.europe_market_identity import enable_live_catalog
