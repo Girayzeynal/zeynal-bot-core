@@ -11,6 +11,12 @@ stored clocks only:
   · ESPN history requests (team schedule + game summary): count, span, longest single gap
   · when each request stage ended, counted from the first response
   · the same first-response → write figure per release
+  · which stage the oldest receipt came from, and how much older it is than the first receipt of
+    any other stage (a large lead points to a cached receipt; it is an indicator, not proof)
+
+Participant receipts (providers/season_participants source_pins) carry exactly url,
+document_sha256, observed_at_utc and ingested_at_utc and no provider field; only receipts of that
+exact shape are labelled PARTICIPANTS. Any other receipt without a recognised provider is OTHER.
 
 Groups. The report status of every record comes from the archive inventory's own classifier
 (hybrid_engine.archive_inventory.inventory — the same checks /accuracy applies). Main figures use
@@ -49,7 +55,9 @@ MAX_SNAPSHOT_BYTES = 1024 * 1024
 MAX_RECORDS = 2000
 MAX_RELEASES_SHOWN = 8
 HISTORY_STAGES = ("TEAM_SCHEDULE", "GAME_SUMMARY")
-STAGE_ORDER = ("FIXTURE_LOOKUP", "TEAM_SCHEDULE", "GAME_SUMMARY", "ESPN_OTHER")
+STAGE_ORDER = ("PARTICIPANTS", "FIXTURE_LOOKUP", "TEAM_SCHEDULE", "GAME_SUMMARY", "ESPN_OTHER")
+PARTICIPANT_PIN_KEYS = frozenset({"url", "document_sha256", "observed_at_utc", "ingested_at_utc"})
+LEAD_THRESHOLDS = (60, 120)
 USAGE = f"Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP"
 ERRORS = (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error)
 UNVERIFIABLE = "DOĞRULANAMADI"
@@ -71,6 +79,8 @@ def _open_read_only(path):
 def _stage(pin):
     from analysis_failure_diagnostics import _stage as espn_stage
     provider = pin.get("provider")
+    if provider is None and set(pin) == PARTICIPANT_PIN_KEYS:
+        return "PARTICIPANTS"
     if provider == "ESPN":
         return espn_stage(pin.get("source_url"))
     if type(provider) is str and re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", provider):
@@ -98,6 +108,8 @@ def measure(payload):
     for pin, clock in zip(pins, observed):
         stages[_stage(pin)].append(clock)
     history = sorted(c for s in HISTORY_STAGES for c in stages.get(s, ()))
+    oldest = sorted(s for s, c in stages.items() if min(c) == first)
+    others = [min(c) for s, c in stages.items() if s not in oldest]
     release = payload.get("release_sha")
     return dict(
         span=created - first, tail=created - last, created=created,
@@ -105,7 +117,8 @@ def measure(payload):
         history_count=len(history),
         history_span=(history[-1] - history[0]) if history else None,
         history_gap=max((b - a for a, b in zip(history, history[1:])), default=0) if history else None,
-        stage_end={s: max(c) - first for s, c in stages.items()})
+        stage_end={s: max(c) - first for s, c in stages.items()},
+        oldest="+".join(oldest), lead=(min(others) - first) if others else None)
 
 
 def _read(path, league):
@@ -184,6 +197,13 @@ def _figures(measured):
     for m in measured:
         for stage, end in m["stage_end"].items():
             stages[stage].append(end)
+    oldest = defaultdict(int)
+    for m in measured:
+        oldest[m["oldest"]] += 1
+    report["oldest"] = sorted(oldest.items(), key=lambda kv: (-kv[1], kv[0]))
+    leads = [m["lead"] for m in measured if m["lead"] is not None]
+    report["lead"] = dict(records=len(leads), median=_median(leads), p90=_nearest_rank(leads, .9), max=max(leads),
+                          over={t: sum(v > t for v in leads) for t in LEAD_THRESHOLDS}) if leads else None
     order = {s: i for i, s in enumerate(STAGE_ORDER)}
     report["stages"] = [(s, _median(v), max(v), len(v)) for s, v in
                         sorted(stages.items(), key=lambda kv: (order.get(kv[0], len(order)), kv[0]))]
@@ -247,12 +267,31 @@ def _main_lines(figures):
         lines.append("ESPN geçmiş verisi (takım takvimi + maç özeti): bu ligin kayıtlarında yok")
     lines.append("Aşama sonu, ilk yanıttan itibaren (medyan / en yüksek · kayıt):")
     lines += [f"  {stage}: {_seconds(med)} / {_seconds(top)} · {n}" for stage, med, top, n in figures["stages"]]
+    lines += _oldest_lines(figures)
     releases = figures["releases"]
     lines.append("Sürüme göre ilk yanıt → kayıt (medyan / en yüksek):")
     lines += [f"  {name} · {n} kayıt · {_seconds(med)} / {_seconds(top)}"
               for name, n, med, top in releases[:MAX_RELEASES_SHOWN]]
     if len(releases) > MAX_RELEASES_SHOWN:
         lines.append(f"  +{len(releases) - MAX_RELEASES_SHOWN} sürüm daha")
+    return lines
+
+
+def _oldest_lines(figures):
+    """Where the oldest receipt came from and how far ahead of the next stage it is."""
+    oldest, lead = figures.get("oldest"), figures.get("lead")
+    if oldest is None:
+        return []
+    lines = ["En eski yanıtın aşaması (kayıt sayısı): " + " · ".join(f"{stage} {n}" for stage, n in oldest)]
+    if lead is None:
+        lines.append("En eski aşama ile sonraki ilk farklı aşama arası: hesaplanamadı (kayıtlarda tek aşama var)")
+    else:
+        lines.append(
+            f"En eski aşama ile sonraki ilk farklı aşama arası: {lead['records']} kayıtta · medyan "
+            f"{_seconds(lead['median'])} · %90 {_seconds(lead['p90'])} · en yüksek {_seconds(lead['max'])} · "
+            + " · ".join(f"{t} sn üstü {lead['over'][t]}" for t in LEAD_THRESHOLDS) + " kayıt")
+    lines.append("  Büyük bir fark, en eski yanıtın önceki bir analizden önbellekte kaldığına işaret eder; kesin "
+                 "kanıt değildir. PARTICIPANTS = lig takım listesi yanıtları.")
     return lines
 
 
