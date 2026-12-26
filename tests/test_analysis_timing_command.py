@@ -38,6 +38,10 @@ def nba_clocks(span=60):
             pin(span - 20, 'https://example.invalid/participants', provider='SEASON_PARTICIPANTS')]
 
 
+def cmd_url(tail):
+    return ESPN + tail
+
+
 def file_sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -97,6 +101,8 @@ class MeasurementTests(Harness):
         self.assertEqual(main['stages'], [('FIXTURE_LOOKUP', 0, 0, 1), ('TEAM_SCHEDULE', 12, 12, 1),
                                             ('GAME_SUMMARY', 14, 14, 1), ('SEASON_PARTICIPANTS', 20, 20, 1)])
         self.assertEqual(main['releases'], [('9102b70', 1, 60, 60)])
+        self.assertEqual(main['oldest'], [('FIXTURE_LOOKUP', 1)])                # scoreboard at -60
+        self.assertEqual(main['lead'], dict(records=1, median=2, p90=2, max=2, over={60: 0, 120: 0}))
         self.assertFalse(cmd._RUNNING.locked())
 
     def test_two_records_median_p90_max_thresholds_and_releases_newest_first(self):
@@ -131,6 +137,49 @@ class MeasurementTests(Harness):
                          'tahmin, skor ve kaynak belgesi gösterilmez',
                          'Salt okunur: hiçbir kayıt yazılmadı, ağ isteği yapılmadı.'):
             self.assertIn(expected, text)
+
+    def test_a_cached_participant_receipt_is_named_and_its_lead_measured(self):
+        participants = dict(url='https://sports.core.api.espn.com/v2/x/teams', document_sha256='d' * 64,
+                            observed_at_utc=CREATED - 250, ingested_at_utc=CREATED - 250)   # exact source_pins shape
+        self.commit(self.games[0], [participants] + nba_clocks(40))
+        main = self.measure_league()[cmd.REPORT]
+        self.assertEqual(main['span']['max'], 250)
+        self.assertEqual(main['oldest'], [('PARTICIPANTS', 1)])
+        self.assertEqual(main['lead'], dict(records=1, median=210, p90=210, max=210, over={60: 1, 120: 1}))
+        self.assertEqual(main['stages'][0], ('PARTICIPANTS', 0, 0, 1))
+        text = cmd.render(self.measure_league())
+        self.assertIn('En eski yanıtın aşaması (kayıt sayısı): PARTICIPANTS 1', text)
+        self.assertIn('En eski aşama ile sonraki ilk farklı aşama arası: 1 kayıtta · medyan 210 sn · %90 210 sn · '
+                      'en yüksek 210 sn · 60 sn üstü 1 · 120 sn üstü 1 kayıt', text)
+        self.assertIn('kesin kanıt değildir. PARTICIPANTS = lig takım listesi yanıtları.', text)
+
+    def test_lead_figures_over_several_records(self):
+        def record(lead):
+            return dict(created_at_utc=1000, input_clocks=[
+                dict(url='u', document_sha256='d', observed_at_utc=700, ingested_at_utc=700),
+                dict(provider='ESPN', source_url=cmd_url('scoreboard?d=1'), observed_at_utc=700 + lead)])
+        keyed = [(i, record(lead)) for i, lead in enumerate((10, 20, 200))]
+        lead = cmd.summarise('NBA', keyed, {}, {i: cmd.REPORT for i, _ in keyed})[cmd.REPORT]['lead']
+        self.assertEqual(lead, dict(records=3, median=20, p90=200, max=200, over={60: 1, 120: 1}))
+
+    def test_only_the_exact_participant_shape_is_labelled_participants(self):
+        base = dict(url='u', document_sha256='d', observed_at_utc=990, ingested_at_utc=990)
+        self.assertEqual(cmd._stage(base), 'PARTICIPANTS')
+        for odd in (dict(base, extra=1), {k: v for k, v in base.items() if k != 'url'}, dict(base, provider=None)):
+            with self.subTest(keys=sorted(odd)):
+                self.assertEqual(cmd._stage(odd), 'OTHER')
+
+    def test_ties_and_single_stage_records_are_reported_not_guessed(self):
+        tie = dict(created_at_utc=1000, input_clocks=[
+            dict(provider='ESPN', source_url=cmd_url('scoreboard?d=1'), observed_at_utc=900),
+            dict(provider='EUROLEAGUE_LIVE', source_url='x', observed_at_utc=900),
+            dict(provider='ESPN', source_url=cmd_url('summary?event=1'), observed_at_utc=950)])
+        m = cmd.measure(tie)
+        self.assertEqual((m['oldest'], m['lead']), ('EUROLEAGUE_LIVE+FIXTURE_LOOKUP', 50))
+        single = dict(created_at_utc=1000, input_clocks=[dict(provider='EUROLEAGUE_LIVE', observed_at_utc=990)])
+        report = cmd.summarise('EUROLEAGUE', [('k', single)], {}, {'k': cmd.REPORT})
+        self.assertIsNone(report[cmd.REPORT]['lead'])
+        self.assertIn('hesaplanamadı (kayıtlarda tek aşama var)', cmd.render(report))
 
     def test_release_lines_are_capped(self):
         figures = dict(measured=10, span=dict(median=10, p90=10, max=10), narrowest_margin=290,
