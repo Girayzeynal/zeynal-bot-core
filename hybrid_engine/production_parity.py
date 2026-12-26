@@ -421,6 +421,8 @@ def install(app):
     app.add_handler(core_guard_handler())
     from hybrid_engine.simulation_replay_command import command_handler as simulation_replay_handler
     app.add_handler(simulation_replay_handler())
+    from hybrid_engine.analysis_timing_command import command_handler as analysis_timing_handler
+    app.add_handler(analysis_timing_handler())
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("result", result_command))
