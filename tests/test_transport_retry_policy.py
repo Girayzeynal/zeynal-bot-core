@@ -143,15 +143,15 @@ class RenderTests(TestCase):
 
 
 class UserAgentTests(TestCase):
-    def test_every_source_request_carries_the_honest_user_agent(self):
+    def test_source_requests_keep_the_library_default_user_agent(self):
+        # A custom User-Agent (#293) made ESPN answer HTTP 403 to every /analyze on
+        # 2026-12-27, so fetch_document sends no headers of its own.
         response = Mock(status_code=403, headers={})
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         with patch('requests.get', return_value=response) as get:
             season_archive_collect.fetch_document('ESPN', 'https://example.invalid/x')
-        self.assertEqual(get.call_args.kwargs['headers'], {'User-Agent': season_archive_collect.USER_AGENT})
-        self.assertEqual(season_archive_collect.USER_AGENT,
-                         'ZeynalBot/1.0 (personal non-commercial basketball analysis)')
-        self.assertNotIn('Mozilla', season_archive_collect.USER_AGENT)
+        self.assertNotIn('headers', get.call_args.kwargs)
+        self.assertFalse(hasattr(season_archive_collect, 'USER_AGENT'))
         self.assertFalse(get.call_args.kwargs['allow_redirects'])
         get.assert_called_once()                                          # fetch_document itself never retries
