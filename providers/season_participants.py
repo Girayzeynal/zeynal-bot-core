@@ -152,13 +152,20 @@ def _historical_nba_directory(year,documents,fetcher):
     return dict(payload=p,sha256=digest(p))
 
 
+# A cached participant snapshot is reused for at most this many seconds. Its source receipts
+# count toward the 300 s freshness limit every /analyze applies to its oldest input
+# (verified_analysis, LiveAnalysisLedger.commit); a 300 s cache could spend the whole limit
+# on its own. 60 s leaves at least 240 s for the analysis itself.
+CACHE_SECONDS=60
+
+
 class SeasonParticipantProvider:
     def __init__(self,fetcher=fetch_document):
         self.fetcher=fetcher;self._cache={}
 
     def load(self,league,year):
         spec=resolve_league(league);key=(spec.code,year);now=int(time.time())
-        if key in self._cache and 0<=now-self._cache[key][0]<=300: return deepcopy(self._cache[key][1])
+        if key in self._cache and 0<=now-self._cache[key][0]<=CACHE_SECONDS: return deepcopy(self._cache[key][1])
         urls=participant_urls(spec.code,year);documents={}
         for name,url in urls.items():
             r=self.fetcher(spec.provider,url)
@@ -172,3 +179,17 @@ class SeasonParticipantProvider:
         except (KeyError,TypeError,AttributeError) as exc: raise ParticipantSourceError('PARTICIPANT_SOURCE_SCHEMA_INVALID') from exc
         self._cache[key]=(int(time.time()),deepcopy(result))
         return result
+
+
+def bind_uncached_participants(service):
+    """Give the production analysis service a participant provider on its raw transport.
+
+    By default the provider fetches through VerifiedAnalyzeService.fetch, whose own cache keeps
+    documents for 240 s; a participant snapshot rebuilt from that cache carries the old receipts,
+    so shortening CACHE_SECONDS alone would not make them fresher. Bound to service.transport
+    (already wrapped for ESPN diagnostics by main.build_app), the receipts are at most
+    CACHE_SECONDS old. The documents, their validation and the model are unchanged.
+    """
+    provider=SeasonParticipantProvider(service.transport)
+    service.identity.participants=provider
+    return provider
