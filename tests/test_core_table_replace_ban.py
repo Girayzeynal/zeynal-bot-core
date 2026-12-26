@@ -14,9 +14,16 @@ REPLACE INTO, UPDATE OR REPLACE, and INSERT ... ON CONFLICT ... DO UPDATE.
 Any string that contains a REPLACE/DO UPDATE keyword fragment ("OR REPLACE",
 "REPLACE INTO", "DO UPDATE") without a complete statement naming a literal, unprotected
 table is also refused, so a statement split across variables cannot pass unseen.
-Non-mutating forms (plain INSERT, INSERT OR IGNORE, ON CONFLICT DO NOTHING) and REPLACE
-on a literal unprotected table stay allowed. Test-only: no schema, archive or production
-code is changed.
+Plain INSERT and REPLACE on a literal unprotected table stay allowed.
+
+INSERT OR IGNORE and INSERT ... ON CONFLICT ... DO NOTHING are allowed on other tables but
+refused on a protected table (or a non-literal one): since the core guard's BEFORE INSERT
+triggers (hybrid_engine/core_table_guard.py) are live, they no longer skip an existing key
+silently, they abort with IMMUTABLE_* (shown below). A writer relying on them would fail at
+run time; the scan says so first. The guard test that demonstrates exactly this is the one
+allowed place (GUARD_DEMONSTRATIONS). No keyword-fragment rule for these two forms: unlike
+REPLACE they cannot overwrite a sealed row, so prose mentioning them is not refused.
+Test-only: no schema, archive or production code is changed.
 
 A REPLACE/UPSERT statement whose text has any non-literal part is refused as well, even
 inside VALUES(...): interpolated text can close the statement and add another (e.g.
@@ -47,6 +54,9 @@ DYNAMIC = '\x00'                                   # stands for any non-literal 
 IDENTIFIER = re.compile(r'["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?$')
 REPLACE_FORMS = re.compile(r'\b(INSERT\s+OR\s+REPLACE\s+INTO|REPLACE\s+INTO|UPDATE\s+OR\s+REPLACE)\s+(\S*)', re.I)
 FRAGMENT = re.compile(r'\bOR\s+REPLACE\b|\bREPLACE\s+INTO\b|\bDO\s+UPDATE\b', re.I)
+IGNORE_FORMS = re.compile(r'\b(INSERT\s+OR\s+IGNORE\s+INTO)\s+(\S*)', re.I)
+UPSERT_NOTHING = re.compile(r'\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\S*?)[\s(][^;]*?\bON\s+CONFLICT\b[^;]*?\bDO\s+NOTHING\b',
+                            re.I | re.S)
 UPSERT_UPDATE = re.compile(r'\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\S*?)[\s(][^;]*?\bON\s+CONFLICT\b[^;]*?\bDO\s+UPDATE\b',
                            re.I | re.S)
 
@@ -81,6 +91,12 @@ def _scan_text(text, lineno, found):
     for match in UPSERT_UPDATE.finditer(text):
         spans.append(match.span())
         found.add((lineno, 'ON CONFLICT DO UPDATE', _target(match.group(1))))
+    # Skip-on-conflict forms: reported (protected or non-literal targets become violations),
+    # but they are not REPLACE spans, so they neither trigger nor clear the rules below.
+    for match in IGNORE_FORMS.finditer(text):
+        found.add((lineno, 'INSERT OR IGNORE INTO', _target(match.group(2))))
+    for match in UPSERT_NOTHING.finditer(text):
+        found.add((lineno, 'ON CONFLICT DO NOTHING', _target(match.group(1))))
     # Any non-literal part of a REPLACE/UPSERT statement's text is refused, wherever it is:
     # interpolated text (even inside VALUES(...)) can close the statement and add another
     # (e.g. through executescript()). Values must be bound as parameters: the SQL text
@@ -138,6 +154,26 @@ def python_files(root=ROOT, pattern='*.py'):
             yield path
 
 
+# The one place a skip-on-conflict form on a core table is expected: the guard test proving it aborts.
+GUARD_DEMONSTRATIONS = {('tests/test_core_table_guard.py',
+                         'test_existing_key_is_refused_whatever_the_plain_or_ignore_clause')}
+SKIP_FORMS = {'INSERT OR IGNORE INTO', 'ON CONFLICT DO NOTHING'}
+
+
+def _demonstration_lines(relative, source):
+    tree = ast.parse(source)
+    return [range(n.lineno, n.end_lineno + 1) for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and (relative, n.name) in GUARD_DEMONSTRATIONS]
+
+
+def repository_violations(relative, source):
+    """violations() for one repository file, minus skip-on-conflict forms on a literal core table
+    inside the single guard demonstration function. REPLACE/UPSERT stays forbidden there too."""
+    allowed = _demonstration_lines(relative, source)
+    return [v for v in violations(source)
+            if not (v[1] in SKIP_FORMS and v[2] != 'DYNAMIC_TABLE_NAME' and any(v[0] in r for r in allowed))]
+
+
 class RepositoryScanTests(TestCase):
     def test_no_module_writes_a_protected_table_with_replace(self):
         found = []
@@ -146,7 +182,8 @@ class RepositoryScanTests(TestCase):
                 source = path.read_text(encoding='utf-8')
             except UnicodeDecodeError:
                 continue
-            found.extend((str(path.relative_to(ROOT)), *v) for v in violations(source))
+            relative = str(path.relative_to(ROOT))
+            found.extend((relative, *v) for v in repository_violations(relative, source))
         for path in python_files(pattern='*.sql'):
             found.extend((str(path.relative_to(ROOT)), *v) for v in violations(path.read_text(encoding='utf-8'), sql=True))
         self.assertEqual(found, [], 'REPLACE-style write on an immutable archive table (or a non-literal table name)')
@@ -161,6 +198,30 @@ class RepositoryScanTests(TestCase):
         self.assertIn(('INSERT OR REPLACE INTO', 'jobs'), seen.get('dynamic_scheduler.py', set()))
         self.assertTrue({('INSERT OR REPLACE INTO', 'observations'), ('INSERT OR REPLACE INTO', 'checkpoints')}
                         <= seen.get('hybrid_engine/runtime_stage_state.py', set()))
+        # Skip-on-conflict writes on other tables are parsed and allowed too.
+        self.assertIn(('INSERT OR IGNORE INTO', 'delivery_events'), seen.get('telegram_delivery.py', set()))
+        self.assertIn(('INSERT OR IGNORE INTO', 'predictions'), seen.get('prediction_ledger.py', set()))
+        self.assertIn(('ON CONFLICT DO NOTHING', 'live_analysis_snapshots'), seen.get('tests/test_core_table_guard.py', set()))
+
+    def test_the_guard_demonstration_allowance_is_exactly_one_function(self):
+        path = ROOT / 'tests/test_core_table_guard.py'
+        source = path.read_text(encoding='utf-8')
+        self.assertEqual(len(_demonstration_lines('tests/test_core_table_guard.py', source)), 1)
+        # The same statement anywhere else in that file is a violation.
+        relative = 'tests/test_core_table_guard.py'
+        self.assertEqual(repository_violations(relative, source), [])
+        moved = source + '\n\ndef elsewhere(db):\n    db.execute("INSERT OR IGNORE INTO live_analysis_snapshots VALUES(?)")\n'
+        self.assertEqual([v[1:] for v in repository_violations(relative, moved)],
+                         [('INSERT OR IGNORE INTO', 'live_analysis_snapshots')])
+        # Inside the demonstration function: REPLACE and a non-literal table stay forbidden.
+        inside = ('def test_existing_key_is_refused_whatever_the_plain_or_ignore_clause(db, t):\n'
+                  '    db.execute("REPLACE INTO live_analysis_snapshots VALUES(?)")\n'
+                  '    db.execute(f"INSERT OR IGNORE INTO {t} VALUES(?)")\n'
+                  '    db.execute("INSERT OR IGNORE INTO live_analysis_snapshots VALUES(?)")\n')
+        self.assertEqual(sorted(v[1:] for v in repository_violations(relative, inside)),
+                         [('INSERT OR IGNORE INTO', 'DYNAMIC_TABLE_NAME'), ('REPLACE INTO', 'live_analysis_snapshots')])
+        # The allowance is bound to that file: the same function name elsewhere earns nothing.
+        self.assertEqual(len(repository_violations('other.py', inside)), 3)
 
 
 class ScannerTests(TestCase):
@@ -188,6 +249,13 @@ class ScannerTests(TestCase):
             'dynamic_inside_values_f_string': 'sql = f"INSERT OR REPLACE INTO jobs VALUES({placeholders})"',
             'dynamic_inside_values_concatenated': 'sql = "INSERT OR REPLACE INTO jobs VALUES(" + marks + ")"',
             'values_injection_via_executescript': ('db.executescript("INSERT OR REPLACE INTO jobs VALUES(" + suffix)'),
+            'insert_or_ignore_core': 'db.execute("INSERT OR IGNORE INTO live_analysis_commit_receipts VALUES(?,?,?,?,?)")',
+            'do_nothing_core': ('db.execute("INSERT INTO live_analysis_snapshots VALUES(?,?,?,?,?,?) '
+                                'ON CONFLICT(league,fixture_id,model_digest) DO NOTHING")'),
+            'do_nothing_core_no_target': ('db.execute("INSERT INTO verified_analysis_results VALUES(?,?,?,?,?) '
+                                          'ON CONFLICT DO NOTHING")'),
+            'insert_or_ignore_quoted_core': "db.execute('INSERT OR IGNORE INTO \"verified_analysis_results\" VALUES(?)')",
+            'insert_or_ignore_dynamic_table': 'db.execute(f"INSERT OR IGNORE INTO {table} VALUES(?)")',
         }
         for name, source in cases.items():
             with self.subTest(name):
@@ -196,9 +264,9 @@ class ScannerTests(TestCase):
     def test_allowed_forms_pass(self):
         cases = {
             'plain_insert': 'db.execute("INSERT INTO verified_analysis_results VALUES(?,?,?,?,?)")',
-            'insert_or_ignore': 'db.execute("INSERT OR IGNORE INTO live_analysis_commit_receipts VALUES(?,?,?,?,?)")',
-            'do_nothing': ('db.execute("INSERT INTO live_analysis_snapshots VALUES(?,?,?,?,?,?) '
-                           'ON CONFLICT(league,fixture_id,model_digest) DO NOTHING")'),
+            'insert_or_ignore_other_table': 'db.execute("INSERT OR IGNORE INTO delivery_events VALUES(?,?,?)")',
+            'do_nothing_other_table': 'db.execute("INSERT INTO stages VALUES(?,?) ON CONFLICT(name) DO NOTHING")',
+            'ignore_prose': '"""Duplicates are ignored; on conflict we do nothing to the archive."""',
             'replace_other_table': 'db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?)")',
             'two_safe_statements': 'sql = "INSERT OR REPLACE INTO jobs VALUES(?); REPLACE INTO state VALUES(?)"',
             'safe_literal_concatenation': 'sql = "INSERT OR REPLACE " + "INTO jobs VALUES(?)"',
