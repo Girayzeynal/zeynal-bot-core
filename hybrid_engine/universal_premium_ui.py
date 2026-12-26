@@ -79,6 +79,21 @@ _UPSTREAM = {
     "THE_ODDS_API": "THE_ODDS_API", "API.THE-ODDS-API.COM": "THE_ODDS_API",
     "IDDAA": "IDDAA", "SPORTSBOOKV2.IDDAA.COM": "IDDAA",
 }
+def _roster_rows(value):
+    """(dict rows, count of entries that are not dicts). A stored row of another shape is never
+    rendered and never dropped silently: the caller shows the count. A non-list container counts
+    as one invalid entry when it is not empty."""
+    if not isinstance(value, list):
+        return [], (1 if value else 0)
+    rows = [row for row in value if isinstance(row, dict)]
+    return rows, len(value) - len(rows)
+
+
+def _row_sources(value):
+    """Stored source names as text; a non-list value shows nothing rather than raising."""
+    return ", ".join(str(item) for item in value) if isinstance(value, list) else ""
+
+
 CARD_ROSTER_LIMIT = 8        # 5/5 card is one Telegram block; the paginated KADRO section shows every pre-signal
 CARD_HIDDEN_NAMES = 5
 _SUMMARY_MARKET_LABELS = {"TEK KAYNAK", "ÇOKLU KAYNAK DOĞRULANDI"}
@@ -134,7 +149,7 @@ def _delivered_inventory(snapshot):
         if provider:
             rows.append((_upstream(provider), "piyasa"))
     roster = snapshot.get("roster_evidence") or {}
-    for record in roster.get("records") or []:
+    for record in _roster_rows(roster.get("records"))[0]:
         if not isinstance(record, dict):
             continue
         named = isinstance(record.get("source"), str) and bool(record["source"].strip())
@@ -155,7 +170,7 @@ def _delivered_inventory(snapshot):
                 bad = True
         invalid += bad
     # Pre-signals are stored on the record but never reach the model: named separately.
-    for item in roster.get("pre_signals") or []:
+    for item in _roster_rows(roster.get("pre_signals"))[0]:
         for name in (item.get("sources") if isinstance(item, dict) and isinstance(item.get("sources"), list) else []):
             if isinstance(name, str):
                 rows.append((_upstream(name), "kadro ön sinyali"))
@@ -760,7 +775,7 @@ def _sections(snapshot, timeline_info):
     eligible = assessment.get("eligible") is True
     gate = "UYGUNLUK KAPISI: VERIFIED_PLAYER_INPUTS_ELIGIBLE" if eligible else "UYGUNLUK KAPISI: UNVERIFIED_NO_PLAYER_INPUTS"
     roster_packet = snapshot.get("roster_evidence") or {}
-    roster_observations = roster_packet.get("records") or []
+    roster_observations = _roster_rows(roster_packet.get("records"))[0]
     roster_source_line = ("Resmî kadro gözlemi: " + str(len(roster_observations))
                           + " kayıt · Kaynak durumu: " + str(roster_packet.get("status", "VERİ YOK"))
                           + " · Kaynak sayısı: " + str(roster_packet.get("source_count", 0)))
@@ -776,7 +791,7 @@ def _sections(snapshot, timeline_info):
     rotation_diag = diagnostics.get("rotation") or {}
     market_diag = diagnostics.get("market") or {}
     maturity = roster_diag.get("evidence_maturity") or {}
-    pre_signals = roster_packet.get("pre_signals") or []
+    pre_signals, invalid_signals = _roster_rows(roster_packet.get("pre_signals"))
     roster += ("\nÖn sinyal havuzu: " + str(len(pre_signals))
                + " | " + html.escape(str(maturity.get("status", "VERİ YOK")))
                + " | " + html.escape(str(maturity.get("tier", "NO_OBSERVATION")))
@@ -787,9 +802,11 @@ def _sections(snapshot, timeline_info):
             + " (" + html.escape(str(team_label)) + ")"
                    + " | " + html.escape(str(item.get("status") or "DURUM YOK"))
                    + " | " + html.escape(str(item.get("source_status") or "ÖN SİNYAL"))
-                   + " | kaynak " + html.escape(", ".join(item.get("sources") or []))
-                   + " | Δt " + str(item.get("delta_seconds", "VERİ YOK")) + " sn"
+                   + " | kaynak " + html.escape(_row_sources(item.get("sources")))
+                   + " | Δt " + html.escape(str(item.get("delta_seconds", "VERİ YOK"))) + " sn"
                    + " | model etkisi YOK")
+    if invalid_signals:
+        roster += f"\nGeçersiz biçimli ön sinyal kaydı: {invalid_signals} · gösterilmedi, sayılmadı · model etkisi YOK"
     roster += ("\nÖn sinyaller ayrı inceleme kuyruğunda tutulur; S1/S2/S0_CAL uygunluk bayraklarına otomatik terfi etmez. "
                "Teyitli oyuncu kimliği, resmî saat, rotasyon ve kalibrasyon kapıları korunur.")
     rejected_team_rows = roster_diag.get("cross_team_rejected_count")
@@ -1007,7 +1024,8 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     card4.append("LEAN — PLAY DEĞİL · NOT_CALIBRATED")
 
     assessment=snapshot.get("player_input_assessment") or {};roster=snapshot.get("roster_evidence") or {}
-    records=roster.get("records") or [];pre_signals=roster.get("pre_signals") or []
+    records,invalid_records=_roster_rows(roster.get("records"))
+    pre_signals,invalid_signals=_roster_rows(roster.get("pre_signals"))
     card5=["<b>5/5 · 🏥 KADRO / SAKATLIK / KALİBRASYON</b>","Oyuncu uygunluğu: "+html.escape(str(assessment.get("status","UNVERIFIED_NO_PLAYER_INPUTS")))]
     listed=0
     # A record repeating any pre-signal (shown or not) is not a separate entry.
@@ -1016,7 +1034,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     for item in pre_signals[:CARD_ROSTER_LIMIT]:
         player=str(item.get("player") or "Oyuncu kimliği yok")
         status=str(item.get("status") or "DURUM YOK").upper()
-        sources=", ".join(item.get("sources") or []) or "VERİ YOK"
+        sources=_row_sources(item.get("sources")) or "VERİ YOK"
         source_status=str(item.get("source_status") or "ÖN SİNYAL")
         team_label=item.get("team_abbreviation") or item.get("team_name") or "TAKIM BİLİNMİYOR"
         card5.append("Ön Sinyal · "+html.escape(player)+" ("+html.escape(str(team_label))+") · "+html.escape(status)
@@ -1050,6 +1068,9 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         if skipped_records:
             parts.append(f"kart sınırı nedeniyle gösterilmeyen kadro kaydı: {skipped_records}")
         card5.append(" · ".join(parts)+" · model etkisi YOK")
+    if invalid_signals or invalid_records:
+        card5.append("Geçersiz biçimli kayıt gösterilmedi: ön sinyal "+str(invalid_signals)
+                     +" · kadro "+str(invalid_records)+" · model etkisi YOK")
     adjustment=layer.get("injury_rotation") or {}
     effects=[]
     for side in ("home","away"):
