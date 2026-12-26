@@ -17,17 +17,12 @@ from season_archive_inventory import archive_catalog, _hash
 from providers.espn_identity_audit import audit_scoreboard_identity
 
 
-# An honest, stable identification (RFC 9110 §10.1.5), not a browser imitation.
-USER_AGENT = 'ZeynalBot/1.0 (personal non-commercial basketball analysis)'
-
-
 def fetch_document(provider, url):
     import requests
     receipt = dict(provider=provider, source_url=url)
     began = time.monotonic()
     try:
-        with requests.get(url, headers={'User-Agent': USER_AGENT}, timeout=(3, 10), stream=True,
-                          allow_redirects=False) as response:
+        with requests.get(url, timeout=(3, 10), stream=True, allow_redirects=False) as response:
             receipt['http_status'] = response.status_code
             if response.status_code != 200:
                 receipt['status'] = {401: 'SOURCE_ACCESS_DENIED', 403: 'SOURCE_ACCESS_DENIED',
