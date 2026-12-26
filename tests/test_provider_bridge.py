@@ -56,6 +56,7 @@ class FakeProvider:
         self.calls = []
         self.document = priced_event()
         self.fail = None
+        self.balance = None     # x-requests-remaining override; None keeps the receipt's 50
         self.games = [dict(id=123, date=iso(SNAPSHOT['fixture_start_utc']),
                            league=dict(id=12, season='2026-2027'), status=dict(short='NS'),
                            teams=dict(home=dict(id=20, name=SNAPSHOT['home']['official_name']),
@@ -75,7 +76,10 @@ class FakeProvider:
                         dict(errors=[], response=dict(games=dict(played=dict(all=10)),
                             team=dict(id=int(parse_qs(urlsplit(url).query)['team'][0])),
                             league=dict(id=12, season='2026-2027'))))
-        return receipt(document, provider, url)
+        result = receipt(document, provider, url)
+        if self.balance is not None:
+            result['quota'] = {'x-requests-remaining': self.balance}
+        return result
 
 
 class CredentialsTests(unittest.TestCase):
@@ -359,6 +363,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(r['providers']['API_BASKETBALL']['status'], 'EXACT_FIXTURE_MATCH_REQUIRED')
 
     def test_only_explicit_extra_market_optin_increases_request(self):
+        self.fake.balance = 10000          # ample credits: this test is about the requested markets
         self.bridge.collect(SNAPSHOT)
         url = next(u for p,u in self.fake.calls if '/odds?' in u)
         self.assertEqual(parse_qs(urlsplit(url).query)['markets'], ['h2h,spreads,totals'])
@@ -367,6 +372,14 @@ class BridgeTests(unittest.TestCase):
         self.bridge.collect(SNAPSHOT)
         url = [u for p,u in self.fake.calls if '/odds?' in u][-1]
         self.assertIn('alternate_totals', url)
+
+    def test_extra_markets_beyond_the_daily_credit_share_are_refused_locally(self):
+        self.bridge.collect(SNAPSHOT)                      # 3 credits; the provider reports 50 left
+        sent = len([u for p, u in self.fake.calls if '/odds?' in u])
+        self.bridge.extended = True                        # 12 markets x 1 region would exceed today's share
+        report = self.bridge.collect(SNAPSHOT)
+        self.assertEqual(len([u for p, u in self.fake.calls if '/odds?' in u]), sent)
+        self.assertEqual(report['providers']['THE_ODDS_API']['status'], 'LOCAL_DAILY_REQUEST_BUDGET')
 
     def test_fresh_cached_receipts_are_not_retimed(self):
         a = self.bridge.collect(SNAPSHOT)

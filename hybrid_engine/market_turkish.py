@@ -46,6 +46,7 @@ MESSAGES={
  'DEACTIVATED_KEY':'Sağlayıcı API anahtarını devre dışı bildirdi',
  'EXCEEDED_FREQ_LIMIT':'Sağlayıcı saniyelik istek sınırını aşıldı bildirdi',
  'LOCAL_DAILY_REQUEST_BUDGET':'Yerel günlük istek sınırına ulaşıldı',
+ 'LOCAL_DAILY_CREDIT_SHARE':'Yerel günlük kredi payı doldu (aylık ücretsiz kredi günlere bölünür)',
  'PROVIDER_TIME_BUDGET':'Kaynak sorgusu için süre sınırına ulaşıldı',
  'PROVIDER_NETWORK_OR_RESPONSE_ERROR':'Kaynağa erişilemedi veya yanıt doğrulanamadı',
  'PROVIDER_REPORTED_ERROR':'Sağlayıcı hata bildirdi',
