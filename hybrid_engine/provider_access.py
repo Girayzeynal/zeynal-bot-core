@@ -4,11 +4,14 @@ Keys are sent only to fixed HTTPS origins in headers. This module never reads
 Fly secrets, production .env files, or Telegram credentials. Provider documents
 are additional observations, never edits to an issued forecast.
 """
+import calendar
 from copy import deepcopy
+from datetime import datetime, timezone
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import threading
 import time
@@ -37,6 +40,14 @@ PRIVATE_FILE = '.zeynal-test-providers.env'
 # reserves the right to cut access for abuse). A 401 without one of these documented codes
 # does not qualify either.
 FALLBACK_ALLOWED_CODES = frozenset({'INVALID_KEY', 'DEACTIVATED_KEY'})
+# The Odds API charges markets x regions credits for odds; sports and events lists are free.
+# The free plan's monthly credits are spread over the days left in the UTC month (the plan
+# resets on the 1st), so a busy day cannot spend the rest of the month. The share is kept in
+# memory: after a restart the first odds response's x-requests-remaining header tells the
+# true balance again. A blocked call is answered locally as LOCAL_DAILY_REQUEST_BUDGET with
+# provider_error_code LOCAL_DAILY_CREDIT_SHARE, so the record tells it from the request cap.
+LOCAL_BUDGET_CODES = frozenset({'LOCAL_DAILY_CREDIT_SHARE'})
+ODDS_CREDIT_PATH = re.compile(r'/v4/sports/[^/]+/(?:events/[^/]+/)?odds/?')
 
 
 def credentials(env=None, path=None):
@@ -166,6 +177,21 @@ def _next_utc_day(now):
     return (now//86400+1)*86400
 
 
+def odds_credit_cost(provider, path, params):
+    """Credits an Odds API request would cost (markets x regions); 0 for free endpoints."""
+    if provider != 'THE_ODDS_API' or not ODDS_CREDIT_PATH.fullmatch(path):
+        return 0
+    params = params or {}
+    markets = [m for m in str(params.get('markets', 'h2h')).split(',') if m.strip()]
+    regions = [r for r in str(params.get('regions', '')).split(',') if r.strip()]
+    return max(1, len(markets))*max(1, len(regions))
+
+
+def days_left_in_utc_month(now):
+    day = datetime.fromtimestamp(now, timezone.utc)
+    return calendar.monthrange(day.year, day.month)[1]-day.day+1
+
+
 class ProviderAccess:
     """Per-process quota budget, positive cache, and failure cooldown; no retries."""
     def __init__(self, keys, *, fallback_keys=None, getter=get_document, clock=time.time, max_calls=24):
@@ -183,6 +209,8 @@ class ProviderAccess:
         self.quota_recheck_at = {}
         self.quota_reason = {}
         self.calls = {}
+        # provider -> [UTC day, credits remaining at the day's first odds request, credits spent]
+        self.credit_day = {}
         self.lock = threading.Lock()
 
     def __repr__(self):
@@ -199,8 +227,23 @@ class ProviderAccess:
             return {p:dict(configuration=state,local_calls_today=self.calls.get((p,now//86400),0),
                 local_daily_limit=self.max_calls,local_counter_resets_at_utc=(now//86400+1)*86400,
                 provider_reported_remaining=self.remaining.get(p),cooldown_until_utc=self.cooldown.get(p),
-                quota_recheck_at_utc=self.quota_recheck_at.get(p),quota_reason=self.quota_reason.get(p))
+                quota_recheck_at_utc=self.quota_recheck_at.get(p),quota_reason=self.quota_reason.get(p),
+                **self._credit_status(p,now))
                 for p,state in self.configuration().items()}
+
+    def _credit_status(self, provider, now):
+        share = self._daily_credit_share(provider, now, create=False)
+        return {} if share is None else dict(daily_credit_share=share[0], credits_spent_today=share[1])
+
+    def _daily_credit_share(self, provider, now, *, create=True):
+        """(share, spent) for today, or None while the balance is unknown."""
+        state = self.credit_day.get(provider)
+        if not state or state[0] != now//86400:
+            remaining = self.remaining.get(provider)
+            if remaining is None or not create:
+                return None
+            state = self.credit_day[provider] = [now//86400, remaining, 0]
+        return -(-state[1]//days_left_in_utc_month(now)), state[2]
 
     def get(self, provider, path, params=None, *, ttl=120, deadline=None):
         if provider not in ORIGINS or not path.startswith('/') or '..' in path or '?' in path or '#' in path:
@@ -232,6 +275,12 @@ class ProviderAccess:
             budget_key = (provider, now//86400)
             if self.calls.get(budget_key, 0) >= self.max_calls:
                 return dict(status='LOCAL_DAILY_REQUEST_BUDGET')
+            cost = odds_credit_cost(provider, path, params)
+            share = self._daily_credit_share(provider, now) if cost else None
+            if share is not None and share[1]+cost > share[0]:
+                return dict(status='LOCAL_DAILY_REQUEST_BUDGET', provider_error_code='LOCAL_DAILY_CREDIT_SHARE',
+                            daily_credit_share=share[0], credits_spent_today=share[1], credit_cost=cost,
+                            resets_at_utc=_next_utc_day(now))
             timeout = min(3., deadline-self.clock()) if deadline is not None else 3.
             if timeout <= .05:
                 return dict(status='PROVIDER_TIME_BUDGET')
@@ -278,6 +327,16 @@ class ProviderAccess:
                 for name in ('x-requests-remaining','x-ratelimit-requests-remaining'):
                     if name in result.get('quota', {}):
                         self.remaining[provider] = result['quota'][name]
+                if cost and provider in self.remaining:
+                    # Only a balance the provider reported is shared out; without one there is
+                    # no share to keep (never an assumed balance).
+                    used = result.get('quota', {}).get('x-requests-last', cost)
+                    state = self.credit_day.get(provider)
+                    if not state or state[0] != now//86400:
+                        # The balance was unknown before this call: today's start is what was
+                        # left plus what this call used.
+                        state = self.credit_day[provider] = [now//86400, self.remaining[provider]+used, 0]
+                    state[2] += used
                 if self.remaining.get(provider, 1) <= 0:
                     self.quota_recheck_at[provider] = _next_utc_day(now)
                     self.quota_reason[provider] = 'PROVIDER_REPORTED_ZERO_REMAINING'

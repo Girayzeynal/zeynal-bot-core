@@ -595,9 +595,10 @@ def _provider_label(status, error_code):
     The Odds API answers HTTP 401 both for a bad key and for an exhausted credit balance;
     the status class alone (AUTHENTICATION_FAILED) would misstate the second. Only fixed,
     documented codes are shown (never provider text); otherwise the status is unchanged."""
-    from hybrid_engine.provider_access import PROVIDER_ERROR_CODES
+    from hybrid_engine.provider_access import LOCAL_BUDGET_CODES, PROVIDER_ERROR_CODES
     from hybrid_engine.market_turkish import message
-    if (error_code in PROVIDER_ERROR_CODES or error_code == "PROVIDER_REPORTED_ZERO_REMAINING") and error_code != status:
+    if (error_code in PROVIDER_ERROR_CODES or error_code in LOCAL_BUDGET_CODES
+            or error_code == "PROVIDER_REPORTED_ZERO_REMAINING") and error_code != status:
         return str(error_code) + " · " + message(error_code)
     return status
 

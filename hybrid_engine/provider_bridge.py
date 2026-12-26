@@ -38,8 +38,9 @@ def _provider_access_failure(receipt, operation):
     # A documented provider code (e.g. OUT_OF_USAGE_CREDITS) explains the HTTP status;
     # it is listed first so the existing diagnostics show it as the step error.
     native_code = (receipt or {}).get("provider_error_code")
-    from hybrid_engine.provider_access import PROVIDER_ERROR_CODES
-    if native_code in PROVIDER_ERROR_CODES or native_code == 'PROVIDER_REPORTED_ZERO_REMAINING':
+    from hybrid_engine.provider_access import LOCAL_BUDGET_CODES, PROVIDER_ERROR_CODES
+    if (native_code in PROVIDER_ERROR_CODES or native_code in LOCAL_BUDGET_CODES
+            or native_code == 'PROVIDER_REPORTED_ZERO_REMAINING'):
         result["error_codes"] = [native_code, status]
     http_status = (receipt or {}).get("http_status")
     retry_after = (receipt or {}).get("retry_after_seconds")
