@@ -31,6 +31,12 @@ PROVIDER_ERROR_CODES = frozenset({'MISSING_KEY', 'INVALID_KEY', 'DEACTIVATED_KEY
 QUOTA_HEADERS = ('x-requests-remaining', 'x-requests-used', 'x-requests-last',
                  'x-ratelimit-requests-remaining', 'x-ratelimit-requests-limit')
 PRIVATE_FILE = '.zeynal-test-providers.env'
+# A configured fallback key may replace the primary only when the provider says the primary
+# itself is unusable. Never for spent credits or rate limits: that would move the free quota to
+# a second key (API-Sports' terms forbid multiple accounts for the free limit; The Odds API
+# reserves the right to cut access for abuse). A 401 without one of these documented codes
+# does not qualify either.
+FALLBACK_ALLOWED_CODES = frozenset({'INVALID_KEY', 'DEACTIVATED_KEY'})
 
 
 def credentials(env=None, path=None):
@@ -239,6 +245,9 @@ class ProviderAccess:
                 fallback = self._fallback_keys.get(provider)
                 if not fallback:
                     result['auth_fallback_status'] = 'NO_APPROVED_FALLBACK_CONFIGURED'
+                elif result.get('provider_error_code') not in FALLBACK_ALLOWED_CODES:
+                    result['auth_fallback_status'] = ('FALLBACK_NOT_ALLOWED_FOR_' +
+                                                      (result.get('provider_error_code') or 'UNDOCUMENTED_401'))
                 elif fallback == self._keys[provider]:
                     result['auth_fallback_status'] = 'FALLBACK_KEY_EQUALS_PRIMARY'
                 elif provider in self._fallback_attempted:
