@@ -9,7 +9,7 @@ import season_archive_collect
 
 SCOREBOARD = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261226'
 SUMMARY = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event='
-OK = dict(status='DOCUMENT_RECEIVED', document={})
+OK = dict(status='DOCUMENT_RECEIVED', document={'events': []})   # a valid scoreboard with no games
 
 
 class Source:

@@ -8,12 +8,19 @@ RETRY_WINDOW_SECONDS from the scope start: every receipt counts toward the 300 s
 limit (verified_analysis, LiveAnalysisLedger.commit). 120 s = 300 - 60 (a cached participant
 snapshot, providers/season_participants.CACHE_SECONDS) - 15 (one request's total limit) - 34
 (longest measured last-receipt-to-write, /sure_olcumu) - about 70 s of margin.
+
+A received ESPN or EuroLeague document is also checked against its shadow schema contract
+(source_schema_contract). A missing or wrongly typed required field adds one SCHEMA_DRIFT
+row naming the source, the contract and the field; the receipt is returned unchanged and
+the analysis is never stopped by it.
 """
 from contextvars import ContextVar
 import random
 import re
 import threading
 import time
+
+from source_schema_contract import schema_drift
 
 _active_failures=ContextVar("zeynal_analysis_transport_failures",default=None)
 _active_scope=ContextVar("zeynal_analysis_transport_scope",default=None)
@@ -100,6 +107,18 @@ def capture_failure(provider,url,receipt,retry=None):
     rows.append(item)
 
 
+def capture_schema_drift(provider,url,receipt):
+    rows=_active_failures.get()
+    if rows is None:
+        return
+    found=schema_drift(provider,url,receipt)
+    if found is None:
+        return
+    rows.append({"provider":provider,"stage":_stage(url) if provider=="ESPN" else found["contract"],
+                 "error_code":"SCHEMA_DRIFT","schema_contract":found["contract"],
+                 "schema_path":found["path"],"schema_failures":found["count"]})
+
+
 def wrap_transport(fetcher):
     def call(provider,url,retry=None):
         try:
@@ -116,16 +135,42 @@ def wrap_transport(fetcher):
             time.sleep(random.uniform(*RETRY_PAUSE_SECONDS))
             receipt=call(provider,url,decision)
         capture_failure(provider,url,receipt,decision)
+        capture_schema_drift(provider,url,receipt)
         return receipt
     return observed
 
 
+_SCHEMA_PROVIDERS=("ESPN","EUROLEAGUE_LIVE")
+
+
+def _render_schema_drift(item):
+    contract,path,count=item.get("schema_contract"),item.get("schema_path"),item.get("schema_failures")
+    if (type(contract) is not str or not re.fullmatch(r"[A-Z_]{1,40}",contract) or
+            type(path) is not str or not re.fullmatch(r"[A-Za-z0-9_$.\[\]()]{1,160}",path)):
+        return None
+    parts=([] if item["provider"]=="ESPN" else [item["provider"]])+[item["stage"],"SCHEMA_DRIFT",
+           "sözleşme "+contract,"alan "+path]
+    if type(count) is int and count>1:
+        parts.append(f"toplam {count} alan")
+    return " | ".join(parts)
+
+
+def diagnostic_label(item):
+    """The reply prefix: ESPN rows keep their established label."""
+    provider=item.get("provider") if isinstance(item,dict) else None
+    return "ESPN tanısı" if provider=="ESPN" else "Kaynak tanısı"
+
+
 def render_failure(item):
-    if not isinstance(item,dict) or item.get("provider")!="ESPN":
+    if not isinstance(item,dict):
         return None
     stage=item.get("stage")
     code=item.get("error_code")
     if type(stage) is not str or type(code) is not str:
+        return None
+    if code=="SCHEMA_DRIFT" and item.get("provider") in _SCHEMA_PROVIDERS:
+        return _render_schema_drift(item)
+    if item.get("provider")!="ESPN":
         return None
     parts=[stage,code]
     if type(item.get("http_status")) is int:
