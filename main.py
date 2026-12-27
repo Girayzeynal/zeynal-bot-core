@@ -15,7 +15,7 @@ from telegram_preflight import render_identity_preflight, render_service_preflig
 from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
-from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure
+from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure, diagnostic_label
 
 
 from aiohttp import web
@@ -154,7 +154,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if detail:
             # Only the sanitized stage/code/HTTP/exception-class label; never str(exc).
             await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.'
-                                            '\nESPN tanısı: '+detail)
+                                            '\n'+diagnostic_label(failures[-1])+': '+detail)
         else:
             await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.')
         return
@@ -164,7 +164,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         report["html"] = html.escape(render_service_preflight(report, date_str))
     detail=render_failure(failures[-1]) if failures else None
     if detail and report.get("status") == "ABSTAIN":
-        report["html"] = (report.get("html") or "Analiz kaydedilmedi.")+"\n"+html.escape("ESPN tanısı: "+detail)
+        report["html"] = (report.get("html") or "Analiz kaydedilmedi.")+"\n"+html.escape(diagnostic_label(failures[-1])+": "+detail)
     await reply_analysis(update,context,report,release_service)
     return
 
