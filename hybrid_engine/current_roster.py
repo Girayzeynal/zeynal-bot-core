@@ -29,6 +29,13 @@ from telegram_delivery import tsi
 
 TTL = 300
 MAX_BYTES = 8*1024*1024
+# Player model-input gate (PR-2). Official injury-report rows become model inputs only through
+# official_pdf_clock_verified. Until player data passes an out-of-sample test and an explicit
+# release, the clock flag is never granted, even when the official PDF is reachable and its title
+# verifies. Not an environment variable on purpose; changing it is a reviewed code change.
+PLAYER_MODEL_INPUT_ENABLED = False
+GATE_CLOSED_CODE = 'PLAYER_MODEL_GATE_CLOSED_BY_CODE'
+GATE_CLOSED_CANDIDATE_CODE = 'PLAYER_MODEL_GATE_CLOSED_CANDIDATE_WITHHELD'
 PREFIX = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/'
 NBA_COM_INJURY_URL = 'https://www.nba.com/players/injury-report'
 STATUS = {'Out': 'Oynamayacak', 'Questionable': 'Oynaması belirsiz', 'Doubtful': 'Oynaması zor',
@@ -443,8 +450,26 @@ def official_error_code(exc):
     return 'OFFICIAL_SCHEMA_OR_EXTRACTION_ERROR'
 
 
+def gate_candidates(records):
+    """Players OUT in both ESPN and the official report for the same team and player id.
+
+    The same pairing rule the model's candidate admission uses; rotation and eligibility gates are
+    not evaluated here, so this only says a candidate would have been formed, not that it would
+    have changed the score.
+    """
+    espn = {(str(r.get('team_id')), r.get('player_id')) for r in records
+            if r.get('source') == 'ESPN' and r.get('status') == 'Out' and r.get('player_id')}
+    return sum(1 for r in records if r.get('source') == 'NBA_OFFICIAL_PDF' and r.get('status') == 'Out'
+               and r.get('player_id') and (str(r.get('team_id')), r.get('player_id')) in espn)
+
+
 class CurrentRosterReview:
-    def __init__(self, directory, *, getter=native_get, extractor=pdf_extract, clock=time.time, report_archive=None):
+    def __init__(self, directory, *, getter=native_get, extractor=pdf_extract, clock=time.time, report_archive=None,
+                 player_model_input_enabled=PLAYER_MODEL_INPUT_ENABLED):
+        if type(player_model_input_enabled) is not bool:
+            raise ValueError('PLAYER_MODEL_GATE_FLAG')
+        # Production never passes this argument (a static test enforces it); tests open it explicitly.
+        self.player_model_input_enabled = player_model_input_enabled
         self.directory = local_path(directory); self.directory.mkdir(parents=True, exist_ok=True)
         self.getter = getter; self.extractor = extractor; self.clock = clock
         self.lock = threading.Lock(); self.cache = {}; self.sources = {}; self.cooldowns = {}
@@ -523,6 +548,7 @@ class CurrentRosterReview:
                 base['sources'].append({k: v for k, v in r.items() if k != 'body'})
                 base['espn_summary_status']='VERIFIED_EXACT_FIXTURE'
             stage='INDEX_FETCH'
+            title_verified=False; pdf_fetched=False; parsed_rows=0
             try:
                 explicit=None
                 try:
@@ -584,6 +610,7 @@ class CurrentRosterReview:
                     if explicit and pdf['body_sha256']!=explicit['pdf_sha256']:
                         raise ValueError('EXPLICIT_REPORT_BODY_CHANGED')
                     base['sources'].append({k: v for k, v in pdf.items() if k != 'body'})
+                    pdf_fetched=True
                     stage='PDF_ARCHIVE'
                     path = self.directory/('pdf-'+pdf['body_sha256']+'.pdf')
                     if not pdf['body'].startswith(b'%PDF-'): raise ValueError('INVALID_OFFICIAL_PDF')
@@ -596,11 +623,15 @@ class CurrentRosterReview:
                         with os.fdopen(fd, 'wb') as stream: stream.write(pdf['body']); stream.flush(); os.fsync(stream.fileno())
                     stage='PDF_EXTRACTION'
                     extraction = self.extractor(path, deadline=deadline)
+                    parsed_rows=len(extraction.get('rows',[])) if isinstance(extraction.get('rows'),list) else 0
                     if explicit or extraction.get('report_titles'):
                         from hybrid_engine.official_report_link import assert_report_title,reference
                         if explicit: reference(ref['source_url'],int(self.clock()))
                         assert_report_title(extraction,ref)
-                        base['official_pdf_clock_verified']=True
+                        title_verified=True
+                        base['official_pdf_title_verified']=True
+                        if self.player_model_input_enabled:
+                            base['official_pdf_clock_verified']=True
                     base['official_extraction_status'] = extraction['status']
                     base.update(official_stage=stage,official_code=extraction['status'],
                         official_parsed_rows=len(extraction.get('rows',[])),
@@ -627,6 +658,13 @@ class CurrentRosterReview:
                         base['records'].extend(official); base['rejected_rows'] += rejected
                         base.update(official_stage=stage,official_fixture_rows=len(official),
                             official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' if official else 'NO_MATCHING_OFFICIAL_ROWS')
+                    if title_verified and not self.player_model_input_enabled:
+                        # The sealed roster diagnostics copy official_code, so the gate is visible
+                        # there; the code it replaces is kept in this review record.
+                        candidates=gate_candidates(base['records'])
+                        base['official_code_before_gate']=base['official_code']
+                        base['official_code']=GATE_CLOSED_CANDIDATE_CODE if candidates else GATE_CLOSED_CODE
+                        base['gate_possible_candidates']=candidates
             except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
@@ -641,6 +679,17 @@ class CurrentRosterReview:
                             fallback=('NOT_ATTEMPTED_NON_403' if status==401 else
                                       'NO_VERIFIED_FALLBACK_USED')))
                 base['warnings'].append('OFFICIAL_REPORT_UNAVAILABLE_OR_UNVERIFIED')
+            # Three separate counts and one status keep a closed gate apart from an invalid source.
+            base.update(
+                player_model_gate=('OPEN_TEST_ONLY' if self.player_model_input_enabled else
+                                   'CLOSED_BY_CODE' if title_verified else
+                                   'PDF_UNVERIFIED' if pdf_fetched else
+                                   'PDF_HTTP_ERROR' if base.get('official_http_status') is not None else
+                                   'PDF_NOT_REACHED'),
+                official_rows_parsed=parsed_rows,
+                official_rows_title_verified=parsed_rows if title_verified else 0,
+                official_rows_withheld_by_gate=(parsed_rows if title_verified and
+                                                not self.player_model_input_enabled else 0))
             now = int(self.clock()); base['observed_at_utc'] = now
             base['valid_until_utc'] = min([context['fixture_start_utc'], now+TTL]+
                                          [s['observed_at_utc']+TTL for s in base['sources']])

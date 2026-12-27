@@ -602,6 +602,23 @@ def _provider_label(status, error_code):
         return str(error_code) + " · " + message(error_code)
     return status
 
+def _player_gate_line(roster_diag):
+    """Player model-input gate (PR-2): closed by code, apart from whether the source was valid."""
+    from hybrid_engine.current_roster import (PLAYER_MODEL_INPUT_ENABLED, GATE_CLOSED_CODE,
+                                              GATE_CLOSED_CANDIDATE_CODE)
+    code = roster_diag.get("official_code")
+    if code in (GATE_CLOSED_CODE, GATE_CLOSED_CANDIDATE_CODE):
+        rows = roster_diag.get("official_fixture_rows")
+        return ("\nOyuncu girdisi kapısı: KAPALI (kod) · resmî rapor doğrulandı; bu maçın "
+                + (str(rows) if type(rows) is int else "VERİ YOK") + " satırı modele alınmadı"
+                + (" · ESPN ve resmî raporda OUT eşleşmesi var: kapı açık olsaydı aday oluşacaktı"
+                   if code == GATE_CLOSED_CANDIDATE_CODE else "")
+                + " · skor etkisi YOK")
+    return ("\nOyuncu girdisi kapısı (bu sürüm): "
+            + ("AÇIK" if PLAYER_MODEL_INPUT_ENABLED is True else "KAPALI (kod)")
+            + " · resmî rapor satırları örneklem dışı test ve açık sürüm onayı olmadan modele giremez")
+
+
 def _sections(snapshot, timeline_info, live_provider_lines=(), live_audit_lines=()):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
@@ -831,7 +848,8 @@ def _sections(snapshot, timeline_info, live_provider_lines=(), live_audit_lines=
                + "\nResmî kaynak aşaması: " + html.escape(str(roster_diag.get("official_stage") or "NOT_RECORDED"))
                + " | kod: " + html.escape(str(roster_diag.get("official_code") or "YOK"))
                + " | HTTP: " + html.escape(str(roster_diag.get("official_http_status") or "YOK"))
-               + " | keşif: " + html.escape(str(roster_diag.get("official_discovery_mode") or "YOK")))
+               + " | keşif: " + html.escape(str(roster_diag.get("official_discovery_mode") or "YOK"))
+               + _player_gate_line(roster_diag))
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>" + roster_line
                + (official_lines if str(snapshot.get("league") or "").upper() == "NBA" else "")
                + "\nRotasyon: " + html.escape(str(rotation_diag.get("outcome", "NOT_RECORDED")))

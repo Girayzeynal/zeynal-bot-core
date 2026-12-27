@@ -126,15 +126,27 @@ class OfficialNbaComIndexFallbackTests(unittest.TestCase):
         self.assertTrue(allowed_url(NBA_COM_INJURY_URL))
         self.assertFalse(allowed_url(NBA_COM_INJURY_URL + "?unapproved=1"))
         with TemporaryDirectory() as tmp:
+            # Production default (PR-2): the player model-input gate is closed by code. The title
+            # still verifies, but the clock flag that admits official rows into the model is withheld.
             reviewer = CurrentRosterReview(Path(tmp)/"review", getter=getter,
                 extractor=extractor, clock=lambda:now)
             result = reviewer.review(context)
-        self.assertEqual(result["official_discovery_mode"], "NBA_COM_OFFICIAL_INDEX_FALLBACK")
-        self.assertTrue(result["latest_report_verified"])
-        self.assertEqual(result["official_report"]["source_url"], report_url)
-        self.assertTrue(result["official_pdf_clock_verified"])
-        self.assertEqual(result["index_failure"]["http_status"], 403)
-        self.assertEqual(result["index_failure"]["fallback"], "NBA_COM_OFFICIAL_INDEX")
+        with TemporaryDirectory() as tmp:
+            # Test-only open gate: the discovery path itself is unchanged and grants the flag.
+            opened = CurrentRosterReview(Path(tmp)/"review", getter=getter,
+                extractor=extractor, clock=lambda:now, player_model_input_enabled=True).review(context)
+        for item in (result, opened):
+            self.assertEqual(item["official_discovery_mode"], "NBA_COM_OFFICIAL_INDEX_FALLBACK")
+            self.assertTrue(item["latest_report_verified"])
+            self.assertEqual(item["official_report"]["source_url"], report_url)
+            self.assertTrue(item["official_pdf_title_verified"])
+            self.assertEqual(item["index_failure"]["http_status"], 403)
+            self.assertEqual(item["index_failure"]["fallback"], "NBA_COM_OFFICIAL_INDEX")
+        self.assertNotIn("official_pdf_clock_verified", result)
+        self.assertEqual(result["player_model_gate"], "CLOSED_BY_CODE")
+        self.assertEqual(result["official_code"], "PLAYER_MODEL_GATE_CLOSED_BY_CODE")
+        self.assertTrue(opened["official_pdf_clock_verified"])
+        self.assertEqual(opened["player_model_gate"], "OPEN_TEST_ONLY")
         self.assertIn(NBA_COM_INJURY_URL, calls)
         self.assertIn(report_url, calls)
         self.assertNotIn(old_day_url, calls)
