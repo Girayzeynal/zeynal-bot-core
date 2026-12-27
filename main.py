@@ -17,6 +17,7 @@ from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
 from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure, diagnostic_label
+from hybrid_engine.error_reporting import ErrorThrottle, record_outcome, report_delivery_failure, seal_result
 
 
 from aiohttp import web
@@ -155,6 +156,8 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error('Analysis service failed: %s',type(exc).__name__)
         detail=render_failure(failures[-1]) if failures else None
         _remember_analysis_failure(context,league,failures)
+        # The service raised: whether a seal was written cannot be confirmed from here.
+        record_outcome(context.application.bot_data,league,seal='UNVERIFIED',delivery='NOT_SENT_ANALYSIS_ERROR')
         if detail:
             # Only the sanitized stage/code/HTTP/exception-class label; never str(exc).
             await update.message.reply_text('Analiz sırasında dahili bir hata oluştu. Arşiv durumu doğrulanamadı.'
@@ -184,7 +187,17 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     detail=render_failure(failures[-1]) if failures else None
     if detail and report.get("status") == "ABSTAIN":
         report["html"] = (report.get("html") or "Analiz kaydedilmedi.")+"\n"+html.escape(diagnostic_label(failures[-1])+": "+detail)
-    await reply_analysis(update,context,report,release_service)
+    bot_data=context.application.bot_data
+    try:
+        await reply_analysis(update,context,report,release_service)
+    except Exception as exc:
+        # The seal and the Telegram delivery are separate results: a failed reply never
+        # changes or hides the seal, and the coded notice is sent at most once per window.
+        await report_delivery_failure(update,bot_data,league,report,exc,
+                                      bot_data.setdefault('error_throttle',ErrorThrottle()))
+        return
+    # Bot API accepted every part; this does not prove the user has seen it.
+    record_outcome(bot_data,league,seal=seal_result(report),delivery='BOT_API_ACCEPTED')
     return
 
 
@@ -212,10 +225,8 @@ async def start_health(app: Application):
 
     web_app.router.add_get("/health", health)
     web_app.router.add_get("/ready", ready)
-    async def analysis_runtime(_: web.Request):
-        from hybrid_engine.runtime_identity import describe
-        return web.json_response(describe(app.bot_data))
-    web_app.router.add_get('/analysis-runtime',analysis_runtime)
+    # No runtime identity over HTTP: the Fly http_service is public and has no authentication.
+    # The same view stays available as /test runtime, behind the Telegram access guard.
 
     runner = web.AppRunner(web_app)
     await runner.setup()
@@ -284,6 +295,11 @@ async def scheduler_loop(engines=None):
 
 async def main_async():
     app = build_app()
+    # Production entry point only (build_app is reused by the isolated test bot and local
+    # harnesses, which keep their own guards): allowed users and chats, then the error handler.
+    from hybrid_engine.access_guard import install as install_access_guard
+    from hybrid_engine.error_reporting import install as install_error_handler
+    install_error_handler(app, install_access_guard(app))
     app.bot_data["production_premium_ui_enabled"] = True
     from hybrid_engine.universal_premium_ui import install as install_universal_premium_ui
     install_universal_premium_ui(app)
