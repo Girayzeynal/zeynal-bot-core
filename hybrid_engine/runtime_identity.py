@@ -175,6 +175,8 @@ def describe(state,*,private=False):
         service_chain=chain,last_analysis=analyses,telegram_delivery_scope=DELIVERY_SCOPE,
         last_analysis_failure=state.get('last_analysis_failure',{}),
         last_analysis_outcome=state.get('last_analysis_outcome',{}),
+        analysis_counters=(state['runtime_counters'].summary() if hasattr(state.get('runtime_counters'),'summary')
+                           else dict(status='NOT_INSTALLED')),
         last_handler_error=state.get('last_handler_error'),
         access_guard=(state['access_guard'].summary() if hasattr(state.get('access_guard'),'summary')
                       else dict(status='NOT_INSTALLED')),
@@ -200,6 +202,8 @@ def describe(state,*,private=False):
 
 
 def install(state):
+    from hybrid_engine.runtime_counters import install as install_counters
+    install_counters(state)                 # per-process /analyze counters start with the application
     for key in ('verified_analysis_service','hybrid_nba_service'):
         service=state.get(key)
         if service is not None and not isinstance(service,ObservedAnalysis):state[key]=ObservedAnalysis(service,state,research=(key=='hybrid_nba_service'))
