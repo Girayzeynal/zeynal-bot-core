@@ -5,6 +5,7 @@ import html
 import logging
 import asyncio
 import copy
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Tuple
 
@@ -95,16 +96,34 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ANALYZE COMMAND
 # ============================
 async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Per-process counters (matrix 1.2): one outcome per request, recorded after the handler
+    # finished; counting never changes or blocks the reply.
+    track = {}
+    started = time.monotonic()
+    try:
+        await _analyze(update, context, track)
+    finally:
+        try:
+            from hybrid_engine.runtime_counters import install as runtime_counters
+            bot_data = context.application.bot_data
+            runtime_counters(bot_data).record_request(track, total_seconds=time.monotonic() - started)
+        except Exception as exc:
+            logger.warning('Runtime counter not recorded: %s', type(exc).__name__)
+
+
+async def _analyze(update, context, track):
     text = update.message.text or ""
 
     try:
         league, date_str, home, away = parse_analyze(text)
     except Exception as e:
+        track['outcome'] = 'PARAMETER_ERROR'
         await update.message.reply_text(
             f"Parametre hatasi: {html.escape(str(e))}",
             disable_web_page_preview=True,
         )
         return
+    track['league'] = league
 
     # Historical requests require point-in-time snapshots. Current baselines
     # would leak post-game information into a retrospective prediction.
@@ -112,6 +131,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # No prepared artifact => startup rejects the opt-in instead of falling back.
     hybrid_service=context.application.bot_data.get('hybrid_nba_service')
     if hybrid_service is not None and league.upper()=='NBA':
+        track['outcome'] = 'RESEARCH_ONLY'
         try:
             report=await hybrid_service.analyze(league,date_str,home,away)
         except Exception as exc:
@@ -134,6 +154,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     release_service=context.application.bot_data.get('verified_analysis_service')
     if release_service is None:
+        track['outcome'], track['category'] = 'ABSTAIN', 'MODEL_KAPISI'
         await update.message.reply_text(
             "Üretim analiz servisi kullanılamıyor. Eski Faz 13 motoru devre dışıdır; tahmin üretilmedi.",
             disable_web_page_preview=True,
@@ -144,15 +165,18 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     diagnostic_token=begin_analysis_diagnostics()
     from hybrid_engine.provider_call_log import begin as begin_provider_log, finish as finish_provider_log, render_api_basketball
     provider_token=begin_provider_log()
+    service_started = time.monotonic()
     try:
         try:
             report=await release_service.analyze(league,date_str,home,away)
         finally:
+            track['service_seconds'] = time.monotonic() - service_started
             # Closed on success, failure and cancellation alike; nothing leaks
             # into the next request handled in this context.
             failures=finish_analysis_diagnostics(diagnostic_token)
             provider_calls=finish_provider_log(provider_token)
     except Exception as exc:
+        track['outcome'] = 'ANALYSIS_ERROR'
         logger.error('Analysis service failed: %s',type(exc).__name__)
         detail=render_failure(failures[-1]) if failures else None
         _remember_analysis_failure(context,league,failures)
@@ -167,6 +191,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     _remember_analysis_failure(context,league,failures)
     report = dict(report, requested_league=league.upper())
+    track['report'] = report
     provider_line=render_api_basketball(provider_calls)
     if provider_line and report.get("status") == "ANALYSIS_OK":
         # Shown under the market provider diagnosis of this reply; the sealed snapshot is unchanged.
@@ -191,6 +216,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await reply_analysis(update,context,report,release_service)
     except Exception as exc:
+        track['delivery_failed'] = True
         # The seal and the Telegram delivery are separate results: a failed reply never
         # changes or hides the seal, and the coded notice is sent at most once per window.
         await report_delivery_failure(update,bot_data,league,report,exc,

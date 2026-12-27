@@ -10,8 +10,13 @@ class TelegramErrorDisclosureTests(unittest.TestCase):
         tree = ast.parse(source)
         analyze = next(
             node for node in tree.body
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "analyze_command"
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_analyze"
         )
+        # The registered handler analyze_command only adds per-process counters around _analyze.
+        wrapper = next(node for node in tree.body
+                       if isinstance(node, ast.AsyncFunctionDef) and node.name == "analyze_command")
+        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id == "_analyze" for node in ast.walk(wrapper)))
         handlers = [
             node for node in ast.walk(analyze)
             if isinstance(node, ast.ExceptHandler)
