@@ -80,6 +80,25 @@ jobs:
           open('/tmp/zeynal-previous-release-sha.txt','w').write(release)
           print('Verified existing AMS machine, mounted /data, old image and old release environment')
           PY
+      - name: Require access-guard secret names before changing anything
+        # Runs in CHECK_ONLY too. Only secret names are read; values and digests are never printed.
+        # Without both lists the production bot would reject every update, so stop here.
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flyctl secrets list --app zeynal-bot-core --json > /tmp/zeynal-secret-names.json
+          python3 - <<'PY'
+          import json
+          rows=json.load(open('/tmp/zeynal-secret-names.json'))
+          assert isinstance(rows,list), 'Unexpected secrets list JSON shape'
+          names={str(row.get('Name') or row.get('name') or '') for row in rows if isinstance(row,dict)}
+          missing=sorted({'ZEYNAL_ALLOWED_USER_IDS','ZEYNAL_ALLOWED_CHAT_IDS'}-names)
+          assert not missing, 'Access-guard secrets missing; deploy aborted before any change: '+', '.join(missing)
+          print('Access-guard secret names present (values not read)')
+          PY
+          rm -f /tmp/zeynal-secret-names.json
       - name: Require existing recoverable volume snapshot before deployment
         if: ${{ env.ZEYNAL_DEPLOY_MODE == 'DEPLOY' }}
         env:

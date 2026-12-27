@@ -48,7 +48,7 @@ class RuntimeIdentityTests(IsolatedAsyncioTestCase):
         await ObservedAnalysis(base,state).analyze('NBA');out=json.dumps(describe(state))
         self.assertNotIn('/secret',out);self.assertNotIn('token=secret',out)
 
-    async def test_local_http_runtime_endpoint_preserves_ready_contract(self):
+    async def test_http_server_keeps_ready_contract_and_exposes_no_runtime_identity(self):
         with patch.dict(os.environ,{'TELEGRAM_BOT_TOKEN':'123456:SYNTHETIC_ONLY','ZEYNAL_RELEASE_SHA':'e'*40}):
             main=importlib.import_module('main')
             app=SimpleNamespace(bot_data={},running=True,updater=SimpleNamespace(running=True))
@@ -58,10 +58,14 @@ class RuntimeIdentityTests(IsolatedAsyncioTestCase):
                 async with ClientSession() as client:
                     async with client.get(f'http://127.0.0.1:{port}/ready') as r:
                         self.assertEqual(r.status,200);self.assertEqual(await r.json(),{'ready':True,'release_sha':'e'*40})
+                    # The public HTTP service no longer serves the runtime view (PR-1); it is
+                    # available only as /test runtime behind the Telegram access guard.
                     async with client.get(f'http://127.0.0.1:{port}/analysis-runtime') as r:
-                        self.assertEqual(r.status,200);body=await r.json()
-                        self.assertEqual(body['identity_status'],'SERVICE_LOADED_ANALYSIS_NOT_OBSERVED')
-                        self.assertEqual(body['provider_queries'],0);self.assertEqual(body['reported_release_sha'],'e'*40)
+                        self.assertEqual(r.status,404);text=await r.text()
+                        for leaked in ('identity_status','service_chain','last_analysis','access_guard','provider_queries'):
+                            self.assertNotIn(leaked,text)
+                    async with client.get(f'http://127.0.0.1:{port}/health') as r:
+                        self.assertEqual(r.status,200);self.assertEqual(await r.json(),{'ok':True})
                     app.running=False
                     async with client.get(f'http://127.0.0.1:{port}/ready') as r:self.assertEqual(r.status,503)
             finally:await runner.cleanup()

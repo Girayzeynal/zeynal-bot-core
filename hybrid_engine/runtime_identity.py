@@ -148,6 +148,10 @@ def describe(state,*,private=False):
         last_research=state.get('last_research_identity',{}),last_shadow_status=state.get('last_shadow_status'),
         service_chain=chain,last_analysis=analyses,
         last_analysis_failure=state.get('last_analysis_failure',{}),
+        last_analysis_outcome=state.get('last_analysis_outcome',{}),
+        last_handler_error=state.get('last_handler_error'),
+        access_guard=(state['access_guard'].summary() if hasattr(state.get('access_guard'),'summary')
+                      else dict(status='NOT_INSTALLED')),
         identity_status='REPORT_OBSERVED' if state.get('last_analysis_identity') else 'SERVICE_LOADED_ANALYSIS_NOT_OBSERVED',
         legacy_baseline_location=location,data_mount_present=None if state.get('operational_identity') else os.path.ismount('/data'),
         europe_auto_scheduler_enabled=state.get('europe_auto_scheduler_enabled'),
