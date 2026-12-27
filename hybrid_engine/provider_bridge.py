@@ -76,6 +76,13 @@ def team_side(value,snapshot):
     return sides[0] if len(sides)==1 else None
 
 
+def team_identity_basis(snapshot):
+    """How team_side binds provider team names for this snapshot (diagnostic wording only)."""
+    if snapshot.get('league') in ('EUROLEAGUE','EUROCUP') and snapshot.get('european_team_catalog') is not None:
+        return 'OFFICIAL_CLUB_CATALOG'
+    return 'NORMALIZED_TEAM_NAME'
+
+
 def matches(event, snapshot, *, basketball=False, tolerance_seconds=0, league_id=None):
     """Match an ordered, same-league fixture; tolerance is explicit and bounded."""
     try:
@@ -455,9 +462,11 @@ class ProviderBridge:
                 if 'current_team_identity' in snapshot:      # absent unless enabled at startup
                     report['current_team_identity'] = snapshot['current_team_identity']
             deadline = self.clock()+12
+            from hybrid_engine.provider_call_log import record_source
             for provider, method in [('THE_ODDS_API', self._odds), ('API_BASKETBALL', self._basketball)]:
                 if config[provider] == 'KEY_NOT_AVAILABLE_IN_TEST_PROCESS':
                     report['providers'][provider] = dict(status=config[provider])
+                    record_source(provider, report['providers'][provider])
                     continue
                 try:
                     report['providers'][provider] = method(snapshot, deadline)
@@ -465,6 +474,7 @@ class ProviderBridge:
                     report['providers'][provider] = dict(status='LOCAL_EVIDENCE_STORAGE_FULL',observations=[])
                 except Exception:
                     report['providers'][provider] = dict(status='PROVIDER_EVIDENCE_VALIDATION_FAILED')
+                record_source(provider, report['providers'][provider], team_basis=team_identity_basis(snapshot))
             report['status'] = 'CURRENT_OBSERVATIONS_NOT_HISTORICAL_FORECAST_INPUTS'
             if finalize_prediction_clock:
                 # The prediction timestamp is finalized only after every bounded
