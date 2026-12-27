@@ -246,6 +246,23 @@ class ProviderAccess:
         return -(-state[1]//days_left_in_utc_month(now)), state[2]
 
     def get(self, provider, path, params=None, *, ttl=120, deadline=None):
+        """_get, plus one row in the request-scoped provider call log (diagnostic only)."""
+        marker = self.__dict__.setdefault('_outcome', threading.local())
+        marker.value = ['NOT_REQUESTED', 0, None]
+        result = self._get(provider, path, params, ttl=ttl, deadline=deadline)
+        from hybrid_engine.provider_call_log import record_call
+        record_call(provider, path, marker.value[0], marker.value[1], result, cache_age_seconds=marker.value[2])
+        return result
+
+    def _mark(self, outcome, sent=0, age=None):
+        marker = self.__dict__.get('_outcome')
+        if marker is not None and getattr(marker, 'value', None) is not None:
+            marker.value[0] = outcome
+            marker.value[1] += sent
+            if age is not None:
+                marker.value[2] = age
+
+    def _get(self, provider, path, params=None, *, ttl=120, deadline=None):
         if provider not in ORIGINS or not path.startswith('/') or '..' in path or '?' in path or '#' in path:
             return dict(status='PROVIDER_PATH_REFUSED')
         if not self._keys.get(provider):
@@ -258,6 +275,7 @@ class ProviderAccess:
             old = self.cache.get(url)
             if old and 0 <= now-old['observed_at_utc'] <= ttl:
                 # A cache hit must not alter the source receipt or its hash.
+                self._mark('CACHE_HIT', age=now-old['observed_at_utc'])
                 return deepcopy(old)
             if now < self.cooldown.get(provider, 0):
                 return dict(status='PROVIDER_COOLDOWN', retry_after_seconds=self.cooldown[provider]-now)
@@ -286,6 +304,7 @@ class ProviderAccess:
                 return dict(status='PROVIDER_TIME_BUDGET')
             self.calls = {k: v for k, v in self.calls.items() if k[1] == now//86400}
             self.calls[budget_key] = self.calls.get(budget_key, 0)+1
+            self._mark('REQUESTED', 1)
             try:
                 result = self.getter(provider, url, self._keys[provider], timeout=timeout)
             except Exception:
@@ -308,6 +327,7 @@ class ProviderAccess:
                 else:
                     self._fallback_attempted.add(provider)
                     self.calls[budget_key] = self.calls.get(budget_key, 0)+1
+                    self._mark('REQUESTED', 1)
                     fallback_timeout = min(3., deadline-self.clock()) if deadline is not None else 3.
                     try:
                         fallback_result = self.getter(provider, url, fallback, timeout=fallback_timeout)

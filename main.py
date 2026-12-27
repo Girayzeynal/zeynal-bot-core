@@ -140,6 +140,8 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Request-scoped record of failed ESPN transports only. It is closed on
     # every path below; successful analyses are delivered unchanged.
     diagnostic_token=begin_analysis_diagnostics()
+    from hybrid_engine.provider_call_log import begin as begin_provider_log, finish as finish_provider_log, render_api_basketball
+    provider_token=begin_provider_log()
     try:
         try:
             report=await release_service.analyze(league,date_str,home,away)
@@ -147,6 +149,7 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # Closed on success, failure and cancellation alike; nothing leaks
             # into the next request handled in this context.
             failures=finish_analysis_diagnostics(diagnostic_token)
+            provider_calls=finish_provider_log(provider_token)
     except Exception as exc:
         logger.error('Analysis service failed: %s',type(exc).__name__)
         detail=render_failure(failures[-1]) if failures else None
@@ -160,6 +163,10 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     _remember_analysis_failure(context,league,failures)
     report = dict(report, requested_league=league.upper())
+    provider_line=render_api_basketball(provider_calls)
+    if provider_line and report.get("status") == "ANALYSIS_OK":
+        # Shown under the market provider diagnosis of this reply; the sealed snapshot is unchanged.
+        report["live_provider_diagnostic"] = provider_line
     if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
         report["html"] = html.escape(render_service_preflight(report, date_str))
     detail=render_failure(failures[-1]) if failures else None

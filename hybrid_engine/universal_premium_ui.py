@@ -602,7 +602,7 @@ def _provider_label(status, error_code):
         return str(error_code) + " · " + message(error_code)
     return status
 
-def _sections(snapshot, timeline_info):
+def _sections(snapshot, timeline_info, live_provider_lines=()):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
     model = str(snapshot.get("model_version") or "BİLİNMİYOR")
@@ -720,6 +720,9 @@ def _sections(snapshot, timeline_info):
             market += "\n" + html.escape(provider) + ": " + html.escape(status)
             if type(http) is int:
                 market += " (HTTP " + str(http) + ")"
+        # This request's own provider calls (telemetry of the reply, not of the sealed record).
+        for line in live_provider_lines:
+            market += "\n" + html.escape(str(line))
         iddaa_status = str(market_diag.get("iddaa_status") or "")
         if iddaa_status == "IDDAA_SOURCE_OR_SCHEMA_UNAVAILABLE":
             market += "\nİddaa kapsamı: kaynak erişimi veya veri şeması doğrulanamadı"
@@ -1134,7 +1137,8 @@ def present(report, cache, chat_id, timeline_info=""):
             +"\nDetay düğmeleri yalnızca doğrulanmış kayıtlı veriyi gösterir.")
         summary_parts=[summary];sections=_sections(snapshot,timeline_info)
     else:
-        sections=_sections(snapshot,timeline_info)
+        live=report.get("live_provider_diagnostic")
+        sections=_sections(snapshot,timeline_info,(live,) if type(live) is str and live and not archived_readonly else ())
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly)
         summary_parts=split_blocks(cards,limit=3200);summary="\n\n".join(cards)
     pages={key:split_blocks(value.splitlines(),limit=3200) for key,value in sections.items()}
