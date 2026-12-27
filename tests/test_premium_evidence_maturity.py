@@ -376,13 +376,13 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
         from hybrid_engine.universal_premium_ui import _five_card_blocks
         cards=_five_card_blocks(self._espn_snapshot(),"test")
         self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL",cards[0])
-        self.assertIn("MODEL ÜST TARAFINDA",cards[0])
-        self.assertIn("DEPLASMAN taraf eğilimi",cards[0])
+        self.assertIn("model toplamı çizginin üstünde",cards[0])
+        self.assertIn("model ev marjı piyasanın ima ettiğinden düşük",cards[0])
         self.assertIn("ESPN 205.50",cards[3])
         self.assertIn("Fark +2.50",cards[3])
         self.assertIn("piyasa ima ev marjı +3.50",cards[3])
         self.assertIn("fark -1.50",cards[3])
-        self.assertIn("No-vig ÜST: VERİ YOK",cards[3])
+        self.assertIn("No-vig ÜST (piyasa olasılığı): VERİ YOK",cards[3])
         self.assertIn("LEAN — PLAY DEĞİL · NOT_CALIBRATED",cards[3])
 
     def test_single_source_market_comparison_fails_closed_without_both_exact_lines(self):

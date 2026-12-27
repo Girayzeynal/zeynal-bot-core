@@ -88,7 +88,7 @@ def test_missing_market_keeps_primary_five_card_as_first_message():
         "calibration_status":"NOT_CALIBRATED"
     }
     cards=_five_card_blocks(snapshot,"")
-    assert cards[0].startswith("<b>1/5 · 🏀 ANA MAÇ & KARAR ÖZETİ</b>")
+    assert cards[0].startswith("<b>1/5 · 🏀 ANA MAÇ ÖZETİ</b>")
     assert "Beklenen skor: 108.25 – 103.25" in cards[0]
     assert "📈 <b>PİYASA</b>" not in cards[0]
 

@@ -6,6 +6,7 @@ Fixture mirrors the 23 Dec 2026 production record La Laguna Tenerife – Skyline
 import unittest
 
 from hybrid_engine.universal_premium_ui import _five_card_blocks, _sections
+from hybrid_engine.universal_premium_ui import DIRECTION_PHRASES, MARGIN_HIGHER, MARGIN_LOWER, MARGIN_EQUAL
 
 TIMELINE = ("Üretim: 23.12.2026 19:27:42 TSİ\nİlk kalıcı arşiv: 23.12.2026 19:27:43 TSİ\n"
             "Arşiv SHA-256: x\nArşiv commit makbuzu: DOĞRULANDI")
@@ -59,36 +60,36 @@ def iddaa_snapshot(model_total=176.07, line=173.5, league="EUROCUP"):
 class TotalDirectionTests(unittest.TestCase):
     def test_total_direction_is_shown_from_the_recorded_verified_total(self):
         cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
-        self.assertIn("Piyasa toplam farkı: +2.57 sayı · MODEL ÜST TARAFINDA · TEK KAYNAK (IDDAA) · KALİBRE DEĞİL",
+        self.assertIn("Piyasa toplam farkı: +2.57 sayı · model toplamı çizginin üstünde · TEK KAYNAK (IDDAA) · KALİBRE DEĞİL",
                       cards[0])
         self.assertIn("Toplam · Model 176.07 | Piyasa (IDDAA) 173.50 | Fark +2.57", cards[3])
-        self.assertIn("Yön: MODEL ÜST TARAFINDA · TEK KAYNAK · KALİBRE DEĞİL", cards[3])
-        self.assertIn("No-vig ÜST: %48.8 (1 eşleşmiş fiyat çifti · tek pazar)", cards[3])
+        self.assertIn("Yön: model toplamı çizginin üstünde · TEK KAYNAK · KALİBRE DEĞİL", cards[3])
+        self.assertIn("No-vig ÜST (piyasa olasılığı): %48.8 (1 eşleşmiş fiyat çifti · tek pazar)", cards[3])
         self.assertIn("LEAN — PLAY DEĞİL · NOT_CALIBRATED", cards[3])
         self.assertIn("Karar kapısı: LEAN — PLAY DEĞİL · NOT_CALIBRATED", cards[0])
         self.assertNotIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
 
     def test_alt_and_equal(self):
-        self.assertIn("MODEL ALT TARAFINDA", _five_card_blocks(iddaa_snapshot(model_total=170.0), TIMELINE)[0])
+        self.assertIn("model toplamı çizginin altında", _five_card_blocks(iddaa_snapshot(model_total=170.0), TIMELINE)[0])
         self.assertIn("Fark -3.50", _five_card_blocks(iddaa_snapshot(model_total=170.0), TIMELINE)[3])
         equal = _five_card_blocks(iddaa_snapshot(model_total=173.5), TIMELINE)
-        self.assertIn("Piyasa toplam farkı: +0.00 sayı · EŞİT", equal[0])
-        self.assertIn("Yön: EŞİT", equal[3])
+        self.assertIn("Piyasa toplam farkı: +0.00 sayı · model toplamı çizgiyle eşit", equal[0])
+        self.assertIn("Yön: model toplamı çizgiyle eşit", equal[3])
 
     def test_handicap_side_is_never_derived_from_unverified_orientation(self):
         cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
         self.assertIn("Piyasa handikap tarafı: İddaa handikap yönü doğrulanmadı · taraf türetilmedi.", cards[0])
         self.assertIn("Handikap karşılaştırması: İddaa handikap yönü doğrulanmadı; taraf türetilmedi.", cards[3])
-        self.assertIn("No-vig ev handikap: VERİ YOK", cards[3])
+        self.assertIn("No-vig ev handikap (piyasa olasılığı): VERİ YOK", cards[3])
         for text in cards[0] + cards[3], _sections(iddaa_snapshot(), TIMELINE)["market"]:
             self.assertNotIn("EV sahibi taraf", text)
             self.assertNotIn("DEPLASMAN taraf", text)
 
     def test_detail_and_summary_show_the_same_numbers(self):
         market = _sections(iddaa_snapshot(), TIMELINE)["market"]
-        self.assertIn("Toplam · Model 176.07 | Piyasa (IDDAA) 173.50 | Fark +2.57 · Yön: MODEL ÜST TARAFINDA", market)
+        self.assertIn("Toplam · Model 176.07 | Piyasa (IDDAA) 173.50 | Fark +2.57 · Yön: model toplamı çizginin üstünde", market)
         self.assertIn("Handikap: İddaa handikap yönü doğrulanmadı; taraf türetilmedi.", market)
-        self.assertIn("No-vig toplam ÜST p_fair: %48.8 (1 eşleşmiş fiyat çifti)", market)
+        self.assertIn("No-vig toplam ÜST p_fair (piyasa olasılığı): %48.8 (1 eşleşmiş fiyat çifti)", market)
         self.assertIn("Model − piyasa toplam farkı: +2.57 sayı", market)
 
     def test_nothing_is_shown_without_a_recorded_total_or_quotes_or_on_conflict(self):
@@ -105,8 +106,8 @@ class TotalDirectionTests(unittest.TestCase):
             cards = _five_card_blocks(snap, TIMELINE)
             self.assertIn("Piyasa toplam yönü: VERİ YOK", cards[0])
             self.assertIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
-            self.assertIn("No-vig ÜST: VERİ YOK", cards[3])
-            self.assertNotIn("TARAFINDA", cards[0] + cards[3])
+            self.assertIn("No-vig ÜST (piyasa olasılığı): VERİ YOK", cards[3])
+            self.assertFalse(any(phrase in cards[0] + cards[3] for phrase in DIRECTION_PHRASES))
 
 
 class SourceCountTests(unittest.TestCase):
@@ -401,8 +402,8 @@ class LegacyArchiveTests(unittest.TestCase):
         cards = _five_card_blocks(snap, TIMELINE)
         market = _sections(snap, TIMELINE)["market"]
         for text in (cards[0], cards[3], market):
-            self.assertNotIn("TARAFINDA", text)
-            self.assertNotIn("Yön: EŞİT", text)
+            self.assertFalse(any(phrase in text for phrase in DIRECTION_PHRASES))
+            self.assertNotIn("Yön: model toplamı çizgiyle eşit", text)
             self.assertNotIn("Piyasa (IDDAA) ", text)
         self.assertIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
 
@@ -460,11 +461,11 @@ class PairedLegacyTests(unittest.TestCase):
         snap = iddaa_snapshot()
         snap["prediction"]["multilayer"]["market_decision"].update(market_verified=True, market_total=173.5, market_spread=-8.5,
                                                                 market_implied_home_margin=8.5)
-        self.assertIn("Fark +2.57 · Yön: MODEL ÜST TARAFINDA", _sections(snap, TIMELINE)["market"])
+        self.assertIn("Fark +2.57 · Yön: model toplamı çizginin üstünde", _sections(snap, TIMELINE)["market"])
         snap["market_snapshot"] = [q for q in snap["market_snapshot"] if q["payload"]["market"] != "TOTAL"]
         market = _sections(snap, TIMELINE)["market"]
         self.assertIn("Toplam · Model 176.07 | Piyasa medyanı 173.50", market)
-        self.assertNotIn("TARAFINDA", market)
+        self.assertFalse(any(phrase in market for phrase in DIRECTION_PHRASES))
 
 
 class CardRosterLimitTests(unittest.TestCase):
