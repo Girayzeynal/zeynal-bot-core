@@ -37,9 +37,9 @@ def snapshot(*, pre_signals=None, records=None, league="NBA", calibration_status
         "home": {"official_name": "Cleveland Cavaliers", "provider_id": "5"},
         "away": {"official_name": "Washington Wizards", "provider_id": "27"},
         "prediction": {
-            "home": 110.25, "away": 111.65, "total": 221.90, "margin": -1.40,
-            "quarters": {"home": [27.88, 28.27, 26.77, 27.33], "away": [28.30, 27.75, 27.40, 28.20]},
-            "halves": {"home": [56.15, 54.10], "away": [56.05, 55.60]},
+            "home": 110.24, "away": 111.66, "total": 221.90, "margin": -1.42,
+            "quarters": {"home": [27.88, 28.27, 26.77, 27.32], "away": [28.30, 27.75, 27.40, 28.21]},
+            "halves": {"home": [56.15, 54.09], "away": [56.05, 55.61]},
             "simulation": {"simulations": 10000, "total_quantiles": {
                 "p05": 199.0, "p25": 213.0, "p50": 222.0, "p75": 231.0, "p95": 245.0}},
             "multilayer": {
@@ -54,9 +54,9 @@ def snapshot(*, pre_signals=None, records=None, league="NBA", calibration_status
                     ]},
                 "rest_adjustment": {"home": {"rest_days": 3, "b2b": False}, "away": {"rest_days": 0, "b2b": True}},
                 "injury_rotation": {
-                    "home": {"raw_quarters": [27.88, 28.27, 26.77, 27.33], "adjusted_quarters": [27.88, 28.27, 26.77, 27.33],
+                    "home": {"raw_quarters": [27.88, 28.27, 26.77, 27.32], "adjusted_quarters": [27.88, 28.27, 26.77, 27.32],
                              "status": "UNVERIFIED_NO_PLAYER_INPUTS"},
-                    "away": {"raw_quarters": [28.30, 27.75, 27.40, 28.20], "adjusted_quarters": [28.30, 27.75, 27.40, 28.20],
+                    "away": {"raw_quarters": [28.30, 27.75, 27.40, 28.21], "adjusted_quarters": [28.30, 27.75, 27.40, 28.21],
                              "status": "UNVERIFIED_NO_PLAYER_INPUTS"}},
                 "covariance_simulation": {"simulations": 10000, "scenario_counts": {
                     "TEMEL_KONTROL": 3090, "KOPARMA": 4290, "DIRENIS_SON_TOP": 2620}},
@@ -64,7 +64,7 @@ def snapshot(*, pre_signals=None, records=None, league="NBA", calibration_status
                     "market_verified": True, "market_status": "ÇOKLU KAYNAK", "decision": "LEAN — PLAY DEĞİL",
                     "market_total": 228.5, "market_spread": -11.5, "market_implied_home_margin": 11.5,
                     "p_fair_total_over": 0.494, "no_vig_total_books": 2,
-                    "edge_total_points": -6.6, "edge_home_cover_points": -12.9},
+                    "edge_total_points": -6.6, "edge_home_cover_points": -12.92},
             },
         },
         "market_snapshot": quotes if quotes is not None else [

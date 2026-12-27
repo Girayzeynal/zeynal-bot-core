@@ -1,7 +1,9 @@
 """PR-3 (matrix 0.4, 0.6, 0.7): roster warning and suppressed position, labels and scopes, regressions.
 
 The numeric regression compares against tests/fixtures/card_numbers_main_653bbbb.json: every number
-the cards and detail sections showed on main 653bbbb for the same fixture, captured before PR-3.
+the cards and detail sections showed on main 653bbbb for the same fixture, captured before PR-3 with
+Python 3.11 and 3.13 (identical). The fixture's period sums avoid .x5 rounding boundaries, because
+sum() of floats differs between Python 3.11 and 3.12+.
 """
 import asyncio
 import json
@@ -75,7 +77,7 @@ class RosterWarningTests(TestCase):
             self.assertEqual(positions(text), [])
             self.assertIn(ui.DIRECTION_SUPPRESSED, text)
         self.assertIn("Piyasa toplam farkı: -6.60 sayı", cards[0])          # the difference itself stays
-        self.assertIn("Piyasa handikapına göre: -12.90 sayı", cards[0])
+        self.assertIn("Piyasa handikapına göre: -12.92 sayı", cards[0])
 
     def test_doubtful_only_and_questionable_only(self):
         doubtful = [dict(PRE_SIGNALS[1])]
@@ -89,7 +91,7 @@ class RosterWarningTests(TestCase):
     def test_without_signals_positions_are_neutral_and_no_betting_vocabulary_remains(self):
         cards, sections = render(snapshot())
         self.assertIn("Piyasa toplam farkı: -6.60 sayı · " + ui.DIRECTION_BELOW, cards[0])
-        self.assertIn("Piyasa handikapına göre: -12.90 sayı · " + ui.MARGIN_LOWER, cards[0])
+        self.assertIn("Piyasa handikapına göre: -12.92 sayı · " + ui.MARGIN_LOWER, cards[0])
         self.assertIn("Yön: " + ui.DIRECTION_BELOW, cards[3])
         everything = "\n".join(cards) + "\n".join(sections.values())
         for word in BETTING_WORDS:
