@@ -602,7 +602,7 @@ def _provider_label(status, error_code):
         return str(error_code) + " · " + message(error_code)
     return status
 
-def _sections(snapshot, timeline_info, live_provider_lines=()):
+def _sections(snapshot, timeline_info, live_provider_lines=(), live_audit_lines=()):
     prediction = snapshot["prediction"]
     league = str(snapshot.get("league") or "BİLİNMİYOR")
     model = str(snapshot.get("model_version") or "BİLİNMİYOR")
@@ -869,6 +869,7 @@ def _sections(snapshot, timeline_info, live_provider_lines=()):
              + " · veri vermeyenler dahil; bağımsız doğrulama değildir"
              + f"\nKaynak sayım üst sınırı: {MAX_EVIDENCE_SOURCES} · sorgulanan kaynak listesi değildir"
              + "\nVeri veren kaynaklar: " + _delivered_text(snapshot)
+             + "".join("\n" + html.escape(str(line)) for line in live_audit_lines)
              + "\nModel güveni: NOT_CALIBRATED · 100 fit + 100 ayrık audit tamamlanmadan güven endeksi üretilmez.\n"
              + "Risk görünümü: periyot varyansı ve P05–P95 dağılım genişliği ham tanı metrikleridir; kalibre risk olasılığı değildir.\n"
              + "Yalnızca doğrulanmış V1/V3 kapsamı etkinleştirilir.\n"
@@ -1138,7 +1139,9 @@ def present(report, cache, chat_id, timeline_info=""):
         summary_parts=[summary];sections=_sections(snapshot,timeline_info)
     else:
         live=report.get("live_provider_diagnostic")
-        sections=_sections(snapshot,timeline_info,(live,) if type(live) is str and live and not archived_readonly else ())
+        second=report.get("second_source_diagnostic")
+        sections=_sections(snapshot,timeline_info,(live,) if type(live) is str and live and not archived_readonly else (),
+            (second,) if type(second) is str and second and not archived_readonly else ())
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly)
         summary_parts=split_blocks(cards,limit=3200);summary="\n\n".join(cards)
     pages={key:split_blocks(value.splitlines(),limit=3200) for key,value in sections.items()}
