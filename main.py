@@ -4,6 +4,7 @@ import os
 import html
 import logging
 import asyncio
+import copy
 from datetime import datetime, timezone
 from typing import Any, Dict, Tuple
 
@@ -167,6 +168,17 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if provider_line and report.get("status") == "ANALYSIS_OK":
         # Shown under the market provider diagnosis of this reply; the sealed snapshot is unchanged.
         report["live_provider_diagnostic"] = provider_line
+    if (report.get("status") == "ANALYSIS_OK" and report.get("new_record") is True
+            and isinstance(report.get("snapshot"), dict)):
+        # Shadow comparison of the model's ESPN history with balldontlie: one request, hard 3 s
+        # limit, no retry; it reads a copy of the sealed snapshot and can neither change nor stop it.
+        try:
+            from hybrid_engine.second_source_shadow import shadow_line
+            second_line = await asyncio.to_thread(shadow_line, copy.deepcopy(report["snapshot"]))
+        except Exception:
+            second_line = None
+        if second_line:
+            report["second_source_diagnostic"] = second_line
     if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
         report["html"] = html.escape(render_service_preflight(report, date_str))
     detail=render_failure(failures[-1]) if failures else None

@@ -136,6 +136,9 @@ def wrap_transport(fetcher):
             receipt=call(provider,url,decision)
         capture_failure(provider,url,receipt,decision)
         capture_schema_drift(provider,url,receipt)
+        # Read-only copy of completed ESPN games for the second-source shadow comparison.
+        from hybrid_engine.second_source_shadow import capture as capture_second_source_inputs
+        capture_second_source_inputs(provider,url,receipt)
         return receipt
     return observed
 
