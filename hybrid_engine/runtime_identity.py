@@ -15,6 +15,30 @@ def _pin(value,length):
     return value if type(value) is str and re.fullmatch('[0-9a-f]{'+str(length)+'}',value) else None
 
 
+LEGACY_DELIVERY_FIELD='LEGACY_ACTUAL_DELIVERY_FIELD_MEANT_BOT_API_ACCEPTED'
+DELIVERY_SCOPE='BOT_API_ACCEPTANCE_ONLY_NOT_USER_DEVICE_DELIVERY'
+
+
+def delivery_view(entry):
+    """Read one analysis observation without overstating Telegram delivery.
+
+    The Bot API accepting sendMessage does not show that the user received the message, and
+    there is no independent delivery check, so actual_telegram_delivery_verified is always
+    False here. Older records set that field to True on Bot API acceptance; they are not
+    rewritten, they are read as telegram_bot_api_accepted and marked as such.
+    """
+    if not isinstance(entry,dict):return entry
+    view=dict(entry)
+    if 'telegram_bot_api_accepted' not in view:
+        legacy=view.get('actual_telegram_delivery_verified') is True
+        view['telegram_bot_api_accepted']=legacy
+        if legacy:
+            view['telegram_bot_api_accepted_at_utc']=view.get('telegram_delivery_observed_at_utc')
+            view['legacy_delivery_field']=LEGACY_DELIVERY_FIELD
+    view['actual_telegram_delivery_verified']=False
+    return view
+
+
 def _class(service):
     return type(service).__module__+'.'+type(service).__qualname__ if service is not None else None
 
@@ -28,14 +52,15 @@ class ObservedAnalysis:
     def __getattr__(self,name):return getattr(self.base,name)
 
     def mark_telegram_delivery(self,league,*,delivered):
-        """Record only a completed Telegram Bot API send, never a prepared report."""
+        """Record that the Bot API accepted every part; this is not proof the user received it."""
         code=str(league).upper()
         if code not in ('NBA','EUROLEAGUE','EUROCUP') or delivered is not True:return False
         identity=self.state.get('last_analysis_identity',{}).get(code)
         if not isinstance(identity,dict):return False
-        identity['actual_telegram_delivery_verified']=True
+        identity['telegram_bot_api_accepted']=True
+        identity['telegram_bot_api_accepted_at_utc']=int(time.time())
+        identity['actual_telegram_delivery_verified']=False
         identity['evidence']='TELEGRAM_BOT_API_SEND_ACCEPTED'
-        identity['telegram_delivery_observed_at_utc']=int(time.time())
         journal=self.state.get('operational_journal')
         if journal is not None and not self.research:
             try:journal.observe('last_analysis',dict(league=code,**identity))
@@ -48,7 +73,7 @@ class ObservedAnalysis:
         except Exception as exc:
             journal=self.state.get('operational_journal')
             if journal is not None and not self.research:
-                try:journal.observe('last_analysis',dict(league=league.upper(),status='ANALYSIS_FAILED',error_type=type(exc).__name__,observed_at_utc=int(time.time()),actual_telegram_delivery_verified=False))
+                try:journal.observe('last_analysis',dict(league=league.upper(),status='ANALYSIS_FAILED',error_type=type(exc).__name__,observed_at_utc=int(time.time()),telegram_bot_api_accepted=False,actual_telegram_delivery_verified=False))
                 except (ValueError,OSError,sqlite3.Error):self.state['runtime_identity_capture_status']='OBSERVATION_WRITE_FAILED'
             raise
         # Diagnostics must never turn an otherwise valid response into a failed
@@ -87,7 +112,8 @@ class ObservedAnalysis:
             reason=_label(report.get('reason') or (report.get('preflight') or {}).get('reason')),
             fixture_id=fixture,
             new_record=report.get('new_record') is True,
-            evidence='LAST_REPORT_RETURNED_TO_HANDLER_NOT_TELEGRAM_DELIVERY',actual_telegram_delivery_verified=False)
+            evidence='LAST_REPORT_RETURNED_TO_HANDLER_NOT_TELEGRAM_DELIVERY',
+            telegram_bot_api_accepted=False,actual_telegram_delivery_verified=False)
         presented=report.get('presented_model')
         if isinstance(presented,dict) and _pin(presented.get('projection_sha256'),64):
             stamp=presented.get('generated_at_utc')
@@ -139,14 +165,14 @@ def describe(state,*,private=False):
         path=Path(folder).absolute()
         location='DATA_VOLUME_PATH' if path==Path('/data') or Path('/data') in path.parents else 'APPLICATION_FILESYSTEM_PATH'
     scores=observed_scores(state,int(time.time()))
-    analyses={league:dict(entry,presented_model=scores[league])
-              if league in scores and 'presented_model' in entry else entry
+    analyses={league:delivery_view(dict(entry,presented_model=scores[league])
+                                   if league in scores and 'presented_model' in entry else entry)
               for league,entry in state.get('last_analysis_identity',{}).items()}
     result=dict(format='READ_ONLY_ANALYSIS_RUNTIME_IDENTITY_V1',reported_release_sha=_pin(os.getenv('ZEYNAL_RELEASE_SHA'),40),
         entry_profile=state.get('entry_profile'),
         research_service_class=_class(state.get('hybrid_nba_service')),
         last_research=state.get('last_research_identity',{}),last_shadow_status=state.get('last_shadow_status'),
-        service_chain=chain,last_analysis=analyses,
+        service_chain=chain,last_analysis=analyses,telegram_delivery_scope=DELIVERY_SCOPE,
         last_analysis_failure=state.get('last_analysis_failure',{}),
         last_analysis_outcome=state.get('last_analysis_outcome',{}),
         last_handler_error=state.get('last_handler_error'),
@@ -163,6 +189,7 @@ def describe(state,*,private=False):
         extra=status(state)
         if not private and 'identity' in extra:
             extra['identity']={k:v for k,v in extra['identity'].items() if k not in ('workspace','application_data_root')}
+        if 'last_analysis' in extra:extra['last_analysis']=delivery_view(extra['last_analysis'])
         result.update(extra)
         i=state['operational_identity']
         result.update(reported_release_sha=i['release_sha'],research_service_class=i['research_service_class'],

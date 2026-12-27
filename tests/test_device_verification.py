@@ -70,7 +70,7 @@ class DeliveryBindingTests(TestCase):
 
     def test_legacy_unbound_part_keeps_delivery_evidence_without_complete_suite(self):
         e=suite();next(x for x in e if x.get('record_type')).pop('request_sha256')
-        r=self.report(e);self.assertTrue(r['actual_telegram_delivery_verified']);self.assertFalse(r['complete_command_suite_verified'])
+        r=self.report(e);self.assertTrue(r['telegram_bot_api_accepted']);self.assertFalse(r['actual_telegram_delivery_verified']);self.assertFalse(r['complete_command_suite_verified'])
 
 
 class DeviceReviewTests(TestCase):

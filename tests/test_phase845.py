@@ -46,11 +46,12 @@ class EvidenceTests(TestCase):
     def test_user_report_does_not_invent_api_chat_or_clock_evidence(self):
         r=evidence_report([],user_report=dict(reported_games=5,reported_date='2026-11-13'),asof_utc=200)
         self.assertEqual(r['status'],'USER_REPORTED_TECHNICAL_E2E_BLOCKED');self.assertEqual(r['api_verified_messages'],0)
-        self.assertFalse(r['actual_telegram_delivery_verified'])
+        self.assertFalse(r['actual_telegram_delivery_verified']);self.assertFalse(r['telegram_bot_api_accepted'])
 
     def test_screenshot_is_visual_evidence_not_api_proof(self):
         r=evidence_report([],screenshots=[dict(artifact_sha256='synthetic',visible_fields={'text':'visible only'})],asof_utc=200)
         self.assertEqual(len(r['screenshot_evidence']),1);self.assertFalse(r['actual_telegram_delivery_verified'])
+        self.assertFalse(r['telegram_bot_api_accepted'])
 
     def test_mock_and_missing_transport_are_never_real_delivery(self):
         for transport in ('LOCAL_HTTP_BOT_API_DOUBLE','MOCK_OR_UNATTESTED_ENDPOINT',None):
@@ -66,10 +67,12 @@ class EvidenceTests(TestCase):
         for changes in ({'chat_id':18},{'dedicated_bot_identity_verified':False},{'response_content_matches_request':False},
             {'expected_chat_matches':False},{'ack_at_utc':201},{'telegram_sent_at_utc':True},{'telegram_message_id':0}):
             with self.subTest(changes=changes):
-                e=events();e[1].update(changes);self.assertFalse(evidence_report(e,asof_utc=200)['actual_telegram_delivery_verified'])
+                e=events();e[1].update(changes);r=evidence_report(e,asof_utc=200)
+                self.assertFalse(r['actual_telegram_delivery_verified']);self.assertFalse(r['telegram_bot_api_accepted'])
 
     def test_bot_self_message_does_not_prove_human_e2e(self):
-        e=events();e[0]['is_bot']=True;self.assertFalse(evidence_report(e,asof_utc=200)['actual_telegram_delivery_verified'])
+        e=events();e[0]['is_bot']=True;r=evidence_report(e,asof_utc=200)
+        self.assertFalse(r['actual_telegram_delivery_verified']);self.assertFalse(r['telegram_bot_api_accepted'])
 
     def test_endpoint_does_not_trust_hostname_prefix_or_http_or_other_bot(self):
         self.assertTrue(official_endpoint('https://api.telegram.org/bot123:TEST/sendMessage',123,'sendMessage'))
