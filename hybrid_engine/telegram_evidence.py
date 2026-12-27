@@ -99,7 +99,9 @@ def evidence_report(events,*,user_report=None,screenshots=(),asof_utc=None):
     return dict(format='TELEGRAM_LAYERED_EVIDENCE_V2_HASH_BOUND',
         status='TECHNICAL_API_EVIDENCE_VERIFIED' if accepted else 'USER_REPORTED_TECHNICAL_E2E_BLOCKED' if user_report else 'BLOCKED',
         user_report=user_report,screenshot_evidence=images,api_verified_messages=len(accepted),api_verified=accepted,
-        excluded=excluded,actual_telegram_delivery_verified=bool(accepted),
+        # Hash-bound Bot API acknowledgements; Telegram offers no proof that a user device received them.
+        excluded=excluded,telegram_bot_api_accepted=bool(accepted),actual_telegram_delivery_verified=False,
+        telegram_delivery_scope='BOT_API_ACCEPTANCE_ONLY_NOT_USER_DEVICE_DELIVERY',
         complete_analysis_updates=sorted(complete_analysis),
         complete_command_suite_verified=any(commands>=required for commands in scopes.values()),
         command_scope='SAME_CHAT_AND_DEDICATED_BOT_COMPLETE_ANALYSIS_HASH_BINDING',

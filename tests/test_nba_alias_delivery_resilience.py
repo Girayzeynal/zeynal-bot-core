@@ -71,8 +71,13 @@ class TelegramDeliveryObservationTests(IsolatedAsyncioTestCase):
             'league':'NBA','fixture_id':'fixture-1','created_at_utc':NOW,
             'model_digest':'a'*64,'prediction':{}},'html':'not published'}
         await reply_analysis(update,context,report,service)
-        self.assertTrue(state['last_analysis_identity']['NBA']['actual_telegram_delivery_verified'])
-        self.assertEqual(state['last_analysis_identity']['NBA']['evidence'],'TELEGRAM_BOT_API_SEND_ACCEPTED')
+        identity=state['last_analysis_identity']['NBA']
+        # Bot API acceptance is recorded as such; it is never reported as verified user delivery.
+        self.assertIs(identity['telegram_bot_api_accepted'],True)
+        self.assertIsInstance(identity['telegram_bot_api_accepted_at_utc'],int)
+        self.assertIs(identity['actual_telegram_delivery_verified'],False)
+        self.assertNotIn('telegram_delivery_observed_at_utc',identity)
+        self.assertEqual(identity['evidence'],'TELEGRAM_BOT_API_SEND_ACCEPTED')
 
     async def test_failed_send_never_marks_delivery_verified(self):
         state={'last_analysis_identity':{'NBA':{'actual_telegram_delivery_verified':False}}}
@@ -85,3 +90,4 @@ class TelegramDeliveryObservationTests(IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await reply_analysis(update,context,report,service)
         self.assertFalse(state['last_analysis_identity']['NBA']['actual_telegram_delivery_verified'])
+        self.assertNotIn('telegram_bot_api_accepted',state['last_analysis_identity']['NBA'])

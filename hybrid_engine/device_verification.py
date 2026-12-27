@@ -39,8 +39,12 @@ def acceptance_gates(nba, telegram, *, running_model_identity='NOT_VERIFIED',
     native_ok = (nba.get('status') == 'READ_ONLY_NATIVE_VERIFIED' and
                  nba.get('all_original_input_sources_verified') is True)
     telegram_present = telegram.get('status') != 'NOT_PRESENT'
-    telegram_ok = (telegram.get('actual_telegram_delivery_verified') is True and
-                   telegram.get('complete_command_suite_verified') is True)
+    # Bot API acceptance only. Older reports named it actual_telegram_delivery_verified; such a
+    # report (without the new field) is read as Bot API acceptance, never as device delivery.
+    accepted = (telegram.get('telegram_bot_api_accepted') is True or
+                ('telegram_bot_api_accepted' not in telegram and
+                 telegram.get('actual_telegram_delivery_verified') is True))
+    telegram_ok = accepted and telegram.get('complete_command_suite_verified') is True
     runtime_ok = running_model_identity == 'VERIFIED'
     future_ok = registered_future_model_comparison == 'VERIFIED'
     gates = {
@@ -48,8 +52,8 @@ def acceptance_gates(nba, telegram, *, running_model_identity='NOT_VERIFIED',
                               'scope': 'SQLITE_INTEGRITY_AND_SOURCE_FILE_IMMUTABILITY'},
         'native_evidence_integrity': {'status': 'PASS' if native_ok else ('BLOCKED' if present else 'NOT_TESTED'),
                                       'scope': 'ORIGINAL_INPUT_ASSETS_FIXTURE_ID_AND_GENERATION_CLOCK'},
-        'telegram_delivery': {'status': 'PASS' if telegram_ok else ('BLOCKED' if telegram_present else 'NOT_TESTED'),
-                              'scope': 'REAL_DELIVERY_AND_COMPLETE_COMMAND_SUITE'},
+        'telegram_api_acceptance': {'status': 'PASS' if telegram_ok else ('BLOCKED' if telegram_present else 'NOT_TESTED'),
+                                    'scope': 'BOT_API_ACCEPTANCE_AND_COMPLETE_COMMAND_SUITE_NOT_USER_DEVICE_DELIVERY'},
         'running_model_identity': {'status': 'PASS' if runtime_ok else 'NOT_VERIFIED',
                                    'scope': 'LIVE_PROCESS_MODEL_AND_ARTIFACT_IDENTITY'},
         'registered_future_model_comparison': {'status': 'PASS' if future_ok else 'NOT_VERIFIED',
@@ -61,12 +65,12 @@ def acceptance_gates(nba, telegram, *, running_model_identity='NOT_VERIFIED',
 
 def read_journal(path,*,asof_utc):
     path=local_path(path)
-    if not path.is_file():return dict(status='NOT_PRESENT',actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
+    if not path.is_file():return dict(status='NOT_PRESENT',telegram_bot_api_accepted=False,actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
     for suffix in ('-wal','-shm'):
         side=path.with_name(path.name+suffix)
         if side.exists():local_path(side)
     if path.stat().st_size>MAX_JOURNAL_BYTES:
-        return dict(status='NOT_VERIFIED_JOURNAL_SIZE_LIMIT',actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
+        return dict(status='NOT_VERIFIED_JOURNAL_SIZE_LIMIT',telegram_bot_api_accepted=False,actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
     before=file_sha(path)
     try:
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
@@ -89,12 +93,13 @@ def read_journal(path,*,asof_utc):
             read_snapshot_events_sha256=digest(events),
             accepted_command_counts={c:counts[c] for c in COMMANDS},
             complete_analysis_updates=len(evidence['complete_analysis_updates']),
-            actual_telegram_delivery_verified=evidence['actual_telegram_delivery_verified'],
+            telegram_bot_api_accepted=evidence['telegram_bot_api_accepted'],
+            actual_telegram_delivery_verified=False,
             complete_command_suite_verified=evidence['complete_command_suite_verified'],
             exclusions=dict(excluded),application_result_correctness_verified=False)
     except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):
         result=dict(status='NOT_VERIFIED_INVALID_OR_INCOMPLETE_JOURNAL',
-            actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
+            telegram_bot_api_accepted=False,actual_telegram_delivery_verified=False,complete_command_suite_verified=False)
     result.update(journal_file_sha256=before,journal_bytes_unchanged=before==file_sha(path),
         concurrent_append_not_ruled_out=True,evidence_authority='LOCAL_HASHED_JOURNAL_NOT_INDEPENDENT_TELEGRAM_SIGNATURE')
     return result
@@ -129,7 +134,7 @@ def inspect(directory):
         running_model_identity=result['running_process_identity'])
     result['remaining_checks']=[code for code,ok in (
         ('NATIVE_DEVICE_ARCHIVE',result['acceptance_gates']['native_evidence_integrity']['status']=='PASS'),
-        ('REAL_TELEGRAM_COMMAND_SUITE',result['acceptance_gates']['telegram_delivery']['status']=='PASS'),
+        ('TELEGRAM_API_COMMAND_SUITE',result['acceptance_gates']['telegram_api_acceptance']['status']=='PASS'),
         ('RUNNING_MODEL_IDENTITY',result['acceptance_gates']['running_model_identity']['status']=='PASS'),
         ('REGISTERED_FUTURE_MODEL_COMPARISON',result['acceptance_gates']['registered_future_model_comparison']['status']=='PASS')) if not ok]
     result['status']='REVIEW_COMPLETED_WITH_GAPS'

@@ -14,7 +14,7 @@ class IndependentAcceptanceGateTests(TestCase):
                  complete_command_suite_verified=False))
         self.assertEqual(gates['storage_integrity']['status'], 'PASS')
         self.assertEqual(gates['native_evidence_integrity']['status'], 'BLOCKED')
-        self.assertEqual(gates['telegram_delivery']['status'], 'NOT_TESTED')
+        self.assertEqual(gates['telegram_api_acceptance']['status'], 'NOT_TESTED')
         self.assertEqual(gates['running_model_identity']['status'], 'NOT_VERIFIED')
         self.assertEqual(gates['overall'], 'NO_GO')
 
@@ -28,23 +28,23 @@ class IndependentAcceptanceGateTests(TestCase):
         gates = acceptance_gates(base, dict(status='NOT_PRESENT'))
         self.assertEqual(gates['native_evidence_integrity']['status'], 'PASS')
 
-    def test_telegram_delivery_requires_both_real_delivery_and_complete_suite(self):
+    def test_telegram_api_acceptance_requires_both_api_acceptance_and_complete_suite(self):
         nba = dict(status='NOT_PRESENT')
         telegram = dict(status='LOCAL_JOURNAL_INSPECTED',
-                         actual_telegram_delivery_verified=True,
+                         telegram_bot_api_accepted=True, actual_telegram_delivery_verified=False,
                          complete_command_suite_verified=False)
         gates = acceptance_gates(nba, telegram)
-        self.assertEqual(gates['telegram_delivery']['status'], 'BLOCKED')
+        self.assertEqual(gates['telegram_api_acceptance']['status'], 'BLOCKED')
         telegram['complete_command_suite_verified'] = True
         gates = acceptance_gates(nba, telegram)
-        self.assertEqual(gates['telegram_delivery']['status'], 'PASS')
+        self.assertEqual(gates['telegram_api_acceptance']['status'], 'PASS')
 
     def test_overall_go_requires_every_independent_gate(self):
         nba = dict(status='READ_ONLY_NATIVE_VERIFIED', sqlite_integrity='ok',
                    database_bytes_unchanged=True,
                    all_original_input_sources_verified=True)
         telegram = dict(status='LOCAL_JOURNAL_INSPECTED',
-                        actual_telegram_delivery_verified=True,
+                        telegram_bot_api_accepted=True, actual_telegram_delivery_verified=False,
                         complete_command_suite_verified=True)
         gates = acceptance_gates(nba, telegram,
             running_model_identity='VERIFIED',
