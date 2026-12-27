@@ -10,6 +10,7 @@ import unittest
 
 from hybrid_engine.universal_premium_ui import _five_card_blocks, _sections
 from tests.test_market_summary_consistency import TIMELINE, iddaa_snapshot
+from hybrid_engine.universal_premium_ui import DIRECTION_PHRASES, MARGIN_HIGHER, MARGIN_LOWER, MARGIN_EQUAL
 
 
 def disagreement_snapshot(model_total=221.15, espn_total=219.5, iddaa_total=218.5, margin=-0.55):
@@ -45,15 +46,15 @@ class DisagreeingLinesTests(unittest.TestCase):
     def test_cards_show_each_provider_line_instead_of_no_data(self):
         cards = _five_card_blocks(disagreement_snapshot(), TIMELINE)
         self.assertIn("Piyasa toplamı (aynı barem teyidi yok): ESPN 219.50 · İddaa 218.50 · "
-                      "MODEL TÜM BAREMLERİN ÜST TARAFINDA · KALİBRE DEĞİL", cards[0])
+                      "model toplamı tüm baremlerin üstünde · KALİBRE DEĞİL", cards[0])
         self.assertIn("Toplam · Model 221.15 | ESPN 219.50 · İddaa 218.50 | Fark +1.65 … +2.65", cards[3])
-        self.assertIn("Yön: MODEL TÜM BAREMLERİN ÜST TARAFINDA · AYNI BAREM TEYİDİ YOK · KALİBRE DEĞİL", cards[3])
+        self.assertIn("Yön: model toplamı tüm baremlerin üstünde · AYNI BAREM TEYİDİ YOK · KALİBRE DEĞİL", cards[3])
         self.assertNotIn("Toplam çizgisi/farkı: VERİ YOK", cards[3])
         self.assertNotIn("Piyasa toplam yönü: VERİ YOK", cards[0])
 
     def test_below_every_line(self):
         cards = _five_card_blocks(disagreement_snapshot(model_total=210.0), TIMELINE)
-        self.assertIn("MODEL TÜM BAREMLERİN ALT TARAFINDA", cards[0])
+        self.assertIn("model toplamı tüm baremlerin altında", cards[0])
         self.assertIn("Fark -9.50 … -8.50", cards[3])
 
     def test_model_between_lines_derives_no_direction(self):
@@ -62,16 +63,16 @@ class DisagreeingLinesTests(unittest.TestCase):
         self.assertIn("Yön: model baremler arasında; yön türetilmedi · AYNI BAREM TEYİDİ YOK", cards[3])
         market = _sections(disagreement_snapshot(model_total=219.0), TIMELINE)["market"]
         for text in (cards[0], cards[3], market):
-            self.assertNotIn("TARAFINDA", text)
+            self.assertFalse(any(phrase in text for phrase in DIRECTION_PHRASES))
 
     def test_model_equal_to_a_line_derives_no_direction(self):
         cards = _five_card_blocks(disagreement_snapshot(model_total=219.5), TIMELINE)
-        self.assertNotIn("TARAFINDA", cards[0] + cards[3])
+        self.assertFalse(any(phrase in cards[0] + cards[3] for phrase in DIRECTION_PHRASES))
 
     def test_detail_panel_matches_cards_and_names_the_median_basis(self):
         market = _sections(disagreement_snapshot(), TIMELINE)["market"]
         self.assertIn("Toplam · Model 221.15 | ESPN 219.50 · İddaa 218.50 | Fark +1.65 … +2.65 · "
-                      "Yön: MODEL TÜM BAREMLERİN ÜST TARAFINDA", market)
+                      "Yön: model toplamı tüm baremlerin üstünde", market)
         self.assertIn("Model − tüm toplam tekliflerinin medyanı: +2.15 sayı "
                       "(kaynaklar aynı bareme inmedi; yön bu medyandan türetilmez)", market)
         self.assertNotIn("Model − piyasa toplam farkı", market)
@@ -84,7 +85,7 @@ class DisagreeingLinesTests(unittest.TestCase):
         self.assertIn("Handikap: İddaa handikap yönü doğrulanmadı; taraf türetilmedi.", market)
         cards = _five_card_blocks(snap, TIMELINE)
         self.assertIn("Piyasa handikap tarafı: İddaa handikap yönü doğrulanmadı · taraf türetilmedi.", cards[0])
-        self.assertNotIn("taraf eğilimi", cards[0] + cards[3])          # card handicap rules unchanged
+        self.assertFalse(any(phrase in cards[0] + cards[3] for phrase in (MARGIN_HIGHER, MARGIN_LOWER, MARGIN_EQUAL)))          # card handicap rules unchanged
 
     def test_same_provider_with_several_lines_is_listed_not_averaged(self):
         snap = disagreement_snapshot()
@@ -105,7 +106,7 @@ class DisagreeingLinesTests(unittest.TestCase):
         # Single-source İddaa record keeps its existing texts exactly.
         cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
         market = _sections(iddaa_snapshot(), TIMELINE)["market"]
-        self.assertIn("Piyasa toplam farkı: +2.57 sayı · MODEL ÜST TARAFINDA · TEK KAYNAK (IDDAA) · KALİBRE DEĞİL",
+        self.assertIn("Piyasa toplam farkı: +2.57 sayı · model toplamı çizginin üstünde · TEK KAYNAK (IDDAA) · KALİBRE DEĞİL",
                       cards[0])
         self.assertIn("Model − piyasa toplam farkı: +2.57 sayı", market)
         self.assertNotIn("aynı barem teyidi yok", cards[0])

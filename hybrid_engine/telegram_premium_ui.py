@@ -62,6 +62,7 @@ def cache_report(cache,token,entry,*,max_bytes=8*1024*1024,max_count=64):
     def size(e):
         return (len(e['summary'].encode())+sum(len(s.encode()) for s in e.get('sections',{}).values())+
             sum(len(p.encode()) for values in e.get('section_pages',{}).values() for p in values)+
+            sum(len(p.encode()) for p in e.get('summary_pages',[]))+
             (len(json.dumps(e['roster_context']).encode()) if e.get('roster_context') is not None else 0)+
             len(e.get('original_roster_html','').encode()))
     needed=size(entry)
@@ -73,7 +74,8 @@ def cache_report(cache,token,entry,*,max_bytes=8*1024*1024,max_count=64):
 def page_view(entry,section,page,*,now):
     from hybrid_engine.elite_render import split_blocks
     body=entry['summary'] if section=='summary' else entry['sections'][section]
-    values=([body] if section=='summary' else entry.get('section_pages',{}).get(section)) or split_blocks(body.splitlines(),limit=3200)
+    # The summary is paged like the first reply, so the 🏠 Özet button never exceeds a Telegram message.
+    values=((entry.get('summary_pages') or [body]) if section=='summary' else entry.get('section_pages',{}).get(section)) or split_blocks(body.splitlines(),limit=3200)
     if type(page) is not int or not 0<=page<len(values):raise ValueError('PREMIUM_PAGE_NOT_FOUND')
     text=values[page]
     if section=='roster' and entry.get('roster_review_at_utc') is not None:
