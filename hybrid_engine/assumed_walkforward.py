@@ -9,7 +9,8 @@ fixture was known before tip-off. Every output carries AVAILABILITY_ASSUMED_RESE
 from collections import Counter
 import time
 
-from hybrid_engine.component_ablation import VARIANTS as ABLATION_VARIANTS, ablation_forecasts, component_report
+from hybrid_engine.component_ablation import PREDECLARED, VARIANTS, ablation_forecasts, component_report
+ABLATION_VARIANTS = VARIANTS + PREDECLARED
 from hybrid_engine.data import ASSUMED, Abstain, available_at, feature_cut, regulation
 from hybrid_engine.distributions import Forecast
 from hybrid_engine.evaluation import serialize_forecast, summarize

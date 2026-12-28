@@ -104,7 +104,7 @@ class ForecastTests(TestCase):
     def test_every_variant_shares_one_law_and_differs_only_in_means(self):
         history = self.history_with_spread()
         forecasts, seconds = ca.ablation_forecasts(cut(history), self.reference(history))
-        self.assertEqual(tuple(forecasts), ca.VARIANTS)
+        self.assertEqual(tuple(forecasts), ca.VARIANTS + ca.PREDECLARED)
         self.assertGreaterEqual(seconds, 0)
         means, stds, _ = ca.variant_means(cut(history), (1.5, -2.0))
         for name, f in forecasts.items():
@@ -184,8 +184,8 @@ class ComponentReportTests(TestCase):
                                  total_mae=dict(difference=-0.3, interval=[-0.6, 0.1])))
 
     def test_common_games_drop_a_game_any_variant_missed(self):
-        rows = {n: [dict(fixture_id=f) for f in ('a', 'b', 'c')] for n in ca.VARIANTS}
-        rows['ABL_SOS'] = [dict(fixture_id='a'), dict(fixture_id='c')]
+        rows = {n: [dict(fixture_id=f, start_utc=0) for f in ('a', 'b', 'c')] for n in ca.VARIANTS}
+        rows['ABL_SOS'] = [dict(fixture_id='a', start_utc=0), dict(fixture_id='c', start_utc=0)]
         report = ca.component_report(rows, self.summarize, self.paired)
         self.assertEqual(report['common_games'], 2)
         self.assertEqual({m['n'] for m in report['metrics'].values()}, {2})
@@ -195,7 +195,70 @@ class ComponentReportTests(TestCase):
         self.assertEqual((report['status'], report['reason']), ('NOT_EVALUABLE', 'NO_ABLATION_ROWS'))
 
     def test_table_cells_put_team_and_total_differences_in_their_columns(self):
-        rows = {n: [dict(fixture_id='a')] for n in ca.VARIANTS}
+        rows = {n: [dict(fixture_id='a', start_utc=0)] for n in ca.VARIANTS}
         lines = rr.component_lines(ca.component_report(rows, self.summarize, self.paired))
         self.assertIn('| ABL_BASE | 1 | 1.00 | 2.00 | 3.00 | yok | — | — |', lines)
         self.assertIn('| ABL_HOME | 1 | 1.00 | 2.00 | 3.00 | yok | -0.10 [-0.20, +0.00] | -0.30 [-0.60, +0.10] |', lines)
+
+
+class PredeclaredTests(TestCase):
+    """ABL_TOTAL_SHRINK: declared after the first run, judged only on later games."""
+
+    def test_formula_is_shrunk_total_with_base_margin(self):
+        others = [game(20 + i, 'Z', 'V', 80, 80) for i in range(6)]          # lowers the league mean only
+        means, _, _ = ca.variant_means(cut(HISTORY + others), (1.5, -2.0))
+        total, margin = sum(means['ABL_SHRINK']), means['ABL_BASE'][0] - means['ABL_BASE'][1]
+        np.testing.assert_allclose(means['ABL_TOTAL_SHRINK'], [(total + margin) / 2, (total - margin) / 2], atol=1e-9)
+        np.testing.assert_allclose(sum(means['ABL_TOTAL_SHRINK']), sum(means['ABL_SHRINK']), atol=1e-9)
+        self.assertNotAlmostEqual(sum(means['ABL_TOTAL_SHRINK']), sum(means['ABL_BASE']))
+
+    def test_declaration_is_29_december_tsi_and_not_a_main_table_variant(self):
+        self.assertEqual(ca.DECLARED_AT_UTC, 1798491600)                       # 2026-12-28 21:00 UTC
+        self.assertNotIn('ABL_TOTAL_SHRINK', ca.VARIANTS)
+
+    def rows(self, starts, names=('PRODUCTION_V1', 'ABL_BASE', 'ABL_TOTAL_SHRINK')):
+        return {n: [dict(fixture_id=f'f{i}', start_utc=s) for i, s in enumerate(starts)] for n in names}
+
+    def test_only_games_at_or_after_the_declaration_count(self):
+        d = ca.DECLARED_AT_UTC
+        rows = self.rows([d - 1, d, d + 86400])
+        report = ca.predeclared_report(rows, {'f0', 'f1', 'f2'}, ComponentReportTests.summarize, ComponentReportTests.paired)
+        self.assertEqual((report['status'], report['games']), ('EVALUATED_AFTER_DECLARATION', 2))
+        self.assertEqual(list(report['metrics']), ['PRODUCTION_V1', 'ABL_BASE', 'ABL_TOTAL_SHRINK'])
+        self.assertEqual({m['n'] for m in report['metrics'].values()}, {2})
+        self.assertEqual(list(report['paired_vs_base']), ['ABL_TOTAL_SHRINK'])
+
+    def test_common_games_and_variant_rows_both_limit_the_set(self):
+        d = ca.DECLARED_AT_UTC
+        rows = self.rows([d, d + 1, d + 2])
+        rows['ABL_TOTAL_SHRINK'] = rows['ABL_TOTAL_SHRINK'][:2]
+        report = ca.predeclared_report(rows, {'f1', 'f2'}, ComponentReportTests.summarize, ComponentReportTests.paired)
+        self.assertEqual(report['games'], 1)
+
+    def test_no_later_games_says_so(self):
+        rows = self.rows([ca.DECLARED_AT_UTC - 1])
+        report = ca.predeclared_report(rows, {'f0'}, ComponentReportTests.summarize, ComponentReportTests.paired)
+        self.assertEqual((report['status'], report['games']), ('NO_GAMES_AFTER_DECLARATION', 0))
+        lines = rr.predeclared_lines(report)
+        self.assertIn('Bildirim: 28.12.2026 21:00 UTC; varyant: ABL_TOTAL_SHRINK', lines[1])
+        self.assertEqual(lines[-2], 'Bildirimden sonra ortak maç yok (NO_GAMES_AFTER_DECLARATION).')
+
+    def test_table_after_declaration(self):
+        rows = self.rows([ca.DECLARED_AT_UTC])
+        lines = rr.predeclared_lines(ca.predeclared_report(rows, {'f0'}, ComponentReportTests.summarize, ComponentReportTests.paired))
+        self.assertIn('| PRODUCTION_V1 (referans) | 1 | 1.00 | 2.00 | 3.00 | yok | — | — |', lines)
+        self.assertIn('| ABL_BASE | 1 | 1.00 | 2.00 | 3.00 | yok | — | — |', lines)
+        self.assertIn('| ABL_TOTAL_SHRINK | 1 | 1.00 | 2.00 | 3.00 | yok | -0.10 [-0.20, +0.00] | -0.30 [-0.60, +0.10] |', lines)
+
+
+class PredeclaredWiringTests(TestCase):
+    setUpClass = classmethod(faz30.AssumedRunnerTests.setUpClass.__func__)
+    tearDownClass = classmethod(faz30.AssumedRunnerTests.tearDownClass.__func__)
+
+    def test_synthetic_season_ends_before_the_declaration_so_nothing_is_judged(self):
+        c = self.report['cohorts']['NBA 2026/2027']
+        self.assertEqual(len(c['model_rows']['ABL_TOTAL_SHRINK']), len(c['model_rows']['ABL_BASE']))
+        self.assertEqual(c['component_ablation']['predeclared']['status'], 'NO_GAMES_AFTER_DECLARATION')
+        self.assertNotIn('ABL_TOTAL_SHRINK', c['component_ablation']['metrics'])
+        self.assertNotIn('ABL_TOTAL_SHRINK', c['paired_vs_reference'])
+        self.assertNotIn('ABL_TOTAL_SHRINK', c['common_cohort_metrics'])

@@ -112,7 +112,30 @@ def component_lines(ablation):
                      f"{'—' if name == 'ABL_BASE' else _interval(paired.get('team_mae'))} | "
                      f"{'—' if name == 'ABL_BASE' else _interval(paired.get('total_mae'))} |")
     lines += ['', 'Ölçülemeyen: ' + ', '.join(f"{k} ({v})" for k, v in ablation['not_measured'].items()), '']
-    return lines
+    return lines + predeclared_lines(ablation.get('predeclared'))
+
+
+def predeclared_lines(pre):
+    """Variants declared after the first run, shown only on games after the declaration."""
+    if not pre:
+        return []
+    when = datetime.fromtimestamp(pre['declared_at_utc'], timezone.utc).strftime('%d.%m.%Y %H:%M UTC')
+    lines = ['### Önceden bildirilen varyant (yalnızca bildirimden sonraki maçlar)',
+             f"Bildirim: {when}; varyant: {', '.join(pre['variants'])} (lig ortalamasına çekilmiş toplam, ABL_BASE farkı). "
+             "Fikir ilk çalıştırmanın sonuçlarından doğdu; o maçlarda değerlendirilmez."]
+    if pre['status'] != 'EVALUATED_AFTER_DECLARATION':
+        return lines + [f"Bildirimden sonra ortak maç yok ({pre['status']}).", '']
+    lines += [f"Bildirimden sonraki ortak maç: {pre['games']}.", '',
+              '| Model | n | Takım MAE | Toplam MAE | Fark MAE | Brier | Δ takım MAE | Δ toplam MAE |',
+              '|---|---|---|---|---|---|---|---|']
+    for name, m in pre['metrics'].items():
+        paired = pre['paired_vs_base'].get(name, {}).get('metrics', {})
+        label = f"{name} (referans)" if name == 'PRODUCTION_V1' else name
+        diff = name in pre['paired_vs_base']
+        lines.append(f"| {label} | {m['n']} | {_f(m['team_scores']['mae'])} | {_f(m['total']['mae'])} | {_f(m['margin']['mae'])} | "
+                     f"{_f(m.get('winner', {}).get('brier'))} | {_interval(paired.get('team_mae')) if diff else '—'} | "
+                     f"{_interval(paired.get('total_mae')) if diff else '—'} |")
+    return lines + ['']
 
 
 def summary_markdown(report):
