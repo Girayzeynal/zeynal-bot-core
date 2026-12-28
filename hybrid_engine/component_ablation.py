@@ -15,6 +15,13 @@ than assumed:
                   pseudo-games
 - ABL_COMBINED  SOS, then shrinkage, then home advantage
 
+Pre-declared after the first run (28.12.2026), evaluated only on later games:
+
+- ABL_TOTAL_SHRINK  the ABL_SHRINK total with the ABL_BASE margin (pull the game total toward the
+                    league, keep the team difference). The idea came from looking at the first run,
+                    so it is reported only on games starting at or after DECLARED_AT_UTC
+                    (29.12.2026 00:00 TSİ), never on the games that suggested it.
+
 Every variant uses the same rounded normal law (the team's last-ten score spread, historical
 quarter shares), so differences between variants come from the means alone. Tempo is not measured:
 the scoreboards carry no possession counts. The constants are declared before any run and are not
@@ -35,6 +42,8 @@ MIN_GAMES = 6
 BASE = 'ABL_BASE'
 REFERENCE = 'PRODUCTION_V1'
 VARIANTS = ('ABL_BASE', 'ABL_HOME', 'ABL_SOS', 'ABL_SHRINK', 'ABL_COMBINED')
+PREDECLARED = ('ABL_TOTAL_SHRINK',)
+DECLARED_AT_UTC = 1798491600          # 2026-12-29 00:00 TSİ; the first run's games ended 2026-12-27
 NOT_MEASURED = {'TEMPO': 'NOT_MEASURABLE_NO_POSSESSION_DATA'}
 CONSTANTS = dict(home_advantage_prior=HOME_ADVANTAGE_PRIOR, home_prior_games=HOME_PRIOR_GAMES,
                  shrink_prior_games=SHRINK_PRIOR_GAMES, window=WINDOW, minimum_games=MIN_GAMES,
@@ -119,6 +128,8 @@ def variant_means(cut, rest):
     means = dict(ABL_BASE=base, ABL_HOME=[base[0] + H / 2, base[1] - H / 2], ABL_SOS=pair(*sos),
                  ABL_SHRINK=pair(*(_shrink(v, n, L) for v, n in zip(raw, ns))),
                  ABL_COMBINED=[combined[0] + H / 2, combined[1] - H / 2])
+    total, margin = sum(means['ABL_SHRINK']), base[0] - base[1]
+    means['ABL_TOTAL_SHRINK'] = [(total + margin) / 2, (total - margin) / 2]
     context = dict(home_advantage=H, league_mean=L, league_games=c['league_games'],
                    observed_home_margin=c['observed_home_margin'])
     return means, [h['points_for_std'], a['points_for_std']], context
@@ -143,11 +154,11 @@ def ablation_forecasts(cut, reference):
         raise Abstain('ABLATION_NO_OBSERVED_SCORE_DISPERSION')
     weights = quarter_weights(cut)
     forecasts = {}
-    for name in VARIANTS:
+    for name in VARIANTS + PREDECLARED:
         f = gaussian_forecast(means[name], stds, weights, method='ANALYTIC', model=name)
         f.metadata.update(component_context=context, constants_declared=CONSTANTS['declared'])
         forecasts[name] = f
-    return forecasts, (time.perf_counter() - began) / len(VARIANTS)
+    return forecasts, (time.perf_counter() - began) / len(forecasts)
 
 
 def component_report(rows, summarize, paired):
@@ -164,4 +175,19 @@ def component_report(rows, summarize, paired):
                   paired_vs_base={n: paired(keep[BASE], v) for n, v in keep.items() if n != BASE})
     if rows.get(REFERENCE):
         report['reference_metrics'] = {REFERENCE: summarize([r for r in rows[REFERENCE] if r['fixture_id'] in common])}
+    report['predeclared'] = predeclared_report(rows, common, summarize, paired)
     return report
+
+
+def predeclared_report(rows, common, summarize, paired):
+    """Pre-declared variants on the common games that start at or after the declaration only."""
+    later = {r['fixture_id'] for r in rows[BASE] if r['fixture_id'] in common and r['start_utc'] >= DECLARED_AT_UTC}
+    for name in PREDECLARED:
+        later &= {r['fixture_id'] for r in rows.get(name, [])}
+    out = dict(declared_at_utc=DECLARED_AT_UTC, variants=list(PREDECLARED), games=len(later))
+    if not later:
+        return dict(out, status='NO_GAMES_AFTER_DECLARATION')
+    pick = lambda name: [r for r in rows[name] if r['fixture_id'] in later]
+    names = ([REFERENCE] if rows.get(REFERENCE) else []) + [BASE, *PREDECLARED]
+    return dict(out, status='EVALUATED_AFTER_DECLARATION', metrics={n: summarize(pick(n)) for n in names},
+                paired_vs_base={n: paired(pick(BASE), pick(n)) for n in PREDECLARED})
