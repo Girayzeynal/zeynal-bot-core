@@ -110,17 +110,54 @@ class PlayoffDiscoveryTests(IsolatedAsyncioTestCase):
         self.assertEqual(out['status'], 'ABSTAIN')
         self.assertNotEqual(out.get('reason'), 'NON_REGULAR_SEASON_FIXTURE')
 
-    async def test_europe_discovery_is_unchanged(self):
-        base = fetcher('EUROLEAGUE')
+    async def europe(self, mutate, league='EUROLEAGUE'):
+        base = fetcher(league)
 
         def fetch(provider, url):
             r = base(provider, url)
             if provider == 'EUROLEAGUE_LIVE' and '/games' in url:
                 doc = deepcopy(r['document'])
-                doc['data'][1]['phaseType'] = {'code': 'PO'}              # one playoff row in the season document
+                mutate(doc['data'])
                 return response(provider, url, doc)
             return r
-        out = await ResilientUniversalAnalyzeService(fetcher=fetch).preflight(
-            'EUROLEAGUE', '2026-11-11', 'PRS', 'ULK')
-        # Still refused at discovery exactly as before; the real fix is digest-scoped (Faz 3).
-        self.assertEqual((out['status'], out['stage'], out['reason']), ('ABSTAIN', 'FIXTURE', 'regular_season_required'))
+        out = await ResilientUniversalAnalyzeService(fetcher=fetch).preflight(league, '2026-11-11', 'PRS', 'ULK')
+        return out['status'], out.get('stage'), out.get('reason')
+
+    # Faz 3.4: Europe discovery uses the same regular-season filter (rows 0 = target, 9 = another pair).
+    READY = ('ABSTAIN', 'MODEL_INPUTS', 'VERIFIED_PACE_AND_PROSPECTIVE_MODEL_ARCHIVE_NOT_CONFIGURED')
+
+    async def test_europe_playoff_row_of_another_game_no_longer_blocks_discovery(self):
+        for phase in ('PI', 'PO', 'FF'):
+            with self.subTest(phase=phase):
+                self.assertEqual(await self.europe(lambda rows: rows[9].update(phaseType={'code': phase})), self.READY)
+
+    async def test_europe_playoff_target_is_a_coded_abstain(self):
+        self.assertEqual(await self.europe(lambda rows: rows[0].update(phaseType={'code': 'PO'})),
+                         ('ABSTAIN', 'FIXTURE', 'NON_REGULAR_SEASON_FIXTURE'))
+
+    async def test_eurocup_elimination_target_is_a_coded_abstain(self):
+        for phase in ('8F', '4F', '2F', 'Final'):
+            with self.subTest(phase=phase):
+                self.assertEqual(await self.europe(lambda rows: rows[0].update(phaseType={'code': phase}), 'EUROCUP'),
+                                 ('ABSTAIN', 'FIXTURE', 'NON_REGULAR_SEASON_FIXTURE'))
+
+    async def test_europe_same_pair_same_day_in_two_phases_is_a_conflict(self):
+        def mutate(rows):
+            copy = deepcopy(rows[0])                                      # replaces another pair's row; total unchanged
+            copy.update(identifier=rows[9]['identifier'], gameCode=rows[9]['gameCode'], phaseType={'code': 'PO'})
+            rows[9] = copy
+        self.assertEqual(await self.europe(mutate), ('ABSTAIN', 'FIXTURE', 'CONFLICTING_FIXTURE_PHASE'))
+
+    async def test_europe_playoff_of_the_same_pair_on_another_day_is_not_this_fixture(self):
+        def mutate(rows):
+            copy = deepcopy(rows[0])
+            copy.update(identifier=rows[9]['identifier'], gameCode=rows[9]['gameCode'], phaseType={'code': 'PO'},
+                        utcDate='2026-11-13T20:00:00Z')
+            rows[9] = copy
+        self.assertEqual(await self.europe(mutate), self.READY)
+
+    async def test_europe_unknown_or_wrong_competition_phase_still_fails_closed(self):
+        self.assertEqual(await self.europe(lambda rows: rows[9].update(phaseType={'code': 'XX'})),
+                         ('ABSTAIN', 'FIXTURE', 'unknown_euroleague_season_phase'))
+        self.assertEqual(await self.europe(lambda rows: rows[9].update(phaseType={'code': '8F'})),      # EuroCup code in EuroLeague
+                         ('ABSTAIN', 'FIXTURE', 'unknown_euroleague_season_phase'))
