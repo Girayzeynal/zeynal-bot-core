@@ -77,7 +77,7 @@ def production_v1_forecast(cut):
     """
     from verified_analysis import project_scores
     home, away, start = cut.target['home_team_id'], cut.target['away_team_id'], cut.target['fixture_start_utc']
-    if any(r['fixture_start_utc'] >= start or available_at(r, STRICT) > cut.cutoff_utc for r in cut.history):
+    if any(r['fixture_start_utc'] >= start or available_at(r, cut.evaluation_class) > cut.cutoff_utc for r in cut.history):
         raise ValueError('PRODUCTION_V1_HISTORY_AFTER_CUTOFF')
     history = [dict(canonical_id=r['fixture_id'], start_ts_utc=r['fixture_start_utc'], home_team_id=r['home_team_id'],
                     away_team_id=r['away_team_id'], periods=r['periods'], provider_fixture_ids=r.get('provider_fixture_ids', []))
