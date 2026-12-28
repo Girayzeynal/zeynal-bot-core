@@ -337,6 +337,7 @@ async def main_async():
     polling = False
     scheduler_task = None
     verified_result_task = None
+    ops_task = None
     try:
         runner = await start_health(app)
         await app.initialize()
@@ -352,9 +353,19 @@ async def main_async():
         if os.getenv('ZEYNAL_VERIFIED_RESULT_POLL','0')=='1':
             from hybrid_engine.production_results import run as verified_result_poll
             verified_result_task=asyncio.create_task(verified_result_poll(app),name='verified-result-poll')
+        # Faz 2.1: startup notice and polling watchdog for the owner's private chat only.
+        # Alerts never raise into the bot; a failure here must not stop polling.
+        try:
+            from hybrid_engine.ops_alerts import start as start_ops_alerts
+            ops_task = await start_ops_alerts(app, verified_result_task)
+        except Exception:
+            logger.exception("ops alerts unavailable")
         scheduler_task = asyncio.create_task(scheduler_loop(), name="scheduler-loop")
         await scheduler_task
     finally:
+        if ops_task is not None:
+            ops_task.cancel()
+            await asyncio.gather(ops_task, return_exceptions=True)
         if verified_result_task is not None:
             verified_result_task.cancel()
             await asyncio.gather(verified_result_task,return_exceptions=True)
