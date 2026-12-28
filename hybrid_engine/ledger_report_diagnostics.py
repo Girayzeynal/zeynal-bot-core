@@ -601,10 +601,18 @@ async def accuracy_command(update, context, league=None):
             f"Hata: {code} | Aşama: {stage}")
         return
 
+    # PR-6a: the production runtime reader (exact type only) is read through
+    # EvaluationReader, which adds a bounded read and the count table from the
+    # same rows; validation, exclusions and metrics stay the inherited code.
+    from hybrid_engine.runtime_reports import RuntimeLedgerReports
+    source = reader
+    if versioned_view and type(reader) is RuntimeLedgerReports:
+        from hybrid_engine.live_evaluation import EvaluationReader
+        source = EvaluationReader(reader.path)
     try:
         from ledger_reports import render_accuracy
         report = await asyncio.wait_for(
-            asyncio.to_thread(reader.read, league, None), timeout=12)
+            asyncio.to_thread(source.read, league, None), timeout=12)
         while isinstance(report, dict) and isinstance(report.get("report"), dict):
             report = report["report"]
         status = report.get("status") if isinstance(report, dict) else None
@@ -612,9 +620,16 @@ async def accuracy_command(update, context, league=None):
             raise ValueError("REPORT_ARCHIVE_UNAVAILABLE")
         if status == "NO_VERIFIED_LIVE_SCHEMA":
             raise ValueError("REPORT_SCHEMA_UNAVAILABLE")
+        counts = report.pop("evaluation_counts", None) if isinstance(report, dict) else None
+        if source is not reader and status == "VERIFIED_LIVE_REPORT" and counts is None:
+            raise ValueError("REPORT_EVALUATION_COUNTS_MISSING")
         if versioned_view:
             from hybrid_engine.accuracy_view import render_versioned_accuracy
             value = render_versioned_accuracy(report, _running_model_digest())
+            if counts is not None:
+                # The count table comes first; the metric text after it is unchanged.
+                from hybrid_engine.live_evaluation import render_counts
+                value = render_counts(counts) + "\n\n" + value
         else:
             value = render_accuracy(report)
     except (
