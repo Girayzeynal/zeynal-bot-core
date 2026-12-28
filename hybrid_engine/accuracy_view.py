@@ -156,6 +156,37 @@ LIVE_INTERVAL_NOTE = ('canlı tahmin kayıtlarında üst düzey `intervals` alan
                       'alanından hesaplanır (PR-6b bölümü).')
 
 
+# The pinned render_summary shows the first 12 groups with a "league · Sonuç n · Gün kümesi d"
+# heading. This view keeps the same groups, order, case lines and shares, and only adds the
+# version identity to each heading plus a count of the groups left out.
+ERROR_REVIEW_GROUPS = 12
+
+
+def _error_review_heading(group):
+    cohort = group['cohort']
+    return (f"{cohort['league']} · {cohort['model_digest'][:8]} · {str(cohort['model_version'])[:100]} · "
+            f"Sonuç {group['n']} · Gün kümesi {group['day_clusters']}")
+
+
+def render_error_review(report):
+    """``forecast_error_review.render_summary`` with each group's MODEL_DIGEST and model version."""
+    lines = ['HATA İNCELEMESİ | Normal süre | Salt okunur']
+    for group in report['groups'][:ERROR_REVIEW_GROUPS]:
+        if not group['n']:
+            continue
+        lines.append(_error_review_heading(group))
+        for case in group['cases'][:3]:
+            lines.append(f"{case['home']} – {case['away']} | Toplam hata {case['signed_total_error']:+.2f}")
+        if group['top_three_squared_error_share'] is not None:
+            lines.append(f"İlk {min(3, group['n'])} sapmanın kare hata payı: "
+                         f"%{100 * group['top_three_squared_error_share']:.1f} (güven yüzdesi değil)")
+    hidden = [g for g in report['groups'][ERROR_REVIEW_GROUPS:] if g['n']]
+    if hidden:
+        lines.append(f"… gösterilmeyen {len(hidden)} grup ({sum(g['n'] for g in hidden)} sonuçlanmış kayıt)")
+    lines.append('Sapmaların nedeni henüz kanıtlanmadı; kayıtlar değiştirilmedi, otomatik kalibrasyon yapılmadı.')
+    return '\n'.join(lines)
+
+
 def render_versioned_accuracy(report, running_digest, interval_note=None):
     """Render ``report`` with the running MODEL_DIGEST separated from past versions."""
     from ledger_reports import render_accuracy
@@ -192,10 +223,11 @@ def render_versioned_accuracy(report, running_digest, interval_note=None):
             if len(past) > MAX_PAST_VERSIONS:
                 lines.append(f'… gösterilmeyen {len(past) - MAX_PAST_VERSIONS} eski sürüm')
     if report.get('forecasts'):
-        # Same call and text as the pinned render_accuracy, unchanged.
-        from hybrid_engine.forecast_error_review import review, render_summary
+        # Same review call and groups as the pinned render_accuracy; only the group
+        # headings carry the version identity (approved slice, 28.12.2026).
+        from hybrid_engine.forecast_error_review import review
         error_review = review(report['forecasts'], asof_utc=int(time.time()))
         if any(g['n'] for g in error_review['groups']):
-            lines.append(render_summary(error_review))
+            lines.append(render_error_review(error_review))
     lines.append(CLOSING)
     return '\n'.join(lines)
