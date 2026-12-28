@@ -33,6 +33,7 @@ SHRINK_PRIOR_GAMES = 10.0
 WINDOW = 10
 MIN_GAMES = 6
 BASE = 'ABL_BASE'
+REFERENCE = 'PRODUCTION_V1'
 VARIANTS = ('ABL_BASE', 'ABL_HOME', 'ABL_SOS', 'ABL_SHRINK', 'ABL_COMBINED')
 NOT_MEASURED = {'TEMPO': 'NOT_MEASURABLE_NO_POSSESSION_DATA'}
 CONSTANTS = dict(home_advantage_prior=HOME_ADVANTAGE_PRIOR, home_prior_games=HOME_PRIOR_GAMES,
@@ -155,7 +156,12 @@ def component_report(rows, summarize, paired):
     if BASE not in produced:
         return dict(status='NOT_EVALUABLE', reason='NO_ABLATION_ROWS', not_measured=NOT_MEASURED, constants=CONSTANTS)
     common = set.intersection(*(set(r['fixture_id'] for r in rows[n]) for n in produced))
+    if rows.get(REFERENCE):                    # PRODUCTION_V1 shown on exactly the same games
+        common &= {r['fixture_id'] for r in rows[REFERENCE]}
     keep = {n: [r for r in rows[n] if r['fixture_id'] in common] for n in produced}
-    return dict(status='MEASURED_UNDER_ASSUMPTION', common_games=len(common), constants=CONSTANTS,
-                not_measured=NOT_MEASURED, metrics={n: summarize(v) for n, v in keep.items()},
-                paired_vs_base={n: paired(keep[BASE], v) for n, v in keep.items() if n != BASE})
+    report = dict(status='MEASURED_UNDER_ASSUMPTION', common_games=len(common), constants=CONSTANTS,
+                  not_measured=NOT_MEASURED, metrics={n: summarize(v) for n, v in keep.items()},
+                  paired_vs_base={n: paired(keep[BASE], v) for n, v in keep.items() if n != BASE})
+    if rows.get(REFERENCE):
+        report['reference_metrics'] = {REFERENCE: summarize([r for r in rows[REFERENCE] if r['fixture_id'] in common])}
+    return report
