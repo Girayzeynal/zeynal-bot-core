@@ -420,8 +420,10 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
         card2=_five_card_blocks(snapshot,"test")[1]
         self.assertIn("Ev dinlenme: 1 gün",card2)
         self.assertIn("Dep dinlenme: 0 gün · B2B",card2)
-        self.assertIn("2Q risk tanısı: gözlenen fark varyansı 17.35 · S/G 0.255",card2)
-        self.assertIn("3Q risk tanısı: gözlenen fark varyansı 58.68 · S/G 0.083",card2)
+        # Faz 2.3: one table, the same values at the same precision.
+        self.assertIn("S/G   0.047  0.255  0.083  0.168",card2)
+        self.assertIn("VAR   44.92  17.35  58.68  51.05",card2)
+        self.assertNotIn("\nVERİ YOK: ",card2)                              # nothing missing, nothing listed
 
     def test_card2_missing_rest_and_variance_remains_explicitly_missing(self):
         from hybrid_engine.universal_premium_ui import _five_card_blocks
@@ -431,8 +433,18 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
         card2=_five_card_blocks(snapshot,"test")[1]
         self.assertIn("Ev dinlenme: VERİ YOK",card2)
         self.assertIn("Dep dinlenme: VERİ YOK",card2)
-        for period in ("1Q", "2Q", "3Q", "4Q"):
-            self.assertIn(f"{period} risk tanısı: gözlenen fark varyansı VERİ YOK · S/G VERİ YOK",card2)
+        # Faz 2.3: a missing value is "—" in the table and named below as VERİ YOK, never filled in.
+        self.assertIn("S/G       —      —      —      —",card2)
+        self.assertIn("VAR       —      —      —      —",card2)
+        self.assertIn("VERİ YOK: 1Q S/G, 2Q S/G, 3Q S/G, 4Q S/G, 1Q varyans, 2Q varyans, 3Q varyans, 4Q varyans",card2)
+
+    def test_card3_missing_percentile_is_a_dash_and_named(self):
+        from hybrid_engine.universal_premium_ui import _five_card_blocks
+        snapshot=self._espn_snapshot()
+        snapshot["prediction"].setdefault("simulation",{})["total_quantiles"]={"p05":200.0,"p25":210.0,"p75":230.0,"p95":240.0}
+        card3=_five_card_blocks(snapshot,"test")[2]
+        self.assertIn("P50       —   P75  230.00",card3)
+        self.assertIn("VERİ YOK: P50",card3)
 
     def test_verified_fallback_hides_stale_step_error_but_keeps_provider_401(self):
         snapshot=self._espn_snapshot()

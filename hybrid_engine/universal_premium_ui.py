@@ -1067,12 +1067,32 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
 
     quarters=prediction.get("quarters") or {};qh=quarters.get("home") or [];qa=quarters.get("away") or []
     halves=prediction.get("halves") or {};card2=["<b>2/5 · 📊 PERİYOT & DEVRE KIRILIMI</b>"]
+    half_parts=[]
     for label,index in (("1H",0),("2H",1)):
         start=index*2
-        if len(qh)>=start+2 and len(qa)>=start+2:card2.append(f"{label}: {show(sum(qh[start:start+2]))} – {show(sum(qa[start:start+2]))}")
-        elif len(halves.get("home") or [])>index and len(halves.get("away") or [])>index:card2.append(f"{label}: {show(halves['home'][index])} – {show(halves['away'][index])}")
-        else:card2.append(f"{label}: VERİ YOK")
-    for index in range(4):card2.append(f"{index+1}Q: {show(qh[index])} – {show(qa[index])}" if len(qh)>index and len(qa)>index else f"{index+1}Q: VERİ YOK")
+        if len(qh)>=start+2 and len(qa)>=start+2:half_parts.append(f"{label} {show(sum(qh[start:start+2]))} – {show(sum(qa[start:start+2]))}")
+        elif len(halves.get("home") or [])>index and len(halves.get("away") or [])>index:half_parts.append(f"{label} {show(halves['home'][index])} – {show(halves['away'][index])}")
+        else:half_parts.append(f"{label} VERİ YOK")
+    card2.append(" · ".join(half_parts))
+    matchup_rows = {
+        str(row.get("period")): row
+        for row in profile.get("matchup") or []
+        if isinstance(row, dict) and row.get("period")
+    }
+    # One monospace table (Faz 2.3): the same values at the same precision; a missing value is "—"
+    # in the table and named below as VERİ YOK, never filled in.
+    periods=("1Q","2Q","3Q","4Q");missing=[]
+    def cell(value,precision,name):
+        if numeric(value):return f"{float(value):>7.{precision}f}"
+        missing.append(name);return f"{'—':>7}"
+    table=["    "+"".join(f"{p:>7}" for p in periods),
+        "EV  "+"".join(cell(qh[i] if len(qh)>i else None,2,f"{periods[i]} ev") for i in range(4)),
+        "DEP "+"".join(cell(qa[i] if len(qa)>i else None,2,f"{periods[i]} dep") for i in range(4)),
+        "S/G "+"".join(cell((matchup_rows.get(p) or {}).get("signal_to_noise"),3,f"{p} S/G") for p in periods),
+        "VAR "+"".join(cell((matchup_rows.get(p) or {}).get("margin_variance"),2,f"{p} varyans") for p in periods)]
+    card2.append("<pre>"+html.escape("\n".join(table))+"</pre>")
+    if missing:card2.append("VERİ YOK: "+", ".join(missing))
+    card2.append("S/G: sinyal/gürültü · VAR: gözlenen fark varyansı (risk tanısı, olasılık değil)")
     card2.append(period_selection)
     rest=layer.get("rest_adjustment") or {}
     for side,label in (("home","Ev"),("away","Dep")):
@@ -1081,22 +1101,16 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
             card2.append(f"{label} dinlenme: {item.get('rest_days')} gün"+(" · B2B" if item.get("b2b") is True else ""))
         else:
             card2.append(f"{label} dinlenme: VERİ YOK")
-    matchup_rows = {
-        str(row.get("period")): row
-        for row in profile.get("matchup") or []
-        if isinstance(row, dict) and row.get("period")
-    }
-    for period in ("1Q", "2Q", "3Q", "4Q"):
-        row = matchup_rows.get(period) or {}
-        variance = row.get("margin_variance")
-        snr = row.get("signal_to_noise")
-        variance_text = f"{float(variance):.2f}" if numeric(variance) else "VERİ YOK"
-        snr_text = f"{float(snr):.3f}" if numeric(snr) else "VERİ YOK"
-        card2.append(f"{period} risk tanısı: gözlenen fark varyansı {variance_text} · S/G {snr_text}")
     card2.append("NOT_CALIBRATED · Periyot projeksiyonları kalibre olasılık değildir.")
 
     card3=["<b>"+heading+"</b>","Kayıtlı simülasyon sayısı: "+(f"{sim_count:,}" if type(sim_count) is int else "VERİ YOK")]
-    for key in ("p05","p25","p50","p75","p95"):card3.append(f"{key.upper()}: {show(quantiles.get(key))}")
+    keys=("p05","p25","p50","p75","p95")
+    shown=[f"{k.upper()} "+(f"{float(quantiles[k]):>7.2f}" if numeric(quantiles.get(k)) else f"{'—':>7}") for k in keys]
+    band=["   ".join(shown[i:i+2]) for i in range(0,len(shown),2)]      # P05 P25 / P50 P75 / P95, same order
+    card3.append("Toplam sayı dağılımı:")
+    card3.append("<pre>"+html.escape("\n".join(band))+"</pre>")
+    absent=[k.upper() for k in keys if not numeric(quantiles.get(k))]
+    if absent:card3.append("VERİ YOK: "+", ".join(absent))
     p05,p50,p95=quantiles.get("p05"),quantiles.get("p50"),quantiles.get("p95")
     if all(numeric(v) for v in (p05,p50,p95)) and p95>=p05 and p50>0:
         width=float(p95)-float(p05);card3.append(f"P05–P95 genişliği: {width:.2f} sayı · P50'nin %{100*width/float(p50):.1f}'i")
@@ -1104,9 +1118,8 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     counts=covariance.get("scenario_counts") or {};simulations=covariance.get("simulations")
     if type(simulations) is int and simulations>0 and counts and all(type(v) is int and v>=0 for v in counts.values()) and sum(counts.values())==simulations:
         labels={"TEMEL_KONTROL":"Temel Kontrol","KOPARMA":"Koparma","DIRENIS_SON_TOP":"Son Top"}
-        card3.append("Senaryo payları (model simülasyonu · normal süre · kalibre değil):")
-        for key,label in labels.items():
-            if key in counts:card3.append(f"{label}: %{100*counts[key]/simulations:.1f}")
+        card3.append("Senaryo payları (model simülasyonu · normal süre · kalibre değil): "
+                     +" · ".join(f"{label} %{100*counts[key]/simulations:.1f}" for key,label in labels.items() if key in counts))
     else:card3.append("Senaryo yüzdeleri: VERİ YOK · sayaç toplamı doğrulanmadı")
     card3.append("NOT_CALIBRATED · OUT_OF_SAMPLE_NOT_VERIFIED · Dağılım bandı kalibre hata olasılığı değildir.")
 

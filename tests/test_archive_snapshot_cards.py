@@ -42,9 +42,9 @@ class FiveCardSummaryTests(unittest.TestCase):
         for label in ("1/5 ·","2/5 ·","3/5 ·","4/5 ·","5/5 ·"):
             self.assertIn(label,body)
         self.assertIn("NBA",body)
-        self.assertIn("Temel Kontrol: %50.0",body)
-        self.assertIn("Koparma: %20.0",body)
-        self.assertIn("Son Top: %30.0",body)
+        self.assertIn("Temel Kontrol %50.0",body)          # Faz 2.3: one line
+        self.assertIn("Koparma %20.0",body)
+        self.assertIn("Son Top %30.0",body)
         self.assertIn("Piyasa toplam yönü: VERİ YOK",body)
         self.assertIn("Piyasa handikap tarafı: VERİ YOK",body)
         self.assertIn("NOT_CALIBRATED",body)
@@ -57,7 +57,7 @@ class FiveCardSummaryTests(unittest.TestCase):
         result=present({"status":"ANALYSIS_OK","snapshot":fixture,"html":"old"},{},1)
         body="\n".join(result["html_parts"])
         self.assertIn("Senaryo yüzdeleri: VERİ YOK",body)
-        self.assertNotIn("Temel Kontrol: %",body)
+        self.assertNotIn("Temel Kontrol %",body)
 
     def test_archive_sha_verifies_only_with_matching_snapshot_and_receipt_marker(self):
         fixture=sample_snapshot()
