@@ -263,10 +263,13 @@ class EvaluationReader(RuntimeLedgerReports):
     def _note(self, row, snapshot):
         kind, fields = market_class(snapshot)
         generated = snapshot.get('prediction_generated_at_utc')
+        prediction = snapshot.get('prediction')
         self._notes[(row[0], row[1], row[2])] = dict(
             receipt_utc=row[6], start_utc=snapshot['fixture_start_utc'],
             generated_utc=generated if type(generated) is int else None,
-            market=kind, fields=fields)
+            market=kind, fields=fields,
+            # PR-6b reads only what live seals actually store; validated per record later.
+            simulation=prediction.get('simulation') if isinstance(prediction, dict) else None)
 
     def _forecast_item(self, row, **kw):
         try:
@@ -292,6 +295,7 @@ class EvaluationReader(RuntimeLedgerReports):
             if (report.get('status') == 'VERIFIED_LIVE_REPORT' and fixture_id is None and fit is None
                     and archived_by is None and not kw.get('settled_only')):
                 report['evaluation_counts'] = build_counts(report, self._notes, self._stats, int(self._wall()))
+                report['evaluation_metrics'] = build_metrics(report, self._notes)
             return report
         finally:
             self._notes = {}
@@ -431,4 +435,318 @@ def render_counts(counts):
             return text
         if shown == 0:
             raise ValueError('REPORT_EVALUATION_TEXT_LIMIT')
+        shown -= 1
+
+
+# ---------------------------------------------------------------------------
+# PR-6b: descriptive metrics (matrix 1.1). DESCRIPTIVE, NOT_CALIBRATED.
+#
+# Source fields are the ones live seals actually store (finding 28.12.2026): the
+# top-level ``intervals`` field and ``prediction.winner`` that the pinned metrics read
+# are never written by the live writer. Here:
+#   * probabilities: prediction.simulation.{home_regulation_win_probability,
+#     regulation_tie_probability, away_regulation_win_probability}
+#   * total quantiles: prediction.simulation.total_quantiles {p05,p25,p50,p75,p95}
+#   * outcome: the verified regulation score (``actual``); overtime never enters.
+# Every record is validated per metric family; an invalid or missing field excludes the
+# record from that family with a code that is counted, never silently. Nothing is derived
+# (no p10/p90, no margin quantiles).
+# ---------------------------------------------------------------------------
+METRICS_FORMAT = 'PR6B_METRICS_V1'
+PROB_FIELDS = ('home_regulation_win_probability', 'regulation_tie_probability', 'away_regulation_win_probability')
+CLASSES = ('EV', 'BERABERLİK', 'DEPLASMAN')
+QUANTILE_LEVELS = (('p05', .05), ('p25', .25), ('p50', .50), ('p75', .75), ('p95', .95))
+INTERVALS = (('P05_P95', 'p05', 'p95'), ('P25_P75', 'p25', 'p75'))
+PROB_SUM_TOLERANCE = 1e-6
+LOG_FLOOR = 1e-15
+BIN_EDGES = tuple(i / 10 for i in range(1, 10))      # [0,0.1), ..., [0.9,1.0]
+MIN_BIN_N = 10                                        # matrix: n < 10 -> "yetersiz", bins not merged
+MIN_CELL_N = 10                                       # below this a cell shows "örneklem yetersiz"
+COX_MIN_N, COX_MIN_EACH = 50, 10
+WILSON_Z = 1.959963984540054
+MAX_PAST_METRIC_CELLS = 10
+
+
+def _number(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def validate_probabilities(simulation):
+    """(probabilities in CLASSES order, None) or (None, exclusion code)."""
+    if not isinstance(simulation, dict):
+        return None, 'PROBABILITY_MISSING'
+    values = [simulation.get(k) for k in PROB_FIELDS]
+    if any(v is None for v in values):
+        return None, 'PROBABILITY_MISSING'
+    if not all(_number(v) for v in values) or any(v < 0 or v > 1 for v in values):
+        return None, 'PROBABILITY_INVALID'
+    if abs(sum(values) - 1) > PROB_SUM_TOLERANCE:
+        return None, 'PROBABILITY_SUM_NOT_ONE'
+    return [float(v) for v in values], None
+
+
+def validate_quantiles(simulation):
+    """(dict of the five stored total quantiles, None) or (None, exclusion code)."""
+    q = simulation.get('total_quantiles') if isinstance(simulation, dict) else None
+    if not isinstance(q, dict) or any(q.get(k) is None for k, _ in QUANTILE_LEVELS):
+        return None, 'TOTAL_QUANTILES_MISSING'
+    values = [q[k] for k, _ in QUANTILE_LEVELS]
+    if not all(_number(v) for v in values):
+        return None, 'TOTAL_QUANTILES_INVALID'
+    if values != sorted(values):
+        return None, 'TOTAL_QUANTILES_NOT_ORDERED'
+    return {k: float(q[k]) for k, _ in QUANTILE_LEVELS}, None
+
+
+def outcome_class(actual):
+    """Regulation result class index: 0 home, 1 draw (regulation tie), 2 away."""
+    home, away = actual
+    return 0 if home > away else 1 if home == away else 2
+
+
+def wilson(hits, n):
+    if not n:
+        return None
+    p = hits / n
+    denom = 1 + WILSON_Z ** 2 / n
+    centre = (p + WILSON_Z ** 2 / (2 * n)) / denom
+    half = WILSON_Z * math.sqrt(p * (1 - p) / n + WILSON_Z ** 2 / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def probability_bin(p):
+    """0..9 for [0,0.1) ... [0.9,1.0]; a value exactly on a boundary goes to the upper bin."""
+    import bisect
+    return bisect.bisect_right(BIN_EDGES, p)
+
+
+def reliability(pairs):
+    """Equal-width bins of (probability, outcome); bins are never merged."""
+    bins = [[] for _ in range(10)]
+    for p, y in pairs:
+        bins[probability_bin(p)].append((p, y))
+    out = []
+    for i, items in enumerate(bins):
+        if not items:
+            continue
+        n = len(items)
+        hits = sum(y for _, y in items)
+        out.append(dict(bin=i, low=i / 10, high=(i + 1) / 10, n=n,
+                        mean_probability=sum(p for p, _ in items) / n, observed_rate=hits / n,
+                        wilson_95=wilson(hits, n), sufficient=n >= MIN_BIN_N))
+    return out
+
+
+def cox_calibration(pairs):
+    """One-vs-rest y ~ a + b*logit(p) (Cox). Computed only with n >= 50 and >= 10 of each outcome."""
+    n = len(pairs)
+    positives = sum(y for _, y in pairs)
+    if n < COX_MIN_N or positives < COX_MIN_EACH or n - positives < COX_MIN_EACH:
+        return dict(status='NOT_COMPUTED', reason=f'n={n} pozitif={positives} negatif={n - positives}; '
+                    f'gerekli n>={COX_MIN_N} ve her sonuçtan >={COX_MIN_EACH}')
+    import numpy as np
+    p = np.clip(np.array([x for x, _ in pairs], dtype=float), 1e-6, 1 - 1e-6)
+    y = np.array([v for _, v in pairs], dtype=float)
+    X = np.column_stack([np.ones(n), np.log(p / (1 - p))])
+    beta = np.zeros(2)
+    for _ in range(100):
+        mu = 1 / (1 + np.exp(-X @ beta))
+        w = mu * (1 - mu)
+        hessian = X.T @ (X * w[:, None])
+        try:
+            step = np.linalg.solve(hessian, X.T @ (y - mu))
+        except np.linalg.LinAlgError:
+            return dict(status='NOT_COMPUTED', reason='singular matrix')
+        beta = beta + step
+        if np.max(np.abs(step)) < 1e-10:
+            return dict(status='COMPUTED', intercept=float(beta[0]), slope=float(beta[1]), n=n)
+    return dict(status='NOT_COMPUTED', reason='did not converge')
+
+
+def point_errors(errors):
+    if not errors:
+        return None
+    n = len(errors)
+    return dict(n=n, mae=sum(abs(e) for e in errors) / n, rmse=math.sqrt(sum(e * e for e in errors) / n),
+                bias=sum(errors) / n)
+
+
+def pinball(rows):
+    """Mean pinball loss per stored quantile; target is the regulation total."""
+    out = {}
+    for name, level in QUANTILE_LEVELS:
+        losses = [max(level * (y - q[name]), (level - 1) * (y - q[name])) for q, y in rows]
+        out[name] = dict(n=len(losses), mean=sum(losses) / len(losses)) if losses else None
+    return out
+
+
+def _day(ts):
+    return (ts + 10800) // 86400                      # Europe/Istanbul calendar day
+
+
+def cell_metrics(records):
+    """Metrics for one cell of settled records: dicts with prediction, actual, start_utc, simulation."""
+    exclusions = {}
+    probs, quants = [], []
+    totals, margins = [], []
+    for r in records:
+        (ph, pa), (ah, aa) = r['prediction'], r['actual']
+        totals.append((ph + pa) - (ah + aa))
+        margins.append((ph - pa) - (ah - aa))
+        p, code = validate_probabilities(r['simulation'])
+        if code:
+            exclusions[code] = exclusions.get(code, 0) + 1
+        else:
+            probs.append((p, outcome_class(r['actual'])))
+        q, code = validate_quantiles(r['simulation'])
+        if code:
+            exclusions[code] = exclusions.get(code, 0) + 1
+        else:
+            quants.append((q, ah + aa))
+    result = dict(n=len(records), days=len({_day(r['start_utc']) for r in records}),
+                  total_error=point_errors(totals), margin_error=point_errors(margins),
+                  exclusions=dict(sorted(exclusions.items())), probability_n=len(probs), interval_n=len(quants))
+    if probs:
+        brier = [sum((p[k] - (k == y)) ** 2 for k in range(3)) for p, y in probs]
+        floor_hits = sum(p[y] < LOG_FLOOR for p, y in probs)
+        logloss = [-math.log(max(p[y], LOG_FLOOR)) for p, y in probs]
+        top = []
+        for p, y in probs:
+            k = max(range(3), key=lambda i: (p[i], -i))  # ties: first in EV, BERABERLİK, DEPLASMAN order
+            top.append((p[k], int(k == y)))
+        per_class = {CLASSES[k]: [(p[k], int(y == k)) for p, y in probs] for k in range(3)}
+        result.update(
+            brier=sum(brier) / len(brier), log_loss=sum(logloss) / len(logloss), log_floor_hits=floor_hits,
+            reliability_top_label=reliability(top),
+            reliability_one_vs_rest={c: reliability(v) for c, v in per_class.items()},
+            cox={c: cox_calibration(v) for c, v in per_class.items()})
+    if quants:
+        result['coverage'] = {}
+        for name, lo, hi in INTERVALS:
+            hits = sum(q[lo] <= y <= q[hi] for q, y in quants)
+            result['coverage'][name] = dict(n=len(quants), hits=hits, observed=hits / len(quants),
+                                            wilson_95=wilson(hits, len(quants)))
+        result['pinball'] = pinball(quants)
+    return result
+
+
+def build_metrics(report, notes):
+    """Settled, non-excluded forecasts only (the report's own list), per league x digest and horizon."""
+    cells, horizons = {}, {}
+    for f in report.get('forecasts') or []:
+        if f.get('actual') is None:
+            continue
+        key = (f['league'], f['fixture_id'], f['model_digest'])
+        note = notes.get(key)
+        if note is None:
+            raise ValueError('REPORT_EVALUATION_COUNT_SET_MISMATCH')
+        r = dict(prediction=f['prediction'], actual=f['actual'], start_utc=note['start_utc'],
+                 simulation=note['simulation'])
+        cells.setdefault((f['league'], f['model_digest'], f.get('model_version') or ''), []).append(r)
+        group = horizon_group(note['start_utc'] - note['receipt_utc'])
+        horizons.setdefault((f['league'], f['model_digest']), {}).setdefault(group, []).append(r)
+    out = []
+    for (league, digest, version), records in sorted(cells.items()):
+        m = cell_metrics(records)
+        m.update(league=league, model_digest=digest, model_version=version,
+                 horizon={g: cell_metrics(v) for g, v in horizons[(league, digest)].items()})
+        out.append(m)
+    return dict(format=METRICS_FORMAT, label='DESCRIPTIVE', calibration='NOT_CALIBRATED', cells=out)
+
+
+def _f(x, digits=3):
+    return 'yok' if x is None else f'{x:.{digits}f}'
+
+
+def _wilson_text(w):
+    return 'yok' if w is None else f'[{w[0]:.3f}, {w[1]:.3f}]'
+
+
+def _cell_lines(c, full):
+    head = f"{c['league']}·{c['model_digest'][:8]} n={c['n']} (gün {c['days']})"
+    if c['n'] < MIN_CELL_N:
+        return [f"{head} · örneklem yetersiz (eşik n>={MIN_CELL_N}); metrik gösterilmedi"]
+    t, m = c['total_error'], c['margin_error']
+    lines = [head,
+             f"  Toplam hata (n={t['n']}): MAE {_f(t['mae'],2)} | RMSE {_f(t['rmse'],2)} | bias {t['bias']:+.2f} · "
+             f"Fark hata (n={m['n']}): MAE {_f(m['mae'],2)} | RMSE {_f(m['rmse'],2)} | bias {m['bias']:+.2f}",
+             f"  Kaynak: tahmin prediction.home ± prediction.away (nokta projeksiyonu); "
+             f"gerçek normal süre skoru (uzatma hariç)"]
+    if 'brier' in c:
+        lines.append(f"  Olasılık (normal süre ev/beraberlik/deplasman; n={c['probability_n']}): "
+                     f"Brier {_f(c['brier'],4)} | log-loss {_f(c['log_loss'],4)} "
+                     f"(alt sınır {LOG_FLOOR:g}; sınıra takılan {c['log_floor_hits']})")
+    else:
+        lines.append(f"  Olasılık: VERİ YOK (geçerli olasılık 0/{c['n']})")
+    if 'coverage' in c:
+        for name, label in (('P05_P95', 'P05–P95'), ('P25_P75', 'P25–P75')):
+            v = c['coverage'][name]
+            lines.append(f"  Toplam {label} kapsaması: {v['hits']}/{v['n']} = {_f(v['observed'])} · "
+                         f"Wilson95 {_wilson_text(v['wilson_95'])}")
+        if full:
+            pin = c['pinball']
+            lines.append('  Pinball (normal süre toplamı): ' + ' | '.join(
+                f"{k} {_f(pin[k]['mean'],2)}" for k, _ in QUANTILE_LEVELS))
+    else:
+        lines.append(f"  Toplam aralık kapsaması: VERİ YOK (geçerli yüzdelik 0/{c['n']})")
+    if c['exclusions']:
+        lines.append('  Dışarıda bırakılan (kayıt × ölçüm ailesi): ' +
+                     ' · '.join(f'{k} {v}' for k, v in c['exclusions'].items()))
+    if full and 'brier' in c:
+        top = [b for b in c['reliability_top_label']]
+        lines.append('  Güvenilirlik (en olası sınıf; kutu: ortalama → gerçekleşen, n): ' + ' · '.join(
+            f"[{b['low']:.1f},{b['high']:.1f}{']' if b['bin'] == 9 else ')'} "
+            + (f"{b['mean_probability']:.2f}→{b['observed_rate']:.2f} n={b['n']}" if b['sufficient']
+               else f"n={b['n']} yetersiz") for b in top))
+        lines.append(f'  Cox eğim/kesişim (bire-karşı-diğerleri; gerekli n>={COX_MIN_N} ve her sonuçtan >={COX_MIN_EACH}): '
+                     + ' · '.join(f"{k} {v['slope']:.2f}/{v['intercept']:+.2f}" if v['status'] == 'COMPUTED'
+                                  else f"{k} hesaplanmadı ({v['reason'].split(';')[0]})"
+                                  for k, v in c['cox'].items()))
+        groups = []
+        for _, _, label in HORIZON_GROUPS:
+            h = c['horizon'].get(label)
+            if h is None:
+                continue
+            if h['n'] < MIN_CELL_N:
+                groups.append(f"{label} n={h['n']} örneklem yetersiz")
+            else:
+                groups.append(f"{label} n={h['n']} toplam MAE {_f(h['total_error']['mae'],2)}"
+                              + (f" Brier {_f(h['brier'],4)}" if 'brier' in h else ''))
+        lines.append('  Ufuk (maç başlangıcı − commit makbuzu): ' + ' · '.join(groups))
+    return lines
+
+
+def render_metrics(metrics, running_digest):
+    """PR-6b block: running version in full, other versions compact; folds to the message limit."""
+    cells = metrics['cells']
+    running = [c for c in cells if running_digest and c['model_digest'] == running_digest]
+    past = sorted((c for c in cells if c not in running), key=lambda c: (-c['n'], c['model_digest']))
+    head = ['BETİMSEL METRİKLER (PR-6b) · DESCRIPTIVE · NOT_CALIBRATED · kalibrasyon kanıtı değildir',
+            'Kaynak: canlı kayıtların prediction.simulation alanı (normal süre olasılıkları ve toplam yüzdelikleri) '
+            've doğrulanmış normal süre skoru; uzatma hiçbir sınıflandırmaya ve hataya girmez. '
+            'Yalnızca sonuçlu ve hariç tutulmamış kayıtlar; her ölçümün yanında kendi n\'i.',
+            f'P10/P90 ve fark yüzdelikleri: VERİ YOK (saklanmıyor; türetilmez). '
+            f'Hücre eşiği n>={MIN_CELL_N}; kutu eşiği n>={MIN_BIN_N}; Cox n>={COX_MIN_N} ve her sonuçtan >={COX_MIN_EACH}.']
+    if not cells:
+        return '\n'.join(head + ['Sonuçlanmış kayıt yok; metrik hesaplanmadı.'])
+    shown = min(MAX_PAST_METRIC_CELLS, len(past))
+    while True:
+        lines = list(head)
+        if running_digest and not running:
+            lines.append(f'ÇALIŞAN SÜRÜM {running_digest[:8]}: sonuçlanmış kaydı yok.')
+        for c in running:
+            lines.append('ÇALIŞAN SÜRÜM ' + c['model_version'][:60])
+            lines.extend(_cell_lines(c, True))
+        if past:
+            lines.append('ESKİ SÜRÜMLER (sonuçlanmış kayıt sayısına göre; sürümler birleştirilmez)')
+            for c in past[:shown]:
+                lines.extend(_cell_lines(c, False))
+            if len(past) > shown:
+                lines.append(f'… gösterilmeyen {len(past) - shown} eski sürüm '
+                             f'({sum(c["n"] for c in past[shown:])} sonuçlanmış kayıt)')
+        text = '\n'.join(lines)
+        if _units(text) <= TEXT_LIMIT or shown == 0:
+            if _units(text) > TEXT_LIMIT:
+                raise ValueError('REPORT_EVALUATION_TEXT_LIMIT')
+            return text
         shown -= 1

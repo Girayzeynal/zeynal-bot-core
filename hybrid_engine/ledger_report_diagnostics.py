@@ -621,15 +621,19 @@ async def accuracy_command(update, context, league=None):
         if status == "NO_VERIFIED_LIVE_SCHEMA":
             raise ValueError("REPORT_SCHEMA_UNAVAILABLE")
         counts = report.pop("evaluation_counts", None) if isinstance(report, dict) else None
-        if source is not reader and status == "VERIFIED_LIVE_REPORT" and counts is None:
+        metrics = report.pop("evaluation_metrics", None) if isinstance(report, dict) else None
+        if source is not reader and status == "VERIFIED_LIVE_REPORT" and (counts is None or metrics is None):
             raise ValueError("REPORT_EVALUATION_COUNTS_MISSING")
         if versioned_view:
-            from hybrid_engine.accuracy_view import render_versioned_accuracy
-            value = render_versioned_accuracy(report, _running_model_digest())
+            from hybrid_engine.accuracy_view import LIVE_INTERVAL_NOTE, render_versioned_accuracy
+            running = _running_model_digest()
+            value = render_versioned_accuracy(report, running,
+                                              interval_note=LIVE_INTERVAL_NOTE if metrics is not None else None)
             if counts is not None:
-                # The count table comes first; the metric text after it is unchanged.
-                from hybrid_engine.live_evaluation import render_counts
-                value = render_counts(counts) + "\n\n" + value
+                # Count table first (PR-6a), then the descriptive metrics (PR-6b), then the
+                # existing metric text, unchanged apart from the approved interval note.
+                from hybrid_engine.live_evaluation import render_counts, render_metrics
+                value = render_counts(counts) + "\n\n" + render_metrics(metrics, running) + "\n\n" + value
         else:
             value = render_accuracy(report)
     except (

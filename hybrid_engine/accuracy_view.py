@@ -63,7 +63,7 @@ def _period_line(title, cells, settled):
     return f'{title} (sonuçlanmış {settled}): {values}'
 
 
-def _detail(report, group):
+def _detail(report, group, interval_note=None):
     d = group['details']
     settled = group['n']
     lines = [f"{_archive_range(_archive_stamps(report, group))} | sonuç bekleyen: {_pending(report, group)}",
@@ -80,6 +80,8 @@ def _detail(report, group):
             lines.append(f"Toplam {label}: {c['hits']}/{c['n']} kapsandı | aralığı olan {c['n']} / "
                          f"sonuçlanmış {settled} | gözlenen {c['observed_coverage']:.3f} | "
                          f"Wilson95 {_wilson(c.get('wilson_95'))}")
+        elif interval_note:
+            lines.append(f'Toplam {label}: {interval_note}')
         else:
             lines.append(f'Toplam {label}: aralık verisi yok (sonuçlanmış {settled}); kapsama hesaplanmadı.')
     score = d.get('interval_scores', {}).get('TOTAL', {}).get('P05_P95')
@@ -146,7 +148,15 @@ def count_lines(report):
     return lines
 
 
-def render_versioned_accuracy(report, running_digest):
+# Shown instead of "aralık verisi yok" when the PR-6b block is part of the same reply
+# (approved wording, 28.12.2026). The pinned metric code reads a top-level ``intervals``
+# field that live seals never write; PR-6b measures coverage from total_quantiles.
+LIVE_INTERVAL_NOTE = ('canlı tahmin kayıtlarında üst düzey `intervals` alanı yazılmamaktadır. '
+                      'Toplam skor aralık kapsaması, canlı kayıtların `prediction.simulation.total_quantiles` '
+                      'alanından hesaplanır (PR-6b bölümü).')
+
+
+def render_versioned_accuracy(report, running_digest, interval_note=None):
     """Render ``report`` with the running MODEL_DIGEST separated from past versions."""
     from ledger_reports import render_accuracy
     if report.get('status') != 'VERIFIED_LIVE_REPORT':
@@ -167,7 +177,7 @@ def render_versioned_accuracy(report, running_digest):
         elif running:
             for g in running:
                 lines.append(f"{league} · ÇALIŞAN SÜRÜM {g['model_digest'][:8]} · {g['model_version'][:100]}")
-                lines.extend(_detail(report, g))
+                lines.extend(_detail(report, g, interval_note))
         else:
             lines.append(f'{league} · ÇALIŞAN SÜRÜM {running_digest[:8]}: henüz sonucu doğrulanmış tahmini yok. '
                          'Aşağıdaki değerler çalışan sürümün performansı değildir.')
@@ -175,7 +185,7 @@ def render_versioned_accuracy(report, running_digest):
                 g = past.pop(0)
                 lines.append(f"{league} · SON SONUÇLANMIŞ ESKİ SÜRÜM {g['model_digest'][:8]} · "
                              f"{g['model_version'][:100]} (çalışan sürüm değil)")
-                lines.extend(_detail(report, g))
+                lines.extend(_detail(report, g, interval_note))
         if past:
             lines.append(f'{league} · DİĞER ESKİ SÜRÜMLER (son tahmin arşiv tarihine göre, en yeni üstte)')
             lines.extend(_summary(report, g) for g in past[:MAX_PAST_VERSIONS])

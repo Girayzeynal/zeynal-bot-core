@@ -69,6 +69,8 @@ class SameReadTests(Fixture):
             old = RuntimeLedgerReports(self.path).read('NBA')
             new = ev.EvaluationReader(self.path).read('NBA')
         counts = new.pop('evaluation_counts')
+        self.assertIn('evaluation_metrics', new)
+        new.pop('evaluation_metrics')
         self.assertEqual(new, old)
         with patch('time.time', return_value=NOW):
             self.assertEqual(render_versioned_accuracy(new, RUNNING), render_versioned_accuracy(old, RUNNING))
@@ -87,10 +89,18 @@ class SameReadTests(Fixture):
 
         old, new = run(Legacy(self.path)), run(RuntimeLedgerReports(self.path))
         self.assertNotIn('SAYIM TABLOSU', old)
+        self.assertNotIn('BETİMSEL METRİKLER', old)
         self.assertTrue(new.startswith('SAYIM TABLOSU (PR-6a)'))
-        table, rest = new.split('\n\n', 1)
-        self.assertEqual(rest, old)
-        self.assertLessEqual(len(table.encode('utf-16-le')) // 2, ev.TEXT_LIMIT)
+        table, metrics, rest = new.split('\n\n', 2)
+        self.assertTrue(metrics.startswith('BETİMSEL METRİKLER (PR-6b) · DESCRIPTIVE · NOT_CALIBRATED'))
+        # The existing metric text is unchanged except for the approved interval note.
+        import re
+        from hybrid_engine.accuracy_view import LIVE_INTERVAL_NOTE
+        expected = re.sub(r'aralık verisi yok \(sonuçlanmış \d+\); kapsama hesaplanmadı\.', LIVE_INTERVAL_NOTE, old)
+        self.assertEqual(rest, expected)
+        self.assertNotIn('aralık verisi yok', rest)
+        for block in (table, metrics):
+            self.assertLessEqual(len(block.encode('utf-16-le')) // 2, ev.TEXT_LIMIT)
 
     def test_counts_are_built_from_the_reports_own_lists(self):
         with self.nba_list():
