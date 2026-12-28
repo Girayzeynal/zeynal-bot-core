@@ -325,3 +325,23 @@ class ServiceBehaviourTests(IsolatedAsyncioTestCase):
         self.assertEqual(rows, 0)
         self.assertEqual(results[0].get("status"), "ABSTAIN", results[0])
         self.assertIn("Analiz durduruldu: unverified_game_status", results[0]["html"])
+
+
+class Faz23LayoutTests(TestCase):
+    """Faz 2.3: the gate leads card 1, card 4 is a market reference, card 5 keeps every identity label on one line."""
+
+    def test_layout(self):
+        for snap in (snapshot(), snapshot(pre_signals=PRE_SIGNALS)):
+            cards, _ = render(snap)
+            lines = cards[0].splitlines()
+            gate = next(i for i, l in enumerate(lines) if l.startswith("Karar kapısı: LEAN — PLAY DEĞİL · NOT_CALIBRATED"))
+            score = next(i for i, l in enumerate(lines) if l.startswith("<b>Beklenen skor: "))
+            self.assertEqual((gate, score), (3, 4))
+            self.assertTrue(lines[5].startswith("Toplam: ") and " · Ev marjı: " in lines[5])
+            self.assertEqual(sum("Karar kapısı" in l for l in lines), 1)
+            self.assertTrue(cards[3].startswith("<b>4/5 · 📈 PİYASA REFERANSI</b>"))
+            self.assertNotIn("FİYAT FARKI", "\n".join(cards))
+            identity = [l for l in cards[4].splitlines() if l.startswith("Tahmin motoru: ")]
+            self.assertEqual(len(identity), 1)
+            for label in ("IDENTITY_UNVERIFIED", "Model kimliği: TANIMLI DEĞİL", "LEGACY_IDENTITY", "V3.4.1 yayın durumu: NOT_READY"):
+                self.assertIn(label, identity[0])

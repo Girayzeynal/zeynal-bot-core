@@ -1026,8 +1026,11 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     sim_count=covariance.get("simulations")
     if type(sim_count) is not int:sim_count=simulation.get("simulations")
     heading="3/5 · 🎲 10.000 SİMÜLASYON & DAĞILIM RİSKİ" if sim_count==10000 else "3/5 · 🎲 SİMÜLASYON & DAĞILIM RİSKİ"
-    card1=["<b>1/5 · 🏀 ANA MAÇ ÖZETİ</b>",league_name,f"{home_name} – {away_name}",
-        f"Beklenen skor: {show(home)} – {show(away)} | Toplam: {show(total)} | Ev marjı: {show(margin)}"]
+    gate="Karar kapısı: "+html.escape(str(decision.get("decision","LEAN — PLAY DEĞİL")))+" · NOT_CALIBRATED"
+    # Faz 2.3: the decision gate and its labels come first, the score in two short lines; nothing is dropped.
+    card1=["<b>1/5 · 🏀 ANA MAÇ ÖZETİ</b>",league_name,f"<b>{home_name} – {away_name}</b>",gate,
+        f"<b>Beklenen skor: {show(home)} – {show(away)}</b>",
+        f"Toplam: {show(total)} · Ev marjı: {show(margin)}"]
     warning=_roster_warning(snapshot)
     # With absences the model does not see, a position relative to the market is not shown.
     position=(lambda text: DIRECTION_SUPPRESSED) if warning else (lambda text: text)
@@ -1061,8 +1064,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
     else:card1.append("Piyasa handikap tarafı: VERİ YOK · taraf türetilmedi.")
     period_selection = _period_selection_text(profile)
     card1.extend([period_selection,
-        "Çok katmanlı periyot: "+("AKTİF" if layer else "bu kayıtta VERİ YOK"),
-        "Karar kapısı: "+html.escape(str(decision.get("decision","LEAN — PLAY DEĞİL")))+" · NOT_CALIBRATED"])
+        "Çok katmanlı periyot: "+("AKTİF" if layer else "bu kayıtta VERİ YOK")])
     if archived_readonly:card1.append("<b>YENİ TAHMİN ÜRETİLMEDİ · ARŞİV OKUMASI</b>")
 
     quarters=prediction.get("quarters") or {};qh=quarters.get("home") or [];qa=quarters.get("away") or []
@@ -1125,7 +1127,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
 
     quotes=snapshot.get("market_snapshot") or []
     sources=((snapshot.get("evidence_diagnostics") or {}).get("market") or {}).get("source_summary") or {}
-    card4=["<b>4/5 · 📈 PİYASA ÇİZGİSİ & FİYAT FARKI</b>","Piyasa: "+html.escape(str(market_label)),
+    card4=["<b>4/5 · 📈 PİYASA REFERANSI</b>","Piyasa: "+html.escape(str(market_label)),
         "Aktif teklif: "+(str(len(quotes)) if quotes else "VERİ YOK")+" · Kaynak: "+html.escape(", ".join(sources.get("sources") or []) or "VERİ YOK")]
     market_total=decision.get("market_total")
     espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
@@ -1235,10 +1237,10 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False):
         card5.append("Skor etkisi: VERİ YOK · kayıtlı ham/revize periyot farkı bulunmuyor.")
     identity=snapshot.get("prediction_identity") or {}
     v341=snapshot.get("v341_evidence") or {}
-    card5.append("Tahmin motoru: "+html.escape(str(identity.get("prediction_engine") or "IDENTITY_UNVERIFIED")))
-    card5.append("Model kimliği: "+html.escape(str(identity.get("model_id") or "TANIMLI DEĞİL"))
-        +" · "+html.escape(str(identity.get("identity_status") or "LEGACY_IDENTITY")))
-    card5.append("V3.4.1 yayın durumu: "+html.escape(str(snapshot.get("v341_publication_status") or v341.get("model_status") or "NOT_READY")))
+    card5.append("Tahmin motoru: "+html.escape(str(identity.get("prediction_engine") or "IDENTITY_UNVERIFIED"))
+        +" · Model kimliği: "+html.escape(str(identity.get("model_id") or "TANIMLI DEĞİL"))
+        +" · "+html.escape(str(identity.get("identity_status") or "LEGACY_IDENTITY"))
+        +" · V3.4.1 yayın durumu: "+html.escape(str(snapshot.get("v341_publication_status") or v341.get("model_status") or "NOT_READY")))
     stored_calibration=snapshot.get("calibration_status")
     # Only a known status is shown; anything else can never read as calibrated.
     card5.append("Kalibrasyon: NOT_CALIBRATED"+("" if stored_calibration in (None,)+CALIBRATION_STATUSES
