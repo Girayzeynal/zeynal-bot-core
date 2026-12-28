@@ -211,41 +211,81 @@ class ReportRunnerTests(Base):
 
     def test_report_and_summary_carry_label_reproducibility_and_failed_dates(self):
         manifest, _ = self.write_manifest(days=8, non_regular_day=3)
-        report_path, summary_path = self.dir / 'r.json', self.dir / 's.md'
-        self.assertEqual(rr.main(['x', str(manifest), str(report_path), str(summary_path)]), 0)
-        report = json.loads(report_path.read_text())
+        out = self.dir / 'out'
+        self.assertEqual(rr.main(['x', str(manifest), str(out)]), 0)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [rr.REPORT_NAME, rr.SUMMARY_NAME])
+        report_text = (out / rr.REPORT_NAME).read_text()
+        report = json.loads(report_text)
         self.assertEqual(report['reproducibility'], 'REPRODUCIBILITY_NOT_GUARANTEED')
         self.assertEqual(report['label'], 'AVAILABILITY_ASSUMED_RESEARCH')
+        self.assertEqual((report['cohort_games'], report['scored_reference_games'], report['unscored_cohort_games']), (21, 0, 21))
         c = report['collection']
         self.assertEqual((c['requested_dates'], c['validated_dates']), (8, 7))
         self.assertEqual([f['date'] for f in c['failed_dates']], ['20261011'])          # the non-regular day
         self.assertEqual(c['independent_completeness'], 'NOT_VERIFIED')
-        self.assertNotIn('"events"', report_path.read_text())                            # no raw documents
-        summary = summary_path.read_text()
+        self.assertNotIn('"events"', report_text)                                        # no raw documents
+        summary = (out / rr.SUMMARY_NAME).read_text()
         for text in ('AVAILABILITY_ASSUMED_RESEARCH', 'REPRODUCIBILITY_NOT_GUARANTEED', 'Doğrulanamayan günler',
-                     '20261011', 'NOT_ESTABLISHED', 'NO_ASSUMED_FIXTURE_AND_HISTORY_COHORT'):
+                     '20261011', 'NOT_ESTABLISHED', 'NO_ASSUMED_FIXTURE_AND_HISTORY_COHORT',
+                     'Kohort 21 maç; referans modelle skorlanan 0, skorlanmayan 21'):
             self.assertIn(text, summary)                                                 # 8 days: no cohort at all
+
+    def assert_nothing_published(self, out):
+        self.assertFalse(out.exists())
+        self.assertEqual(list(self.dir.glob('.*.tmp')), [])
 
     def test_a_file_changed_after_pinning_publishes_nothing(self):
         manifest, paths = self.write_manifest(days=3)
         original = rr.collection_summary
 
         def tamper(m):
-            Path(paths[0]).write_text(Path(paths[0]).read_text().replace('2026', '2026', 1) + ' ')
+            Path(paths[0]).write_text(Path(paths[0]).read_text() + ' ')
             return original(m)
-        report_path, summary_path = self.dir / 'r.json', self.dir / 's.md'
+        out = self.dir / 'out'
         with patch.object(rr, 'collection_summary', tamper):
-            self.assertEqual(rr.main(['x', str(manifest), str(report_path), str(summary_path)]), 1)
-        self.assertFalse(report_path.exists())
-        self.assertFalse(summary_path.exists())
-        self.assertEqual(list(self.dir.glob('.*.tmp')), [])
+            self.assertEqual(rr.main(['x', str(manifest), str(out)]), 1)
+        self.assert_nothing_published(out)
 
     def test_a_missing_label_publishes_nothing(self):
         manifest, _ = self.write_manifest(days=3)
         real = rr.evaluate_assumed
+        out = self.dir / 'out'
         with patch.object(rr, 'evaluate_assumed', lambda c, p: dict(real(c, p), label='OTHER')):
-            self.assertEqual(rr.main(['x', str(manifest), str(self.dir / 'r.json'), str(self.dir / 's.md')]), 1)
-        self.assertFalse((self.dir / 'r.json').exists())
+            self.assertEqual(rr.main(['x', str(manifest), str(out)]), 1)
+        self.assert_nothing_published(out)
+
+    def test_failure_after_the_first_file_publishes_neither(self):
+        manifest, _ = self.write_manifest(days=3)
+        out = self.dir / 'out'
+        with patch.object(rr, 'summary_markdown', side_effect=OSError('disk full')):
+            self.assertEqual(rr.main(['x', str(manifest), str(out)]), 1)
+        self.assert_nothing_published(out)
+
+    def test_existing_output_dir_is_never_overwritten(self):
+        manifest, _ = self.write_manifest(days=3)
+        out = self.dir / 'out'
+        out.mkdir()
+        (out / 'old.txt').write_text('keep')
+        with patch.object(rr, 'evaluate_assumed', side_effect=AssertionError('must stop before the study')) as study:
+            self.assertEqual(rr.main(['x', str(manifest), str(out)]), 1)
+        study.assert_not_called()                                                        # refused before the long run
+        self.assertEqual([p.name for p in out.iterdir()], ['old.txt'])
+
+
+class IntegrityTests(TestCase):
+    cohort = [[{'fixture_id': 'a'}], [{'fixture_id': 'b'}], [{'fixture_id': 'c'}]]
+
+    def report(self, rows):
+        return dict(label=rr.LABEL, cohorts={'NBA': {'model_rows': {'PRODUCTION_V1': [{'fixture_id': f} for f in rows]}}})
+
+    def test_distinct_cohort_games_pass_even_when_some_are_unscored(self):
+        rr.check_integrity({'files': []}, self.cohort, self.report(['a', 'c']))
+
+    def test_duplicates_and_outside_games_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'DUPLICATE_SCORED_GAME:PRODUCTION_V1'):
+            rr.check_integrity({'files': []}, self.cohort, self.report(['a', 'a']))
+        with self.assertRaisesRegex(ValueError, 'SCORED_GAME_OUTSIDE_COHORT:PRODUCTION_V1'):
+            rr.check_integrity({'files': []}, self.cohort, self.report(['a', 'z']))
 
 
 class DateChunkTests(TestCase):

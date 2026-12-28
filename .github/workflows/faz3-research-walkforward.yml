@@ -73,9 +73,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/faz3-report"
-          python3 scripts/run_faz3_walkforward.py "$RUNNER_TEMP/faz3-manifest.json" \
-            "$RUNNER_TEMP/faz3-report/faz3-walkforward-report.json" "$RUNNER_TEMP/faz3-report/faz3-walkforward-summary.md"
+          python3 scripts/run_faz3_walkforward.py "$RUNNER_TEMP/faz3-manifest.json" "$RUNNER_TEMP/faz3-report"
           cat "$RUNNER_TEMP/faz3-report/faz3-walkforward-summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the report only
         if: ${{ success() }}

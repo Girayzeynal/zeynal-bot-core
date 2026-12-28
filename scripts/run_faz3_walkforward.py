@@ -1,10 +1,13 @@
 """Faz 3.0: run the assumed-availability walk-forward on a local manifest and write the report.
 
-Usage: python3 scripts/run_faz3_walkforward.py MANIFEST REPORT_JSON SUMMARY_MD
+Usage: python3 scripts/run_faz3_walkforward.py MANIFEST OUTPUT_DIR
 
-The report is written only after integrity checks pass (every pinned file still matches its
-SHA-256, every cohort game is accounted for). On any failure nothing is published and the exit
-code is non-zero. Raw source documents never enter the report: only dates, statuses, clocks,
+OUTPUT_DIR must not exist. The report JSON and the Turkish summary are written into a temporary
+sibling directory and published together by one rename, only after integrity checks pass: every
+pinned file still matches its SHA-256, and every scored game is a distinct game of the cohort
+(no duplicates, nothing from outside it). Cohort games that were not scored (training-only folds
+or abstentions) are counted in the report, not proven individually. On any failure nothing is
+published and the exit code is non-zero. Raw source documents never enter the report: only dates, statuses, clocks,
 document hashes and counts.
 """
 from collections import Counter
@@ -13,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -61,9 +65,14 @@ def check_integrity(manifest, cohort, report):
     for item in manifest['files']:
         if hashlib.sha256(Path(item['path']).read_bytes()).hexdigest() != item['sha256']:
             raise ValueError('PINNED_FILE_CHANGED_BEFORE_PUBLICATION')
-    examples = sum(len(c.get('model_rows', {}).get('PRODUCTION_V1', [])) for c in report['cohorts'].values())
-    if examples > len(cohort):
-        raise ValueError('MORE_SCORED_GAMES_THAN_COHORT')
+    known = {versions[0]['fixture_id'] for versions in cohort}
+    for target in report['cohorts'].values():
+        for name, rows in target.get('model_rows', {}).items():
+            ids = [r['fixture_id'] for r in rows]
+            if len(ids) != len(set(ids)):
+                raise ValueError(f'DUPLICATE_SCORED_GAME:{name}')
+            if not set(ids) <= known:
+                raise ValueError(f'SCORED_GAME_OUTSIDE_COHORT:{name}')
     if report.get('label') != LABEL:
         raise ValueError('ASSUMED_LABEL_MISSING')
 
@@ -83,6 +92,8 @@ def summary_markdown(report):
              f"doğrulanan {c['validated_dates']}, doğrulanamayan {len(c['failed_dates'])}.",
              f"- Takımlar: {report['team_counts']['teams']}; takım başına maç {report['team_counts']['games_min']}–"
              f"{report['team_counts']['games_max']}.",
+             f"- Kohort {report['cohort_games']} maç; referans modelle skorlanan {report['scored_reference_games']}, "
+             f"skorlanmayan {report['unscored_cohort_games']} (yalnız eğitim katmanı veya ABSTAIN; tek tek kanıtlanmaz).",
              f"- Kabul durumu: {report['acceptance']['status']}; engeller: {', '.join(report['acceptance']['blockers'])}.", '']
     for key, cohort in sorted(report['cohorts'].items()):
         lines.append(f"## {key}")
@@ -109,7 +120,14 @@ def summary_markdown(report):
     return '\n'.join(lines) + '\n'
 
 
-def run(manifest_path, report_path, summary_path):
+REPORT_NAME = 'faz3-walkforward-report.json'
+SUMMARY_NAME = 'faz3-walkforward-summary.md'
+
+
+def run(manifest_path, output_dir):
+    output = Path(output_dir)
+    if output.exists() or output.is_symlink():
+        raise ValueError('OUTPUT_DIR_MUST_NOT_EXIST')
     manifest = json.loads(Path(manifest_path).read_text())
     cohort, provenance = load_manifest(manifest_path)
     report = evaluate_assumed(cohort, provenance)
@@ -117,25 +135,25 @@ def run(manifest_path, report_path, summary_path):
                   manifest_sha256=provenance['manifest_sha256'], source_pins=provenance['source_pins'],
                   collection=collection_summary(manifest), team_counts=team_counts(cohort),
                   cohort_games=len(cohort), written_at=datetime.now(timezone.utc).isoformat())
+    scored = {f for c in report['cohorts'].values() for f in (r['fixture_id'] for r in c.get('model_rows', {}).get('PRODUCTION_V1', []))}
+    report.update(scored_reference_games=len(scored), unscored_cohort_games=len(cohort) - len(scored))
     check_integrity(manifest, cohort, report)
-    outputs = [(Path(report_path), json.dumps(report, sort_keys=True, default=str) + '\n'),
-               (Path(summary_path), summary_markdown(report))]
-    temporary = []
+    staging = output.with_name('.' + output.name + '.tmp')
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
     try:
-        for target, body in outputs:
-            tmp = target.with_name('.' + target.name + '.tmp')
-            tmp.write_text(body, encoding='utf-8')
-            temporary.append((tmp, target))
-        for tmp, target in temporary:
-            os.replace(tmp, target)
+        (staging / REPORT_NAME).write_text(json.dumps(report, sort_keys=True, default=str) + '\n', encoding='utf-8')
+        (staging / SUMMARY_NAME).write_text(summary_markdown(report), encoding='utf-8')
+        if output.exists() or output.is_symlink():
+            raise ValueError('OUTPUT_DIR_MUST_NOT_EXIST')
+        os.rename(staging, output)            # one rename publishes both files together
     finally:
-        for tmp, _ in temporary:
-            tmp.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
     return report
 
 
 def main(argv):
-    if len(argv) != 4:
+    if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
     try:
