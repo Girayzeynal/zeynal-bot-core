@@ -7,6 +7,7 @@ sum() of floats differs between Python 3.11 and 3.12+.
 """
 import asyncio
 import json
+from collections import Counter
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -44,16 +45,26 @@ class NumberRegressionTests(TestCase):
         cards, sections = render(snap)
         return [NUM.findall(c) for c in cards], {k: NUM.findall(sections[k]) for k in ("market", "period", "ranges")}
 
+    def assert_card2_values_kept(self, new, old):
+        """Faz 2.3: card 2 is one table, so its numbers keep their values and precision but not their order;
+        only the repeated period labels (1Q..4Q written once instead of twice) may drop out."""
+        values = lambda xs: Counter(x for x in xs if "." in x)
+        self.assertEqual(values(new), values(old))
+        labels = Counter(x for x in new if "." not in x)
+        self.assertFalse(labels - Counter(x for x in old if "." not in x))
+
     def test_without_roster_signals_every_number_is_identical_to_main(self):
         cards, sections = self.numbers(snapshot())
-        self.assertEqual(cards, GOLDEN["plain"]["cards"])
+        self.assert_card2_values_kept(cards[1], GOLDEN["plain"]["cards"][1])
+        self.assertEqual(cards[:1] + cards[2:], GOLDEN["plain"]["cards"][:1] + GOLDEN["plain"]["cards"][2:])
         for key in ("market", "period", "ranges"):
             self.assertEqual(sections[key], GOLDEN["plain"][key], key)
 
     def test_with_roster_signals_only_the_warning_counts_are_added(self):
         cards, sections = self.numbers(snapshot(pre_signals=PRE_SIGNALS))
         gold = GOLDEN["signals"]
-        for index in (1, 2, 3, 4):
+        self.assert_card2_values_kept(cards[1], gold["cards"][1])
+        for index in (2, 3, 4):
             self.assertEqual(cards[index], gold["cards"][index], f"card {index + 1}")
         # Card 1 and the market section gain one warning line with "1 OUT · 1 DOUBTFUL"; without that
         # line their numbers are exactly main's.

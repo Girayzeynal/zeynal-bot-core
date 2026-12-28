@@ -160,9 +160,10 @@ class FidelityTests(Base):
         self.assertEqual(numbers(pinned_line), numbers(view_line)[:3])
         for part in ('Bias', 'Toplam RMSE', 'Çeyrek toplamı MAE', 'Toplam %90 interval skoru'):
             p = next(l for l in pinned.splitlines() if part in l)
-            v = next(l for l in view.splitlines() if part in l)
+            label = {'Bias': 'Takım skoru bias'}.get(part, part)          # Faz 2.3: the view names whose bias it is
+            v = next(l for l in view.splitlines() if label in l)
             self.assertEqual(re.findall(r'[0-9]+\.[0-9]+', p.split(part, 1)[1])[:4 if 'Çeyrek' in part else 1],
-                             re.findall(r'[0-9]+\.[0-9]+', v.split(part, 1)[1].split('):')[-1])[:4 if 'Çeyrek' in part else 1])
+                             re.findall(r'[0-9]+\.[0-9]+', v.split(label, 1)[1].split('):')[-1])[:4 if 'Çeyrek' in part else 1])
 
     def test_error_review_section_differs_from_the_pinned_text_only_in_headings_and_the_coverage_line(self):
         # Version-identity slice (28.12.2026): same review call, groups, case lines and shares;

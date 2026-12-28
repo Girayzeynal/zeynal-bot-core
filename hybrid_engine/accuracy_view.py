@@ -68,7 +68,7 @@ def _detail(report, group, interval_note=None):
     settled = group['n']
     lines = [f"{_archive_range(_archive_stamps(report, group))} | sonuç bekleyen: {_pending(report, group)}",
              f"Sonuçlanmış n={settled} | MAE {group['team_mae']:.2f} | RMSE {group['team_rmse']:.2f} | "
-             f"Toplam MAE {group['total_mae']:.2f} | Bias {d['team_scores']['bias']:+.2f} | "
+             f"Toplam MAE {group['total_mae']:.2f} | Takım skoru bias {d['team_scores']['bias']:+.2f} | "
              f"Toplam RMSE {d['total']['rmse']:.2f}"]
     if 'winner' in d:
         w = d['winner']
