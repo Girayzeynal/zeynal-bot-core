@@ -230,20 +230,26 @@ class EvaluationReader(RuntimeLedgerReports):
                         {clause} ORDER BY s.league,s.fixture_id,s.model_digest LIMIT ?'''
                     rows, size = [], 0
                     cursor = db.execute(sql, [*params, MAX_ROWS + 1])
-                    while True:
-                        row = cursor.fetchone()
-                        if row is None:
-                            break
-                        self._row_seen()
-                        check()
-                        if len(rows) >= MAX_ROWS:
-                            raise ValueError('REPORT_SCAN_LIMIT')
-                        if row[-2] > RUNTIME_MAX_PAYLOAD_BYTES or (row[-1] or 0) > RUNTIME_MAX_PAYLOAD_BYTES:
-                            raise ValueError('REPORT_PAYLOAD_LIMIT')
-                        size += row[-2] + (row[-1] or 0)
-                        if size > MAX_READ_BYTES:
-                            raise ValueError('REPORT_READ_BYTES_LIMIT')
-                        rows.append(row)
+                    # Always close the statement: an open cursor kept alive by a raised
+                    # exception's traceback would keep the read lock after rollback/close
+                    # and make a concurrent seal fail (the parent reader closes it too).
+                    try:
+                        while True:
+                            row = cursor.fetchone()
+                            if row is None:
+                                break
+                            self._row_seen()
+                            check()
+                            if len(rows) >= MAX_ROWS:
+                                raise ValueError('REPORT_SCAN_LIMIT')
+                            if row[-2] > RUNTIME_MAX_PAYLOAD_BYTES or (row[-1] or 0) > RUNTIME_MAX_PAYLOAD_BYTES:
+                                raise ValueError('REPORT_PAYLOAD_LIMIT')
+                            size += row[-2] + (row[-1] or 0)
+                            if size > MAX_READ_BYTES:
+                                raise ValueError('REPORT_READ_BYTES_LIMIT')
+                            rows.append(row)
+                    finally:
+                        cursor.close()
                     check()
                     return rows
                 except sqlite3.OperationalError as exc:

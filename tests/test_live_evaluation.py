@@ -512,6 +512,35 @@ class BoundedReadTests(Fixture):
             holder.close()
         self.assertLess(time.monotonic() - start, ev.TOTAL_READ_SECONDS + 1.0)
 
+    def test_a_read_stopped_mid_fetch_releases_the_lock_while_its_exception_is_held(self):
+        """The /accuracy failure path keeps the exception alive while diagnostics run; the lock must be free."""
+        class Slow(ev.EvaluationReader):
+            def _row_seen(self):
+                self.ticks[0] += 1.0
+
+        cases = [
+            ('REPORT_READ_BYTES_LIMIT', lambda: patch.object(ev, 'MAX_READ_BYTES', 10), ev.EvaluationReader),
+            ('REPORT_SCAN_LIMIT', lambda: patch.object(ev, 'MAX_ROWS', 2), ev.EvaluationReader),
+            ('REPORT_PAYLOAD_LIMIT', lambda: patch.object(ev, 'RUNTIME_MAX_PAYLOAD_BYTES', 10), ev.EvaluationReader),
+            ('REPORT_READ_DEADLINE', lambda: patch.object(ev, 'PROGRESS_OPS', 10 ** 9), Slow),
+        ]
+        for code, limit, cls in cases:
+            with self.subTest(code=code):
+                reader = cls(self.path, clock=lambda: getattr(reader, 'ticks', [0.0])[0])
+                reader.ticks = [0.0]
+                with self.nba_list(), limit():
+                    try:
+                        reader.read('NBA')
+                    except ValueError as exc:
+                        held = exc                                           # traceback (and frames) kept alive
+                    else:
+                        self.fail('read did not stop')
+                self.assertEqual(str(held), code)
+                with sqlite3.connect(self.path, timeout=0, isolation_level=None) as db:
+                    db.execute('BEGIN EXCLUSIVE')                            # no wait: nobody holds a lock
+                    db.execute('ROLLBACK')
+                del held
+
     def test_limits_stay_below_the_writer_and_command_timeouts(self):
         self.assertLess(ev.HOLD_SECONDS, 1.0)
         writer = (ROOT / 'live_analysis_ledger.py').read_text()
