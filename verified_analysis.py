@@ -839,8 +839,10 @@ class VerifiedAnalyzeService:
                 # This pinned catalog is consumed by project_scores; register its receipt
                 # before freezing model_input_pins so provenance matches actual inputs.
                 inputs.append({k:v for k,v in r.items() if k!='document'})
+                # Faz 3.4: play-in/playoff rows are set aside (never history); unknown phases still stop.
                 cat=archive_catalog(r['document'],provider='EUROLEAGUE_LIVE',season_start_year=year,
-                    competition_code=competition,observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'])
+                    competition_code=competition,observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],
+                    regular_season_filter=True)
                 await asyncio.to_thread(self.ledger.reconcile,cat,trusted_sha256=cat['sha256'])
                 games=[v for v in cat['payload']['fixtures'] if v['completed'] and v['periods'] is not None and v['start_ts_utc']<int(time.time())]
             # Freeze the exact source pins used by the score/history model before
