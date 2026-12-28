@@ -26,6 +26,92 @@ MAX_ROWS = 1000
 MAX_PAYLOAD_BYTES = 512 * 1024
 LEAGUES = ("NBA", "EUROLEAGUE", "EUROCUP")
 
+# Failure-path read window. These diagnostics run only when /accuracy fails. They lock
+# the archive only while raw rows are fetched; decoding, hashing, classification and
+# section parsing happen after the connection is closed, so a live seal (which waits
+# at most 1 s for the lock) is never kept waiting by them.
+LOCK_HOLD_SECONDS = 0.75          # per short read transaction
+LOCK_BUSY_SECONDS = .2            # unchanged busy wait of these diagnostics
+LOCK_PROGRESS_OPS = 100
+LOCK_READ_BYTES = 48 * 1024 * 1024  # 50,331,648 UTF-8 bytes of fetched text per short read
+OVERSIZED_TOTAL_SECONDS = 3.0     # every read of one oversized diagnostic, retry included (the command waits 4 s)
+# Worst-case time of one short read: busy wait plus lock hold. A read starts only when the
+# budget still holds it and the closing recount (always reserved), so the worker ends by itself.
+READ_SLOT_SECONDS = LOCK_BUSY_SECONDS + LOCK_HOLD_SECONDS
+OVERSIZED_TIMEOUT_NOTE = "bölüm incelemesi süre sınırını aştı; bölümleri doğrulanmadı"
+_lock_clock = time.monotonic
+
+
+def _utf8_len(value):
+    """UTF-8 byte length of one fetched value (bytes as stored); 0 for non-text values.
+
+    ASCII text (every JSON payload the ledger writes today) is measured without copying.
+    """
+    if isinstance(value, bytes):
+        return len(value)
+    if isinstance(value, str):
+        return len(value) if value.isascii() else len(value.encode("utf-8", "surrogatepass"))
+    return 0
+
+
+def _lock_row_seen():
+    """Test seam: called once per fetched row while a read transaction is open."""
+
+
+def _short_read(path, body, *, purpose="read"):
+    """Run ``body(fetch)`` inside one short ``mode=ro`` transaction and return its value.
+
+    ``body`` may only fetch raw rows. The lock is held at most LOCK_HOLD_SECONDS
+    (progress handler inside SQLite plus a check after every row); exceeding it, or the
+    LOCK_READ_BYTES budget (UTF-8 bytes of all fetched text), raises a REPORT_* code and
+    returns nothing partial. The
+    transaction is rolled back and the connection closed before anything is decoded.
+    ``purpose`` names the read for diagnostics and tests only.
+    """
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=LOCK_BUSY_SECONDS)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        limit = _lock_clock() + LOCK_HOLD_SECONDS
+        size = [0]
+
+        def past():
+            return _lock_clock() > limit
+
+        def check():
+            if past():
+                raise ValueError("REPORT_READ_DEADLINE")
+
+        def fetch(sql, params=()):
+            rows = []
+            cursor = db.execute(sql, params)
+            try:
+                while True:
+                    row = cursor.fetchone()
+                    if row is None:
+                        break
+                    _lock_row_seen()
+                    check()
+                    size[0] += sum(_utf8_len(v) for v in row)
+                    if size[0] > LOCK_READ_BYTES:
+                        raise ValueError("REPORT_READ_BYTES_LIMIT")
+                    rows.append(row)
+            finally:
+                cursor.close()
+            check()
+            return rows
+
+        db.set_progress_handler(lambda: int(past()), LOCK_PROGRESS_OPS)
+        try:
+            try:
+                return body(fetch)
+            except sqlite3.OperationalError as exc:
+                if str(exc).lower() == "interrupted" and past():
+                    raise ValueError("REPORT_READ_DEADLINE") from None
+                raise
+        finally:
+            db.set_progress_handler(None, 0)
+            db.rollback()
+
 
 def _last_frame(exc):
     tb, last = exc.__traceback__, None
@@ -157,6 +243,10 @@ def _record_limit(service):
     return value if type(value) is int and value > 0 else MAX_PAYLOAD_BYTES
 
 
+class _RecountChanged(Exception):
+    """The closing recount differs from the listing: a record was added in between."""
+
+
 def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
     """Read-only list of stored snapshots and results above the report payload limit.
 
@@ -177,45 +267,101 @@ def oversized_records(service, limit=OVERSIZED_LIST_LIMIT):
     if path.resolve() != path:
         raise ValueError("REPORT_SYMLINK_REFUSED")
     size = "length(CAST(payload AS BLOB))"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
-        deadline = time.monotonic() + 3
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        snapshot_count = db.execute(
-            f"SELECT COUNT(*) FROM live_analysis_snapshots WHERE {size}>?", (record_limit,)).fetchone()[0]
-        result_count = db.execute(
-            f"SELECT COUNT(*) FROM verified_analysis_results WHERE scope='REGULATION_ONLY' AND {size}>?",
-            (record_limit,)).fetchone()[0]
+    count_snapshots = f"SELECT COUNT(*) FROM live_analysis_snapshots WHERE {size}>?"
+    count_results = f"SELECT COUNT(*) FROM verified_analysis_results WHERE scope='REGULATION_ONLY' AND {size}>?"
+
+    def _fetch_listing(fetch):
+        return (fetch(count_snapshots, (record_limit,)), fetch(count_results, (record_limit,)),
+                fetch(f"SELECT league,fixture_id,model_digest,{size} FROM live_analysis_snapshots WHERE {size}>? "
+                      "ORDER BY league,fixture_id,model_digest LIMIT ?", (record_limit, limit)),
+                fetch(f"SELECT league,fixture_id,{size} FROM verified_analysis_results WHERE scope='REGULATION_ONLY' "
+                      f"AND {size}>? ORDER BY league,fixture_id LIMIT ?", (record_limit, limit)))
+
+    def _fetch_counts(fetch):
+        return (fetch(count_snapshots, (record_limit,)), fetch(count_results, (record_limit,)))
+
+    deadline = _lock_clock() + OVERSIZED_TOTAL_SECONDS
+
+    def room(reads):
+        return deadline - _lock_clock() >= reads * READ_SLOT_SECONDS
+
+    def attempt():
+        snapshot_rows, result_rows, snapshot_keys, result_keys = _short_read(path, _fetch_listing, purpose="listing")
+        snapshot_count, result_count = snapshot_rows[0][0], result_rows[0][0]
+        if len(snapshot_keys) != min(snapshot_count, limit) or len(result_keys) != min(result_count, limit):
+            raise ValueError("REPORT_OVERSIZE_INCONSISTENT")
+        uninspected = 0
+
+        def load(sql, params, nbytes):
+            """One record in its own short read; None when the time limit kept it from being read."""
+            nonlocal uninspected
+            if not room(2):                                    # this read plus the reserved recount
+                uninspected += 1
+                return None
+
+            def _fetch_record(fetch):
+                return fetch(sql, params)
+            try:
+                rows = _short_read(path, _fetch_record, purpose="record")
+            except ValueError as exc:
+                if str(exc) != "REPORT_READ_DEADLINE":
+                    raise
+                uninspected += 1
+                return None
+            if len(rows) != 1 or rows[0][1] != nbytes:
+                raise ValueError("REPORT_OVERSIZE_INCONSISTENT")
+            return rows[0][0]
+
         snapshots = []
-        for league, fixture, model, nbytes in db.execute(
-                f"SELECT league,fixture_id,model_digest,{size} FROM live_analysis_snapshots WHERE {size}>? "
-                "ORDER BY league,fixture_id,model_digest LIMIT ?", (record_limit, limit)).fetchall():
+        for league, fixture, model, nbytes in snapshot_keys:
             item = dict(league=league, fixture_id=fixture, model_digest=model, bytes=nbytes,
                         home=None, away=None, sections=[], sections_note=None)
             if nbytes > OVERSIZED_LOAD_LIMIT:
                 item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
             else:
-                raw = db.execute("SELECT payload FROM live_analysis_snapshots WHERE league=? AND fixture_id=? "
-                                 "AND model_digest=?", (league, fixture, model)).fetchone()[0]
-                payload, item["sections"], item["sections_note"] = _sections_or_reason(raw)
-                item["home"], item["away"] = _official_name(payload, "home"), _official_name(payload, "away")
+                raw = load(f"SELECT payload,{size} FROM live_analysis_snapshots WHERE league=? AND fixture_id=? "
+                           "AND model_digest=?", (league, fixture, model), nbytes)
+                if raw is None:
+                    item["sections_note"] = OVERSIZED_TIMEOUT_NOTE
+                else:
+                    payload, item["sections"], item["sections_note"] = _sections_or_reason(raw)
+                    item["home"], item["away"] = _official_name(payload, "home"), _official_name(payload, "away")
             snapshots.append(item)
         results = []
-        for league, fixture, nbytes in db.execute(
-                f"SELECT league,fixture_id,{size} FROM verified_analysis_results WHERE scope='REGULATION_ONLY' "
-                f"AND {size}>? ORDER BY league,fixture_id LIMIT ?", (record_limit, limit)).fetchall():
+        for league, fixture, nbytes in result_keys:
             item = dict(league=league, fixture_id=fixture, bytes=nbytes, sections=[], sections_note=None)
             if nbytes > OVERSIZED_LOAD_LIMIT:
                 item["sections_note"] = "bölüm incelemesi güvenlik sınırını aştı"
             else:
-                raw = db.execute("SELECT payload FROM verified_analysis_results WHERE league=? AND fixture_id=? "
-                                 "AND scope='REGULATION_ONLY'", (league, fixture)).fetchone()[0]
-                _, item["sections"], item["sections_note"] = _sections_or_reason(raw)
+                raw = load(f"SELECT payload,{size} FROM verified_analysis_results WHERE league=? AND fixture_id=? "
+                           "AND scope='REGULATION_ONLY'", (league, fixture), nbytes)
+                if raw is None:
+                    item["sections_note"] = OVERSIZED_TIMEOUT_NOTE
+                else:
+                    _, item["sections"], item["sections_note"] = _sections_or_reason(raw)
             results.append(item)
+        # The listing and the per-record reads are separate transactions: a record added in
+        # between makes the counts disagree with the listing; the caller repeats once.
+        recount = _short_read(path, _fetch_counts, purpose="recount")
+        if (recount[0][0][0], recount[1][0][0]) != (snapshot_count, result_count):
+            raise _RecountChanged()
+        return snapshot_count, result_count, snapshots, results, uninspected
+
+    # A record sealed between the listing and the recount changes the counts. That is
+    # legitimate growth, so the whole read is repeated once, inside the same budget;
+    # a second change, or no budget left for a full repeat, is a coded error.
+    try:
+        snapshot_count, result_count, snapshots, results, uninspected = attempt()
+    except _RecountChanged:
+        if not room(2):
+            raise ValueError("REPORT_OVERSIZE_INCONSISTENT") from None
+        try:
+            snapshot_count, result_count, snapshots, results, uninspected = attempt()
+        except _RecountChanged:
+            raise ValueError("REPORT_OVERSIZE_INCONSISTENT") from None
     return dict(status="READ_ONLY_OVERSIZED_RECORDS", snapshot_count=snapshot_count, result_count=result_count,
                 snapshots=snapshots, results=results, limit_bytes=record_limit,
-                load_limit_bytes=OVERSIZED_LOAD_LIMIT, query_read_only=True)
+                load_limit_bytes=OVERSIZED_LOAD_LIMIT, query_read_only=True, uninspected_count=uninspected)
 
 
 def _kb(n):
@@ -247,6 +393,8 @@ def render_oversized(report):
         lines.append(f"Sonuç · {r['league']} · fixture {str(r['fixture_id'])[:12]} · {_kb(r['bytes'])}" + _section_text(r))
     if report["result_count"] > len(report["results"]):
         lines.append(f"… gösterilmeyen {report['result_count'] - len(report['results'])} sonuç kaydı")
+    if report.get("uninspected_count"):
+        lines.append(f"incelenemeyen kayıt: {report['uninspected_count']} (süre sınırı; bölümleri doğrulanmadı)")
     return "\n".join(lines)
 
 
@@ -267,129 +415,126 @@ def cohort_inventory(service):
 
     scanned = 0
     result_rows = {name: [] for name in LEAGUES}
-    with closing(sqlite3.connect(
-        path.as_uri() + "?mode=ro", uri=True, timeout=.2
-    )) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
-        deadline = time.monotonic() + 2
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        tables = {
-            row[0] for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        required = {
-            "live_analysis_snapshots", "live_analysis_commit_receipts",
-            "verified_analysis_results",
-        }
+    required = {
+        "live_analysis_snapshots", "live_analysis_commit_receipts",
+        "verified_analysis_results",
+    }
+    sql = f"""
+        SELECT s.league,s.fixture_id,s.model_digest,
+               CASE WHEN length(CAST(s.payload AS BLOB)) <= {record_limit}
+                    THEN s.payload END,
+               s.sha256,r.snapshot_sha256,r.completed_utc,
+               CASE WHEN length(CAST(o.payload AS BLOB)) <= {record_limit}
+                    THEN o.payload END,
+               o.sha256,length(CAST(s.payload AS BLOB)),
+               length(CAST(o.payload AS BLOB))
+        FROM live_analysis_snapshots s
+        LEFT JOIN live_analysis_commit_receipts r
+          USING(league,fixture_id,model_digest)
+        LEFT JOIN verified_analysis_results o
+          ON o.league=s.league AND o.fixture_id=s.fixture_id
+         AND o.scope='REGULATION_ONLY'
+        ORDER BY s.league,s.fixture_id,s.model_digest LIMIT ?
+    """
+
+    def _fetch_inventory(fetch):
+        tables = {row[0] for row in fetch("SELECT name FROM sqlite_master WHERE type='table'")}
         if not required <= tables:
-            return dict(
-                status="NO_VERIFIED_LIVE_SCHEMA",
-                leagues=empty,
-                query_read_only=True,
-            )
+            return None
+        return fetch(sql, (MAX_ROWS + 1,))
 
-        sql = f"""
-            SELECT s.league,s.fixture_id,s.model_digest,
-                   CASE WHEN length(CAST(s.payload AS BLOB)) <= {record_limit}
-                        THEN s.payload END,
-                   s.sha256,r.snapshot_sha256,r.completed_utc,
-                   CASE WHEN length(CAST(o.payload AS BLOB)) <= {record_limit}
-                        THEN o.payload END,
-                   o.sha256,length(CAST(s.payload AS BLOB)),
-                   length(CAST(o.payload AS BLOB))
-            FROM live_analysis_snapshots s
-            LEFT JOIN live_analysis_commit_receipts r
-              USING(league,fixture_id,model_digest)
-            LEFT JOIN verified_analysis_results o
-              ON o.league=s.league AND o.fixture_id=s.fixture_id
-             AND o.scope='REGULATION_ONLY'
-            ORDER BY s.league,s.fixture_id,s.model_digest LIMIT ?
-        """
-        for row in db.execute(sql, (MAX_ROWS + 1,)):
-            scanned += 1
-            if scanned > MAX_ROWS:
-                raise ValueError("REPORT_SCAN_LIMIT")
-            (
-                league, fixture, model, raw, pin, receipt_pin, completed,
-                outcome, outcome_pin, size, outcome_size,
-            ) = row
-            if league not in empty:
-                continue
-            item = empty[league]
-            item["total_forecasts"] += 1
-            if size is None or size > record_limit:
-                item["invalid_snapshot_records"] += 1
-                continue
-            if receipt_pin is None:
-                item["missing_receipts"] += 1
-                continue
+    # Raw rows only inside the short transaction; every check below runs unlocked.
+    fetched = _short_read(path, _fetch_inventory, purpose="cohort")
+    if fetched is None:
+        return dict(
+            status="NO_VERIFIED_LIVE_SCHEMA",
+            leagues=empty,
+            query_read_only=True,
+        )
+    for row in fetched:
+        scanned += 1
+        if scanned > MAX_ROWS:
+            raise ValueError("REPORT_SCAN_LIMIT")
+        (
+            league, fixture, model, raw, pin, receipt_pin, completed,
+            outcome, outcome_pin, size, outcome_size,
+        ) = row
+        if league not in empty:
+            continue
+        item = empty[league]
+        item["total_forecasts"] += 1
+        if size is None or size > record_limit:
+            item["invalid_snapshot_records"] += 1
+            continue
+        if receipt_pin is None:
+            item["missing_receipts"] += 1
+            continue
 
-            try:
-                if receipt_pin != pin or completed is None:
-                    item["receipt_conflicts"] += 1
-                    continue
-                forecast = LiveAnalysisLedger._decode(
-                    raw, pin, expected=(league, fixture, model))
-                deadline_utc = forecast.get(
-                    "record_deadline_utc", forecast["fixture_start_utc"])
-                if not forecast["created_at_utc"] <= completed < deadline_utc:
-                    item["receipt_conflicts"] += 1
-                    continue
-                item["matching_receipts"] += 1
-                if forecast.get("scope") != "REGULATION_ONLY":
-                    raise ValueError("REPORT_FORECAST_SCOPE")
-                if league == "NBA":
-                    ids = forecast["provider_fixture_ids"]
-                    identity = dict(
-                        provider="ESPN",
-                        league="NBA",
-                        season_start_year=int(forecast["season"].split("/")[0]),
-                        start_ts_utc=forecast["fixture_start_utc"],
-                        home_team_id=forecast["home"]["provider_id"],
-                        away_team_id=forecast["away"]["provider_id"],
-                    )
-                    if digest(identity) != fixture or not ids or any(
-                        not isinstance(value, str)
-                        or not value.isascii() or not value.isdigit()
-                        for value in ids
-                    ):
-                        raise ValueError("REPORT_NATIVE_FIXTURE_IDENTITY")
-                generated = forecast.get("prediction_generated_at_utc")
-                if generated is not None and (
-                    type(generated) is not int
-                    or not 0 < generated <= forecast["created_at_utc"]
-                ):
-                    raise ValueError("REPORT_GENERATION_AFTER_SNAPSHOT")
-                scores = [
-                    forecast["prediction"][side] for side in ("home", "away")
-                ]
-                if not all(_finite_non_negative(value) for value in scores):
-                    raise ValueError("REPORT_SCORE_REQUIRED")
-            except (ValueError, KeyError, TypeError, sqlite3.Error):
-                item["invalid_snapshot_records"] += 1
+        try:
+            if receipt_pin != pin or completed is None:
+                item["receipt_conflicts"] += 1
                 continue
-
-            # Diagnostic-only count after snapshot validation; never changes verdict.
-            shape = shape_key(
-                forecast.get("model_version"),
-                forecast.get("prediction", {}).get("quarters")
-                if isinstance(forecast.get("prediction"), dict) else None,
-            )
-            item["quarter_shapes"][shape] = (
-                item["quarter_shapes"].get(shape, 0) + 1
-            )
-
-            if outcome_size is not None and outcome_size > record_limit:
-                verdict = (
-                    "invalid", "REPORT_PAYLOAD_LIMIT",
-                    {"at": "ledger_report_diagnostics:cohort_inventory"},
+            forecast = LiveAnalysisLedger._decode(
+                raw, pin, expected=(league, fixture, model))
+            deadline_utc = forecast.get(
+                "record_deadline_utc", forecast["fixture_start_utc"])
+            if not forecast["created_at_utc"] <= completed < deadline_utc:
+                item["receipt_conflicts"] += 1
+                continue
+            item["matching_receipts"] += 1
+            if forecast.get("scope") != "REGULATION_ONLY":
+                raise ValueError("REPORT_FORECAST_SCOPE")
+            if league == "NBA":
+                ids = forecast["provider_fixture_ids"]
+                identity = dict(
+                    provider="ESPN",
+                    league="NBA",
+                    season_start_year=int(forecast["season"].split("/")[0]),
+                    start_ts_utc=forecast["fixture_start_utc"],
+                    home_team_id=forecast["home"]["provider_id"],
+                    away_team_id=forecast["away"]["provider_id"],
                 )
-            else:
-                verdict = classify_result(
-                    service, outcome, outcome_pin, forecast)
-            result_rows[league].append(
-                verdict_row(league, fixture, verdict))
+                if digest(identity) != fixture or not ids or any(
+                    not isinstance(value, str)
+                    or not value.isascii() or not value.isdigit()
+                    for value in ids
+                ):
+                    raise ValueError("REPORT_NATIVE_FIXTURE_IDENTITY")
+            generated = forecast.get("prediction_generated_at_utc")
+            if generated is not None and (
+                type(generated) is not int
+                or not 0 < generated <= forecast["created_at_utc"]
+            ):
+                raise ValueError("REPORT_GENERATION_AFTER_SNAPSHOT")
+            scores = [
+                forecast["prediction"][side] for side in ("home", "away")
+            ]
+            if not all(_finite_non_negative(value) for value in scores):
+                raise ValueError("REPORT_SCORE_REQUIRED")
+        except (ValueError, KeyError, TypeError, sqlite3.Error):
+            item["invalid_snapshot_records"] += 1
+            continue
+
+        # Diagnostic-only count after snapshot validation; never changes verdict.
+        shape = shape_key(
+            forecast.get("model_version"),
+            forecast.get("prediction", {}).get("quarters")
+            if isinstance(forecast.get("prediction"), dict) else None,
+        )
+        item["quarter_shapes"][shape] = (
+            item["quarter_shapes"].get(shape, 0) + 1
+        )
+
+        if outcome_size is not None and outcome_size > record_limit:
+            verdict = (
+                "invalid", "REPORT_PAYLOAD_LIMIT",
+                {"at": "ledger_report_diagnostics:cohort_inventory"},
+            )
+        else:
+            verdict = classify_result(
+                service, outcome, outcome_pin, forecast)
+        result_rows[league].append(
+            verdict_row(league, fixture, verdict))
 
     summary = tally(
         row for league_rows in result_rows.values() for row in league_rows
