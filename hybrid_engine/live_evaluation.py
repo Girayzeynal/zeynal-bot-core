@@ -269,7 +269,9 @@ class EvaluationReader(RuntimeLedgerReports):
             generated_utc=generated if type(generated) is int else None,
             market=kind, fields=fields,
             # PR-6b reads only what live seals actually store; validated per record later.
-            simulation=prediction.get('simulation') if isinstance(prediction, dict) else None)
+            simulation=prediction.get('simulation') if isinstance(prediction, dict) else None,
+            # PR-6c naive reference: the sealed last-10 team profile (validated per record later).
+            last10=_sealed_last10(prediction))
 
     def _forecast_item(self, row, **kw):
         try:
@@ -296,10 +298,18 @@ class EvaluationReader(RuntimeLedgerReports):
                     and archived_by is None and not kw.get('settled_only')):
                 report['evaluation_counts'] = build_counts(report, self._notes, self._stats, int(self._wall()))
                 report['evaluation_metrics'] = build_metrics(report, self._notes)
+                report['evaluation_baselines'] = build_baselines(report, self._notes)
             return report
         finally:
             self._notes = {}
             self._busy.release()
+
+
+def _sealed_last10(prediction):
+    layer = prediction.get('multilayer') if isinstance(prediction, dict) else None
+    profile = layer.get('historical_profile') if isinstance(layer, dict) else None
+    teams = profile.get('teams') if isinstance(profile, dict) else None
+    return teams if isinstance(teams, dict) else None
 
 
 def _key(row):
@@ -744,6 +754,210 @@ def render_metrics(metrics, running_digest):
             if len(past) > shown:
                 lines.append(f'… gösterilmeyen {len(past) - shown} eski sürüm '
                              f'({sum(c["n"] for c in past[shown:])} sonuçlanmış kayıt)')
+        text = '\n'.join(lines)
+        if _units(text) <= TEXT_LIMIT or shown == 0:
+            if _units(text) > TEXT_LIMIT:
+                raise ValueError('REPORT_EVALUATION_TEXT_LIMIT')
+            return text
+        shown -= 1
+
+
+# ---------------------------------------------------------------- PR-6c: simple baselines (Faz 1.3, 1.4)
+# Descriptive only. Every comparison is paired: the model and the baseline are scored on exactly
+# the same records; a record a baseline cannot score leaves both sides of that comparison.
+BASELINES_FORMAT = 'PR6C_BASELINES_V1'
+B_MIN_HISTORY = 30                 # matrix: below 30 earlier settled matches, baseline B is not computed
+LAST10_MIN_GAMES, LAST10_MAX_GAMES = 6, 10
+SELECTION_BIAS_LABEL = 'SEÇİM YANLILIĞI — YALNIZCA DEFTERDEKİ MAÇLAR'
+
+
+def naive_last10(teams):
+    """Unadjusted last-10 projection from the sealed profile: ((home for + away against)/2, ...)."""
+    if not isinstance(teams, dict) or not all(isinstance(teams.get(s), dict) for s in ('home', 'away')):
+        return None, 'NAIVE_LAST10_MISSING'
+    sums = {}
+    for side in ('home', 'away'):
+        t = teams[side]
+        n = t.get('n_games')
+        if type(n) is not int or not LAST10_MIN_GAMES <= n <= LAST10_MAX_GAMES:
+            return None, 'NAIVE_LAST10_INVALID'
+        for k in ('points_for', 'points_against'):
+            v = t.get(k)
+            if not isinstance(v, list) or len(v) != 4 or not all(_number(x) and x >= 0 for x in v):
+                return None, 'NAIVE_LAST10_INVALID'
+            sums[side, k] = sum(v)
+    return ((sums['home', 'points_for'] + sums['away', 'points_against']) / 2,
+            (sums['away', 'points_for'] + sums['home', 'points_against']) / 2), None
+
+
+def ledger_rates(pool, season, before_utc):
+    """Regulation home/draw/away rates of distinct ledger matches settled strictly before ``before_utc``."""
+    seen = [o for s, t, o in pool.values() if s == season and t < before_utc]
+    if len(seen) < B_MIN_HISTORY:
+        return None, len(seen)
+    return tuple(seen.count(k) / len(seen) for k in range(3)), len(seen)
+
+
+def _probability_scores(pairs):
+    brier = sum(sum((p[k] - (k == y)) ** 2 for k in range(3)) for p, y in pairs) / len(pairs)
+    loss = sum(-math.log(max(p[y], LOG_FLOOR)) for p, y in pairs) / len(pairs)
+    return brier, loss, sum(p[y] < LOG_FLOOR for p, y in pairs)
+
+
+def _top_class(p):
+    return max(range(3), key=lambda i: (p[i], -i))      # same tie order as PR-6b
+
+
+def _sign(x):
+    return (x > 0) - (x < 0)
+
+
+def baseline_cell(records):
+    """Records: fixture_id, prediction, actual, simulation, naive (pair or code), rates (triple or code)."""
+    exclusions = {}
+
+    def drop(code):
+        exclusions[code] = exclusions.get(code, 0) + 1
+    a, b, naive = [], [], []
+    for r in records:
+        y = outcome_class(r['actual'])
+        p, code = validate_probabilities(r['simulation'])
+        if code:
+            drop(code)
+        else:
+            a.append((r['fixture_id'], _top_class(p) == y, y == 0))
+            if r['rates_code']:
+                drop(r['rates_code'])
+            else:
+                b.append((r['fixture_id'], (p, y), (r['rates'], y)))
+        if r['naive_code']:
+            drop(r['naive_code'])
+        else:
+            naive.append((r['fixture_id'], r['prediction'], r['naive'], r['actual']))
+    out = dict(n=len(records), exclusions=dict(sorted(exclusions.items())))
+    out['home_always'] = dict(n=len(a), keys=sorted(k for k, _, _ in a),
+                              model_hits=sum(m for _, m, _ in a), baseline_hits=sum(h for _, _, h in a))
+    entry = dict(n=len(b), keys=sorted(k for k, _, _ in b))
+    if b:
+        mb, ml, mf = _probability_scores([m for _, m, _ in b])
+        bb, bl, bf = _probability_scores([x for _, _, x in b])
+        entry.update(model=dict(brier=mb, log_loss=ml, floor_hits=mf), baseline=dict(brier=bb, log_loss=bl, floor_hits=bf))
+    out['ledger_rates'] = entry
+    entry = dict(n=len(naive), keys=sorted(k for k, *_ in naive))
+    if naive:
+        def errors(index):
+            tot = [(x[index][0] + x[index][1]) - sum(x[3]) for x in naive]
+            mar = [(x[index][0] - x[index][1]) - (x[3][0] - x[3][1]) for x in naive]
+            decided = [x for x in naive if x[3][0] != x[3][1]]
+            miss = sum(_sign(x[index][0] - x[index][1]) != _sign(x[3][0] - x[3][1]) for x in decided)
+            return dict(total=point_errors(tot), margin=point_errors(mar), direction_n=len(decided), direction_misses=miss)
+        entry.update(model=errors(1), baseline=errors(2))
+    out['naive_last10'] = entry
+    return out
+
+
+def build_baselines(report, notes):
+    """Same settled, non-excluded forecasts as PR-6b, per league x digest; baseline B uses the ledger only."""
+    forecasts = [f for f in report.get('forecasts') or [] if f.get('actual') is not None]
+    pool, pool_clock_missing = {}, 0
+    for f in forecasts:
+        t = f.get('label_available_utc')
+        if type(t) is not int:
+            pool_clock_missing += 1
+            continue
+        pool[(f['league'], f['fixture_id'])] = (f.get('season'), t, outcome_class(f['actual']))
+    cells = {}
+    for f in forecasts:
+        note = notes.get((f['league'], f['fixture_id'], f['model_digest']))
+        if note is None:
+            raise ValueError('REPORT_EVALUATION_COUNT_SET_MISMATCH')
+        league_pool = {k: v for k, v in pool.items() if k[0] == f['league']}
+        rates, seen = ledger_rates(league_pool, f.get('season'), note['receipt_utc'])
+        naive, naive_code = naive_last10(note.get('last10'))
+        cells.setdefault((f['league'], f['model_digest'], f.get('model_version') or ''), []).append(dict(
+            fixture_id=f['fixture_id'], prediction=f['prediction'], actual=f['actual'], simulation=note['simulation'],
+            rates=rates, rates_code=None if rates else 'BASELINE_B_HISTORY_UNDER_30', history_n=seen,
+            naive=naive, naive_code=naive_code))
+    out = []
+    for (league, digest, version), records in sorted(cells.items()):
+        c = baseline_cell(records)
+        c.update(league=league, model_digest=digest, model_version=version)
+        out.append(c)
+    return dict(format=BASELINES_FORMAT, label='DESCRIPTIVE', calibration='NOT_CALIBRATED',
+                pool_clock_missing=pool_clock_missing, cells=out)
+
+
+def _ratio(hits, n):
+    return f'{hits}/{n} = {hits / n:.3f}'
+
+
+def _baseline_lines(c):
+    lines = [f"{c['league']}·{c['model_digest'][:8]} n={c['n']}"]
+    a = c['home_always']
+    if a['n'] < MIN_CELL_N:
+        lines.append(f"  A · hep ev sahibi: örneklem yetersiz (n={a['n']})")
+    else:
+        lines.append(f"  A · hep ev sahibi (doğruluk; n={a['n']}): model en olası sınıf {_ratio(a['model_hits'], a['n'])} · "
+                     f"hep ev {_ratio(a['baseline_hits'], a['n'])}")
+    b = c['ledger_rates']
+    lost = c['exclusions'].get('BASELINE_B_HISTORY_UNDER_30', 0)
+    if b['n'] < MIN_CELL_N:
+        lines.append(f"  B · defter oranları: örneklem yetersiz (n={b['n']}; commit öncesi {B_MIN_HISTORY} maç yok: {lost})")
+    else:
+        m, x = b['model'], b['baseline']
+        lines.append(f"  B · defter oranları (commit öncesi sonuçlanmış maçlar, en az {B_MIN_HISTORY}; {SELECTION_BIAS_LABEL}; "
+                     f"n={b['n']}, hesaplanamayan {lost}): Brier model {m['brier']:.4f} | B {x['brier']:.4f} · "
+                     f"log-loss model {m['log_loss']:.4f} | B {x['log_loss']:.4f} "
+                     f"(tabana takılan: model {m['floor_hits']}, B {x['floor_hits']})")
+    v = c['naive_last10']
+    missing = sum(c['exclusions'].get(k, 0) for k in ('NAIVE_LAST10_MISSING', 'NAIVE_LAST10_INVALID'))
+    if v['n'] < MIN_CELL_N:
+        lines.append(f"  Naif son 10: örneklem yetersiz (n={v['n']}; mühürde profil yok/geçersiz: {missing})")
+    else:
+        m, x = v['model'], v['baseline']
+        lines.append(f"  Naif son 10 (modelin ayarsız girdisi; bağımsız model değil; n={v['n']}, eksik {missing}): "
+                     f"Toplam MAE model {m['total']['mae']:.2f} | naif {x['total']['mae']:.2f} · "
+                     f"RMSE {m['total']['rmse']:.2f} | {x['total']['rmse']:.2f} · "
+                     f"bias {m['total']['bias']:+.2f} | {x['total']['bias']:+.2f}")
+        lines.append(f"    Fark MAE model {m['margin']['mae']:.2f} | naif {x['margin']['mae']:.2f} · "
+                     f"RMSE {m['margin']['rmse']:.2f} | {x['margin']['rmse']:.2f} · "
+                     f"yön hatası model {m['direction_misses']}/{m['direction_n']} | naif {x['direction_misses']}/{x['direction_n']} "
+                     f"(normal süre beraberlikleri hariç)")
+    return lines
+
+
+def render_baselines(baselines, counts, running_digest):
+    """PR-6c block: cells with n >= MIN_CELL_N, running version first; 1.4 shown from the count table."""
+    independent = counts['market']['REGULATION_INDEPENDENT']
+    head = ['BASİT KIYASLAR (PR-6c) · DESCRIPTIVE · NOT_CALIBRATED · kalibrasyon kanıtı değildir',
+            'Her kıyas modelle aynı kayıtlarda yapılır; bir kayıt için kıyas hesaplanamazsa o kayıt iki taraftan da çıkar. '
+            f'Kıyas başına eşik n>={MIN_CELL_N}. A: "ev kazanır" doğruluğu. B: aynı lig ve sezonda, tahminin commit '
+            'zamanından önce sonuçlanmış defter maçlarının normal süre ev/beraberlik/deplasman oranları.',
+            ('Piyasa kıyası (1.4): VERİ YOK — bağımsız normal süre çizgisi 0 · CLV_NOT_VERIFIED' if independent == 0 else
+             f'Piyasa kıyası (1.4): hesaplanmadı — bağımsız normal süre çizgisi {independent}; '
+             'bu sürümde kıyas kodu yok · CLV_NOT_VERIFIED')]
+    if baselines['pool_clock_missing']:
+        head.append(f"B havuzunda sonuç zamanı olmayan kayıt: {baselines['pool_clock_missing']} (B'ye alınmadı)")
+    cells = baselines['cells']
+    running = [c for c in cells if running_digest and c['model_digest'] == running_digest]
+    past = sorted((c for c in cells if c not in running and c['n'] >= MIN_CELL_N),
+                  key=lambda c: (-c['n'], c['model_digest']))
+    small = [c for c in cells if c not in running and c['n'] < MIN_CELL_N]
+    shown = len(past)
+    while True:
+        lines = list(head)
+        if running_digest and not running:
+            lines.append(f'ÇALIŞAN SÜRÜM {running_digest[:8]}: sonuçlanmış kaydı yok.')
+        for c in running:
+            lines.extend(['ÇALIŞAN SÜRÜM'] + _baseline_lines(c))
+        if past[:shown]:
+            lines.append('ESKİ SÜRÜMLER (n>=10; sürümler birleştirilmez)')
+            for c in past[:shown]:
+                lines.extend(_baseline_lines(c))
+        hidden = past[shown:] + small
+        if hidden:
+            lines.append(f'… gösterilmeyen {len(hidden)} eski sürüm ({sum(c["n"] for c in hidden)} sonuçlanmış kayıt; '
+                         f'n<{MIN_CELL_N} olan {len(small)})')
         text = '\n'.join(lines)
         if _units(text) <= TEXT_LIMIT or shown == 0:
             if _units(text) > TEXT_LIMIT:
