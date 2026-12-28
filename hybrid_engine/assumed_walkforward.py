@@ -9,6 +9,7 @@ fixture was known before tip-off. Every output carries AVAILABILITY_ASSUMED_RESE
 from collections import Counter
 import time
 
+from hybrid_engine.component_ablation import VARIANTS as ABLATION_VARIANTS, ablation_forecasts, component_report
 from hybrid_engine.data import ASSUMED, Abstain, available_at, feature_cut, regulation
 from hybrid_engine.distributions import Forecast
 from hybrid_engine.evaluation import serialize_forecast, summarize
@@ -59,7 +60,7 @@ def evaluate_assumed(cohort, provenance, *, progress=None):
                   market_comparison='NOT_PERFORMED_NO_BOOKMAKER_QUOTES', production_changed=False, cohorts={})
     groups, report['abstentions'] = _examples(cohort)
     for key, examples in groups.items():
-        target = dict(folds=[], model_rows={n: [] for n in MODELS + BASELINES + ('VALIDATION_SELECTED',)})
+        target = dict(folds=[], model_rows={n: [] for n in MODELS + BASELINES + ('VALIDATION_SELECTED',) + ABLATION_VARIANTS})
         report['cohorts'][key] = target
         reasons = Counter()
         try:
@@ -99,6 +100,11 @@ def evaluate_assumed(cohort, provenance, *, progress=None):
             trace.update(validation_selected=selected, validation_candidate_mae=mae)
             for e in fold['test']:
                 forecasts, elapsed = forecast_all(e['cut'], bayes, boosted, reasons)
+                try:                                   # Faz 3.1 components: measured, never selected
+                    ablation, seconds = ablation_forecasts(e['cut'], forecasts.get(REFERENCE))
+                    forecasts.update(ablation); elapsed.update(dict.fromkeys(ablation, seconds))
+                except Abstain as exc:
+                    reasons['ABLATION:' + str(exc)] += 1
                 for name, forecast in forecasts.items():
                     saved = serialize_forecast(e['cut'], forecast, e['row'], elapsed[name], 'TEST')
                     target['model_rows'][name].append(saved)
@@ -115,7 +121,8 @@ def evaluate_assumed(cohort, provenance, *, progress=None):
         target['common_cohort_metrics'] = {n: summarize([r for r in rows[n] if r['fixture_id'] in common]) for n in produced}
         target['per_model_metrics_not_rankable'] = {n: summarize(v) for n, v in rows.items()}
         target['paired_vs_reference'] = {n: paired_cluster_interval(rows[REFERENCE], v)
-                                         for n, v in rows.items() if n != REFERENCE and v and rows[REFERENCE]}
+                                         for n, v in rows.items() if n != REFERENCE and n not in ABLATION_VARIANTS and v and rows[REFERENCE]}
+        target['component_ablation'] = component_report(rows, summarize, paired_cluster_interval)
         comparison = target['paired_vs_reference'].get('VALIDATION_SELECTED', {})
         gates = _gates(comparison, comparison.get('metrics', {}).get('team_mae', {}), len(rows[REFERENCE]))
         target['gates_under_assumption'] = dict(gates, all_met=all(gates.values()))
