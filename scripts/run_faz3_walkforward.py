@@ -81,6 +81,37 @@ def _f(x):
     return 'yok' if x is None else f'{x:.2f}'
 
 
+def _interval(metric):
+    if not metric or metric.get('interval') is None:
+        return 'aralık yok'
+    low, high = metric['interval']
+    return f"{metric['difference']:+.2f} [{low:+.2f}, {high:+.2f}]"
+
+
+def component_lines(ablation):
+    """Faz 3.1 component table: each variant against ABL_BASE on the same games."""
+    if not ablation:
+        return []
+    lines = ['### Bileşen ölçümü (Faz 3.1, yalnızca varsayım altında)']
+    if ablation.get('status') != 'MEASURED_UNDER_ASSUMPTION':
+        return lines + [f"Ölçülemedi: {ablation.get('reason')}", '']
+    k = ablation['constants']
+    lines += [f"Ortak maç: {ablation['common_games']}. Sabitler çalıştırmadan önce bildirildi, değerlendirilen maçlarda ayarlanmadı: "
+              f"NBA ev avantajı ön değeri {k['home_advantage_prior'].get('NBA')}, ön değer ağırlığı {k['home_prior_games']:g} maç, "
+              f"lig ortalamasına çekme {k['shrink_prior_games']:g} maç, pencere {k['window']} maç.",
+              'Fark = model − ABL_BASE (negatif daha iyi); köşeli parantez gün kümeli, Bonferroni düzeltmeli aralık.', '',
+              '| Bileşen | n | Takım MAE | Toplam MAE | Fark MAE | Brier | Δ takım MAE | Δ toplam MAE |',
+              '|---|---|---|---|---|---|---|---|']
+    for name, m in ablation['metrics'].items():
+        paired = ablation['paired_vs_base'].get(name, {}).get('metrics', {})
+        lines.append(f"| {name} | {m['n']} | {_f(m['team_scores']['mae'])} | {_f(m['total']['mae'])} | {_f(m['margin']['mae'])} | "
+                     f"{_f(m.get('winner', {}).get('brier'))} | "
+                     f"{'—' if name == 'ABL_BASE' else _interval(paired.get('team_mae'))} | "
+                     f"{'—' if name == 'ABL_BASE' else _interval(paired.get('total_mae'))} |")
+    lines += ['', 'Ölçülemeyen: ' + ', '.join(f"{k} ({v})" for k, v in ablation['not_measured'].items()), '']
+    return lines
+
+
 def summary_markdown(report):
     c = report['collection']
     lines = [f"# Faz 3.0 walk-forward raporu ({LABEL})", '',
@@ -114,6 +145,7 @@ def summary_markdown(report):
         lines.append('Kabul kapıları (mevcut eşikler, yalnızca varsayım altında): ' +
                      ', '.join(f"{k}={'evet' if v else 'hayır'}" for k, v in g.items()))
         lines.append('')
+        lines += component_lines(cohort.get('component_ablation'))
     if c['failed_dates']:
         lines.append('## Doğrulanamayan günler')
         lines += [f"- {f['date']}: {f['status']} ({f['reason']})" for f in c['failed_dates']]
