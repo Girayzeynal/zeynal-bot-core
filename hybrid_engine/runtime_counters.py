@@ -28,6 +28,8 @@ REASON_CATEGORY = {
     "INSUFFICIENT_VERIFIED_HISTORY": "MODEL_KAPISI",
     "PARTICIPANT_ADAPTER_NOT_CONFIGURED": "MODEL_KAPISI",
     "nba_regular_season_identity_required": "MODEL_KAPISI",  # model scope: regular season only
+    "NON_REGULAR_SEASON_FIXTURE": "MODEL_KAPISI",            # Faz 2.7a: playoff/preseason target
+    "CONFLICTING_FIXTURE_PHASE": "KAYNAK",                   # Faz 2.7a: same pair, same day, two phases
 }
 STAGE_CATEGORY = {
     "TIME": "ZAMAN",

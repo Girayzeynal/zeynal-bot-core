@@ -17,6 +17,23 @@ from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 from universal_analysis import UniversalAnalyzeService,require_fresh_source,ISTANBUL
 
+
+def _non_regular_target(catalogs, home_id, away_id, requested):
+    """True when a filtered-out (non-regular-season) NBA row is exactly the requested fixture."""
+    for c in catalogs:
+        excluded = set(c['payload'].get('excluded_non_regular_ids') or ())
+        for e in c['payload']['raw'].get('events') or ():
+            if e.get('id') not in excluded:
+                continue
+            try:
+                sides = {t['homeAway']: t['team']['id'] for t in e['competitions'][0]['competitors']}
+                day = datetime.fromisoformat(e['date'].replace('Z', '+00:00')).astimezone(ISTANBUL).date()
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+                continue
+            if sides.get('home') == home_id and sides.get('away') == away_id and day == requested:
+                return True
+    return False
+
 class ResilientUniversalAnalyzeService(UniversalAnalyzeService):
     async def preflight(self,league,day,home,away):
         stage='LEAGUE';spec=None
@@ -67,9 +84,14 @@ class ResilientUniversalAnalyzeService(UniversalAnalyzeService):
                 if r.get('source_url')!=url or r.get('provider')!=spec.provider or r.get('http_status')!=200 or digest(r['document'])!=r['document_sha256']:
                     raise ParticipantSourceError('FIXTURE_SOURCE_BINDING_MISMATCH')
                 require_fresh_source(r)
+                # NBA discovery (Faz 2.7a): the existing regular-season filter keeps one
+                # preseason/postseason scoreboard row from rejecting a regular-season day.
+                # Europe stays unfiltered: its season document is parsed again in the
+                # digest-scoped analysis path, so filtering here alone would fix nothing.
                 catalogs.append(archive_catalog(r['document'],provider=spec.provider,season_start_year=year,
                     competition_code='U' if spec.code=='EUROCUP' else None,
-                    observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc']))
+                    observed_at_utc=r['observed_at_utc'],ingested_at_utc=r['ingested_at_utc'],
+                    regular_season_filter=spec.code=='NBA'))
             if not catalogs:
                 raise OSError('ALL_OPTIONAL_FIXTURE_PARTITIONS_UNAVAILABLE')
             report['source_failures']=source_failures
@@ -84,6 +106,12 @@ class ResilientUniversalAnalyzeService(UniversalAnalyzeService):
                     games[cid]=g
             targets=[g for g in games.values() if g['home_team_id']==h.provider_ids[0][1] and
                 g['away_team_id']==a.provider_ids[0][1] and datetime.fromtimestamp(g['start_ts_utc'],ISTANBUL).date()==requested]
+            if spec.code=='NBA' and _non_regular_target(catalogs,h.provider_ids[0][1],a.provider_ids[0][1],requested):
+                # The same pair on the same day as a filtered-out row: if a regular-season row
+                # exists too, the source contradicts itself (fail closed); otherwise the fixture
+                # is outside the regular-season model. Both are coded ABSTAINs without a seal.
+                return dict(report,stage=stage,
+                            reason='CONFLICTING_FIXTURE_PHASE' if targets else 'NON_REGULAR_SEASON_FIXTURE')
             if len(targets)!=1:
                 adjacent=[g for g in games.values() if g['home_team_id']==h.provider_ids[0][1] and
                     g['away_team_id']==a.provider_ids[0][1] and

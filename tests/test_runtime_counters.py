@@ -326,7 +326,8 @@ class RealServiceCountingTests(IsolatedAsyncioTestCase):
         playoff.__name__, postponed.__name__ = "playoff", "postponed"
         first = await self.run_commands(playoff, [COMMAND])
         second = await self.run_commands(postponed, [COMMAND])
-        self.assertEqual(first["total"]["abstain_by_category"]["MODEL_KAPISI"], 1)
+        # Since Faz 2.7a the playoff copy of the target pair is a source phase conflict (KAYNAK).
+        self.assertEqual(first["total"]["abstain_by_category"]["KAYNAK"], 1)
         self.assertEqual(second["total"]["abstain_by_category"]["KAYNAK"], 1)
 
 

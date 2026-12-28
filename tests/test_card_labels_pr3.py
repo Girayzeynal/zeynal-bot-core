@@ -293,6 +293,8 @@ class ServiceBehaviourTests(IsolatedAsyncioTestCase):
         return transform
 
     async def test_a_non_regular_season_row_on_the_day_stops_the_analysis_without_a_seal(self):
+        # The extra row repeats the target pair on the same day as a playoff game. Since Faz 2.7a
+        # non-regular rows are filtered at discovery, so this is a coded phase conflict (still no seal).
         def playoff(event):
             event["id"] = event["competitions"][0]["id"] = "401999999"
             event["season"] = {"year": 2027, "type": 3}
@@ -300,7 +302,7 @@ class ServiceBehaviourTests(IsolatedAsyncioTestCase):
         results, rows = await self.run_service(self.scoreboard_with(playoff))
         self.assertEqual(rows, 0)
         self.assertEqual(results[0].get("status"), "ABSTAIN", results[0])
-        self.assertIn("Analiz durduruldu: nba_regular_season_identity_required", results[0]["html"])
+        self.assertIn("CONFLICTING_FIXTURE_PHASE", results[0]["html"])
 
     async def test_a_postponed_row_on_the_day_stops_the_analysis_without_binding_a_forecast(self):
         def postponed(event):
