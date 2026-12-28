@@ -17,7 +17,10 @@ from hybrid_engine.possession import PossessionModel
 from hybrid_engine.statistics import market_metrics, paired_cluster_interval, paired_market_interval
 from hybrid_engine.availability import effective_time, effective_box_time
 
-MODELS = ('FAZ13_MC', 'FAZ13_QMC', 'FAZ13_ANALYTIC', 'POSSESSION_MC', 'POSSESSION_ANALYTIC', 'BAYES_QMC', 'LIGHTGBM', 'CATBOOST')
+MODELS = ('FAZ13_MC', 'FAZ13_QMC', 'FAZ13_ANALYTIC', 'POSSESSION_MC', 'POSSESSION_ANALYTIC', 'BAYES_QMC', 'LIGHTGBM', 'CATBOOST',
+          'PRODUCTION_V1')
+# Faz 3.0: comparators scored on the same games; never validation-selected and never ensembled.
+REFERENCE_MODELS = ('PRODUCTION_V1',)
 BASELINES = ('LEAGUE_MEAN', 'RECENT_POINTS_FOR')
 LINE_MARKETS = ('1Q', '2Q', '3Q', '4Q', '1H', '2H', 'TOTAL', 'HOME', 'AWAY', 'HOME_HANDICAP')
 
@@ -53,6 +56,42 @@ def label_at(example, cutoff, role):
         label_source=row['source_catalog_sha256'])
 
 
+class _ProductionLaw:
+    """Winner probabilities from the live simulation; it keeps no sample paths, so no line markets."""
+    def __init__(self, simulation):
+        self.simulation = simulation
+
+    def winner(self):
+        s = self.simulation
+        return [s['home_regulation_win_probability'], s['regulation_tie_probability'], s['away_regulation_win_probability']]
+
+    def market(self, kind, line):
+        raise Abstain('PRODUCTION_V1_NO_SAMPLE_PATHS')
+
+
+def production_v1_forecast(cut):
+    """Faz 3.0: the live production projection on the pre-cutoff slice.
+
+    Calls verified_analysis.project_scores exactly as /analyze does: both teams' games only,
+    the fixture start (so the rest adjustment applies) and no player inputs (gate closed).
+    """
+    from verified_analysis import project_scores
+    home, away, start = cut.target['home_team_id'], cut.target['away_team_id'], cut.target['fixture_start_utc']
+    if any(r['fixture_start_utc'] >= start or available_at(r, STRICT) > cut.cutoff_utc for r in cut.history):
+        raise ValueError('PRODUCTION_V1_HISTORY_AFTER_CUTOFF')
+    history = [dict(canonical_id=r['fixture_id'], start_ts_utc=r['fixture_start_utc'], home_team_id=r['home_team_id'],
+                    away_team_id=r['away_team_id'], periods=r['periods'], provider_fixture_ids=r.get('provider_fixture_ids', []))
+               for r in cut.history if {home, away} & {r['home_team_id'], r['away_team_id']}]
+    try:
+        p, _ = project_scores(history, home, away, fixture_start_utc=start)
+    except ValueError as exc:
+        raise Abstain('PRODUCTION_V1:' + str(exc)) from exc
+    return Forecast('PRODUCTION_V1', np.array([p['quarters'][s] for s in ('home', 'away')]).T,
+                    law=None if p['simulation'] is None else _ProductionLaw(p['simulation']),
+                    metadata=dict(method='LIVE_PROJECT_SCORES', player_inputs='NONE',
+                                  rest_adjustment=p['multilayer']['rest_adjustment']))
+
+
 def forecast_all(cut, bayes, boosted, reasons):
     p = reference(cut); scores = [p[s] for s in ('home', 'away')]
     std = [cut.features[s]['points_for_std'] for s in ('home', 'away')]
@@ -61,7 +100,8 @@ def forecast_all(cut, bayes, boosted, reasons):
         FAZ13_QMC=lambda: gaussian_forecast(scores, std, weights, method='RQMC_HALTON', model='FAZ13_NORMAL_QMC'),
         FAZ13_ANALYTIC=lambda: gaussian_forecast(scores, std, weights, method='ANALYTIC', model='FAZ13_NORMAL_ANALYTIC'),
         POSSESSION_MC=lambda: PossessionModel().predict(cut, method='MC'),
-        POSSESSION_ANALYTIC=lambda: PossessionModel().predict(cut, method='ANALYTIC'))
+        POSSESSION_ANALYTIC=lambda: PossessionModel().predict(cut, method='ANALYTIC'),
+        PRODUCTION_V1=lambda: production_v1_forecast(cut))
     league_mean = float(np.mean([regulation(r) for r in cut.history]))
     jobs['LEAGUE_MEAN'] = lambda: gaussian_forecast([league_mean]*2, [12.]*2, np.ones((4, 2)), method='ANALYTIC', model='LEAGUE_MEAN')
     jobs['RECENT_POINTS_FOR'] = lambda: gaussian_forecast([cut.features[s]['points_for'] for s in ('home','away')],
@@ -177,12 +217,12 @@ def evaluate(cohort, provenance, *, progress=None):
                 try: model.fit_residual_scale(fold['validation'], cutoff_utc=fold['test_cutoff'])
                 except Abstain as exc: reasons[backend+':'+str(exc)] += 1
             names = set.intersection(*(set(r['forecasts']) for r in validation_predictions))
-            candidates = names-{'FAZ13_MC', 'FAZ13_QMC', 'FAZ13_ANALYTIC'}-set(BASELINES)
+            candidates = names-{'FAZ13_MC', 'FAZ13_QMC', 'FAZ13_ANALYTIC'}-set(BASELINES)-set(REFERENCE_MODELS)
             validation_mae = {n: float(np.mean([np.abs(r['forecasts'][n].scores-r['label']).mean() for r in validation_predictions])) for n in sorted(candidates)}
             trace['validation_selected'] = min(validation_mae, key=validation_mae.get) if candidates and len(validation_predictions) >= 30 else None
             trace['validation_candidate_mae'] = validation_mae
             ensemble = None
-            try: ensemble = Ensemble().fit([dict(r, forecasts={n: r['forecasts'][n] for n in sorted(names-set(BASELINES))}) for r in validation_predictions], cutoff_utc=fold['test_cutoff'])
+            try: ensemble = Ensemble().fit([dict(r, forecasts={n: r['forecasts'][n] for n in sorted(names-set(BASELINES)-set(REFERENCE_MODELS))}) for r in validation_predictions], cutoff_utc=fold['test_cutoff'])
             except Abstain as exc: reasons['ENSEMBLE:'+str(exc)] += 1
             trace['ensemble'] = None if ensemble is None else dict(weights=dict(zip(ensemble.names, ensemble.weights.tolist())),
                 digest=ensemble.artifact_digest, fit_cutoff=ensemble.cutoff, validation_ids=ensemble.validation_ids)
