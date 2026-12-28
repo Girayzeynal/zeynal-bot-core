@@ -168,8 +168,26 @@ def _error_review_heading(group):
             f"Sonuç {group['n']} · Gün kümesi {group['day_clusters']}")
 
 
-def render_error_review(report):
-    """``forecast_error_review.render_summary`` with each group's MODEL_DIGEST and model version."""
+def _error_review_coverage(report, forecasts):
+    """How many settled report records the pinned review covers; the rest are counted, never explained."""
+    settled = {(f['model_digest'], f['fixture_id']): f for f in forecasts if f.get('actual') is not None}
+    covered = {(g['cohort']['model_digest'], c['fixture_id']) for g in report['groups'] for c in g['cases']}
+    if not covered <= settled.keys():
+        raise ValueError('ERROR_REVIEW_COVERAGE_MISMATCH')
+    outside = [f for k, f in settled.items() if k not in covered]
+    line = f"Hata incelemesi kapsamı: {len(settled) - len(outside)}/{len(settled)} sonuçlanmış kayıt"
+    if outside:
+        no_clock = sum(type(f.get('prediction_generated_at_utc')) is not int for f in outside)
+        line += f" · dışarıda {len(outside)} (tahmin zamanı alanı yok {no_clock} · diğer {len(outside) - no_clock})"
+    return line
+
+
+def render_error_review(report, forecasts=None):
+    """``forecast_error_review.render_summary`` with each group's MODEL_DIGEST and model version.
+
+    With ``forecasts`` (the report rows the review read), a coverage line counts the settled
+    records the review covers and those it leaves out.
+    """
     lines = ['HATA İNCELEMESİ | Normal süre | Salt okunur']
     for group in report['groups'][:ERROR_REVIEW_GROUPS]:
         if not group['n']:
@@ -183,6 +201,8 @@ def render_error_review(report):
     hidden = [g for g in report['groups'][ERROR_REVIEW_GROUPS:] if g['n']]
     if hidden:
         lines.append(f"… gösterilmeyen {len(hidden)} grup ({sum(g['n'] for g in hidden)} sonuçlanmış kayıt)")
+    if forecasts is not None:
+        lines.append(_error_review_coverage(report, forecasts))
     lines.append('Sapmaların nedeni henüz kanıtlanmadı; kayıtlar değiştirilmedi, otomatik kalibrasyon yapılmadı.')
     return '\n'.join(lines)
 
@@ -228,6 +248,6 @@ def render_versioned_accuracy(report, running_digest, interval_note=None):
         from hybrid_engine.forecast_error_review import review
         error_review = review(report['forecasts'], asof_utc=int(time.time()))
         if any(g['n'] for g in error_review['groups']):
-            lines.append(render_error_review(error_review))
+            lines.append(render_error_review(error_review, report['forecasts']))
     lines.append(CLOSING)
     return '\n'.join(lines)

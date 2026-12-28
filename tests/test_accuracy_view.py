@@ -164,16 +164,23 @@ class FidelityTests(Base):
             self.assertEqual(re.findall(r'[0-9]+\.[0-9]+', p.split(part, 1)[1])[:4 if 'Çeyrek' in part else 1],
                              re.findall(r'[0-9]+\.[0-9]+', v.split(part, 1)[1].split('):')[-1])[:4 if 'Çeyrek' in part else 1])
 
-    def test_error_review_section_differs_from_the_pinned_text_only_in_group_headings(self):
+    def test_error_review_section_differs_from_the_pinned_text_only_in_headings_and_the_coverage_line(self):
         # Version-identity slice (28.12.2026): same review call, groups, case lines and shares;
         # each group heading additionally carries the MODEL_DIGEST prefix and model version.
+        # Coverage-line slice (28.12.2026): one added line before the closing note.
         report = self.report([('0', 0, True, True), ('1', 10, True, True)])
         import hybrid_engine.forecast_error_review as fer
         calls = []
-        cases = [dict(home=f'Ev{k}', away=f'Dep{k}', signed_total_error=(-1) ** k * (12.5 - k)) for k in range(4)]
-        groups = [dict(cohort=dict(league='NBA', season='2026/2027', model_version='V_TEST', model_digest=c * 64),
-                       n=n, day_clusters=1, cases=cases[:n], top_three_squared_error_share=.75)
-                  for c, n in (('1', 4), ('0', 2))]
+        settled = [f for f in report['forecasts'] if f.get('actual') is not None]
+        groups = []
+        for c in '10':
+            rows = [f for f in settled if f['model_digest'] == c * 64]
+            cases = [dict(fixture_id=f['fixture_id'], home=f'Ev{k}', away=f'Dep{k}',
+                          signed_total_error=(-1) ** k * (12.5 - k)) for k, f in enumerate(rows)]
+            groups.append(dict(cohort=dict(league='NBA', season='2026/2027', model_version='V_TEST',
+                                           model_digest=c * 64),
+                               n=len(cases), day_clusters=1, cases=cases, top_three_squared_error_share=.75))
+        self.assertTrue(all(g['n'] for g in groups))
 
         def review(forecasts, asof_utc):
             calls.append((forecasts, asof_utc))
@@ -185,6 +192,9 @@ class FidelityTests(Base):
         self.assertIs(calls[0][0], report['forecasts'])
         marker = 'HATA İNCELEMESİ'
         v, p = view[view.index(marker):].splitlines(), pinned[pinned.index(marker):].splitlines()
+        coverage = f'Hata incelemesi kapsamı: {len(settled)}/{len(settled)} sonuçlanmış kayıt'
+        self.assertEqual(v[-3], coverage)                # just before the two closing notes
+        del v[-3]
         self.assertEqual(len(v), len(p))
         headings = 0
         for a, b in zip(v, p):
