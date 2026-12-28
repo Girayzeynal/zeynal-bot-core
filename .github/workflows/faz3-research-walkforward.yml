@@ -75,6 +75,11 @@ jobs:
           set -euo pipefail
           python3 scripts/run_faz3_walkforward.py "$RUNNER_TEMP/faz3-manifest.json" "$RUNNER_TEMP/faz3-report"
           cat "$RUNNER_TEMP/faz3-report/faz3-walkforward-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          # Same Turkish summary in the job log (readable through the API): labels, counts and metrics only,
+          # never raw source documents, team names or identifiers.
+          echo "----- FAZ3 SUMMARY BEGIN -----"
+          cat "$RUNNER_TEMP/faz3-report/faz3-walkforward-summary.md"
+          echo "----- FAZ3 SUMMARY END -----"
       - name: Upload the report only
         if: ${{ success() }}
         uses: actions/upload-artifact@v4
