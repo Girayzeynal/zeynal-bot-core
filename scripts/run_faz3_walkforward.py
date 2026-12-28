@@ -102,6 +102,9 @@ def component_lines(ablation):
               'Fark = model − ABL_BASE (negatif daha iyi); köşeli parantez gün kümeli, Bonferroni düzeltmeli aralık.', '',
               '| Bileşen | n | Takım MAE | Toplam MAE | Fark MAE | Brier | Δ takım MAE | Δ toplam MAE |',
               '|---|---|---|---|---|---|---|---|']
+    for name, m in ablation.get('reference_metrics', {}).items():      # same games, same metrics, no difference column
+        lines.append(f"| {name} (referans) | {m['n']} | {_f(m['team_scores']['mae'])} | {_f(m['total']['mae'])} | "
+                     f"{_f(m['margin']['mae'])} | {_f(m.get('winner', {}).get('brier'))} | — | — |")
     for name, m in ablation['metrics'].items():
         paired = ablation['paired_vs_base'].get(name, {}).get('metrics', {})
         lines.append(f"| {name} | {m['n']} | {_f(m['team_scores']['mae'])} | {_f(m['total']['mae'])} | {_f(m['margin']['mae'])} | "
