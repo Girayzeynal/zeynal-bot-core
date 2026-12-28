@@ -164,29 +164,38 @@ class FidelityTests(Base):
             self.assertEqual(re.findall(r'[0-9]+\.[0-9]+', p.split(part, 1)[1])[:4 if 'Çeyrek' in part else 1],
                              re.findall(r'[0-9]+\.[0-9]+', v.split(part, 1)[1].split('):')[-1])[:4 if 'Çeyrek' in part else 1])
 
-    def test_error_review_section_is_identical(self):
+    def test_error_review_section_differs_from_the_pinned_text_only_in_group_headings(self):
+        # Version-identity slice (28.12.2026): same review call, groups, case lines and shares;
+        # each group heading additionally carries the MODEL_DIGEST prefix and model version.
         report = self.report([('0', 0, True, True), ('1', 10, True, True)])
         import hybrid_engine.forecast_error_review as fer
         calls = []
+        cases = [dict(home=f'Ev{k}', away=f'Dep{k}', signed_total_error=(-1) ** k * (12.5 - k)) for k in range(4)]
+        groups = [dict(cohort=dict(league='NBA', season='2026/2027', model_version='V_TEST', model_digest=c * 64),
+                       n=n, day_clusters=1, cases=cases[:n], top_three_squared_error_share=.75)
+                  for c, n in (('1', 4), ('0', 2))]
 
         def review(forecasts, asof_utc):
             calls.append((forecasts, asof_utc))
-            return dict(groups=[dict(n=2)])
-        with patch('time.time', return_value=NOW + 86400), patch.object(fer, 'review', review), \
-                patch.object(fer, 'render_summary', return_value='HATA İNCELEMESİ | sentinel'):
+            return dict(groups=groups)
+        with patch('time.time', return_value=NOW + 86400), patch.object(fer, 'review', review):
             view = render_versioned_accuracy(report, '1' * 64)
             pinned = render_accuracy(report)
-        tail = 'HATA İNCELEMESİ | sentinel\n' + pinned.splitlines()[-1]
-        self.assertTrue(pinned.endswith(tail))
-        self.assertTrue(view.endswith(tail))
         self.assertEqual(calls[0], calls[1])            # same forecasts, same clock
         self.assertIs(calls[0][0], report['forecasts'])
-        with patch('time.time', return_value=NOW + 86400):  # real review: identical either way
-            real_view = render_versioned_accuracy(report, '1' * 64)
-            real_pinned = render_accuracy(report)
         marker = 'HATA İNCELEMESİ'
-        self.assertEqual(real_view[real_view.index(marker):] if marker in real_view else real_view.splitlines()[-1],
-                         real_pinned[real_pinned.index(marker):] if marker in real_pinned else real_pinned.splitlines()[-1])
+        v, p = view[view.index(marker):].splitlines(), pinned[pinned.index(marker):].splitlines()
+        self.assertEqual(len(v), len(p))
+        headings = 0
+        for a, b in zip(v, p):
+            m = re.fullmatch(r'(\S+) · Sonuç (\d+) · Gün kümesi (\d+)', b)
+            if m is None:
+                self.assertEqual(a, b)                  # case lines, shares, notes: byte-identical
+                continue
+            headings += 1
+            char = '1' if headings == 1 else '0'
+            self.assertEqual(a, f'{m[1]} · {char * 8} · V_TEST · Sonuç {m[2]} · Gün kümesi {m[3]}')
+        self.assertEqual(headings, 2)
 
     def test_non_verified_status_falls_back_to_the_pinned_text(self):
         report = dict(status='NO_VERIFIED_LIVE_SCHEMA', groups=[], forecasts=[])
@@ -226,8 +235,7 @@ class PathPreservationTests(Base):
             elif isinstance(node, ast.ImportFrom):
                 imported |= {f'{node.module}.{a.name}' for a in node.names}
         self.assertEqual(imported, {'datetime.datetime', 'time', 'zoneinfo.ZoneInfo', 'ledger_reports.render_accuracy',
-                                    'hybrid_engine.forecast_error_review.review',
-                                    'hybrid_engine.forecast_error_review.render_summary'})
+                                    'hybrid_engine.forecast_error_review.review'})
         calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         self.assertFalse(calls & {'open', 'exec', 'eval'})
 
