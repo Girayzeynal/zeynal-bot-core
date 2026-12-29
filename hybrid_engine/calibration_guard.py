@@ -1,6 +1,7 @@
 """Observation-only checkpoints and an explicitly offline, versioned shadow candidate."""
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 from pathlib import Path
 import time
@@ -218,6 +219,20 @@ FAZ4_PLAN_DEFAULTS=dict(format='FAZ4_CALIBRATION_PLAN_V2',candidate_version='SHA
     automatic_refit=False,automatic_promotion=False)
 
 
+# Sealed Faz 4 implementation (decision 29.12.2026): the guard decides U/D and the metrics; the reader decides
+# which forecasts become records (history evidence, input time, cancellations). A change to either voids the plan.
+FAZ4_IMPLEMENTATION_FILES=('calibration_guard.py','faz4_reader.py')
+
+
+def faz4_implementation_sha256():
+    here=Path(__file__).resolve().parent
+    return {name:hashlib.sha256((here/name).read_bytes()).hexdigest() for name in FAZ4_IMPLEMENTATION_FILES}
+
+
+def _canonical(value):
+    return json.loads(json.dumps(value,sort_keys=True))
+
+
 @dataclass(frozen=True)
 class Faz4Plan:
     payload:dict
@@ -227,15 +242,31 @@ class Faz4Plan:
     def register(cls,*,registered_at_utc=None):
         now=int(time.time());stamp=now if registered_at_utc is None else registered_at_utc
         if type(stamp) is not int or stamp!=now or stamp<=0:raise ValueError('ACTUAL_PLAN_REGISTRATION_CLOCK_REQUIRED')
-        p=dict(FAZ4_PLAN_DEFAULTS,registered_at_utc=stamp,implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+        p=_canonical(dict(FAZ4_PLAN_DEFAULTS,registered_at_utc=stamp,implementation_sha256=faz4_implementation_sha256()))
         return cls(p,digest(p))
 
+    def to_json(self):
+        return json.dumps(dict(payload=self.payload,sha256=self.sha256),sort_keys=True,indent=1,ensure_ascii=False)+'\n'
+
+    @classmethod
+    def from_json(cls,text):
+        try:
+            data=json.loads(text)
+        except ValueError:
+            raise ValueError('PLAN_REGISTRATION_FILE_INVALID') from None
+        if (not isinstance(data,dict) or set(data)!={'payload','sha256'} or not isinstance(data['payload'],dict)
+                or not isinstance(data['sha256'],str)):
+            raise ValueError('PLAN_REGISTRATION_FILE_INVALID')
+        return cls(data['payload'],data['sha256'])
+
     def validate(self):
-        if digest(self.payload)!=self.sha256 or any(self.payload.get(k)!=v for k,v in FAZ4_PLAN_DEFAULTS.items()):
+        expected=_canonical(FAZ4_PLAN_DEFAULTS)
+        if (digest(self.payload)!=self.sha256 or set(self.payload)!=set(expected)|{'registered_at_utc','implementation_sha256'}
+                or any(_canonical(self.payload.get(k))!=v for k,v in expected.items())):
             raise ValueError('PREDECLARED_PLAN_POLICY_MUTATED')
         if type(self.payload.get('registered_at_utc')) is not int or not 0<self.payload['registered_at_utc']<=int(time.time()):
             raise ValueError('PLAN_REGISTRATION_CLOCK_INVALID')
-        if self.payload.get('implementation_sha256')!=hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
+        if self.payload.get('implementation_sha256')!=faz4_implementation_sha256():
             raise ValueError('PREDECLARED_CALIBRATION_IMPLEMENTATION_CHANGED')
 
 
@@ -317,7 +348,8 @@ def _faz4_split(records,p,registered_at,asof_utc):
         gap=[r for r,s in ordered if r['fixture_id'] not in fit_ids and not (start is not None and r['prediction_utc']>start)]
         out[league]=dict(fit=fit,fit_pending=fit_pending,fit_closed=closed,fit_closed_at_utc=closed_at,audit_start_after_utc=start,
             audit_settled=sorted((r for r,s in audit if s=='FINAL'),key=lambda r:(r['prediction_utc'],r['fixture_id'])),
-            audit_pending=sum(1 for _,s in audit if s!='FINAL'),gap=len(gap),cancelled=len(cancelled),
+            audit_pending=sum(1 for _,s in audit if s!='FINAL'),audit_unsettled=[r for r,s in audit if s!='FINAL'],
+            gap=len(gap),cancelled=len(cancelled),
             fit_before_plan=None if registered_at is None else sum(1 for r in fit if r['prediction_utc']<=registered_at))
     return out
 
