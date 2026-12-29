@@ -2,7 +2,6 @@
 import asyncio
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import asdict
 from datetime import datetime,timedelta,timezone
 import hashlib
 import html
@@ -21,12 +20,11 @@ from core.team_identity import digest
 from core.league_identity import resolve_league
 from live_analysis_ledger import LiveAnalysisLedger
 from identity_guarded_ledger import IdentityGuardedLiveAnalysisLedger
-from prematch_monte_carlo import PrematchMonteCarloEngine,PrematchSimulationInput
 from season_archive_collect import fetch_document
 from season_archive_inventory import archive_catalog
 from universal_analysis import UniversalAnalyzeService,render_preflight,require_fresh_source
 from verified_history import checked_fetch,nba_history
-from hybrid_engine.period_decision_layer import build_period_layer
+from hybrid_engine.period_decision_layer import build_period_layer,single_simulation_view
 
 
 IST=ZoneInfo('Europe/Istanbul')
@@ -710,13 +708,14 @@ def project_scores(history,home_id,away_id,player_inputs=None,market_quotes=None
     from hybrid_engine.period_decision_layer import market_consensus
     multilayer['market_decision'].update(market_consensus(
         market_quotes or [],model_total=h+a,model_margin=h-a))
-    simulation=None
+    # Faz 3.2: one simulation (the coupled quarter simulation above) feeds every distribution
+    # output: winner, P05-P95 and the sealed intervals. A zero-variance history still abstains.
+    simulation=winner=None
     if min(series[s]['points_for_std'] for s in series)>0:
-        simulation=asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
-            home_mean=h,away_mean=a,home_std=series['home']['points_for_std'],away_std=series['away']['points_for_std'],
-            score_correlation=0.0,shared_pace_std=0.0,simulations=10000,seed=20261108)))
+        simulation=single_simulation_view(multilayer['covariance_simulation'])
+        winner=list(multilayer['covariance_simulation']['winner'])
     return dict(home=h,away=a,total=h+a,margin=h-a,home_handicap=-h+a,quarters=quarters,halves=halves,
-        simulation=simulation,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability'],
+        simulation=simulation,winner=winner,home_win_probability=None if simulation is None else simulation['home_regulation_win_probability'],
         multilayer=multilayer),series
 
 
@@ -966,6 +965,7 @@ class VerifiedAnalyzeService:
                 v341_publication_status=_v341_publication_status(v341_evidence),
                 runtime_python=platform.python_version(),
                 prediction=prediction,history=series,input_clocks=pins,source_digest=digest(pins),provider=report['provider'],
+                **({'intervals':prediction['multilayer']['covariance_simulation']['intervals']} if prediction.get('winner') else {}),
                 v341_evidence=v341_evidence,
                 market_snapshot=market_evidence.get('quotes',[]),market_evidence_status=market_evidence.get('status','VERİ YOK'),
                 roster_evidence=roster_evidence,
