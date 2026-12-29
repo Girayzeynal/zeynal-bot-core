@@ -11,6 +11,7 @@ import math
 import re
 import threading
 import time
+import weakref
 
 from core.league_identity import normalize_name
 from core.team_identity import digest
@@ -208,6 +209,23 @@ def odds_observations(receipt, snapshot, *, discovery=None):
     return result, rejected
 
 
+# Faz 2.4 (F6): API-Basketball's explicit plan/season restriction, shared by every bridge built on
+# the same ProviderAccess. Production builds one ProviderAccess per process (shared_provider_access),
+# so this is one cache per process: memory only, keyed (league, season), 1 hour. Separate processes
+# or workers each keep their own cache; nothing is written to disk. Only the provider's own
+# restriction answer is kept: network, timeout, HTTP, authentication and quota failures never are.
+_COVERAGE_BLOCKS = weakref.WeakKeyDictionary()
+_COVERAGE_LOCK = threading.Lock()
+
+
+def _coverage_blocks(access):
+    with _COVERAGE_LOCK:
+        try:
+            return _COVERAGE_BLOCKS.setdefault(access, {})
+        except TypeError:           # an access object that cannot be weakly referenced keeps a private cache
+            return {}
+
+
 class ProviderBridge:
     def __init__(self, access, directory, *, extended=False, clock=time.time, diagnostic_only=False, rule_book=None):
         self.access = access
@@ -216,7 +234,7 @@ class ProviderBridge:
         self.diagnostic_only = diagnostic_only
         self.clock = clock
         self.lock = threading.Lock()
-        self.coverage_blocks = {}
+        self.coverage_blocks = _coverage_blocks(access)
         from hybrid_engine.settlement_rules import RuleBook
         self.rule_book=rule_book if rule_book is not None else RuleBook.configured()
         self.assessments=None
@@ -339,9 +357,11 @@ class ProviderBridge:
     def _basketball(self, snapshot, deadline):
         access = self.access
         coverage_key=(snapshot['league'],snapshot['season'])
-        old=self.coverage_blocks.get(coverage_key)
-        if old is not None and int(self.clock())<old['coverage_block_until_utc']:
-            return dict(old,coverage_cache='UNCHANGED_SEASON_RESTRICTION_REUSED')
+        with _COVERAGE_LOCK:
+            old=self.coverage_blocks.get(coverage_key)
+        if old is not None and int(self.clock())<old['row']['coverage_block_until_utc']:
+            self._save(old['receipt'])      # same content pin: the reused row's evidence is in this bridge's store too
+            return dict(old['row'],coverage_cache='UNCHANGED_SEASON_RESTRICTION_REUSED')
         def blocked(receipt,operation,selection=None):
             from hybrid_engine.provider_diagnostics import failure
             row=dict(failure(receipt,operation),source_pin=self._save(receipt))
@@ -349,7 +369,8 @@ class ProviderBridge:
             codes=row['error_codes']
             if 'PLAN_OR_SUBSCRIPTION_RESTRICTION_REPORTED' in codes and 'SEASON_ERROR_REPORTED' in codes:
                 row['coverage_block_until_utc']=int(self.clock())+3600
-                self.coverage_blocks[coverage_key]=dict(row)
+                with _COVERAGE_LOCK:
+                    self.coverage_blocks[coverage_key]=dict(row=dict(row),receipt=receipt)
             return row
         league = {'NBA': 'NBA', 'EUROLEAGUE': 'Euroleague', 'EUROCUP': 'Eurocup'}.get(snapshot['league'])
         if league is None:

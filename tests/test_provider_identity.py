@@ -213,6 +213,27 @@ class OffsetBridgeTests(unittest.TestCase):
         row=second['providers']['API_BASKETBALL'];self.assertEqual(row['coverage_cache'],'UNCHANGED_SEASON_RESTRICTION_REUSED')
         self.assertEqual(row['observed_at_utc'],first['providers']['API_BASKETBALL']['observed_at_utc'])
         self.assertIn('kesin neden ayrıca doğrulanmalı',render(second))
+        # Faz 2.4 (F6): a new bridge on the same ProviderAccess (each /analyze builds one) reuses the
+        # restriction with no new request, and its evidence pin reads from the new bridge's own store.
+        fresh=ProviderBridge(access,self.root/'other-evidence',clock=lambda:NOW)
+        third=fresh.collect(SNAPSHOT);self.assertEqual(count,len(self.fake.calls))
+        row=third['providers']['API_BASKETBALL'];self.assertEqual(row['coverage_cache'],'UNCHANGED_SEASON_RESTRICTION_REUSED')
+        self.assertEqual(fresh.read_receipt(row['source_pin'])['document'],
+                         dict(errors={'plan':'Free plan cannot access this season'}))
+        later=ProviderBridge(access,self.root/'late-evidence',clock=lambda:NOW+3600).collect(SNAPSHOT)
+        self.assertNotIn('coverage_cache',later['providers']['API_BASKETBALL'])                     # 1 hour, then asked again
+        other=ProviderAccess({'API_BASKETBALL':SECRET},getter=getter,clock=lambda:NOW)              # another process's access
+        self.assertNotIn('coverage_cache',ProviderBridge(other,self.root/'p2',clock=lambda:NOW).collect(SNAPSHOT)['providers']['API_BASKETBALL'])
+
+    def test_a_failed_request_is_never_cached(self):
+        def getter(provider,url,key,**kw):
+            if '/games?' in url:raise OSError('network down')
+            return self.original(provider,url,key,**kw)
+        access=ProviderAccess({'API_BASKETBALL':SECRET},getter=getter,clock=lambda:NOW)
+        ProviderBridge(access,self.root/'a',clock=lambda:NOW).collect(SNAPSHOT)
+        row=ProviderBridge(access,self.root/'b',clock=lambda:NOW).collect(SNAPSHOT)['providers']['API_BASKETBALL']
+        self.assertNotIn('coverage_cache',row)
+        self.assertNotIn('coverage_block_until_utc',row)
 
 
 if __name__=='__main__':unittest.main()
