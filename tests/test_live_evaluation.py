@@ -681,3 +681,27 @@ class RenderTests(TestCase):
 
 
 PARENT_READ_ROWS_ONCE_SHA256 = '559205170d88439e80fcf74c865b13d4edc22878555ba55b2da7bbe90cee1d2e'
+
+
+class VersionSpecificIntervalTextTests(TestCase):
+    """Faz 4 step 4 (30.12.2026): the interval texts speak for old versions only."""
+
+    def test_the_texts_make_no_general_claim_about_live_seals(self):
+        from hybrid_engine.accuracy_view import LIVE_INTERVAL_NOTE
+        self.assertTrue(LIVE_INTERVAL_NOTE.startswith('bu sürümün kayıtlarında üst düzey `intervals` alanı yok.'))
+        self.assertNotIn('yazılmamaktadır', LIVE_INTERVAL_NOTE)
+        head = ev.render_metrics(dict(cells=[]), None)
+        self.assertNotIn('VERİ YOK (saklanmıyor; türetilmez)', head)
+        self.assertIn('P10/P90 ve fark yüzdelikleri: eski sürüm kayıtlarında saklanmıyor (türetilmez); üst düzey '
+                      '`intervals` alanı olan kayıtlarda saklanıyor, bu blokta henüz kullanılmıyor.', head)
+
+    def test_the_pinned_coverage_code_reads_the_single_simulation_seal(self):
+        from hybrid_engine.intervals import empirical_coverage
+        from tests.test_simulation_replay_command import sealed_prediction
+        prediction, _ = sealed_prediction()
+        bands = prediction['multilayer']['covariance_simulation']['intervals']
+        coverage = empirical_coverage([(bands, dict(home=[28, 27, 30, 26], away=[29, 25, 31, 27]))])
+        self.assertEqual(set(coverage['markets']), set(bands['markets']))
+        for cell in ('P25_P75', 'P10_P90', 'P05_P95'):
+            self.assertEqual(coverage['markets']['TOTAL'][cell]['n'], 1)
+

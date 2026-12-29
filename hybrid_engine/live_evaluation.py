@@ -735,7 +735,8 @@ def render_metrics(metrics, running_digest):
             'Kaynak: canlı kayıtların prediction.simulation alanı (normal süre olasılıkları ve toplam yüzdelikleri) '
             've doğrulanmış normal süre skoru; uzatma hiçbir sınıflandırmaya ve hataya girmez. '
             'Yalnızca sonuçlu ve hariç tutulmamış kayıtlar; her ölçümün yanında kendi n\'i.',
-            f'P10/P90 ve fark yüzdelikleri: VERİ YOK (saklanmıyor; türetilmez). '
+            'P10/P90 ve fark yüzdelikleri: eski sürüm kayıtlarında saklanmıyor (türetilmez); üst düzey `intervals` '
+            'alanı olan kayıtlarda saklanıyor, bu blokta henüz kullanılmıyor. '
             f'Hücre eşiği n>={MIN_CELL_N}; kutu eşiği n>={MIN_BIN_N}; Cox n>={COX_MIN_N} ve her sonuçtan >={COX_MIN_EACH}.']
     if not cells:
         return '\n'.join(head + ['Sonuçlanmış kayıt yok; metrik hesaplanmadı.'])
