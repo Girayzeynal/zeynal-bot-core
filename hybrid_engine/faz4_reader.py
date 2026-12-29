@@ -1,10 +1,17 @@
-"""Faz 4 step 2: read-only production reader, U status and the analysis-scope (coverage) report.
+"""Faz 4 steps 2-3: read-only production reader, U/D status and the analysis-scope (coverage) report.
 
 /kalibrasyon NBA|EUROLEAGUE|EUROCUP [GG.AA.YYYY GG.AA.YYYY]
 
 Reads the production archive (SQLite mode=ro, query_only, through RuntimeLedgerReports) for the frozen
 MODEL_DIGEST only, turns each sealed forecast into a guard record and reports U with the guard's own rule
 (calibration_guard.faz4_fit_status). D needs a registered plan (step 3); until then it is not defined.
+
+Plan registration (step 3, decision 29.12.2026): the registration file sits next to this module
+(REGISTRATION_FILE) and is outside the two sealed files (calibration_guard.py, faz4_reader.py), so adding it
+does not change the seal. Missing file: NOT_REGISTERED, as before. Present file: it must validate
+(policy unchanged, registration clock real and past, both implementation hashes equal); a file that does not
+validate is REJECTED with its code and neither D nor the scope rule is applied. With a valid plan, D and the
+coverage scope start at the registration time; fixtures starting earlier are counted apart, never as missed.
 
 Model input time (decision 29.12.2026): a sealed ``input_clocks`` list also holds the post-forecast fixture
 re-check. Receipts observed at or before ``prediction_generated_at_utc`` count as model inputs; later ones are
@@ -32,6 +39,8 @@ import asyncio
 from collections import Counter
 from datetime import datetime, timedelta
 import logging
+from pathlib import Path
+import re
 import threading
 import time
 from zoneinfo import ZoneInfo
@@ -40,6 +49,7 @@ from hybrid_engine import calibration_guard as cg
 from hybrid_engine.runtime_reports import RuntimeLedgerReports
 
 LOG = logging.getLogger(__name__)
+REGISTRATION_FILE = Path(__file__).with_name('faz4_plan_registration.json')
 COMMAND = 'kalibrasyon'
 LEAGUES = ('NBA', 'EUROLEAGUE', 'EUROCUP')
 IST = ZoneInfo('Europe/Istanbul')
@@ -197,11 +207,30 @@ def europe_schedule(fetch, league, season_start_year, days):
             if datetime.fromtimestamp(f['start_ts_utc'], IST).date().isoformat() in wanted]
 
 
-def coverage(schedule, records, now_utc):
-    """Eligible (regular season, already started) fixtures, which have a seal, and why the others do not."""
+def load_plan(path=None):
+    """dict(status='NOT_REGISTERED') | dict(status='REGISTERED', plan, registered_at_utc) | dict(status='REJECTED', code)."""
+    path = REGISTRATION_FILE if path is None else path
+    if not path.exists():
+        return dict(status='NOT_REGISTERED')
+    try:
+        plan = cg.Faz4Plan.from_json(path.read_text(encoding='utf-8'))
+        plan.validate()
+    except (OSError, UnicodeDecodeError):
+        return dict(status='REJECTED', code='PLAN_REGISTRATION_FILE_UNREADABLE')
+    except ValueError as exc:
+        code = str(exc)
+        return dict(status='REJECTED', code=code if re.fullmatch(r'[A-Z_]{1,80}', code) else 'PLAN_REGISTRATION_FILE_INVALID')
+    return dict(status='REGISTERED', plan=plan, registered_at_utc=plan.payload['registered_at_utc'])
+
+
+def coverage(schedule, records, now_utc, registered_at_utc=None):
+    """Eligible (regular season, already started; with a plan, also after its registration) fixtures, which
+    have a seal, and why the others do not."""
     sealed_ids = {r['fixture_id'] for r in records}
     sealed_sources = {s for r in records for s in r['provider_fixture_ids']}
-    eligible = [row for row in schedule if row['regular'] and row['start_utc'] <= now_utc]
+    started = [row for row in schedule if row['regular'] and row['start_utc'] <= now_utc]
+    before = [row for row in started if registered_at_utc is not None and row['start_utc'] <= registered_at_utc]
+    eligible = [row for row in started if row not in before]
     reasons = Counter()
     analysed = 0
     for row in eligible:
@@ -215,20 +244,28 @@ def coverage(schedule, records, now_utc):
         else:
             reasons[NO_SEAL] += 1
     return dict(eligible=len(eligible), analysed=analysed, not_analysed=len(eligible) - analysed,
-                reasons=dict(sorted(reasons.items())),
+                reasons=dict(sorted(reasons.items())), before_registration=len(before),
                 non_regular=sum(1 for row in schedule if not row['regular']),
                 not_started=sum(1 for row in schedule if row['regular'] and row['start_utc'] > now_utc))
 
 
-def check_nba_cancellations(records, fetch, now_utc):
-    """Every unsettled U candidate, started or not, on the ESPN scoreboard of its own TSI date.
+def _split(records, plan, asof_utc):
+    if plan is None:
+        return cg.faz4_fit_status(records, asof_utc=asof_utc)
+    return cg.faz4_split(records, plan, asof_utc=asof_utc)
+
+
+def check_nba_cancellations(records, fetch, now_utc, plan=None):
+    """Every unsettled U candidate (and, with a plan, every unsettled D record), started or not, on the ESPN
+    scoreboard of its own TSI date.
 
     STATUS_CANCELED -> OFFICIALLY_CANCELLED (source and receipt time kept); the next candidate then enters U
     and is checked too. Postponed, missing or any other status stays PENDING_RESULT. Returns
     (checked candidates, cancelled, latest receipt time)."""
     checked, days, latest = set(), {}, now_utc
     while True:
-        todo = [r for r in cg.faz4_fit_status(records, asof_utc=latest)['NBA']['fit']
+        status = _split(records, plan, latest)['NBA']
+        todo = [r for r in status['fit'] + status.get('audit_unsettled', [])
                 if r['result_status'] == 'PENDING_RESULT' and r['fixture_id'] not in checked]
         if not todo:
             return len(checked), sum(r['result_status'] == 'OFFICIALLY_CANCELLED' for r in records), latest
@@ -249,15 +286,22 @@ def check_nba_cancellations(records, fetch, now_utc):
 def build(path, league, fetch, *, first=None, last=None, now_utc=None):
     now_utc = int(time.time()) if now_utc is None else now_utc
     records, excluded = read_records(path, league)
+    registration = load_plan()
+    plan = registration.get('plan')
+    registered_at = registration.get('registered_at_utc')
     if league != 'NBA':
         cancellation = dict(performed=False, reason='NO_VERIFIED_CANCELLATION_FIELD_IN_CATALOG')
     elif fetch is None:
         cancellation = dict(performed=False, reason='SOURCE_ACCESS_NOT_CONFIGURED')
     else:
-        checked, cancelled, now_utc = check_nba_cancellations(records, fetch, now_utc)
+        checked, cancelled, now_utc = check_nba_cancellations(records, fetch, now_utc, plan)
         cancellation = dict(performed=True, checked=checked, cancelled=cancelled)
-    status = cg.faz4_fit_status(records, asof_utc=now_utc)[league]
-    report = dict(league=league, model_digest=cg.FAZ4_PLAN_DEFAULTS['model_digest'], plan_registered=False,
+    status = _split(records, plan, now_utc)[league]
+    report = dict(league=league, model_digest=cg.FAZ4_PLAN_DEFAULTS['model_digest'],
+                  plan=dict(status=registration['status'], registered_at_utc=registered_at, code=registration.get('code')),
+                  audit=None if plan is None else dict(
+                      start_after_utc=status['audit_start_after_utc'], settled=len(status['audit_settled']),
+                      pending=status['audit_pending'], gap=status['gap'], fit_before_plan=status['fit_before_plan']),
                   records=len(records), excluded=dict(sorted(excluded.items())),
                   post_forecast_receipts=sum(1 for r in records if r['post_forecast_receipts']),
                   fit=dict(members=len(status['fit']), pending=status['fit_pending'], closed=status['fit_closed'],
@@ -269,7 +313,8 @@ def build(path, league, fetch, *, first=None, last=None, now_utc=None):
             schedule = nba_schedule(fetch, days)
         else:
             schedule = europe_schedule(fetch, league, int(cg.FAZ4_PLAN_DEFAULTS['season'][:4]), days)
-        report['coverage'] = dict(first=first.isoformat(), last=last.isoformat(), **coverage(schedule, records, now_utc))
+        report['coverage'] = dict(first=first.isoformat(), last=last.isoformat(),
+                                  **coverage(schedule, records, now_utc, registered_at))
     return report
 
 
@@ -277,21 +322,37 @@ def _day(d):
     return f'{d[8:10]}.{d[5:7]}.{d[:4]}'
 
 
+def _clock(ts):
+    return datetime.fromtimestamp(ts, IST).strftime('%d.%m.%Y %H:%M:%S') + ' TSİ'
+
+
 def render(r):
-    fit = r['fit']
+    fit, plan, audit = r['fit'], r['plan'], r['audit']
+    registered = plan['status'] == 'REGISTERED'
+    plan_text = {'NOT_REGISTERED': 'plan kaydı: YOK',
+                 'REGISTERED': f"plan kaydı: {_clock(plan['registered_at_utc'])} · doğrulandı (guard + okuyucu özeti)" if registered else '',
+                 'REJECTED': f"plan kaydı: REDDEDİLDİ ({plan['code']}) · D ve kapsam kuralı uygulanmadı"}[plan['status']]
+    if not registered:
+        d_line = 'Değerlendirme seti D: geçerli plan kaydı olmadan tanımlı değil.'
+    elif audit['start_after_utc'] is None:
+        d_line = (f"Değerlendirme seti D: U kapanmadan açılmaz (kayıt ve U kapanışından sonraki tahminler) · "
+                  f"U'da kayıttan önce üretilen: {audit['fit_before_plan']}")
+    else:
+        d_line = (f"Değerlendirme seti D: {_clock(audit['start_after_utc'])} sonrası · sonuçlanmış {audit['settled']} · "
+                  f"sonuçlanmamış {audit['pending']} · U ile D arası (ikisine de girmeyen) {audit['gap']}")
     lines = [f"ZEYNAL | KALİBRASYON DURUMU (Faz 4) | {r['league']} | salt okunur",
-             f"Model sürümü: {r['model_digest'][:8]} · plan kaydı: YOK (adım 3) · NOT_CALIBRATED",
+             f"Model sürümü: {r['model_digest'][:8]} · {plan_text} · NOT_CALIBRATED",
              f"Okunan kayıt: {r['records']}" + (' · dışlanan: ' + ', '.join(f'{k} {v}' for k, v in r['excluded'].items())
                                                if r['excluded'] else ' · dışlanan: 0'),
              f"Uyum seti U: aday {fit['members']}/{fit['required']} · sonuçlanmamış {fit['pending']} · "
              + ('kapandı' if fit['closed'] else 'kapanmadı') + f" · doğrulanmış iptal {r['cancelled']}",
-             'Değerlendirme seti D: plan kaydı olmadan tanımlı değil.',
+             d_line,
              HISTORY_NOTE,
              INPUT_SPLIT_NOTE + f" Tahmin sonrası kontrol makbuzu olan kayıt: {r['post_forecast_receipts']} "
              '(mühürden önce; model girdisi sayılmadı).']
     k = r['cancellation']
     if k['performed']:
-        lines.append(f"İptal kontrolü (ESPN, her sonuçlanmamış U adayı kendi tarihinde): kontrol edilen {k['checked']} · "
+        lines.append(f"İptal kontrolü (ESPN, her sonuçlanmamış U adayı{' ve D kaydı' if registered else ''} kendi tarihinde): kontrol edilen {k['checked']} · "
                      f"doğrulanmış iptal {k['cancelled']}; ertelenen ya da belirsiz olan PENDING_RESULT kaldı.")
     elif k['reason'] == 'NO_VERIFIED_CANCELLATION_FIELD_IN_CATALOG':
         lines.append('İptal kontrolü: kullanılan katalogda doğrulanmış iptal alanı yok; sonuçlanmamış adaylar '
@@ -300,16 +361,19 @@ def render(r):
         lines.append('İptal kontrolü yapılamadı: kaynak erişimi yapılandırılmamış; sonuçlanmamış adaylar PENDING_RESULT.')
     c = r['coverage']
     if c is None:
-        lines.append('Kapsam: tarih aralığı verilmedi; plan kaydı olmadan kapsam kuralı henüz yürürlükte değil.')
+        lines.append(f"Kapsam: tarih aralığı verilmedi; kapsam kuralı {_clock(plan['registered_at_utc'])} kaydından itibaren yürürlükte."
+                     if registered else 'Kapsam: tarih aralığı verilmedi; geçerli plan kaydı olmadan kapsam kuralı henüz yürürlükte değil.')
     else:
         limit = f' · NBA maç listesi tek çalıştırmada en fazla {NBA_MAX_DAYS} gün' if r['league'] == 'NBA' else ''
-        lines.append(f"Kapsam {_day(c['first'])}–{_day(c['last'])} (plan kaydı yok; yalnızca bilgi{limit}): uygun maç {c['eligible']} · "
+        rule = 'kapsam kuralı yürürlükte' if registered else 'geçerli plan kaydı yok; yalnızca bilgi'
+        lines.append(f"Kapsam {_day(c['first'])}–{_day(c['last'])} ({rule}{limit}): uygun maç {c['eligible']} · "
                      f"analiz edilen {c['analysed']} · edilmeyen {c['not_analysed']}")
         if c['reasons']:
             names = {NO_SEAL: 'kayıt yok (ABSTAIN, geç ya da denenmedi; ABSTAIN günlüğü tutulmadığı için ayırt edilemez)',
                      'SOURCE_STATUS_POSTPONED': 'kaynakta ertelendi', 'SOURCE_STATUS_CANCELLED': 'kaynakta iptal'}
             lines.append('Nedenler: ' + ' · '.join(f'{names.get(k, k)} {v}' for k, v in c['reasons'].items()))
-        lines.append(f"Normal sezon dışı: {c['non_regular']} · henüz başlamamış: {c['not_started']} (uygun sayılmadı)")
+        lines.append(f"Normal sezon dışı: {c['non_regular']} · henüz başlamamış: {c['not_started']}"
+                     + (f" · kayıttan önce başlamış: {c['before_registration']}" if registered else '') + ' (uygun sayılmadı)')
     lines.append('Kapsamdaki kaynak durumu yalnızca bilgi; U\'yu yalnızca iptal kontrolü etkiler. Salt okunur: hiçbir kayıt yazılmadı.')
     return '\n'.join(lines)
 

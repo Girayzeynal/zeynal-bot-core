@@ -1,4 +1,5 @@
 """Faz 4 step 1: strict fit / disjoint-audit guard for the frozen model (no live fitting)."""
+import json
 import time
 from unittest import TestCase
 from unittest.mock import patch
@@ -44,6 +45,51 @@ class PlanTests(TestCase):
         with patch('hybrid_engine.calibration_guard.Path.read_bytes', return_value=b'changed'):
             with self.assertRaisesRegex(ValueError, 'IMPLEMENTATION_CHANGED'):
                 registered.validate()
+
+
+class SealedImplementationTests(TestCase):
+    """Decision 29.12.2026: the plan seals both the guard and the reader."""
+
+    def test_the_seal_covers_the_guard_and_the_reader(self):
+        self.assertEqual(cg.FAZ4_IMPLEMENTATION_FILES, ('calibration_guard.py', 'faz4_reader.py'))
+        self.assertEqual(set(plan_at(START + 10).payload['implementation_sha256']), set(cg.FAZ4_IMPLEMENTATION_FILES))
+
+    def test_changing_only_the_reader_voids_the_plan(self):
+        registered = plan_at(START + 10)
+        real = cg.Path.read_bytes
+
+        def reader_changed(path):
+            return b'changed' if path.name == 'faz4_reader.py' else real(path)
+        with patch('time.time', return_value=START + 20), patch.object(cg.Path, 'read_bytes', reader_changed):
+            with self.assertRaisesRegex(ValueError, 'IMPLEMENTATION_CHANGED'):
+                registered.validate()
+        with patch('time.time', return_value=START + 20):
+            registered.validate()
+
+    def test_the_registration_file_round_trips_and_any_edit_is_refused(self):
+        plan = plan_at(START + 10)
+        text = plan.to_json()
+        with patch('time.time', return_value=START + 20):
+            cg.Faz4Plan.from_json(text).validate()
+            data = json.loads(text)
+            for name, edit in (('stamp', lambda d: d['payload'].update(registered_at_utc=START)),
+                               ('policy', lambda d: d['payload'].update(fit_records=50)),
+                               ('extra key', lambda d: d['payload'].update(note='x')),
+                               ('hash', lambda d: d['payload']['implementation_sha256'].update({'faz4_reader.py': '0' * 64}))):
+                with self.subTest(name):
+                    bad = json.loads(text)
+                    edit(bad)
+                    with self.assertRaises(ValueError):
+                        cg.Faz4Plan.from_json(json.dumps(bad)).validate()
+                    if name != 'stamp':                          # also with a recomputed hash
+                        bad['sha256'] = digest(bad['payload'])
+                        with self.assertRaises(ValueError):
+                            cg.Faz4Plan.from_json(json.dumps(bad)).validate()
+            for bad in ('', '[]', '{"payload": {}}', json.dumps(dict(data, extra=1))):
+                with self.subTest(bad=bad[:20]), self.assertRaisesRegex(ValueError, 'PLAN_REGISTRATION_FILE_INVALID'):
+                    cg.Faz4Plan.from_json(bad)
+        with patch('time.time', return_value=START + 5), self.assertRaisesRegex(ValueError, 'CLOCK_INVALID'):
+            cg.Faz4Plan.from_json(text).validate()                           # a registration in the future
 
 
 class SplitTests(TestCase):

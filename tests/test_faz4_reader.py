@@ -3,6 +3,8 @@ import asyncio
 from datetime import date
 import hashlib
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import AsyncMock, patch
@@ -129,6 +131,110 @@ class CancellationTests(TestCase):
         self.assertIn('İptal kontrolü yapılamadı', fr.render(nba))
 
 
+class PlanRegistrationTests(TestCase):
+    """Step 3: the reader loads the registration file; nothing is registered in the repository by this change."""
+    START = cg.FAZ4_PLAN_DEFAULTS['production_start_utc']
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / 'faz4_plan_registration.json'
+        where = patch.object(fr, 'REGISTRATION_FILE', self.file)
+        where.start()
+        self.addCleanup(where.stop)
+
+    def register(self, at):
+        with patch('time.time', return_value=at):
+            self.file.write_text(cg.Faz4Plan.register().to_json(), encoding='utf-8')
+
+    def records(self, n, settled=True, first_hour=0):
+        out = []
+        for i in range(first_hour, first_hour + n):
+            t = self.START + 3600 * i
+            r, _ = fr.guard_record(item(fixture_id=f'f{i}', snapshot_sha256=f's{i}', provider_fixture_ids=[f'40{i}'],
+                                        prediction_generated_at_utc=t, fixture_start_utc=t + 7200,
+                                        actual=[100, 90] if settled else None, label_available_utc=t + 20000),
+                                   extra(observed=[t - 10], created_at_utc=t + 5))
+            out.append(r)
+        return out
+
+    def test_without_a_file_nothing_changes(self):
+        self.assertEqual(fr.load_plan(), dict(status='NOT_REGISTERED'))
+        self.assertFalse(self.file.exists())
+
+    def test_a_valid_file_is_loaded_and_a_broken_one_is_rejected_with_its_code(self):
+        self.register(self.START + 50)
+        with patch('time.time', return_value=self.START + 60):
+            loaded = fr.load_plan()
+        self.assertEqual((loaded['status'], loaded['registered_at_utc']), ('REGISTERED', self.START + 50))
+        real = cg.Path.read_bytes
+        with patch('time.time', return_value=self.START + 60), \
+                patch.object(cg.Path, 'read_bytes', lambda p: b'x' if p.name == 'faz4_reader.py' else real(p)):
+            self.assertEqual(fr.load_plan(), dict(status='REJECTED', code='PREDECLARED_CALIBRATION_IMPLEMENTATION_CHANGED'))
+        self.file.write_text('not json', encoding='utf-8')
+        self.assertEqual(fr.load_plan(), dict(status='REJECTED', code='PLAN_REGISTRATION_FILE_INVALID'))
+
+    def test_a_rejected_plan_applies_neither_d_nor_the_scope_rule(self):
+        self.file.write_text('{}', encoding='utf-8')
+        with patch.object(fr, 'read_records', return_value=(self.records(3), {})):
+            r = fr.build('x', 'EUROCUP', object(), now_utc=self.START + 10 ** 6)
+        self.assertIsNone(r['audit'])
+        text = fr.render(r)
+        self.assertIn('plan kaydı: REDDEDİLDİ (PLAN_REGISTRATION_FILE_INVALID) · D ve kapsam kuralı uygulanmadı', text)
+        self.assertIn('D: geçerli plan kaydı olmadan tanımlı değil', text)
+
+    def test_d_opens_only_after_the_registration_and_the_closed_u(self):
+        records = self.records(100) + self.records(5, settled=False, first_hour=200)
+        self.register(self.START + 3600 * 150)                          # after U closed, before the later records
+        now = self.START + 3600 * 300
+        with patch('time.time', return_value=now), patch.object(fr, 'read_records', return_value=(records, {})):
+            r = fr.build('x', 'NBA', None, now_utc=now)
+        self.assertEqual(r['plan']['status'], 'REGISTERED')
+        self.assertEqual((r['fit']['members'], r['fit']['closed']), (100, True))
+        self.assertEqual(r['audit']['start_after_utc'], self.START + 3600 * 150)
+        self.assertEqual((r['audit']['settled'], r['audit']['pending'], r['audit']['fit_before_plan']), (0, 5, 100))
+        text = fr.render(r)
+        self.assertIn('doğrulandı (guard + okuyucu özeti)', text)
+        self.assertIn('sonuçlanmış 0 · sonuçlanmamış 5', text)
+
+    def test_while_u_is_open_d_is_not_opened(self):
+        self.register(self.START + 30)
+        with patch('time.time', return_value=self.START + 10 ** 6), \
+                patch.object(fr, 'read_records', return_value=(self.records(3, settled=False), {})):
+            r = fr.build('x', 'EUROLEAGUE', None, now_utc=self.START + 10 ** 6)
+        self.assertIsNone(r['audit']['start_after_utc'])
+        self.assertIn("D: U kapanmadan açılmaz", fr.render(r))
+
+    def test_unsettled_d_records_are_checked_for_cancellation_too(self):
+        records = self.records(100) + self.records(2, settled=False, first_hour=200)
+        self.register(self.START + 3600 * 150)
+        seen = []
+
+        def fake_schedule(fetch, days):
+            seen.append(days[0])
+            return [dict(source_id='40201', start_utc=0, regular=True, observed_at_utc=self.START + 3600 * 300,
+                         status='STATUS_CANCELED')]
+        now = self.START + 3600 * 300
+        with patch('time.time', return_value=now), patch.object(fr, 'nba_schedule', fake_schedule), \
+                patch.object(fr, 'read_records', return_value=(records, {})):
+            r = fr.build('x', 'NBA', object(), now_utc=now)
+        self.assertEqual((r['cancellation']['checked'], r['cancellation']['cancelled']), (2, 1))
+        self.assertEqual((r['audit']['pending'], r['cancelled']), (1, 1))
+
+    def test_with_a_plan_the_scope_starts_at_the_registration(self):
+        self.register(self.START + 100)
+        schedule = [dict(source_id='401', start_utc=self.START + 50, regular=True, status='STATUS_FINAL'),
+                    dict(source_id='402', start_utc=self.START + 150, regular=True, status='STATUS_FINAL')]
+        with patch('time.time', return_value=self.START + 10 ** 5), \
+                patch.object(fr, 'read_records', return_value=([], {})), patch.object(fr, 'nba_schedule', return_value=schedule):
+            r = fr.build('x', 'NBA', object(), first=date(2026, 12, 30), last=date(2026, 12, 30), now_utc=self.START + 10 ** 5)
+        c = r['coverage']
+        self.assertEqual((c['eligible'], c['not_analysed'], c['before_registration']), (1, 1, 1))
+        text = fr.render(r)
+        self.assertIn('(kapsam kuralı yürürlükte', text)
+        self.assertIn('kayıttan önce başlamış: 1', text)
+
+
 class CoverageTests(TestCase):
     def test_only_started_regular_season_fixtures_count_and_reasons_are_kept_apart(self):
         records = [dict(fixture_id='f1', provider_fixture_ids=['401'])]
@@ -182,8 +288,8 @@ class ArchiveTests(SealHarness):
         report = fr.build(self.path, 'NBA', None)
         self.assertEqual((report['fit']['members'], report['fit']['pending'], report['fit']['closed']), (1, 1, False))
         text = fr.render(report)
-        for line in ('KALİBRASYON DURUMU (Faz 4) | NBA', 'plan kaydı: YOK (adım 3) · NOT_CALIBRATED',
-                     'Uyum seti U: aday 1/100 · sonuçlanmamış 1 · kapanmadı', 'D: plan kaydı olmadan tanımlı değil',
+        for line in ('KALİBRASYON DURUMU (Faz 4) | NBA', 'plan kaydı: YOK · NOT_CALIBRATED',
+                     'Uyum seti U: aday 1/100 · sonuçlanmamış 1 · kapanmadı', 'D: geçerli plan kaydı olmadan tanımlı değil',
                      'Geçmiş kanıtı (mühürden)', 'Makbuz zamanı (kod sırasından)',
                      'mühürde ayrı bir model girdisi alanı yok', 'Salt okunur: hiçbir kayıt yazılmadı.'):
             self.assertIn(line, text)
