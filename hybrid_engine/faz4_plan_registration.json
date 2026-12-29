@@ -1,0 +1,82 @@
+{
+ "payload": {
+  "automatic_promotion": false,
+  "automatic_refit": false,
+  "bootstrap_iterations": 100000,
+  "brier_definition": "MEAN_SUM_OF_THREE_SQUARED_CLASS_ERRORS_RANGE_0_TO_2",
+  "candidate_version": "SHADOW_DIRICHLET_RELIABILITY_V1",
+  "checkpoints": [
+   100,
+   250,
+   500
+  ],
+  "dirichlet_prior_per_class": 1.0,
+  "family_size": 66,
+  "fit_records": 100,
+  "format": "FAZ4_CALIBRATION_PLAN_V2",
+  "implementation_sha256": {
+   "calibration_guard.py": "94a8ea8a7b51ce8cee8a295130f5fb485d71d769e9deb020d6dd4ffb5451c5cd",
+   "faz4_reader.py": "5f57624ef690ea9cf84d75180b75c89f1971b203862cf196240d1efb0ec989d9"
+  },
+  "interval_bands": [
+   [
+    "P25_P75",
+    "p25",
+    "p75",
+    0.5
+   ],
+   [
+    "P10_P90",
+    "p10",
+    "p90",
+    0.8
+   ],
+   [
+    "P05_P95",
+    "p05",
+    "p95",
+    0.9
+   ]
+  ],
+  "interval_bootstrap_iterations": 2000,
+  "leagues": [
+   "NBA",
+   "EUROLEAGUE",
+   "EUROCUP"
+  ],
+  "maximum_log_loss_difference": 0.0,
+  "minimum_brier_advantage": 0.01,
+  "minimum_cell_fit": 30,
+  "minimum_day_clusters": 8,
+  "minimum_oos_audit": 100,
+  "model_digest": "954b2082243695956aeb41acfbd81d30e1d560d0e56e19f3372e8de7888713d2",
+  "pit_levels": [
+   "p05",
+   "p10",
+   "p25",
+   "p50",
+   "p75",
+   "p90",
+   "p95"
+  ],
+  "pit_masses": [
+   0.05,
+   0.05,
+   0.15,
+   0.25,
+   0.25,
+   0.15,
+   0.05,
+   0.05
+  ],
+  "probability_bins": 10,
+  "production_start_utc": 1798535400,
+  "registered_at_utc": 1798578263,
+  "scope": "REGULAR_SEASON_REGULATION_ONLY",
+  "season": "2026/2027",
+  "seed": 20261113,
+  "split": "STRICT_FIT_THEN_DISJOINT_AUDIT",
+  "total_interval_acceptance": null
+ },
+ "sha256": "7904039747b7332fc7d1433cb47c2f20d485db4370baad4857419eaf97ef1547"
+}
