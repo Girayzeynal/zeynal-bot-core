@@ -1,6 +1,6 @@
 """Synthetic invariants and leakage tests; no real accuracy claims from these fixtures."""
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import importlib.util
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,6 +11,7 @@ from hybrid_engine.data import ASSUMED, STRICT, Abstain, feature_cut, regulation
 from hybrid_engine.distributions import Budget, Forecast
 from hybrid_engine.evaluation import Ensemble, chronological_split, probability_metrics, v1_forecast
 from hybrid_engine.models import BoostedScores, HierarchicalStrength
+from prematch_monte_carlo import PrematchMonteCarloEngine, PrematchSimulationInput
 from hybrid_engine.possession import ContextTransitions, PossessionModel, Rates, _aggregate
 
 
@@ -154,7 +155,12 @@ class HybridLearningTests(TestCase):
             provider_fixture_ids=[r['fixture_id']]) for r in cut.history]
         expected, _ = project_scores(history, cut.target['home_team_id'], cut.target['away_team_id'])
         result = v1_forecast(cut)
-        p = expected['simulation']
+        # Faz 3.2: production no longer runs this engine; the research V1 reference still must not
+        # rewrite it, so it is compared with the engine itself on the same inputs and seed.
+        p = asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
+            home_mean=expected['home'], away_mean=expected['away'],
+            home_std=cut.features['home']['points_for_std'], away_std=cut.features['away']['points_for_std'],
+            score_correlation=0., simulations=10000, seed=20261108, market_total=expected['total'])))
         self.assertEqual(result.probabilities(), [p['home_regulation_win_probability'],
             p['regulation_tie_probability'], p['away_regulation_win_probability']])
 

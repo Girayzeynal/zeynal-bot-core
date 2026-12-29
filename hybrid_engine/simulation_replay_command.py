@@ -1,15 +1,14 @@
-"""/simulasyon_dogrula NBA|EUROLEAGUE|EUROCUP <fixture_id> — replay a sealed forecast's two simulations.
+"""/simulasyon_dogrula NBA|EUROLEAGUE|EUROCUP <fixture_id> — replay a sealed forecast's simulation.
 
 Reads one archived snapshot of the RUNNING model version and runs, inside the production
-process (same Python, same code), the two simulations again from the inputs stored in that
-snapshot, then compares every stored output field:
+process (same Python, same code), the single simulation again from the inputs stored in that
+snapshot, then compares every stored output field (Faz 3.2: one simulation feeds every card):
 
-  A · prematch_monte_carlo.PrematchMonteCarloEngine (P05–P95, win probabilities)
-      inputs: prediction.home/away, history.{home,away}.points_for_std, and the recorded
-      simulations/seed. score_correlation=0 and shared_pace_std=0 are this model version's
-      code constants (verified_analysis.project_scores); the version check below guarantees
-      they are the constants the record was made with.
-  B · period_decision_layer.covariance_simulation (scenarios, sample means, cumulative margins)
+  A · outputs read from that simulation: prediction.simulation (P05–P95, win probabilities),
+      prediction.winner and the top-level intervals, rebuilt from the replayed simulation B
+      with period_decision_layer.single_simulation_view; nothing is drawn a second time.
+  B · period_decision_layer.covariance_simulation (scenarios, sample means, cumulative margins,
+      winner, intervals)
       inputs: multilayer.injury_rotation.{home,away}.adjusted_quarters,
       multilayer.historical_profile.teams.{home,away}.game_vectors and the recorded
       simulations/seed/cross_team_pace_correlation. cross_team_pace_observations/method are
@@ -29,7 +28,6 @@ never changed.
 """
 import asyncio
 from contextlib import closing
-from dataclasses import asdict
 import json
 import logging
 import math
@@ -108,21 +106,19 @@ def _count(container, *path):
 
 
 def replay_a(payload):
-    from prematch_monte_carlo import PrematchMonteCarloEngine, PrematchSimulationInput
+    from hybrid_engine.period_decision_layer import single_simulation_view
     prediction = _field(payload, "prediction")
     stored = _field(prediction, "simulation")
     if not isinstance(stored, dict):
         raise Unverifiable("SIMULATION_A_NOT_RECORDED")
-    replayed = asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
-        home_mean=_number(prediction, "home"), away_mean=_number(prediction, "away"),
-        home_std=_number(payload, "history", "home", "points_for_std"),
-        away_std=_number(payload, "history", "away", "points_for_std"),
-        score_correlation=0.0, shared_pace_std=0.0,
-        simulations=_count(stored, "simulations"), seed=_count(stored, "seed"))))
-    return _compare(stored, replayed, dict(seed=stored["seed"], simulations=stored["simulations"]))
+    simulation = _simulate_b(payload)
+    stored = dict(simulation=stored, winner=_field(prediction, "winner"), intervals=_field(payload, "intervals"))
+    replayed = dict(simulation=single_simulation_view(simulation), winner=simulation["winner"],
+                    intervals=simulation["intervals"])
+    return _compare(stored, replayed, dict(seed=simulation["seed"], simulations=simulation["simulations"]))
 
 
-def replay_b(payload):
+def _simulate_b(payload):
     from hybrid_engine.period_decision_layer import covariance_simulation
     layer = _field(payload, "prediction", "multilayer")
     stored = _field(layer, "covariance_simulation")
@@ -137,7 +133,12 @@ def replay_b(payload):
     for key in B_METADATA:                       # how rho was estimated: recorded metadata, not an output
         if key in stored:
             replayed[key] = stored[key]
-    return _compare(stored, replayed, dict(seed=stored["seed"], simulations=stored["simulations"]))
+    return replayed
+
+
+def replay_b(payload):
+    stored = _field(payload, "prediction", "multilayer", "covariance_simulation")
+    return _compare(stored, _simulate_b(payload), dict(seed=stored["seed"], simulations=stored["simulations"]))
 
 
 def _attribute(result, recorded_python, running_python):
@@ -268,8 +269,8 @@ def render(report):
                   f"Kayıt: snapshot SHA-256 {report['snapshot_sha256']} · özet doğrulandı · sürüm "
                   f"{report['running'][:8]} = çalışan sürüm",
                   _python_line(report),
-                  _line("Simülasyon A · P05–P95", report["a"]),
-                  _line("Simülasyon B · senaryolar", report["b"]),
+                  _line("Kart çıktıları · P05–P95, kazanan (aynı simülasyondan)", report["a"]),
+                  _line("Simülasyon · senaryolar, kazanan, aralıklar", report["b"]),
                   "project_scores: yeniden hesaplanamaz — ham sağlayıcı girdileri kayıtta yok.",
                   f"{MATCH} yalnızca aynı kayıtlı girdilerle aynı çıktının üretildiğini gösterir; "
                   "tahmin isabeti veya kalibrasyon kanıtı değildir."]
