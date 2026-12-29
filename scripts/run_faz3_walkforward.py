@@ -138,6 +138,39 @@ def predeclared_lines(pre):
     return lines + ['']
 
 
+def _ci(metric, percent=True):
+    scale = 100 if percent else 1
+    low, high = metric['interval']
+    fmt = '{:.1f}' if percent else '{:.3f}'
+    return (fmt.format(scale * metric['value']) + ' [' + fmt.format(scale * low) + ', ' + fmt.format(scale * high) + ']')
+
+
+def simulation_lines(comparison):
+    """Faz 3.2: coupled vs independent single simulation on the same games and draws."""
+    if not comparison:
+        return []
+    lines = ['### Tek simülasyon seçimi (Faz 3.2, yalnızca varsayım altında)']
+    if comparison.get('status') != 'MEASURED_UNDER_ASSUMPTION':
+        return lines + ['Ölçülemedi: maç yok.', '']
+    lines += [f"Maç: {comparison['games']} · gün kümesi: {comparison['day_clusters']} · {comparison['simulations']:,} simülasyon, "
+              "iki seçenekte aynı rastgele çekilişler. Kapsama: gerçek normal süre toplamı aralığın içinde (uçlar dahil); "
+              "köşeli parantez gün kümeli %95 bootstrap aralığı.", '',
+              '| Seçenek | P25–P75 kapsama % (hedef 50) | P05–P95 kapsama % (hedef 90) | Kazanan Brier |',
+              '|---|---|---|---|']
+    names = {'COUPLED': 'Bağlı (tempo bağı)', 'INDEPENDENT': 'Bağımsız'}
+    for option in comparison['options']:
+        m = comparison['metrics'][option]
+        lines.append(f"| {names.get(option, option)} | {_ci(m['coverage_p25_p75'])} | {_ci(m['coverage_p05_p95'])} | "
+                     f"{_ci(m['brier'], percent=False)} |")
+    d = comparison['paired_difference_coupled_minus_independent']
+    lines += ['', 'Fark (bağlı − bağımsız): P25–P75 ' + _ci(d['coverage_p25_p75']) + ' puan · P05–P95 '
+              + _ci(d['coverage_p05_p95']) + ' puan · Brier ' + _ci(d['brier'], percent=False) + '.',
+              'Senaryo eşikleri (normal süre tam sayı farkı): '
+              + ' · '.join(f"{s['name']} {s['abs_margin_min']}" + (f"–{s['abs_margin_max']}" if s['abs_margin_max'] is not None else '+')
+                           for s in comparison['scenarios']) + '.', '']
+    return lines
+
+
 def summary_markdown(report):
     c = report['collection']
     lines = [f"# Faz 3.0 walk-forward raporu ({LABEL})", '',
@@ -172,6 +205,7 @@ def summary_markdown(report):
                      ', '.join(f"{k}={'evet' if v else 'hayır'}" for k, v in g.items()))
         lines.append('')
         lines += component_lines(cohort.get('component_ablation'))
+        lines += simulation_lines(cohort.get('simulation_comparison'))
     if c['failed_dates']:
         lines.append('## Doğrulanamayan günler')
         lines += [f"- {f['date']}: {f['status']} ({f['reason']})" for f in c['failed_dates']]
