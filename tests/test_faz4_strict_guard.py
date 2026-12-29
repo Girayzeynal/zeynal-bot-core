@@ -170,3 +170,56 @@ class ReviewTests(TestCase):
                          nba['audit']['settled'])
         self.assertFalse(nba['eligible_for_explicit_user_review'])            # synthetic data never qualifies
         self.assertEqual([x['league'] for x in rep['leagues']], ['NBA', 'EUROLEAGUE', 'EUROCUP'])
+
+
+class ResultStatusContractTests(TestCase):
+    def split(self, rows, asof=START + 10 ** 6):
+        with patch('time.time', return_value=asof):
+            return cg.faz4_split(rows, plan_at(START + 10), asof_utc=asof)['NBA']
+
+    def test_missing_status_keeps_todays_behaviour_and_never_means_cancelled(self):
+        s = self.split([record(1), record(2, label=False)])
+        self.assertEqual((len(s['fit']), s['fit_pending'], s['cancelled']), (2, 1, 0))
+
+    def test_final_needs_a_verified_result_and_pending_or_unknown_keep_u_open(self):
+        rows = [record(i) for i in range(100)]
+        for status in ('PENDING_RESULT', 'UNKNOWN'):
+            changed = [dict(r) for r in rows]
+            changed[5].update(result_status=status)
+            with self.subTest(status=status):
+                s = self.split(changed)
+                self.assertEqual((len(s['fit']), s['fit_pending'], s['fit_closed']), (100, 1, False))
+        explicit = [dict(r, result_status='FINAL') for r in rows]
+        self.assertTrue(self.split(explicit)['fit_closed'])
+        future = [dict(r, result_status='FINAL') for r in rows]
+        future[7]['label_available_utc'] = START + 10 ** 7                 # a FINAL recorded after asof is not known yet
+        self.assertEqual((self.split(future)['fit_pending'], self.split(future)['fit_closed']), (1, False))
+        broken = dict(rows[0], result_status='FINAL', label_available_utc=None)
+        with self.assertRaisesRegex(ValueError, 'VERIFIED_REGULATION_OUTCOME_REQUIRED'):
+            self.split([broken])
+        with self.assertRaisesRegex(ValueError, 'RESULT_STATUS_UNSUPPORTED'):
+            self.split([dict(rows[0], result_status='VOID')])
+
+    def test_an_official_cancellation_leaves_u_and_d_and_the_next_candidate_moves_up(self):
+        rows = [record(i) for i in range(102)] + [record(200)]                 # NBA-200 is predicted inside D
+        for i in (3, 102):
+            rows[i].update(result_status='OFFICIALLY_CANCELLED', label_available_utc=None,
+                           cancellation_source='OFFICIAL_LEAGUE_NOTICE', cancellation_verified_at_utc=START + 3600)
+        s = self.split(rows)
+        ids = [r['fixture_id'] for r in s['fit']]
+        self.assertNotIn('NBA-3', ids)
+        self.assertIn('NBA-100', ids)                                      # the next candidate by prediction time
+        self.assertNotIn('NBA-101', ids)
+        self.assertTrue(s['fit_closed'])
+        self.assertGreater(rows[102]['prediction_utc'], s['audit_start_after_utc'])
+        self.assertEqual((s['cancelled'], s['audit_pending'], len(s['audit_settled'])), (2, 0, 0))   # not in D either
+        self.assertEqual(len(s['fit']) + len(s['audit_settled']) + s['audit_pending'] + s['gap'] + s['cancelled'], 103)
+
+    def test_a_cancellation_needs_its_source_and_is_not_known_before_it_was_verified(self):
+        r = record(1, label=False)
+        with self.assertRaisesRegex(ValueError, 'VERIFIED_CANCELLATION_SOURCE_REQUIRED'):
+            self.split([dict(r, result_status='OFFICIALLY_CANCELLED', cancellation_verified_at_utc=START)])
+        later = dict(r, result_status='OFFICIALLY_CANCELLED', cancellation_source='OFFICIAL_LEAGUE_NOTICE',
+                     cancellation_verified_at_utc=START + 10 ** 7)
+        s = self.split([later])
+        self.assertEqual((s['cancelled'], s['fit_pending']), (0, 1))          # at asof it is still pending

@@ -239,8 +239,20 @@ class Faz4Plan:
             raise ValueError('PREDECLARED_CALIBRATION_IMPLEMENTATION_CHANGED')
 
 
+RESULT_STATUSES=('FINAL','PENDING_RESULT','OFFICIALLY_CANCELLED','UNKNOWN')
+
+
 def _faz4_validate(r,asof_utc):
-    """True for a settled record, False for a pending one; raises on any invalid or leaking record."""
+    """'FINAL', 'PENDING' or 'CANCELLED' at asof_utc; raises on any invalid or leaking record.
+
+    Result-status contract (the reader of step 2 fills ``result_status``):
+      FINAL                verified regulation result with a settlement time after tip-off.
+      PENDING_RESULT       keeps its place among the U candidates and keeps U open.
+      UNKNOWN              the same as PENDING_RESULT: never removed.
+      OFFICIALLY_CANCELLED removed from U candidacy (the next eligible candidate moves up) and from D,
+                           only with a non-empty ``cancellation_source`` and ``cancellation_verified_at_utc``.
+    Without the field: a settlement time at or before asof means FINAL, otherwise PENDING_RESULT;
+    a missing field never means a cancellation. Knowledge after asof is never used."""
     p=np.asarray(r['probabilities'],dtype=float)
     if p.shape!=(3,) or not np.isfinite(p).all() or np.any(p<0) or np.any(p>1) or abs(p.sum()-1)>1e-8:
         raise ValueError('VALID_RAW_THREE_CLASS_OBSERVATION_REQUIRED')
@@ -252,38 +264,50 @@ def _faz4_validate(r,asof_utc):
         not 0<r['inputs_available_max_utc']<=r['prediction_utc']<r['tipoff_utc'] or r['model_fit_cutoff_utc']>r['prediction_utc'] or
         r['fixture_id'] in r['model_training_ids'] or r['data_class'] not in ('REAL_CAPTURED_PREMATCH','SYNTHETIC_TEST')):
         raise ValueError('STRICT_PREMATCH_OOS_OBSERVATION_REQUIRED')
+    status=r.get('result_status')
     label=r.get('label_available_utc')
-    if label is None or label>asof_utc:
-        return False
+    if status is None:
+        status='PENDING_RESULT' if label is None else 'FINAL' if type(label) is not int or label<=asof_utc else 'PENDING_RESULT'
+    if status not in RESULT_STATUSES:
+        raise ValueError('RESULT_STATUS_UNSUPPORTED')
+    if status in ('PENDING_RESULT','UNKNOWN'):
+        return 'PENDING'
+    if status=='OFFICIALLY_CANCELLED':
+        source,verified=r.get('cancellation_source'),r.get('cancellation_verified_at_utc')
+        if not isinstance(source,str) or not source.strip() or type(verified) is not int or verified<=0:
+            raise ValueError('VERIFIED_CANCELLATION_SOURCE_REQUIRED')
+        return 'CANCELLED' if verified<=asof_utc else 'PENDING'
     if (type(label) is not int or label<=r['tipoff_utc'] or type(r['outcome']) is not int or r['outcome'] not in (0,1,2) or
         type(r['actual_total']) is not int or r['actual_total']<0):
         raise ValueError('VERIFIED_REGULATION_OUTCOME_REQUIRED')
-    return True
+    return 'FINAL' if label<=asof_utc else 'PENDING'
 
 
 def faz4_split(records,plan,*,asof_utc):
-    """Per league: U, D (settled and pending) and the gap; deterministic at any later asof."""
+    """Per league: U, D (settled and pending), the gap and cancelled records; deterministic at any later asof."""
     plan.validate();p=plan.payload;out={}
     for league in p['leagues']:
         rows=[r for r in records if r['league']==league and r['season']==p['season'] and r['model_digest']==p['model_digest']
               and r['prediction_utc']>=p['production_start_utc']]
         first={}
         for r in rows:            # first-issued per fixture: a later variant never replaces it
-            settled=_faz4_validate(r,asof_utc);old=first.get(r['fixture_id'])
+            state=_faz4_validate(r,asof_utc);old=first.get(r['fixture_id'])
             if old is None or (r['prediction_utc'],r['snapshot_sha256'])<(old[0]['prediction_utc'],old[0]['snapshot_sha256']):
-                first[r['fixture_id']]=(r,settled)
-        ordered=sorted(first.values(),key=lambda x:(x[0]['prediction_utc'],x[0]['fixture_id'],x[0]['snapshot_sha256']))
+                first[r['fixture_id']]=(r,state)
+        ordered=sorted((x for x in first.values() if x[1]!='CANCELLED'),
+                       key=lambda x:(x[0]['prediction_utc'],x[0]['fixture_id'],x[0]['snapshot_sha256']))
+        cancelled=[r for r,s in first.values() if s=='CANCELLED']
         members=ordered[:p['fit_records']];fit=[r for r,_ in members]
-        fit_pending=sum(1 for _,s in members if not s)
+        fit_pending=sum(1 for _,s in members if s!='FINAL')
         closed=len(members)==p['fit_records'] and not fit_pending
         closed_at=max(r['label_available_utc'] for r in fit) if closed else None
         start=None if not closed else max(p['registered_at_utc'],closed_at)
         fit_ids={r['fixture_id'] for r in fit}
-        audit=[(r,s) for r,s in first.values() if start is not None and r['prediction_utc']>start]
-        gap=[r for r,s in first.values() if r['fixture_id'] not in fit_ids and not (start is not None and r['prediction_utc']>start)]
+        audit=[(r,s) for r,s in ordered if start is not None and r['prediction_utc']>start]
+        gap=[r for r,s in ordered if r['fixture_id'] not in fit_ids and not (start is not None and r['prediction_utc']>start)]
         out[league]=dict(fit=fit,fit_pending=fit_pending,fit_closed=closed,fit_closed_at_utc=closed_at,audit_start_after_utc=start,
-            audit_settled=sorted((r for r,s in audit if s),key=lambda r:(r['prediction_utc'],r['fixture_id'])),
-            audit_pending=sum(1 for _,s in audit if not s),gap=len(gap),
+            audit_settled=sorted((r for r,s in audit if s=='FINAL'),key=lambda r:(r['prediction_utc'],r['fixture_id'])),
+            audit_pending=sum(1 for _,s in audit if s!='FINAL'),gap=len(gap),cancelled=len(cancelled),
             fit_before_plan=sum(1 for r in fit if r['prediction_utc']<=p['registered_at_utc']))
     return out
 
@@ -386,7 +410,7 @@ def faz4_review(records,plan,*,asof_utc):
             audit=dict(start_after_utc=s['audit_start_after_utc'],settled=len(audit),pending=s['audit_pending'],
                        day_clusters=len({(r['tipoff_utc']+10800)//86400 for r in audit}),
                        reached_review_checkpoints=[c for c in p['checkpoints'] if len(audit)>=c]),
-            gap_records=s['gap'],calibration_status='NOT_CALIBRATED',automatic_refit=False,automatic_promotion=False,
+            gap_records=s['gap'],cancelled_records=s['cancelled'],calibration_status='NOT_CALIBRATED',automatic_refit=False,automatic_promotion=False,
             predeclared_thresholds_met=False,eligible_for_explicit_user_review=False)
         if audit:
             probs=[r['probabilities'] for r in audit];ys=[r['outcome'] for r in audit]
