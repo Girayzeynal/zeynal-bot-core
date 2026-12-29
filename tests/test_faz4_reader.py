@@ -23,8 +23,12 @@ def item(**kw):
     return base
 
 
+def side(prefix, n=6):
+    return dict(game_ids=[f'{prefix}{i}' for i in range(n)], provider_game_ids=[[f'9{prefix}{i}'] for i in range(n)], n_games=n)
+
+
 def extra(**kw):
-    base = dict(created_at_utc=1100, observed=[900, 990, 1050], training_ids=['g1', 'g2'])
+    base = dict(created_at_utc=1100, observed=[900, 990, 1050], history=dict(home=side('h'), away=side('a')))
     base.update(kw)
     return base
 
@@ -35,7 +39,7 @@ class GuardRecordTests(TestCase):
         self.assertIsNone(code)
         self.assertEqual((r['inputs_available_max_utc'], r['post_forecast_receipts']), (990, 1))
         self.assertEqual((r['prediction_utc'], r['model_fit_cutoff_utc'], r['tipoff_utc']), (1000, 1000, 5000))
-        self.assertEqual(r['model_training_ids'], ['g1', 'g2'])
+        self.assertEqual(r['model_training_ids'], sorted([f'h{i}' for i in range(6)] + [f'a{i}' for i in range(6)]))
         self.assertEqual(r['total_quantiles'], Q)
         self.assertEqual((r['result_status'], r['label_available_utc'], r['outcome']), ('PENDING_RESULT', None, None))
         self.assertEqual(fr.guard_record(item(), extra(observed=[900, 1200]))[1], 'POST_FORECAST_RECEIPT_AFTER_SEAL')
@@ -51,6 +55,78 @@ class GuardRecordTests(TestCase):
             with self.subTest(code=code):
                 self.assertEqual(fr.guard_record(item(**kw), extra()), (None, code))
         self.assertEqual(fr.guard_record(item(), extra(observed=[]))[1], 'INPUT_CLOCKS_INVALID')
+
+
+class HistoryEvidenceTests(TestCase):
+    def test_missing_or_thin_history_is_excluded_never_passed(self):
+        bad = {'no home list': dict(home={}, away=side('a')),
+               'five games': dict(home=side('h', 5), away=side('a')),
+               'n_games mismatch': dict(home=dict(side('h'), n_games=7), away=side('a')),
+               'provider list short': dict(home=dict(side('h'), provider_game_ids=[['1']]), away=side('a')),
+               'duplicate ids': dict(home=dict(side('h'), game_ids=['h0'] * 6), away=side('a'))}
+        for name, history in bad.items():
+            with self.subTest(name):
+                self.assertEqual(fr.guard_record(item(), extra(history=history)), (None, 'MODEL_HISTORY_EVIDENCE_MISSING'))
+
+    def test_the_target_in_game_ids_or_provider_ids_is_excluded(self):
+        with_id = dict(home=dict(side('h'), game_ids=['f1'] + side('h')['game_ids'][1:]), away=side('a'))
+        with_provider = dict(home=side('h'), away=dict(side('a'), provider_game_ids=[['401']] + side('a')['provider_game_ids'][1:]))
+        for history in (with_id, with_provider):
+            self.assertEqual(fr.guard_record(item(), extra(history=history)), (None, 'TARGET_IN_MODEL_HISTORY'))
+
+
+class CancellationTests(TestCase):
+    def records(self, n=101):
+        out = []
+        for i in range(n):
+            r, _ = fr.guard_record(item(fixture_id=f'f{i}', snapshot_sha256=f's{i}', provider_fixture_ids=[f'40{i}'],
+                                        prediction_generated_at_utc=cg.FAZ4_PLAN_DEFAULTS['production_start_utc'] + 3600 * i,
+                                        fixture_start_utc=cg.FAZ4_PLAN_DEFAULTS['production_start_utc'] + 3600 * i + 7200),
+                                   extra(observed=[cg.FAZ4_PLAN_DEFAULTS['production_start_utc'] + 3600 * i - 10],
+                                         created_at_utc=cg.FAZ4_PLAN_DEFAULTS['production_start_utc'] + 3600 * i + 5))
+            out.append(r)
+        return out
+
+    def test_every_unsettled_candidate_started_or_not_is_checked_and_only_canceled_leaves_u(self):
+        records = self.records()
+        statuses = {'f3': 'STATUS_CANCELED', 'f4': 'STATUS_POSTPONED'}
+        seen = []
+
+        def fake_schedule(fetch, days):
+            seen.append(days[0])
+            return [dict(source_id=f'40{i}', start_utc=0, regular=True, observed_at_utc=10 ** 10,
+                         status=statuses.get(f'f{i}', 'STATUS_SCHEDULED')) for i in range(101)]
+        now = cg.FAZ4_PLAN_DEFAULTS['production_start_utc'] + 3600                 # most candidates have not started
+        with patch.object(fr, 'nba_schedule', fake_schedule):
+            checked, cancelled, latest = fr.check_nba_cancellations(records, object(), now)
+        self.assertEqual((checked, cancelled, latest), (101, 1, 10 ** 10))         # f100 moved up and was checked too
+        r3, r4 = records[3], records[4]
+        self.assertEqual((r3['result_status'], r3['cancellation_source']), ('OFFICIALLY_CANCELLED', 'ESPN_SCOREBOARD_EVENT_403'))
+        self.assertEqual(r4['result_status'], 'PENDING_RESULT')
+        fit = cg.faz4_fit_status(records, asof_utc=latest)['NBA']
+        ids = [r['fixture_id'] for r in fit['fit']]
+        self.assertNotIn('f3', ids)
+        self.assertIn('f100', ids)
+        self.assertEqual(fit['cancelled'], 1)
+
+    def test_the_nba_window_limit_is_written_in_the_coverage_line(self):
+        rows = [dict(source_id='999', start_utc=0, regular=True, status='STATUS_FINAL', observed_at_utc=1)]
+        with patch.object(fr, 'read_records', return_value=([], {})), patch.object(fr, 'nba_schedule', return_value=rows), \
+                patch.object(fr, 'europe_schedule', return_value=[]):
+            nba = fr.render(fr.build('x', 'NBA', object(), first=date(2027, 1, 1), last=date(2027, 1, 2), now_utc=10))
+            eu = fr.render(fr.build('x', 'EUROCUP', object(), first=date(2027, 1, 1), last=date(2027, 1, 2), now_utc=10))
+        self.assertIn(f'NBA maç listesi tek çalıştırmada en fazla {fr.NBA_MAX_DAYS} gün', nba)
+        self.assertNotIn('NBA maç listesi', eu)
+
+    def test_europe_never_cancels_and_a_missing_source_is_reported(self):
+        records = self.records(3)
+        with patch.object(fr, 'read_records', return_value=(records, {})):
+            eu = fr.build('x', 'EUROCUP', object())
+            nba = fr.build('x', 'NBA', None)
+        self.assertEqual(eu['cancellation'], dict(performed=False, reason='NO_VERIFIED_CANCELLATION_FIELD_IN_CATALOG'))
+        self.assertEqual(nba['cancellation'], dict(performed=False, reason='SOURCE_ACCESS_NOT_CONFIGURED'))
+        self.assertIn('katalogda doğrulanmış iptal alanı yok', fr.render(eu))
+        self.assertIn('İptal kontrolü yapılamadı', fr.render(nba))
 
 
 class CoverageTests(TestCase):
@@ -76,7 +152,18 @@ class CoverageTests(TestCase):
                 fr.parse_args(args)
 
 
-class ArchiveTests(Harness):
+class SealHarness(Harness):
+    """The shared harness seal, with the model history the real seal stores (verified_analysis series)."""
+    def commit(self, game, model=D, mutate=None):
+        def full(payload):
+            payload['history'] = dict(home=dict(payload['history']['home'], **side('h')),
+                                      away=dict(payload['history']['away'], **side('a')))
+            if mutate:
+                mutate(payload)
+        super().commit(game, model=model, mutate=full)
+
+
+class ArchiveTests(SealHarness):
     def setUp(self):
         super().setUp()
         # The test archive's clock is before the real production start of the frozen digest.
@@ -97,9 +184,14 @@ class ArchiveTests(Harness):
         text = fr.render(report)
         for line in ('KALİBRASYON DURUMU (Faz 4) | NBA', 'plan kaydı: YOK (adım 3) · NOT_CALIBRATED',
                      'Uyum seti U: aday 1/100 · sonuçlanmamış 1 · kapanmadı', 'D: plan kaydı olmadan tanımlı değil',
+                     'Geçmiş kanıtı (mühürden)', 'Makbuz zamanı (kod sırasından)',
                      'mühürde ayrı bir model girdisi alanı yok', 'Salt okunur: hiçbir kayıt yazılmadı.'):
             self.assertIn(line, text)
         self.assertEqual((file_sha(self.path), self.path.stat().st_mtime_ns), before)
+
+    def test_a_real_seal_without_the_model_history_lists_is_excluded(self):
+        Harness.commit(self, self.games[0])                                # harness seal: no game_ids
+        self.assertEqual(fr.read_records(self.path, 'NBA'), ([], {'MODEL_HISTORY_EVIDENCE_MISSING': 1}))
 
     def test_command_access_usage_and_reply(self):
         self.commit(self.games[0])
@@ -123,7 +215,7 @@ class ArchiveTests(Harness):
         self.assertFalse(fr._RUNNING.locked())
 
 
-class PreProductionTests(Harness):
+class PreProductionTests(SealHarness):
     def test_records_before_the_digest_went_live_are_excluded_and_counted(self):
         self.commit(self.games[0])
         records, excluded = fr.read_records(self.path, 'NBA')

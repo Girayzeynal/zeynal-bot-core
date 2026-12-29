@@ -14,11 +14,19 @@ seal has no separate model-input field, and every report says so.
 Coverage (decision 29.12.2026): the day's fixture list is fetched on demand and never stored. Europe uses the
 official season catalog (one request); NBA uses the ESPN scoreboard, at most 14 TSI days per run. Because no
 ABSTAIN journal is kept (Faz 2.6), a fixture without a seal cannot be told apart as ABSTAIN, too late or not
-tried; it is reported as such. A source status of postponed or cancelled is shown, but is never fed into U:
-a bounded window could not keep U membership deterministic.
+tried; it is reported as such. The coverage window's source statuses are information only; U is changed
+only by the per-candidate cancellation check below, which does not depend on the window.
 
-Nothing is written: no archive, no /data, no forecast. Result status: FINAL with a verified regulation
-result, otherwise PENDING_RESULT; no verified cancellation source exists in the archive yet.
+Model history (decision 29.12.2026): the seal's ``history`` holds the exact last-ten games the model used
+(series[side].game_ids). Each side needs at least six game ids, consistent with n_games and with one
+provider-id entry per game; the target may appear in neither the game ids nor the provider ids. Missing
+evidence excludes the record; it is never taken as a pass.
+
+Result status: FINAL with a verified regulation result, otherwise PENDING_RESULT. NBA: every unsettled U
+candidate (started or not) is checked on the ESPN scoreboard of its own date; STATUS_CANCELED makes it
+OFFICIALLY_CANCELLED (source ESPN, verified at the receipt's observation time) and the next candidate moves
+up; postponed or any other status stays PENDING_RESULT. Europe: the catalog read here has no verified
+cancellation field, so nothing is cancelled. Nothing is written: no archive, no /data, no forecast.
 """
 import asyncio
 from collections import Counter
@@ -38,8 +46,12 @@ IST = ZoneInfo('Europe/Istanbul')
 NBA_MAX_DAYS = 14
 TIMEOUT_SECONDS = 25
 USAGE = f'Kullanım: /{COMMAND} NBA|EUROLEAGUE|EUROCUP [GG.AA.YYYY GG.AA.YYYY] (NBA için en fazla {NBA_MAX_DAYS} gün)'
-INPUT_SPLIT_NOTE = ('Girdi zamanı: tahmin anında ya da öncesinde gözlenen makbuzlar model girdisi sayıldı; '
-                    'mühürde ayrı bir model girdisi alanı yok, ayrım analiz kodunun sırasından.')
+HISTORY_NOTE = ('Geçmiş kanıtı (mühürden): modelin kullandığı maç listesi; takım başına en az 6 maç kimliği, '
+                'hedef maç ne maç kimliklerinde ne kaynak kimliklerinde.')
+INPUT_SPLIT_NOTE = ('Makbuz zamanı (kod sırasından): tahmin anında ya da öncesinde gözlenen makbuzlar model girdisi sayıldı; '
+                    'mühürde ayrı bir model girdisi alanı yok.')
+CANCELLED_STATUSES = ('STATUS_CANCELED', 'STATUS_CANCELLED')
+MIN_HISTORY_GAMES = 6
 NO_SEAL = 'NO_SEAL_ABSTAIN_LATE_OR_NOT_TRIED'
 _RUNNING = threading.Lock()
 
@@ -54,12 +66,30 @@ class Faz4Reader(RuntimeLedgerReports):
     def _forecast_item(self, row, **kw):
         item, p = super()._forecast_item(row, **kw)
         clocks = p.get('input_clocks') or []
-        history = p.get('history') or {}
+        history = p.get('history') if isinstance(p.get('history'), dict) else {}
         self.extras[(row[0], row[1], row[2])] = dict(
             created_at_utc=p.get('created_at_utc'),
             observed=[c.get('observed_at_utc') for c in clocks if isinstance(c, dict)],
-            training_ids=sorted({g for side in ('home', 'away') for g in (history.get(side) or {}).get('game_ids') or []}))
+            history={side: history.get(side) if isinstance(history.get(side), dict) else {} for side in ('home', 'away')})
         return item, p
+
+
+def history_evidence(item, history):
+    """(sorted model training ids, None) or (None, exclusion code): the seal's own last-ten game lists."""
+    ids, provider_ids = set(), set()
+    for side in ('home', 'away'):
+        h = history.get(side) or {}
+        games, providers, n = h.get('game_ids'), h.get('provider_game_ids'), h.get('n_games')
+        if (not isinstance(games, list) or len(games) < MIN_HISTORY_GAMES or type(n) is not int or n != len(games)
+                or len(set(games)) != len(games) or not all(isinstance(g, str) and g for g in games)
+                or not isinstance(providers, list) or len(providers) != len(games)):
+            return None, 'MODEL_HISTORY_EVIDENCE_MISSING'
+        ids.update(games)
+        for entry in providers:
+            provider_ids.update(str(v) for v in (entry if isinstance(entry, list) else [entry]))
+    if item['fixture_id'] in ids or provider_ids & {str(v) for v in item.get('provider_fixture_ids') or []}:
+        return None, 'TARGET_IN_MODEL_HISTORY'
+    return sorted(ids), None
 
 
 def guard_record(item, extra):
@@ -82,6 +112,9 @@ def guard_record(item, extra):
         return None, 'NO_MODEL_INPUT_RECEIPT'
     if type(extra['created_at_utc']) is not int or any(o > extra['created_at_utc'] for o in post):
         return None, 'POST_FORECAST_RECEIPT_AFTER_SEAL'
+    training_ids, code = history_evidence(item, extra['history'])
+    if code:
+        return None, code
     actual = item.get('actual')
     record = dict(fixture_id=item['fixture_id'], league=item['league'], season=item['season'],
                   model_digest=item['model_digest'], snapshot_sha256=item['snapshot_sha256'],
@@ -89,7 +122,7 @@ def guard_record(item, extra):
                   prediction_utc=generated, tipoff_utc=item['fixture_start_utc'],
                   inputs_available_max_utc=max(model_inputs), post_forecast_receipts=len(post),
                   model_fit_cutoff_utc=generated,           # no fitted parameters: last-ten means at prediction time
-                  model_training_ids=extra['training_ids'], data_class='REAL_CAPTURED_PREMATCH',
+                  model_training_ids=training_ids, data_class='REAL_CAPTURED_PREMATCH',
                   result_status='FINAL' if actual is not None else 'PENDING_RESULT',
                   label_available_utc=item.get('label_available_utc') if actual is not None else None,
                   outcome=None if actual is None else 0 if actual[0] > actual[1] else 1 if actual[0] == actual[1] else 2,
@@ -134,14 +167,15 @@ def nba_schedule(fetch, days):
     for utc_date in sorted({u for d in days for u in utc_dates_for_turkey_day(d.isoformat())}):
         url = ('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates='
                + utc_date.replace('-', '') + '&limit=1000')
-        document = checked_fetch(fetch, 'ESPN', url)['document']
-        for event in document.get('events') or []:
+        receipt = checked_fetch(fetch, 'ESPN', url)
+        for event in receipt['document'].get('events') or []:
             start = datetime.fromisoformat(event['date'].replace('Z', '+00:00'))
             if start.astimezone(IST).date().isoformat() not in wanted:
                 continue
             rows[str(event['id'])] = dict(source_id=str(event['id']), start_utc=int(start.timestamp()),
                                           regular=(event.get('season') or {}).get('type') == 2,
-                                          status=((event.get('status') or {}).get('type') or {}).get('name'))
+                                          status=((event.get('status') or {}).get('type') or {}).get('name'),
+                                          observed_at_utc=receipt['observed_at_utc'])
     return list(rows.values())
 
 
@@ -186,17 +220,49 @@ def coverage(schedule, records, now_utc):
                 not_started=sum(1 for row in schedule if row['regular'] and row['start_utc'] > now_utc))
 
 
+def check_nba_cancellations(records, fetch, now_utc):
+    """Every unsettled U candidate, started or not, on the ESPN scoreboard of its own TSI date.
+
+    STATUS_CANCELED -> OFFICIALLY_CANCELLED (source and receipt time kept); the next candidate then enters U
+    and is checked too. Postponed, missing or any other status stays PENDING_RESULT. Returns
+    (checked candidates, cancelled, latest receipt time)."""
+    checked, days, latest = set(), {}, now_utc
+    while True:
+        todo = [r for r in cg.faz4_fit_status(records, asof_utc=latest)['NBA']['fit']
+                if r['result_status'] == 'PENDING_RESULT' and r['fixture_id'] not in checked]
+        if not todo:
+            return len(checked), sum(r['result_status'] == 'OFFICIALLY_CANCELLED' for r in records), latest
+        for r in todo:
+            day = datetime.fromtimestamp(r['tipoff_utc'], IST).date()
+            if day not in days:
+                days[day] = {row['source_id']: row for row in nba_schedule(fetch, [day])}
+            checked.add(r['fixture_id'])
+            row = next((days[day][i] for i in r['provider_fixture_ids'] if i in days[day]), None)
+            if row is not None and row['status'] in CANCELLED_STATUSES:
+                r.update(result_status='OFFICIALLY_CANCELLED', label_available_utc=None,
+                         cancellation_source='ESPN_SCOREBOARD_EVENT_' + row['source_id'],
+                         cancellation_verified_at_utc=row['observed_at_utc'])
+                latest = max(latest, row['observed_at_utc'])
+
+
 # --- report ---------------------------------------------------------------------------------
 def build(path, league, fetch, *, first=None, last=None, now_utc=None):
     now_utc = int(time.time()) if now_utc is None else now_utc
     records, excluded = read_records(path, league)
+    if league != 'NBA':
+        cancellation = dict(performed=False, reason='NO_VERIFIED_CANCELLATION_FIELD_IN_CATALOG')
+    elif fetch is None:
+        cancellation = dict(performed=False, reason='SOURCE_ACCESS_NOT_CONFIGURED')
+    else:
+        checked, cancelled, now_utc = check_nba_cancellations(records, fetch, now_utc)
+        cancellation = dict(performed=True, checked=checked, cancelled=cancelled)
     status = cg.faz4_fit_status(records, asof_utc=now_utc)[league]
     report = dict(league=league, model_digest=cg.FAZ4_PLAN_DEFAULTS['model_digest'], plan_registered=False,
                   records=len(records), excluded=dict(sorted(excluded.items())),
                   post_forecast_receipts=sum(1 for r in records if r['post_forecast_receipts']),
                   fit=dict(members=len(status['fit']), pending=status['fit_pending'], closed=status['fit_closed'],
                            closed_at_utc=status['fit_closed_at_utc'], required=cg.FAZ4_PLAN_DEFAULTS['fit_records']),
-                  cancelled=status['cancelled'], coverage=None)
+                  cancelled=status['cancelled'], cancellation=cancellation, coverage=None)
     if first is not None:
         days = scope_days(first, last)
         if league == 'NBA':
@@ -220,20 +286,31 @@ def render(r):
              f"Uyum seti U: aday {fit['members']}/{fit['required']} · sonuçlanmamış {fit['pending']} · "
              + ('kapandı' if fit['closed'] else 'kapanmadı') + f" · doğrulanmış iptal {r['cancelled']}",
              'Değerlendirme seti D: plan kaydı olmadan tanımlı değil.',
+             HISTORY_NOTE,
              INPUT_SPLIT_NOTE + f" Tahmin sonrası kontrol makbuzu olan kayıt: {r['post_forecast_receipts']} "
              '(mühürden önce; model girdisi sayılmadı).']
+    k = r['cancellation']
+    if k['performed']:
+        lines.append(f"İptal kontrolü (ESPN, her sonuçlanmamış U adayı kendi tarihinde): kontrol edilen {k['checked']} · "
+                     f"doğrulanmış iptal {k['cancelled']}; ertelenen ya da belirsiz olan PENDING_RESULT kaldı.")
+    elif k['reason'] == 'NO_VERIFIED_CANCELLATION_FIELD_IN_CATALOG':
+        lines.append('İptal kontrolü: kullanılan katalogda doğrulanmış iptal alanı yok; sonuçlanmamış adaylar '
+                     'PENDING_RESULT, iptal tahmin edilmedi.')
+    else:
+        lines.append('İptal kontrolü yapılamadı: kaynak erişimi yapılandırılmamış; sonuçlanmamış adaylar PENDING_RESULT.')
     c = r['coverage']
     if c is None:
         lines.append('Kapsam: tarih aralığı verilmedi; plan kaydı olmadan kapsam kuralı henüz yürürlükte değil.')
     else:
-        lines.append(f"Kapsam {_day(c['first'])}–{_day(c['last'])} (plan kaydı yok; yalnızca bilgi): uygun maç {c['eligible']} · "
+        limit = f' · NBA maç listesi tek çalıştırmada en fazla {NBA_MAX_DAYS} gün' if r['league'] == 'NBA' else ''
+        lines.append(f"Kapsam {_day(c['first'])}–{_day(c['last'])} (plan kaydı yok; yalnızca bilgi{limit}): uygun maç {c['eligible']} · "
                      f"analiz edilen {c['analysed']} · edilmeyen {c['not_analysed']}")
         if c['reasons']:
             names = {NO_SEAL: 'kayıt yok (ABSTAIN, geç ya da denenmedi; ABSTAIN günlüğü tutulmadığı için ayırt edilemez)',
                      'SOURCE_STATUS_POSTPONED': 'kaynakta ertelendi', 'SOURCE_STATUS_CANCELLED': 'kaynakta iptal'}
             lines.append('Nedenler: ' + ' · '.join(f'{names.get(k, k)} {v}' for k, v in c['reasons'].items()))
         lines.append(f"Normal sezon dışı: {c['non_regular']} · henüz başlamamış: {c['not_started']} (uygun sayılmadı)")
-    lines.append('Kaynak durumu (ertelendi/iptal) U\'ya aktarılmadı. Salt okunur: hiçbir kayıt yazılmadı.')
+    lines.append('Kapsamdaki kaynak durumu yalnızca bilgi; U\'yu yalnızca iptal kontrolü etkiler. Salt okunur: hiçbir kayıt yazılmadı.')
     return '\n'.join(lines)
 
 
