@@ -12,6 +12,7 @@ import time
 from hybrid_engine.component_ablation import PREDECLARED, VARIANTS, ablation_forecasts, component_report
 ABLATION_VARIANTS = VARIANTS + PREDECLARED
 from hybrid_engine.simulation_comparison import compare_game, comparison_report
+from hybrid_engine import parameter_uncertainty
 from hybrid_engine.data import ASSUMED, Abstain, available_at, feature_cut, regulation
 from hybrid_engine.distributions import Forecast
 from hybrid_engine.evaluation import serialize_forecast, summarize
@@ -63,6 +64,7 @@ def evaluate_assumed(cohort, provenance, *, progress=None):
     groups, report['abstentions'] = _examples(cohort)
     for key, examples in groups.items():
         simulation_rows = []
+        uncertainty_rows = []
         target = dict(folds=[], model_rows={n: [] for n in MODELS + BASELINES + ('VALIDATION_SELECTED',) + ABLATION_VARIANTS})
         report['cohorts'][key] = target
         reasons = Counter()
@@ -112,6 +114,10 @@ def evaluate_assumed(cohort, provenance, *, progress=None):
                     simulation_rows.append(compare_game(e['cut'], forecasts.get(REFERENCE), e['row']))
                 except Abstain as exc:
                     reasons['SIMULATION:' + str(exc)] += 1
+                try:                                   # Paket B1: parameter uncertainty, same draws; measured only
+                    uncertainty_rows.append(parameter_uncertainty.compare_game(e['cut'], forecasts.get(REFERENCE), e['row']))
+                except Abstain as exc:
+                    reasons['PARAMETER:' + str(exc)] += 1
                 for name, forecast in forecasts.items():
                     saved = serialize_forecast(e['cut'], forecast, e['row'], elapsed[name], 'TEST')
                     target['model_rows'][name].append(saved)
@@ -131,6 +137,7 @@ def evaluate_assumed(cohort, provenance, *, progress=None):
                                          for n, v in rows.items() if n != REFERENCE and n not in ABLATION_VARIANTS and v and rows[REFERENCE]}
         target['component_ablation'] = component_report(rows, summarize, paired_cluster_interval)
         target['simulation_comparison'] = comparison_report(simulation_rows)
+        target['parameter_uncertainty'] = parameter_uncertainty.uncertainty_report(uncertainty_rows)
         comparison = target['paired_vs_reference'].get('VALIDATION_SELECTED', {})
         gates = _gates(comparison, comparison.get('metrics', {}).get('team_mae', {}), len(rows[REFERENCE]))
         target['gates_under_assumption'] = dict(gates, all_met=all(gates.values()))

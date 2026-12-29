@@ -139,10 +139,10 @@ def predeclared_lines(pre):
     return lines + ['']
 
 
-def _ci(metric, percent=True):
+def _ci(metric, percent=True, digits=3):
     scale = 100 if percent else 1
     low, high = metric['interval']
-    fmt = '{:.1f}' if percent else '{:.3f}'
+    fmt = '{:.1f}' if percent else '{:.' + str(digits) + 'f}'
     return (fmt.format(scale * metric['value']) + ' [' + fmt.format(scale * low) + ', ' + fmt.format(scale * high) + ']')
 
 
@@ -173,6 +173,37 @@ def simulation_lines(comparison, abstentions=None):
               + ' · '.join(f"{s['name']} {s['abs_margin_min']}" + (f"–{s['abs_margin_max']}" if s['abs_margin_max'] is not None else '+')
                            for s in comparison['scenarios']) + '.', '']
     return lines
+
+
+def uncertainty_lines(report, abstentions=None):
+    """Paket B1: parameter uncertainty in the coupled simulation, same games and draws."""
+    if not report:
+        return []
+    lines = ['### Parametre belirsizliği (Paket B1, yalnızca varsayım altında)']
+    excluded = sorted((k.split(':', 1)[1], n) for k, n in (abstentions or {}).items() if k.startswith('PARAMETER:'))
+    excluded_line = (f"Dışlanan test maçı: {sum(n for _, n in excluded)}"
+                     + (' · nedenler: ' + ', '.join(f'{code} ×{n}' for code, n in excluded) if excluded else '') + '.')
+    if report.get('status') != 'MEASURED_UNDER_ASSUMPTION':
+        return lines + ['Ölçülemedi: maç yok.', excluded_line, '']
+    lines += [f"Maç: {report['games']} · gün kümesi: {report['day_clusters']} · {report['simulations']:,} simülasyon, "
+              f"üç seçenekte aynı oyun gürültüsü; t serbestlik derecesi {', '.join(map(str, report['degrees_of_freedom']))}. "
+              "Aralık skoru: genişlik + dışarıda kalan için ceza, düşük daha iyi. Köşeli parantez gün kümeli %95 bootstrap aralığı.",
+              excluded_line, '',
+              '| Seçenek | P25–P75 kapsama % (hedef 50) | P05–P95 kapsama % (hedef 90) | P25–P75 aralık skoru | '
+              'P05–P95 aralık skoru | Kazanan Brier |', '|---|---|---|---|---|---|']
+    names = {'COUPLED': 'Bağlı (production)', 'COUPLED_MEAN': '+ ortalama belirsizliği',
+             'COUPLED_MEAN_T': '+ ortalama ve kovaryans (t)'}
+    for option in report['options']:
+        m = report['metrics'][option]
+        lines.append(f"| {names.get(option, option)} | {_ci(m['coverage_p25_p75'])} | {_ci(m['coverage_p05_p95'])} | "
+                     f"{_ci(m['interval_score_p25_p75'], False, 2)} | {_ci(m['interval_score_p05_p95'], False, 2)} | "
+                     f"{_ci(m['brier'], percent=False)} |")
+    lines.append('')
+    for option, d in report['paired_difference_minus_coupled'].items():
+        lines.append(f"Fark ({names.get(option, option)} − bağlı): P25–P75 {_ci(d['coverage_p25_p75'])} puan · "
+                     f"P05–P95 {_ci(d['coverage_p05_p95'])} puan · aralık skoru {_ci(d['interval_score_p25_p75'], False, 2)} / "
+                     f"{_ci(d['interval_score_p05_p95'], False, 2)} · Brier {_ci(d['brier'], percent=False)}.")
+    return lines + ['']
 
 
 def summary_markdown(report):
@@ -212,6 +243,7 @@ def summary_markdown(report):
         lines.append('')
         lines += component_lines(cohort.get('component_ablation'))
         lines += simulation_lines(cohort.get('simulation_comparison'), cohort.get('abstentions'))
+        lines += uncertainty_lines(cohort.get('parameter_uncertainty'), cohort.get('abstentions'))
     if c['failed_dates']:
         lines.append('## Doğrulanamayan günler')
         lines += [f"- {f['date']}: {f['status']} ({f['reason']})" for f in c['failed_dates']]
