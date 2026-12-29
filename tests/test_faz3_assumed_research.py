@@ -224,7 +224,10 @@ class ReportRunnerTests(Base):
         self.assertEqual([f['date'] for f in c['failed_dates']], ['20261011'])          # the non-regular day
         self.assertEqual(c['independent_completeness'], 'NOT_VERIFIED')
         self.assertNotIn('"events"', report_text)                                        # no raw documents
+        from verified_analysis import MODEL_DIGEST
+        self.assertEqual(report['model_digest'], MODEL_DIGEST)
         summary = (out / rr.SUMMARY_NAME).read_text()
+        self.assertIn(f"- Kod kimliği: MODEL_DIGEST {MODEL_DIGEST} · commit {report['code_commit']}.", summary)
         for text in ('AVAILABILITY_ASSUMED_RESEARCH', 'REPRODUCIBILITY_NOT_GUARANTEED', 'Doğrulanamayan günler',
                      '20261011', 'NOT_ESTABLISHED', 'NO_ASSUMED_FIXTURE_AND_HISTORY_COHORT',
                      'Kohort 21 maç; referans modelle skorlanan 0, skorlanmayan 21'):

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -187,7 +188,9 @@ def summary_markdown(report):
              f"{report['team_counts']['games_max']}.",
              f"- Kohort {report['cohort_games']} maç; referans modelle skorlanan {report['scored_reference_games']}, "
              f"skorlanmayan {report['unscored_cohort_games']} (yalnız eğitim katmanı veya ABSTAIN; tek tek kanıtlanmaz).",
-             f"- Kabul durumu: {report['acceptance']['status']}; engeller: {', '.join(report['acceptance']['blockers'])}.", '']
+             f"- Kabul durumu: {report['acceptance']['status']}; engeller: {', '.join(report['acceptance']['blockers'])}.",
+             f"- Kod kimliği: MODEL_DIGEST {report.get('model_digest', 'UNRECORDED')} · commit "
+             f"{report.get('code_commit', 'UNRECORDED')}.", '']
     for key, cohort in sorted(report['cohorts'].items()):
         lines.append(f"## {key}")
         if cohort.get('status') == 'ABSTAIN':
@@ -219,6 +222,14 @@ REPORT_NAME = 'faz3-walkforward-report.json'
 SUMMARY_NAME = 'faz3-walkforward-summary.md'
 
 
+def code_identity():
+    """Which production code PRODUCTION_V1 ran: MODEL_DIGEST and the checked-out commit (Actions' GITHUB_SHA)."""
+    from verified_analysis import MODEL_DIGEST
+    commit = os.environ.get('GITHUB_SHA', '')
+    return dict(model_digest=MODEL_DIGEST,
+                code_commit=commit if re.fullmatch('[0-9a-f]{40}', commit) else 'UNRECORDED')
+
+
 def run(manifest_path, output_dir):
     output = Path(output_dir)
     if output.exists() or output.is_symlink():
@@ -229,7 +240,7 @@ def run(manifest_path, output_dir):
     report.update(reproducibility=REPRODUCIBILITY, reproducibility_reason=REPRODUCIBILITY_REASON,
                   manifest_sha256=provenance['manifest_sha256'], source_pins=provenance['source_pins'],
                   collection=collection_summary(manifest), team_counts=team_counts(cohort),
-                  cohort_games=len(cohort), written_at=datetime.now(timezone.utc).isoformat())
+                  cohort_games=len(cohort), written_at=datetime.now(timezone.utc).isoformat(), **code_identity())
     scored = {f for c in report['cohorts'].values() for f in (r['fixture_id'] for r in c.get('model_rows', {}).get('PRODUCTION_V1', []))}
     report.update(scored_reference_games=len(scored), unscored_cohort_games=len(cohort) - len(scored))
     check_integrity(manifest, cohort, report)

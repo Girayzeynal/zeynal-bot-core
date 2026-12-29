@@ -76,9 +76,7 @@ class LifecycleRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(main, "build_app", return_value=app), patch.object(
             main, "start_health", new=AsyncMock(return_value=runner)
-        ), patch.object(main, "Faz17Engine", return_value=object()), patch.object(
-            main, "scheduler_loop", new=scheduler
-        ):
+        ), patch.object(main, "scheduler_loop", new=scheduler):
             with self.assertRaisesRegex(RuntimeError, "injected shutdown failure"):
                 await main.main_async()
 

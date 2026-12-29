@@ -22,7 +22,6 @@ from hybrid_engine.error_reporting import ErrorThrottle, record_outcome, report_
 
 
 from aiohttp import web
-from faz17_engine import Faz17Engine
 
 # ============================
 # LOGGING
@@ -293,7 +292,11 @@ def build_app() -> Application:
         prepared=PreparedBayes(prepared_path,trusted_sha256=prepared_sha)
         app.bot_data['hybrid_nba_service']=LiveNBAHybridService(research_dir,prepared)
     app.bot_data['nba_fixture_loader']=app.bot_data['verified_analysis_service'].list_nba_games
-    app.bot_data["faz17"] = Faz17Engine(os.getenv("ODDS_API_KEY"), os.getenv("ODDS_BASE"))
+    # Faz 2.4 (F9): the dormant Faz17Engine is no longer built here. Nothing in production read
+    # bot_data["faz17"], and its fetch_market sends the Odds API key as an "apiKey" query parameter
+    # (faz17_engine.py: params -> session.get(url, params=params)), i.e. inside the request URL, and
+    # keeps aiohttp's error text (which can carry that URL) in its cached reason. The disabled legacy
+    # scheduler (dynamic_scheduler.py) builds its own copy and is left untouched.
     app.bot_data['ledger_reports'] = production_reports()
     # /accuracy only: the unpinned runtime reader reshapes stored {home, away}
     # period lists into the 4x2 matrix the pinned metrics expect. It inherits the
