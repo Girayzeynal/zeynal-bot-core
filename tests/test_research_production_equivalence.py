@@ -11,7 +11,7 @@ from unittest.mock import patch
 from historical_research import historical_rows
 from hybrid_engine.data import feature_cut, reference
 from hybrid_engine.evaluation import V1Law
-from hybrid_engine.period_decision_layer import injury_rotation_adjustment
+from hybrid_engine.period_decision_layer import injury_rotation_adjustment, single_simulation_view
 from season_archive_inventory import archive_catalog
 from tests.test_season_archive_audit import NOW, nba
 from verified_analysis import _rest_adjustment, project_scores
@@ -59,9 +59,10 @@ class EquivalenceTests(TestCase):
         reused = reference(self.cut)
         for field in ('home', 'away', 'total', 'margin', 'quarters', 'halves'):
             self.assertEqual(current[field], reused[field], field)
-        law = V1Law(self.cut, reused['total']).result                       # same engine, inputs and seed
-        self.assertEqual(current['simulation']['home_regulation_win_probability'], law.home_regulation_win_probability)
-        self.assertEqual(current['simulation']['total_quantiles'], law.total_quantiles)
+        # Faz 3.2: production's distribution outputs are read from its one coupled simulation.
+        cov = current['multilayer']['covariance_simulation']
+        self.assertEqual(current['simulation'], single_simulation_view(cov))
+        self.assertEqual(current['winner'], cov['winner'])
 
     def test_production_adds_a_rest_delta_that_the_research_reference_never_applies(self):
         rest = {s: _rest_adjustment(self.history, tid, self.start) for s, tid in zip(('home', 'away'), self.ids)}

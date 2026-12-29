@@ -1,8 +1,7 @@
-"""/simulasyon_dogrula: replay of a sealed forecast's two simulations; read only, scratch archives."""
+"""/simulasyon_dogrula: replay of a sealed forecast's single simulation; read only, scratch archives."""
 import asyncio
 from contextlib import closing
 import copy
-from dataclasses import asdict
 import hashlib
 import os
 import platform
@@ -14,9 +13,8 @@ from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 
 import hybrid_engine.simulation_replay_command as cmd
-from hybrid_engine.period_decision_layer import covariance_simulation
+from hybrid_engine.period_decision_layer import covariance_simulation, single_simulation_view
 from live_analysis_ledger import LiveAnalysisLedger
-from prematch_monte_carlo import PrematchMonteCarloEngine, PrematchSimulationInput
 from season_archive_inventory import archive_catalog
 from tests.test_archive_inventory import payload_for
 from tests.test_season_archive_audit import NOW, START, nba
@@ -33,9 +31,6 @@ def sealed_prediction(rho=0.35):
     """What verified_analysis.project_scores stores, built with the same calls and constants."""
     home, away = 112.9, 113.95
     history = {'home': {'points_for_std': 11.2}, 'away': {'points_for_std': 10.4}}
-    sim_a = asdict(PrematchMonteCarloEngine().simulate(PrematchSimulationInput(
-        home_mean=home, away_mean=away, home_std=11.2, away_std=10.4,
-        score_correlation=0.0, shared_pace_std=0.0, simulations=10000, seed=20261108)))
     hq, aq = [28.45, 28.75, 29.6, 26.1], [29.95, 26.45, 30.05, 27.5]
     hv = [[26 + (i * 3 + q) % 7, 27 + (i + q * 2) % 6, 28 + (i * 2 + q) % 5, 25 + (i + q) % 8] for i in range(10) for q in [i % 4]]
     av = [[27 + (i * 5 + q) % 6, 26 + (i + q) % 7, 29 + (i * 3 + q) % 4, 26 + (i * 2 + q) % 6] for i in range(10) for q in [i % 3]]
@@ -44,7 +39,8 @@ def sealed_prediction(rho=0.35):
     layer = dict(injury_rotation={'home': {'adjusted_quarters': hq}, 'away': {'adjusted_quarters': aq}},
                  historical_profile={'teams': {'home': {'game_vectors': hv}, 'away': {'game_vectors': av}}},
                  covariance_simulation=sim_b)
-    return dict(home=home, away=away, simulation=sim_a, multilayer=layer), history
+    return dict(home=home, away=away, simulation=single_simulation_view(sim_b), winner=sim_b['winner'],
+                multilayer=layer), history
 
 
 class Harness(TestCase):
@@ -64,6 +60,7 @@ class Harness(TestCase):
     def commit(self, game, model=MODEL_DIGEST, mutate=None):
         payload = payload_for(game, model)
         payload['prediction'], payload['history'] = sealed_prediction()
+        payload['intervals'] = payload['prediction']['multilayer']['covariance_simulation']['intervals']
         payload['runtime_python'] = platform.python_version()        # as verified_analysis records it
         if mutate:
             mutate(payload)
@@ -95,11 +92,11 @@ class ReplayTests(Harness):
         report = self.replay()
         self.assertEqual(report['a']['status'], cmd.MATCH)
         self.assertEqual(report['b']['status'], cmd.MATCH)
-        self.assertEqual((report['a']['seed'], report['b']['seed']), (20261108, 20261211))
+        self.assertEqual((report['a']['seed'], report['b']['seed']), (20261211, 20261211))
         self.assertEqual(report['record'], 'VERIFIED_HASH')
         text = cmd.render(report)
-        self.assertIn('Simülasyon A · P05–P95 (tohum 20261108, 10,000 senaryo): BİREBİR UYUMLU', text)
-        self.assertIn('Simülasyon B · senaryolar (tohum 20261211, 10,000 senaryo): BİREBİR UYUMLU', text)
+        self.assertIn('Kart çıktıları · P05–P95, kazanan (aynı simülasyondan) (tohum 20261211, 10,000 senaryo): BİREBİR UYUMLU', text)
+        self.assertIn('Simülasyon · senaryolar, kazanan, aralıklar (tohum 20261211, 10,000 senaryo): BİREBİR UYUMLU', text)
         self.assertIn('project_scores: yeniden hesaplanamaz', text)
         self.assertIn('tahmin isabeti veya kalibrasyon kanıtı değildir', text)
         self.assertIn(f"sürüm {MODEL_DIGEST[:8]} = çalışan sürüm", text)
@@ -135,24 +132,24 @@ class ReplayTests(Harness):
         self.commit(self.games[0], mutate=tamper)
         report = self.replay()
         self.assertEqual(report['a']['status'], cmd.DIFFERENT)
-        self.assertEqual(report['a']['differences'], ['home_regulation_win_probability'])
+        self.assertEqual(report['a']['differences'], ['simulation.home_regulation_win_probability'])
         self.assertEqual(report['b']['status'], cmd.DIFFERENT)
         self.assertEqual(len(report['b']['differences']), 1)
-        self.assertIn('FARKLI · farklı alan 1: home_regulation_win_probability', cmd.render(report))
+        self.assertIn('FARKLI · farklı alan 1: simulation.home_regulation_win_probability', cmd.render(report))
 
     def test_missing_input_is_never_defaulted_and_the_other_simulation_still_runs(self):
-        self.commit(self.games[0], mutate=lambda p: p['history']['home'].pop('points_for_std'))
+        self.commit(self.games[0], mutate=lambda p: p.pop('intervals'))
         report = self.replay()
-        self.assertEqual(report['a'], dict(status=cmd.UNVERIFIABLE, reason='INPUT_MISSING:history.home.points_for_std'))
+        self.assertEqual(report['a'], dict(status=cmd.UNVERIFIABLE, reason='INPUT_MISSING:intervals'))
         self.assertEqual(report['b']['status'], cmd.MATCH)
-        self.assertIn('Simülasyon A · P05–P95: DOĞRULANAMADI · INPUT_MISSING:history.home.points_for_std',
+        self.assertIn('Kart çıktıları · P05–P95, kazanan (aynı simülasyondan): DOĞRULANAMADI · INPUT_MISSING:intervals',
                       cmd.render(report))
 
     def test_unrecorded_or_invalid_inputs(self):
         cases = {
             'SIMULATION_A_NOT_RECORDED': lambda p: p['prediction'].update(simulation=None),
-            'INPUT_INVALID:history.away.points_for_std': lambda p: p['history']['away'].update(points_for_std='10.4'),
-            'INPUT_MISSING:simulations': lambda p: p['prediction']['simulation'].pop('simulations'),
+            'INPUT_MISSING:winner': lambda p: p['prediction'].pop('winner'),
+            'SIMULATION_B_NOT_RECORDED': lambda p: p['prediction']['multilayer'].update(covariance_simulation=None),
         }
         for i, (reason, mutate) in enumerate(cases.items()):
             with self.subTest(reason=reason):
@@ -287,15 +284,15 @@ class ReplayTests(Harness):
                 report = self.replay()
                 self.assertEqual(report['a']['status'], status)
                 self.assertEqual(report['a'].get('reason'), reason)
-                self.assertEqual(report['a']['differences'], ['home_regulation_win_probability'])
+                self.assertEqual(report['a']['differences'], ['simulation.home_regulation_win_probability'])
                 self.assertEqual(report['b']['status'], cmd.MATCH)
                 text = cmd.render(report)
                 if reason:
-                    self.assertIn(f'Simülasyon A · P05–P95: DOĞRULANAMADI · {reason} · çıktı farkı 1 alan '
+                    self.assertIn(f'Kart çıktıları · P05–P95, kazanan (aynı simülasyondan): DOĞRULANAMADI · {reason} · çıktı farkı 1 alan '
                                   '(neden kod mu Python mı ayırt edilemez)', text)
                     self.assertNotIn('FARKLI · farklı alan', text)
                 else:
-                    self.assertIn('FARKLI · farklı alan 1: home_regulation_win_probability', text)
+                    self.assertIn('FARKLI · farklı alan 1: simulation.home_regulation_win_probability', text)
 
     def test_differences_walk_nested_values_and_types(self):
         self.assertEqual(cmd._differences({'a': [1, 2], 'b': {'c': 1.0}}, {'a': [1, 3], 'b': {'c': 1}}), ['a[1]', 'b.c'])
@@ -318,7 +315,7 @@ class TelegramTests(Harness):
         self.commit(self.games[0])
         text = self.run_command(['nba', self.fixture.upper()])
         self.assertIn('ZEYNAL | SİMÜLASYON TEKRAR ÜRETİMİ | NBA | salt okunur', text)
-        self.assertEqual(text.count('BİREBİR UYUMLU'), 3)          # A, B and the scope sentence
+        self.assertEqual(text.count('BİREBİR UYUMLU'), 3)          # card outputs, simulation and the scope sentence
         self.assertIn('Salt okunur: hiçbir kayıt yazılmadı, ağ isteği yapılmadı.', text)
         self.assertFalse(cmd._RUNNING.locked())
 

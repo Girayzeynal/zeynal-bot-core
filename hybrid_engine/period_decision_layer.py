@@ -6,12 +6,16 @@ opens SQLite. Missing injury/market inputs remain explicitly unverified.
 from __future__ import annotations
 
 from collections import Counter
-from math import sqrt
+from math import floor, sqrt
 import random
 from statistics import mean, pstdev
 
 PERIODS = ("1Q", "2Q", "3Q", "4Q")
 SCENARIOS = ("TEMEL_KONTROL", "DIRENIS_SON_TOP", "KOPARMA")
+# Faz 3.2: the one simulation every card output and the sealed intervals come from.
+QUANTILE_KEYS = ("p05", "p10", "p25", "p50", "p75", "p90", "p95")
+QUANTILE_LEVELS = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
+SINGLE_SIMULATION_SCOPE = "SINGLE_COUPLED_QUARTER_SIMULATION_WHOLE_POINTS"
 
 
 def _require_periods(values):
@@ -205,10 +209,59 @@ def _cross_team_pace(history):
 
 
 
+def _quantiles(values):
+    """Linear (type 7) sample quantiles, the method the sealed-interval contract names."""
+    ordered = sorted(values)
+    last = len(ordered) - 1
+    out = {}
+    for key, level in zip(QUANTILE_KEYS, QUANTILE_LEVELS):
+        position = last * level
+        low = floor(position)
+        high = min(low + 1, last)
+        out[key] = float(ordered[low] + (position - low) * (ordered[high] - ordered[low]))
+    return out
+
+
+def _distribution(samples, simulations):
+    """Winner [home, regulation tie, away] and the sealed interval record, from the same draws."""
+    home = [sum(hs) for hs, _ in samples]
+    away = [sum(ass) for _, ass in samples]
+    margin = [x - y for x, y in zip(home, away)]
+    winner = [sum(m > 0 for m in margin) / simulations, sum(m == 0 for m in margin) / simulations,
+              sum(m < 0 for m in margin) / simulations]
+    markets = {"TOTAL": [x + y for x, y in zip(home, away)], "HOME": home, "AWAY": away,
+               "MARGIN": margin, "HOME_HANDICAP": [-m for m in margin]}
+    for q in range(4):
+        markets[PERIODS[q]] = [hs[q] + ass[q] for hs, ass in samples]
+    for i, name in enumerate(("1H", "2H")):
+        markets[name] = [sum(hs[2*i:2*i+2]) + sum(ass[2*i:2*i+2]) for hs, ass in samples]
+    intervals = {"status": "RAW_MODEL_QUANTILES_NOT_CALIBRATED", "scope": "REGULATION_ONLY",
+                 "scenarios": simulations, "quantile_method": "LINEAR", "source": SINGLE_SIMULATION_SCOPE,
+                 "markets": {name: _quantiles(values) for name, values in markets.items()},
+                 "verified_coverage": None,
+                 "distinction": "NOMINAL_CENTRAL_MASS_IS_NOT_EMPIRICAL_COVERAGE_OR_MODEL_CONFIDENCE"}
+    return winner, intervals
+
+
+def single_simulation_view(sim):
+    """prediction.simulation for the cards: a read of covariance_simulation, nothing re-drawn."""
+    home, tie, away = sim["winner"]
+    return {"source": "multilayer.covariance_simulation", "model_scope": SINGLE_SIMULATION_SCOPE,
+            "simulations": sim["simulations"], "seed": sim["seed"],
+            "home_regulation_win_probability": home, "regulation_tie_probability": tie,
+            "away_regulation_win_probability": away,
+            "total_quantiles": {k: sim["intervals"]["markets"]["TOTAL"][k] for k in QUANTILE_KEYS},
+            "cross_team_pace_correlation": sim["cross_team_pace_correlation"]}
+
+
 def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vectors,
                           simulations=10000, seed=20261211, q4_foul_points=0.0,
                           garbage_time_points=0.0, cross_team_pace_correlation=0.0):
-    """Within-team quarter covariance; cross-team covariance is explicitly zero."""
+    """Within-team quarter covariance plus the shared game-tempo term (rank one, from data).
+
+    Faz 3.2: this is the single simulation. Quarter scores are whole points (rounded, floored
+    at zero), so regulation ties exist; scenarios, winner probabilities and every interval
+    are counted from these same draws."""
     h, a = _require_periods(home_quarters), _require_periods(away_quarters)
     if simulations < 100 or simulations > 100000:
         raise ValueError("SIMULATION_COUNT_OUT_OF_RANGE")
@@ -244,17 +297,17 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
     for _ in range(simulations):
         z = [rng.gauss(0.0, 1.0) for _ in range(8)]
         noise = [sum(chol[i][j] * z[j] for j in range(i+1)) for i in range(8)]
-        hs = [max(0.0, h[q] + noise[q]) for q in range(4)]
-        ass = [max(0.0, a[q] + noise[q+4]) for q in range(4)]
+        hs = [max(0, round(h[q] + noise[q])) for q in range(4)]
+        ass = [max(0, round(a[q] + noise[q+4])) for q in range(4)]
         # Explicitly disclosed scenario adjustments; defaults are neutral.
         total_margin = sum(hs) - sum(ass)
         # End-game fouling creates extra scoring opportunity for the trailing side.
-        if total_margin > 0:
+        if q4_foul_points and total_margin > 0:
             ass[3] += q4_foul_points
-        elif total_margin < 0:
+        elif q4_foul_points and total_margin < 0:
             hs[3] += q4_foul_points
         # Garbage-time bench possessions are isolated from the close-game path.
-        if abs(total_margin) >= 18:
+        if garbage_time_points and abs(total_margin) >= 18:
             if total_margin < 0:
                 hs[3] += garbage_time_points
             else:
@@ -277,6 +330,7 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
             scenario_counts[SCENARIOS[1]] += 1
         else:
             scenario_counts[SCENARIOS[2]] += 1
+    winner, intervals = _distribution(samples, simulations)
     # Period cumulative differential stream Δ1..Δ4.
     cumulative = []
     running = 0.0
@@ -292,6 +346,7 @@ def covariance_simulation(home_quarters, away_quarters, home_vectors, away_vecto
         "home_total": sum(home_avg), "away_total": sum(away_avg),
         "cumulative_margin": cumulative,
         "scenario_counts": dict(scenario_counts),
+        "winner": winner, "intervals": intervals, "whole_point_scores": True,
         "simulations": simulations, "seed": seed,
         "covariance_assumption": "CROSS_TEAM_PACE_COVARIANCE",
         "cross_team_pace_correlation": rho,
