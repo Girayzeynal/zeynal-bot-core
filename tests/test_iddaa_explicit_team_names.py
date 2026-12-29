@@ -25,8 +25,8 @@ class ExplicitIddaaNameTests(TestCase):
         emi.clear_cache()
         self.addCleanup(emi.clear_cache)
 
-    def ctx(self, home, away, source=None):
-        ctx = with_official_catalog(target(home, away, start=START, league='EUROCUP'),
+    def ctx(self, home, away, source=None, league='EUROCUP'):
+        ctx = with_official_catalog(target(home, away, start=START, league=league),
                                     fetcher=source or ClubSource(), clock=lambda: NOW)
         return ctx
 
@@ -49,7 +49,9 @@ class ExplicitIddaaNameTests(TestCase):
             ('EUROCUP', 'Neptunas K'): 'Neptunas Klaipeda',
             ('EUROCUP', 'BC Roma Spqr'): 'Roma Basketball',
             ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
-            ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade'})
+            ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade',
+            ('EUROLEAGUE', 'Asvel Villeurbanne'): 'LDLC ASVEL Villeurbanne',
+            ('EUROLEAGUE', 'Bayern Münih'): 'FC Bayern Munich'})
 
     def test_observed_bulletin_fixtures_now_match_with_the_verified_catalog(self):
         ctx = self.ctx(TOFAS, NAPOLI)
@@ -72,6 +74,19 @@ class ExplicitIddaaNameTests(TestCase):
                 self.assertFalse(matching(self.event(an, hn), ctx))                   # sides are not swapped
                 with patch.object(ib, '_IDDAA_OFFICIAL_KEYS', {}):
                     self.assertFalse(matching(self.event(hn, an), ctx))               # only the table resolves it
+
+    def test_euroleague_labels_observed_on_29_december_match_their_official_clubs(self):
+        pairs = [(('ASV', 'LDLC ASVEL Villeurbanne'), ('OLY', 'Olympiacos Piraeus'), 'Asvel Villeurbanne', 'Olympiacos'),
+                 (('MUN', 'FC Bayern Munich'), ('BES', 'Besiktas Istanbul'), 'Bayern Münih', 'Beşiktaş')]
+        for home, away, hn, an in pairs:
+            with self.subTest(home=hn):
+                ctx = self.ctx(home, away, league='EUROLEAGUE')
+                self.assertTrue(matching(self.event(hn, an), ctx))
+                self.assertFalse(matching(self.event(an, hn), ctx))
+                with patch.object(ib, '_IDDAA_OFFICIAL_KEYS', {}):
+                    self.assertFalse(matching(self.event(hn, an), ctx))
+                eurocup = self.ctx(home, away)                                    # league-scoped
+                self.assertFalse(matching(self.event(hn, an), eurocup))
 
     def test_the_roma_label_never_stands_in_for_the_other_roma_club(self):
         ctx = self.ctx(('BOS', 'BOSNA BH Telecom Sarajevo'), ('MRO', 'Maxima Roma'))
@@ -218,7 +233,8 @@ class AllLabelsSideTests(TestCase):
                     ('EUROCUP', 'Balkan Bot'): 'BLK', ('EUROCUP', 'San Pablo Burgos'): 'BGS',
                     ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOS', ('EUROCUP', 'Neptunas K'): 'KLA',
                     ('EUROCUP', 'BC Roma Spqr'): 'BCR',
-                    ('EUROLEAGUE', 'BC Dubai'): 'DUB', ('EUROLEAGUE', 'Kızıl Yıldız'): 'RED'}
+                    ('EUROLEAGUE', 'BC Dubai'): 'DUB', ('EUROLEAGUE', 'Kızıl Yıldız'): 'RED',
+                    ('EUROLEAGUE', 'Asvel Villeurbanne'): 'ASV', ('EUROLEAGUE', 'Bayern Münih'): 'MUN'}
         self.assertEqual(set(expected), set(IDDAA_OFFICIAL_NAMES))
         accepted = 0
         for (league, label), own in expected.items():
@@ -243,4 +259,4 @@ class AllLabelsSideTests(TestCase):
                 pair = ctx(wrong, foil)
                 self.assertFalse(matching(dict(d=START, hn=label, an=clubs[foil]), pair), (label, wrong))
                 self.assertFalse(matching(dict(d=START, hn=clubs[foil], an=label), ctx(foil, wrong)), (label, wrong))
-        self.assertEqual(accepted, 2 * (13 * 31 + 2 * 19))
+        self.assertEqual(accepted, 2 * (13 * 31 + 4 * 19))

@@ -322,6 +322,9 @@ IDDAA_OFFICIAL_NAMES = {
     ('EUROCUP', 'BC Roma Spqr'): 'Roma Basketball',
     ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
     ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade',
+    # Observed 29 Dec 2026 (/eslesme EUROLEAGUE).
+    ('EUROLEAGUE', 'Asvel Villeurbanne'): 'LDLC ASVEL Villeurbanne',
+    ('EUROLEAGUE', 'Bayern Münih'): 'FC Bayern Munich',
 }
 _IDDAA_OFFICIAL_KEYS = {(league, normalize_name(label)): official
                         for (league, label), official in IDDAA_OFFICIAL_NAMES.items()}
