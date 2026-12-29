@@ -276,6 +276,10 @@ class ArchiveTests(SealHarness):
         start = patch.dict(cg.FAZ4_PLAN_DEFAULTS, production_start_utc=0)
         start.start()
         self.addCleanup(start.stop)
+        # These tests cover the unregistered state; the real registration file is tested on its own.
+        unregistered = patch.object(fr, 'REGISTRATION_FILE', self.path.with_name('no_registration.json'))
+        unregistered.start()
+        self.addCleanup(unregistered.stop)
 
     def test_the_frozen_digest_is_read_without_writing_and_reported_with_the_guard_rule(self):
         self.commit(self.games[0])
