@@ -47,6 +47,7 @@ class ExplicitIddaaNameTests(TestCase):
             ('EUROCUP', 'San Pablo Burgos'): 'Recoletas Salud San Pablo Burgos',
             ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOSNA BH Telecom Sarajevo',
             ('EUROCUP', 'Neptunas K'): 'Neptunas Klaipeda',
+            ('EUROCUP', 'BC Roma Spqr'): 'Roma Basketball',
             ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
             ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade'})
 
@@ -62,18 +63,18 @@ class ExplicitIddaaNameTests(TestCase):
                  (('MAN', 'Kids&Us Manresa'), ('BLK', 'Balkan Botevgrad'), 'Manresa', 'Balkan Bot'),
                  (('RIG', 'Riga Zelli'), ('BGS', 'Recoletas Salud San Pablo Burgos'), 'Rigas Zelli', 'San Pablo Burgos'),
                  (('BOS', 'BOSNA BH Telecom Sarajevo'), NAPOLI, 'KK Bosna Royal Sarajevo', 'Napoli Basket'),
-                 (NAPOLI, ('KLA', 'Neptunas Klaipeda'), 'Napoli Basket', 'Neptunas K')]
+                 (NAPOLI, ('KLA', 'Neptunas Klaipeda'), 'Napoli Basket', 'Neptunas K'),
+                 (('BOS', 'BOSNA BH Telecom Sarajevo'), ('BCR', 'Roma Basketball'), 'KK Bosna Royal Sarajevo', 'BC Roma Spqr')]
         for home, away, hn, an in pairs:
-            with self.subTest(label=an if hn in ('Buducnost', 'Rostock Seawolves', 'Manresa', 'Rigas Zelli', 'Napoli Basket') else hn):
+            with self.subTest(home=hn, away=an):
                 ctx = self.ctx(home, away)
                 self.assertTrue(matching(self.event(hn, an), ctx))
                 self.assertFalse(matching(self.event(an, hn), ctx))                   # sides are not swapped
                 with patch.object(ib, '_IDDAA_OFFICIAL_KEYS', {}):
                     self.assertFalse(matching(self.event(hn, an), ctx))               # only the table resolves it
 
-    def test_the_unconfirmed_roma_label_is_not_resolved(self):
-        self.assertNotIn(('EUROCUP', 'BC Roma Spqr'), IDDAA_OFFICIAL_NAMES)
-        ctx = self.ctx(('BOS', 'BOSNA BH Telecom Sarajevo'), ('BCR', 'Roma Basketball'))
+    def test_the_roma_label_never_stands_in_for_the_other_roma_club(self):
+        ctx = self.ctx(('BOS', 'BOSNA BH Telecom Sarajevo'), ('MRO', 'Maxima Roma'))
         self.assertFalse(matching(self.event('KK Bosna Royal Sarajevo', 'BC Roma Spqr'), ctx))
 
     def test_before_the_table_these_labels_did_not_resolve(self):
@@ -216,6 +217,7 @@ class AllLabelsSideTests(TestCase):
                     ('EUROCUP', 'Aquila Basket Trento'): 'TRN', ('EUROCUP', 'Derthona Basket'): 'TRT',
                     ('EUROCUP', 'Balkan Bot'): 'BLK', ('EUROCUP', 'San Pablo Burgos'): 'BGS',
                     ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOS', ('EUROCUP', 'Neptunas K'): 'KLA',
+                    ('EUROCUP', 'BC Roma Spqr'): 'BCR',
                     ('EUROLEAGUE', 'BC Dubai'): 'DUB', ('EUROLEAGUE', 'Kızıl Yıldız'): 'RED'}
         self.assertEqual(set(expected), set(IDDAA_OFFICIAL_NAMES))
         accepted = 0
@@ -241,4 +243,4 @@ class AllLabelsSideTests(TestCase):
                 pair = ctx(wrong, foil)
                 self.assertFalse(matching(dict(d=START, hn=label, an=clubs[foil]), pair), (label, wrong))
                 self.assertFalse(matching(dict(d=START, hn=clubs[foil], an=label), ctx(foil, wrong)), (label, wrong))
-        self.assertEqual(accepted, 2 * (12 * 31 + 2 * 19))
+        self.assertEqual(accepted, 2 * (13 * 31 + 2 * 19))

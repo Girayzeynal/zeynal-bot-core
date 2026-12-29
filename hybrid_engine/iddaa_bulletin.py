@@ -311,14 +311,15 @@ IDDAA_OFFICIAL_NAMES = {
     ('EUROCUP', 'Hapoel Jerusalem'): 'Hapoel Midtown Jerusalem',
     ('EUROCUP', 'Olimp Ljubljana'): 'Cedevita Olimpija Ljubljana',
     ('EUROCUP', 'Reyer Venezia'): 'Umana Reyer Venice',
-    # Observed 29 Dec 2026 (/eslesme EUROCUP; iddaa.com program page). 'BC Roma Spqr' is not added:
-    # its official club has not been confirmed from the official fixture.
+    # Observed 29 Dec 2026 (/eslesme EUROCUP; iddaa.com program page). 'BC Roma Spqr' plays Bosna on
+    # 30 Dec while Maxima Roma plays on 29 Dec; the catalog's only other Roma club is Roma Basketball (BCR).
     ('EUROCUP', 'Aquila Basket Trento'): 'Dolomiti Energia Trento',
     ('EUROCUP', 'Derthona Basket'): 'Baglietto Derthona Tortona',
     ('EUROCUP', 'Balkan Bot'): 'Balkan Botevgrad',
     ('EUROCUP', 'San Pablo Burgos'): 'Recoletas Salud San Pablo Burgos',
     ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOSNA BH Telecom Sarajevo',
     ('EUROCUP', 'Neptunas K'): 'Neptunas Klaipeda',
+    ('EUROCUP', 'BC Roma Spqr'): 'Roma Basketball',
     ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
     ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade',
 }
