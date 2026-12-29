@@ -191,9 +191,11 @@ def shadow_walk_forward(records,plan,*,asof_utc):
 # production model. The V1 functions above keep their behaviour; nothing here fits live
 # parameters, changes a forecast, a label or the archive.
 #   * cohort = league x season x MODEL_DIGEST; leagues are never pooled.
-#   * U (fit) = the first FIT_RECORDS valid settled records of a league, in settlement order
-#     (label_available_utc, then fixture_id). New settlements are always later, so U never
-#     changes once it holds FIT_RECORDS records. U closes at its last record's settlement time.
+#   * U (fit) = the FIT_RECORDS valid records of a league with the earliest prediction time
+#     (prediction_utc = the seal's prediction_generated_at_utc; ties by fixture_id, then snapshot).
+#     The settlement time is used only to decide whether a record is settled: U closes when all
+#     of its members are settled, at the latest member's settlement time. Until then an earlier
+#     prediction that is still pending keeps U open, so a closed U never changes.
 #   * D (disjoint audit) = records predicted after both the plan registration and U's closure.
 #     A D record never enters U; records that are in neither are counted as the gap.
 #   * The Dirichlet candidate is fitted from U only; a cell needs MINIMUM_CELL_FIT U records.
@@ -270,14 +272,16 @@ def faz4_split(records,plan,*,asof_utc):
             settled=_faz4_validate(r,asof_utc);old=first.get(r['fixture_id'])
             if old is None or (r['prediction_utc'],r['snapshot_sha256'])<(old[0]['prediction_utc'],old[0]['snapshot_sha256']):
                 first[r['fixture_id']]=(r,settled)
-        settled=sorted((r for r,s in first.values() if s),key=lambda r:(r['label_available_utc'],r['fixture_id']))
-        fit=settled[:p['fit_records']]
-        closed=len(fit)==p['fit_records'];closed_at=fit[-1]['label_available_utc'] if closed else None
+        ordered=sorted(first.values(),key=lambda x:(x[0]['prediction_utc'],x[0]['fixture_id'],x[0]['snapshot_sha256']))
+        members=ordered[:p['fit_records']];fit=[r for r,_ in members]
+        fit_pending=sum(1 for _,s in members if not s)
+        closed=len(members)==p['fit_records'] and not fit_pending
+        closed_at=max(r['label_available_utc'] for r in fit) if closed else None
         start=None if not closed else max(p['registered_at_utc'],closed_at)
         fit_ids={r['fixture_id'] for r in fit}
         audit=[(r,s) for r,s in first.values() if start is not None and r['prediction_utc']>start]
         gap=[r for r,s in first.values() if r['fixture_id'] not in fit_ids and not (start is not None and r['prediction_utc']>start)]
-        out[league]=dict(fit=fit,fit_closed=closed,fit_closed_at_utc=closed_at,audit_start_after_utc=start,
+        out[league]=dict(fit=fit,fit_pending=fit_pending,fit_closed=closed,fit_closed_at_utc=closed_at,audit_start_after_utc=start,
             audit_settled=sorted((r for r,s in audit if s),key=lambda r:(r['prediction_utc'],r['fixture_id'])),
             audit_pending=sum(1 for _,s in audit if not s),gap=len(gap),
             fit_before_plan=sum(1 for r in fit if r['prediction_utc']<=p['registered_at_utc']))
@@ -376,7 +380,8 @@ def faz4_review(records,plan,*,asof_utc):
     for league in p['leagues']:
         s=split[league];audit=s['audit_settled']
         item=dict(league=league,season=p['season'],model_digest=p['model_digest'],
-            fit=dict(records=len(s['fit']),required=p['fit_records'],closed=s['fit_closed'],closed_at_utc=s['fit_closed_at_utc'],
+            fit=dict(records=len(s['fit']),pending=s['fit_pending'],required=p['fit_records'],closed=s['fit_closed'],
+                     closed_at_utc=s['fit_closed_at_utc'],
                      before_plan_registration=s['fit_before_plan'],after_plan_registration=len(s['fit'])-s['fit_before_plan']),
             audit=dict(start_after_utc=s['audit_start_after_utc'],settled=len(audit),pending=s['audit_pending'],
                        day_clusters=len({(r['tipoff_utc']+10800)//86400 for r in audit}),

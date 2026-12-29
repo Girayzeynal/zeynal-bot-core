@@ -66,22 +66,43 @@ class SplitTests(TestCase):
         self.assertEqual(len(a['fit']) + len(a['audit_settled']) + a['audit_pending'] + a['gap'], 300)
         self.assertEqual(a['fit_before_plan'], 100)
 
-    def test_fit_follows_settlement_order_not_prediction_order(self):
+    def test_fit_is_chosen_by_prediction_time_and_a_pending_member_keeps_it_open(self):
         plan = plan_at(START + 10)
         rows = [record(0, label_delay=500 * 3600)] + [record(i) for i in range(1, 101)]   # first predicted, last settled
-        with patch('time.time', return_value=START + 10 ** 7):
-            s = cg.faz4_split(rows, plan, asof_utc=START + 10 ** 7)['NBA']
-        self.assertNotIn('NBA-0', [r['fixture_id'] for r in s['fit']])
-        self.assertEqual((len(s['fit']), s['gap']), (100, 1))
+        before, after = START + 300 * 3600, START + 600 * 3600
+        with patch('time.time', return_value=after):
+            open_ = cg.faz4_split(rows, plan, asof_utc=before)['NBA']
+            closed = cg.faz4_split(rows, plan, asof_utc=after)['NBA']
+        ids = lambda xs: [r['fixture_id'] for r in xs]
+        self.assertEqual(ids(open_['fit']), ids(closed['fit']))            # membership does not wait for settlement
+        self.assertIn('NBA-0', ids(closed['fit']))
+        self.assertNotIn('NBA-100', ids(closed['fit']))
+        self.assertEqual((open_['fit_closed'], open_['fit_pending'], open_['audit_start_after_utc']), (False, 1, None))
+        self.assertEqual((closed['fit_closed'], closed['fit_pending']), (True, 0))
+        self.assertEqual(closed['fit_closed_at_utc'], rows[0]['label_available_utc'])   # the latest member's settlement
+
+    def test_equal_prediction_times_are_ordered_by_fixture_id_whatever_the_input_order(self):
+        plan = plan_at(START + 10)
+        rows = [record(i) for i in range(101)]
+        for key in ('prediction_utc', 'inputs_available_max_utc', 'model_fit_cutoff_utc'):   # NBA-99 and NBA-100 tie
+            rows[100][key] = rows[99][key]
+        with patch('time.time', return_value=START + 10 ** 6):
+            a = cg.faz4_split(rows, plan, asof_utc=START + 10 ** 6)['NBA']['fit']
+            b = cg.faz4_split(list(reversed(rows)), plan, asof_utc=START + 10 ** 6)['NBA']['fit']
+        ids = lambda xs: [r['fixture_id'] for r in xs]
+        self.assertEqual(ids(a), ids(b))
+        self.assertIn('NBA-100', ids(a))                                   # 'NBA-100' < 'NBA-99'
+        self.assertNotIn('NBA-99', ids(a))
 
     def test_leagues_digests_and_pending_records_are_kept_apart(self):
         plan = plan_at(START + 10)
         rows = [record(i) for i in range(5)] + [record(i, league='EUROLEAGUE') for i in range(3)]
         rows += [record(50, model_digest='b' * 64), record(60, label=False), record(70, label_delay=10 ** 7)]
         s = cg.faz4_split(rows, plan, asof_utc=START + 10 ** 6)
-        self.assertEqual((len(s['NBA']['fit']), len(s['EUROLEAGUE']['fit']), len(s['EUROCUP']['fit'])), (5, 3, 0))
+        self.assertEqual((len(s['NBA']['fit']), len(s['EUROLEAGUE']['fit']), len(s['EUROCUP']['fit'])), (7, 3, 0))
         self.assertFalse(s['NBA']['fit_closed'])
-        self.assertEqual(s['NBA']['gap'], 2)                               # unlabelled, and labelled after asof
+        self.assertEqual(s['NBA']['fit_pending'], 2)                       # unlabelled, and labelled after asof
+        self.assertEqual(s['NBA']['gap'], 0)
         self.assertIsNone(s['NBA']['audit_start_after_utc'])
 
     def test_a_record_that_saw_its_own_game_or_later_inputs_is_refused(self):
