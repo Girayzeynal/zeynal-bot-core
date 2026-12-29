@@ -47,6 +47,7 @@ PRODUCTION_COMMANDS = [  # production_parity.install, in registration order
     ("cekirdek_koruma", "hybrid_engine.core_guard_command.telegram_command"),
     ("simulasyon_dogrula", "hybrid_engine.simulation_replay_command.telegram_command"),
     ("sure_olcumu", "hybrid_engine.analysis_timing_command.telegram_command"),
+    ("kalibrasyon", "hybrid_engine.faz4_reader.telegram_command"),
     ("help", PP + ".help_command"),
     ("history", PP + ".history_command"),
     ("result", PP + ".result_command"),
@@ -79,7 +80,7 @@ ARGS = {"analyze": ANALYZE, "accuracy": "NBA", "compare": "NBA 401000123", "nba"
         "history": "NBA", "result": "NBA 401000123", "predictions": "NBA", "results": "NBA",
         "arsiv_envanteri": "NBA", "simulasyon_dogrula": "NBA 401000123", "test": "runtime",
         "injurynews": "EUROLEAGUE Real Madrid vs Barcelona", "sourceplayers": "EUROLEAGUE 2026/2027 ZAL PAN",
-        "eslesme": "EUROLEAGUE", "sonuclari_guncelle": "NBA", "cekirdek_koruma": "kontrol", "sure_olcumu": "NBA",
+        "eslesme": "EUROLEAGUE", "sonuclari_guncelle": "NBA", "cekirdek_koruma": "kontrol", "sure_olcumu": "NBA", "kalibrasyon": "NBA",
         "models": "NBA 401000123", "results": "all"}
 
 

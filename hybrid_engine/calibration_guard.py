@@ -285,7 +285,17 @@ def _faz4_validate(r,asof_utc):
 
 def faz4_split(records,plan,*,asof_utc):
     """Per league: U, D (settled and pending), the gap and cancelled records; deterministic at any later asof."""
-    plan.validate();p=plan.payload;out={}
+    plan.validate()
+    return _faz4_split(records,plan.payload,plan.payload['registered_at_utc'],asof_utc)
+
+
+def faz4_fit_status(records,*,asof_utc):
+    """U alone, before any plan is registered: the same rule, and D is not defined (no registration time)."""
+    return _faz4_split(records,FAZ4_PLAN_DEFAULTS,None,asof_utc)
+
+
+def _faz4_split(records,p,registered_at,asof_utc):
+    out={}
     for league in p['leagues']:
         rows=[r for r in records if r['league']==league and r['season']==p['season'] and r['model_digest']==p['model_digest']
               and r['prediction_utc']>=p['production_start_utc']]
@@ -301,14 +311,14 @@ def faz4_split(records,plan,*,asof_utc):
         fit_pending=sum(1 for _,s in members if s!='FINAL')
         closed=len(members)==p['fit_records'] and not fit_pending
         closed_at=max(r['label_available_utc'] for r in fit) if closed else None
-        start=None if not closed else max(p['registered_at_utc'],closed_at)
+        start=None if not closed or registered_at is None else max(registered_at,closed_at)
         fit_ids={r['fixture_id'] for r in fit}
         audit=[(r,s) for r,s in ordered if start is not None and r['prediction_utc']>start]
         gap=[r for r,s in ordered if r['fixture_id'] not in fit_ids and not (start is not None and r['prediction_utc']>start)]
         out[league]=dict(fit=fit,fit_pending=fit_pending,fit_closed=closed,fit_closed_at_utc=closed_at,audit_start_after_utc=start,
             audit_settled=sorted((r for r,s in audit if s=='FINAL'),key=lambda r:(r['prediction_utc'],r['fixture_id'])),
             audit_pending=sum(1 for _,s in audit if s!='FINAL'),gap=len(gap),cancelled=len(cancelled),
-            fit_before_plan=sum(1 for r in fit if r['prediction_utc']<=p['registered_at_utc']))
+            fit_before_plan=None if registered_at is None else sum(1 for r in fit if r['prediction_utc']<=registered_at))
     return out
 
 

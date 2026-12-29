@@ -423,6 +423,8 @@ def install(app):
     app.add_handler(simulation_replay_handler())
     from hybrid_engine.analysis_timing_command import command_handler as analysis_timing_handler
     app.add_handler(analysis_timing_handler())
+    from hybrid_engine.faz4_reader import command_handler as faz4_handler
+    app.add_handler(faz4_handler())
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("result", result_command))
