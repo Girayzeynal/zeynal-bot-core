@@ -184,3 +184,222 @@ def shadow_walk_forward(records,plan,*,asof_utc):
         groups=reports,automatic_model_update=False,score_and_interval_models_changed=False,
         deployment_decision='NO_GO_EXPLICIT_RELEASE_APPROVAL_REQUIRED',explicit_approval_present=False,
         candidate_sha256=digest(dict(plan=plan.sha256,reports=reports)))
+
+
+# ---------------------------------------------------------------------------
+# Faz 4 (plan approved 29.12.2026 17:19): strict fit / disjoint-audit split for the frozen
+# production model. The V1 functions above keep their behaviour; nothing here fits live
+# parameters, changes a forecast, a label or the archive.
+#   * cohort = league x season x MODEL_DIGEST; leagues are never pooled.
+#   * U (fit) = the first FIT_RECORDS valid settled records of a league, in settlement order
+#     (label_available_utc, then fixture_id). New settlements are always later, so U never
+#     changes once it holds FIT_RECORDS records. U closes at its last record's settlement time.
+#   * D (disjoint audit) = records predicted after both the plan registration and U's closure.
+#     A D record never enters U; records that are in neither are counted as the gap.
+#   * The Dirichlet candidate is fitted from U only; a cell needs MINIMUM_CELL_FIT U records.
+#     Thin cells are never merged and the threshold is never lowered: their D records carry
+#     no candidate and are counted.
+#   * TOTAL intervals are reported only (coverage, interval score, PIT); no acceptance rule.
+# ---------------------------------------------------------------------------
+FAZ4_PLAN_DEFAULTS=dict(format='FAZ4_CALIBRATION_PLAN_V2',candidate_version='SHADOW_DIRICHLET_RELIABILITY_V1',
+    model_digest='954b2082243695956aeb41acfbd81d30e1d560d0e56e19f3372e8de7888713d2',
+    production_start_utc=1798535400,leagues=['NBA','EUROLEAGUE','EUROCUP'],season='2026/2027',
+    scope='REGULAR_SEASON_REGULATION_ONLY',split='STRICT_FIT_THEN_DISJOINT_AUDIT',
+    fit_records=100,minimum_oos_audit=100,minimum_day_clusters=8,minimum_cell_fit=30,
+    checkpoints=[100,250,500],dirichlet_prior_per_class=1.,probability_bins=10,
+    minimum_brier_advantage=.01,maximum_log_loss_difference=0.,family_size=66,
+    bootstrap_iterations=100000,seed=20261113,
+    brier_definition='MEAN_SUM_OF_THREE_SQUARED_CLASS_ERRORS_RANGE_0_TO_2',
+    interval_bands=[['P25_P75','p25','p75',.5],['P10_P90','p10','p90',.8],['P05_P95','p05','p95',.9]],
+    pit_levels=['p05','p10','p25','p50','p75','p90','p95'],pit_masses=[.05,.05,.15,.25,.25,.15,.05,.05],
+    interval_bootstrap_iterations=2000,total_interval_acceptance=None,
+    automatic_refit=False,automatic_promotion=False)
+
+
+@dataclass(frozen=True)
+class Faz4Plan:
+    payload:dict
+    sha256:str
+
+    @classmethod
+    def register(cls,*,registered_at_utc=None):
+        now=int(time.time());stamp=now if registered_at_utc is None else registered_at_utc
+        if type(stamp) is not int or stamp!=now or stamp<=0:raise ValueError('ACTUAL_PLAN_REGISTRATION_CLOCK_REQUIRED')
+        p=dict(FAZ4_PLAN_DEFAULTS,registered_at_utc=stamp,implementation_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+        return cls(p,digest(p))
+
+    def validate(self):
+        if digest(self.payload)!=self.sha256 or any(self.payload.get(k)!=v for k,v in FAZ4_PLAN_DEFAULTS.items()):
+            raise ValueError('PREDECLARED_PLAN_POLICY_MUTATED')
+        if type(self.payload.get('registered_at_utc')) is not int or not 0<self.payload['registered_at_utc']<=int(time.time()):
+            raise ValueError('PLAN_REGISTRATION_CLOCK_INVALID')
+        if self.payload.get('implementation_sha256')!=hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
+            raise ValueError('PREDECLARED_CALIBRATION_IMPLEMENTATION_CHANGED')
+
+
+def _faz4_validate(r,asof_utc):
+    """True for a settled record, False for a pending one; raises on any invalid or leaking record."""
+    p=np.asarray(r['probabilities'],dtype=float)
+    if p.shape!=(3,) or not np.isfinite(p).all() or np.any(p<0) or np.any(p>1) or abs(p.sum()-1)>1e-8:
+        raise ValueError('VALID_RAW_THREE_CLASS_OBSERVATION_REQUIRED')
+    q=r['total_quantiles'];levels=FAZ4_PLAN_DEFAULTS['pit_levels']
+    values=[q.get(k) for k in levels] if isinstance(q,dict) else []
+    if len(values)!=7 or not all(type(v) in (int,float) and math.isfinite(v) for v in values) or values!=sorted(values):
+        raise ValueError('ORDERED_SEVEN_TOTAL_QUANTILES_REQUIRED')
+    if (any(type(r[k]) is not int for k in ('inputs_available_max_utc','prediction_utc','tipoff_utc','model_fit_cutoff_utc')) or
+        not 0<r['inputs_available_max_utc']<=r['prediction_utc']<r['tipoff_utc'] or r['model_fit_cutoff_utc']>r['prediction_utc'] or
+        r['fixture_id'] in r['model_training_ids'] or r['data_class'] not in ('REAL_CAPTURED_PREMATCH','SYNTHETIC_TEST')):
+        raise ValueError('STRICT_PREMATCH_OOS_OBSERVATION_REQUIRED')
+    label=r.get('label_available_utc')
+    if label is None or label>asof_utc:
+        return False
+    if (type(label) is not int or label<=r['tipoff_utc'] or type(r['outcome']) is not int or r['outcome'] not in (0,1,2) or
+        type(r['actual_total']) is not int or r['actual_total']<0):
+        raise ValueError('VERIFIED_REGULATION_OUTCOME_REQUIRED')
+    return True
+
+
+def faz4_split(records,plan,*,asof_utc):
+    """Per league: U, D (settled and pending) and the gap; deterministic at any later asof."""
+    plan.validate();p=plan.payload;out={}
+    for league in p['leagues']:
+        rows=[r for r in records if r['league']==league and r['season']==p['season'] and r['model_digest']==p['model_digest']
+              and r['prediction_utc']>=p['production_start_utc']]
+        first={}
+        for r in rows:            # first-issued per fixture: a later variant never replaces it
+            settled=_faz4_validate(r,asof_utc);old=first.get(r['fixture_id'])
+            if old is None or (r['prediction_utc'],r['snapshot_sha256'])<(old[0]['prediction_utc'],old[0]['snapshot_sha256']):
+                first[r['fixture_id']]=(r,settled)
+        settled=sorted((r for r,s in first.values() if s),key=lambda r:(r['label_available_utc'],r['fixture_id']))
+        fit=settled[:p['fit_records']]
+        closed=len(fit)==p['fit_records'];closed_at=fit[-1]['label_available_utc'] if closed else None
+        start=None if not closed else max(p['registered_at_utc'],closed_at)
+        fit_ids={r['fixture_id'] for r in fit}
+        audit=[(r,s) for r,s in first.values() if start is not None and r['prediction_utc']>start]
+        gap=[r for r,s in first.values() if r['fixture_id'] not in fit_ids and not (start is not None and r['prediction_utc']>start)]
+        out[league]=dict(fit=fit,fit_closed=closed,fit_closed_at_utc=closed_at,audit_start_after_utc=start,
+            audit_settled=sorted((r for r,s in audit if s),key=lambda r:(r['prediction_utc'],r['fixture_id'])),
+            audit_pending=sum(1 for _,s in audit if not s),gap=len(gap),
+            fit_before_plan=sum(1 for r in fit if r['prediction_utc']<=p['registered_at_utc']))
+    return out
+
+
+def _cell(probabilities):
+    return int(np.argmax(probabilities)),min(9,int(max(probabilities)*10))
+
+
+def _candidate_map(fit,plan):
+    p=plan.payload;cells={}
+    for r in fit:cells.setdefault(_cell(r['probabilities']),[]).append(r)
+    out={}
+    for cell,rows in cells.items():
+        if len(rows)>=p['minimum_cell_fit']:        # thin cells: no merge, no lower threshold, no candidate
+            counts=np.bincount([r['outcome'] for r in rows],minlength=3)+p['dirichlet_prior_per_class']
+            out[cell]=(counts/counts.sum()).tolist()
+    return out
+
+
+def class_reliability(probabilities,outcomes):
+    """One-vs-rest per class, ten equal-width bins; a value on a boundary goes to the upper bin."""
+    from hybrid_engine.markets import wilson
+    out={}
+    for j,label in enumerate(('home','regulation_tie','away')):
+        bins=[]
+        for i in range(10):
+            idx=[k for k,p in enumerate(probabilities) if min(9,int(p[j]*10))==i]
+            hits=sum(outcomes[k]==j for k in idx);n=len(idx)
+            bins.append(dict(bin=i,low=i/10,high=(i+1)/10,n=n,sufficient=n>=10,
+                mean_probability=None if not n else float(np.mean([probabilities[k][j] for k in idx])),
+                observed_rate=None if not n else hits/n,wilson_95=None if not n else wilson(hits,n)))
+        out[label]=bins
+    return out
+
+
+def class_cox(probabilities,outcomes):
+    """y ~ a + b logit(p) per class (one-vs-rest); only with n >= 50 and >= 10 of each outcome."""
+    out={}
+    for j,label in enumerate(('home','regulation_tie','away')):
+        y=np.array([float(o==j) for o in outcomes]);n=len(y);pos=int(y.sum())
+        if n<50 or pos<10 or n-pos<10:
+            out[label]=dict(status='NOT_COMPUTED',n=n,positives=pos);continue
+        x=np.log(np.clip([p[j] for p in probabilities],1e-6,1-1e-6)/(1-np.clip([p[j] for p in probabilities],1e-6,1-1e-6)))
+        X=np.column_stack([np.ones(n),x]);beta=np.zeros(2)
+        for _ in range(50):                          # Newton-Raphson logistic fit
+            mu=1/(1+np.exp(-X@beta));w=mu*(1-mu)
+            step=np.linalg.solve(X.T@(X*w[:,None])+1e-9*np.eye(2),X.T@(y-mu));beta+=step
+            if np.max(np.abs(step))<1e-10:break
+        out[label]=dict(status='COMPUTED',n=n,positives=pos,intercept=float(beta[0]),slope=float(beta[1]))
+    return out
+
+
+def pit_shares(actual,quantiles):
+    """Eight PIT intervals from seven quantiles; a value equal to quantiles is split over the touching intervals."""
+    q=[quantiles[k] for k in FAZ4_PLAN_DEFAULTS['pit_levels']];shares=[0.]*8
+    equal=[i for i,v in enumerate(q) if v==actual]
+    if not equal:
+        shares[sum(v<actual for v in q)]=1.
+    else:
+        touching=list(range(equal[0],equal[-1]+2))
+        for i in touching:shares[i]=1/len(touching)
+    return shares
+
+
+def total_interval_report(rows,plan):
+    """Coverage, interval score and PIT of the TOTAL intervals: report only, never an acceptance rule."""
+    from hybrid_engine.markets import wilson
+    p=plan.payload;n=len(rows)
+    if not n:return dict(status='INSUFFICIENT_DATA',n=0,acceptance=None)
+    days=sorted({(r['tipoff_utc']+10800)//86400 for r in rows})
+    groups=[np.flatnonzero([(r['tipoff_utc']+10800)//86400==d for r in rows]) for d in days]
+    rng=np.random.default_rng(p['seed']);picks=[np.concatenate([groups[j] for j in rng.integers(0,len(groups),len(groups))])
+                                                 for _ in range(p['interval_bootstrap_iterations'])]
+    bands={}
+    for name,lo,hi,mass in p['interval_bands']:
+        alpha=1-mass
+        hit=np.array([float(r['total_quantiles'][lo]<=r['actual_total']<=r['total_quantiles'][hi]) for r in rows])
+        score=np.array([r['total_quantiles'][hi]-r['total_quantiles'][lo]
+                        +2/alpha*max(0.,r['total_quantiles'][lo]-r['actual_total'])
+                        +2/alpha*max(0.,r['actual_total']-r['total_quantiles'][hi]) for r in rows])
+        boot=lambda v:np.quantile([v[idx].mean() for idx in picks],[.025,.975]).tolist()
+        bands[name]=dict(nominal_mass=mass,alpha=round(alpha,10),coverage=float(hit.mean()),hits=int(hit.sum()),
+            wilson_95=wilson(int(hit.sum()),n),coverage_day_cluster_95=boot(hit),
+            mean_interval_score=float(score.mean()),interval_score_day_cluster_95=boot(score))
+    pit=np.array([pit_shares(r['actual_total'],r['total_quantiles']) for r in rows]).sum(axis=0)
+    return dict(status='DESCRIPTIVE_REPORT_ONLY',n=n,day_clusters=len(days),acceptance=None,bands=bands,
+        pit=[dict(interval=i,nominal_mass=m,observed_share=float(pit[i]/n),observed_minus_nominal=float(pit[i]/n-m),
+                  wilson_95=wilson(float(pit[i]),n)) for i,m in enumerate(p['pit_masses'])])
+
+
+def faz4_review(records,plan,*,asof_utc):
+    """Per league: the strict split, raw-model metrics on D, the U-fitted candidate on D, TOTAL interval report."""
+    plan.validate();p=plan.payload;split=faz4_split(records,plan,asof_utc=asof_utc);leagues=[]
+    for league in p['leagues']:
+        s=split[league];audit=s['audit_settled']
+        item=dict(league=league,season=p['season'],model_digest=p['model_digest'],
+            fit=dict(records=len(s['fit']),required=p['fit_records'],closed=s['fit_closed'],closed_at_utc=s['fit_closed_at_utc'],
+                     before_plan_registration=s['fit_before_plan'],after_plan_registration=len(s['fit'])-s['fit_before_plan']),
+            audit=dict(start_after_utc=s['audit_start_after_utc'],settled=len(audit),pending=s['audit_pending'],
+                       day_clusters=len({(r['tipoff_utc']+10800)//86400 for r in audit}),
+                       reached_review_checkpoints=[c for c in p['checkpoints'] if len(audit)>=c]),
+            gap_records=s['gap'],calibration_status='NOT_CALIBRATED',automatic_refit=False,automatic_promotion=False,
+            predeclared_thresholds_met=False,eligible_for_explicit_user_review=False)
+        if audit:
+            probs=[r['probabilities'] for r in audit];ys=[r['outcome'] for r in audit]
+            item['raw']=dict(probability_metrics(probs,ys),reliability=class_reliability(probs,ys),cox=class_cox(probs,ys))
+            item['raw'].pop('home_or_under_calibration',None)
+            cells=_candidate_map(s['fit'],plan) if s['fit_closed'] else {}
+            evaluated=[dict(fixture_id=r['fixture_id'],tipoff_utc=r['tipoff_utc'],raw=r['probabilities'],
+                            candidate=cells[_cell(r['probabilities'])],outcome=r['outcome'])
+                       for r in audit if _cell(r['probabilities']) in cells]
+            uncertainty=paired_uncertainty(evaluated,plan)
+            met=bool(uncertainty['interval'] and uncertainty['difference'][0]<=-p['minimum_brier_advantage'] and
+                     uncertainty['interval']['brier'][1]<0 and uncertainty['interval']['log_loss'][1]<=p['maximum_log_loss_difference'])
+            real=all(r['data_class']=='REAL_CAPTURED_PREMATCH' for r in s['fit']+audit)
+            item.update(candidate=dict(cells_with_candidate=sorted([list(c) for c in cells]),audit_with_candidate=len(evaluated),
+                                       audit_without_candidate=len(audit)-len(evaluated),uncertainty=uncertainty),
+                        predeclared_thresholds_met=met,eligible_for_explicit_user_review=met and real)
+            item['total_intervals']=total_interval_report(audit,plan)
+        leagues.append(item)
+    return dict(format='FAZ4_CALIBRATION_REVIEW_V2',plan_sha256=plan.sha256,leagues=leagues,
+        unit='FIXTURE_WITHIN_LEAGUE_SEASON_AND_MODEL_DIGEST',calibration_applied_to_forecasts=False,
+        automatic_model_update=False,deployment_decision='NO_GO_EXPLICIT_RELEASE_APPROVAL_REQUIRED',confidence_index=None)
