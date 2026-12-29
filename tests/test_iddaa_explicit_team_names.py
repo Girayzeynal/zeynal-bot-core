@@ -41,6 +41,12 @@ class ExplicitIddaaNameTests(TestCase):
             ('EUROCUP', 'Hapoel Jerusalem'): 'Hapoel Midtown Jerusalem',
             ('EUROCUP', 'Olimp Ljubljana'): 'Cedevita Olimpija Ljubljana',
             ('EUROCUP', 'Reyer Venezia'): 'Umana Reyer Venice',
+            ('EUROCUP', 'Aquila Basket Trento'): 'Dolomiti Energia Trento',
+            ('EUROCUP', 'Derthona Basket'): 'Baglietto Derthona Tortona',
+            ('EUROCUP', 'Balkan Bot'): 'Balkan Botevgrad',
+            ('EUROCUP', 'San Pablo Burgos'): 'Recoletas Salud San Pablo Burgos',
+            ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOSNA BH Telecom Sarajevo',
+            ('EUROCUP', 'Neptunas K'): 'Neptunas Klaipeda',
             ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
             ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade'})
 
@@ -49,6 +55,26 @@ class ExplicitIddaaNameTests(TestCase):
         self.assertEqual(ctx['current_team_identity']['status'], 'OFFICIAL_CURRENT_TEAM_CATALOG_VERIFIED')
         self.assertTrue(matching(self.event('Tofaş', 'Napoli Basket'), ctx))
         self.assertTrue(matching(self.event('BC Siauliai', 'Türk Telekom'), self.ctx(SIAULIAI, TTK)))
+
+    def test_labels_observed_on_29_december_match_their_official_clubs(self):
+        pairs = [(('BUD', 'Buducnost VOLI Podgorica'), ('TRN', 'Dolomiti Energia Trento'), 'Buducnost', 'Aquila Basket Trento'),
+                 (('RTK', 'Rostock Seawolves'), ('TRT', 'Baglietto Derthona Tortona'), 'Rostock Seawolves', 'Derthona Basket'),
+                 (('MAN', 'Kids&Us Manresa'), ('BLK', 'Balkan Botevgrad'), 'Manresa', 'Balkan Bot'),
+                 (('RIG', 'Riga Zelli'), ('BGS', 'Recoletas Salud San Pablo Burgos'), 'Rigas Zelli', 'San Pablo Burgos'),
+                 (('BOS', 'BOSNA BH Telecom Sarajevo'), NAPOLI, 'KK Bosna Royal Sarajevo', 'Napoli Basket'),
+                 (NAPOLI, ('KLA', 'Neptunas Klaipeda'), 'Napoli Basket', 'Neptunas K')]
+        for home, away, hn, an in pairs:
+            with self.subTest(label=an if hn in ('Buducnost', 'Rostock Seawolves', 'Manresa', 'Rigas Zelli', 'Napoli Basket') else hn):
+                ctx = self.ctx(home, away)
+                self.assertTrue(matching(self.event(hn, an), ctx))
+                self.assertFalse(matching(self.event(an, hn), ctx))                   # sides are not swapped
+                with patch.object(ib, '_IDDAA_OFFICIAL_KEYS', {}):
+                    self.assertFalse(matching(self.event(hn, an), ctx))               # only the table resolves it
+
+    def test_the_unconfirmed_roma_label_is_not_resolved(self):
+        self.assertNotIn(('EUROCUP', 'BC Roma Spqr'), IDDAA_OFFICIAL_NAMES)
+        ctx = self.ctx(('BOS', 'BOSNA BH Telecom Sarajevo'), ('BCR', 'Roma Basketball'))
+        self.assertFalse(matching(self.event('KK Bosna Royal Sarajevo', 'BC Roma Spqr'), ctx))
 
     def test_before_the_table_these_labels_did_not_resolve(self):
         ctx = self.ctx(TOFAS, NAPOLI)
@@ -187,6 +213,9 @@ class AllLabelsSideTests(TestCase):
         expected = {('EUROCUP', 'Napoli Basket'): 'NAP', ('EUROCUP', 'BC Siauliai'): 'SIA',
                     ('EUROCUP', 'Rigas Zelli'): 'RIG', ('EUROCUP', 'Hapoel Jerusalem'): 'JER',
                     ('EUROCUP', 'Olimp Ljubljana'): 'LJU', ('EUROCUP', 'Reyer Venezia'): 'VNC',
+                    ('EUROCUP', 'Aquila Basket Trento'): 'TRN', ('EUROCUP', 'Derthona Basket'): 'TRT',
+                    ('EUROCUP', 'Balkan Bot'): 'BLK', ('EUROCUP', 'San Pablo Burgos'): 'BGS',
+                    ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOS', ('EUROCUP', 'Neptunas K'): 'KLA',
                     ('EUROLEAGUE', 'BC Dubai'): 'DUB', ('EUROLEAGUE', 'Kızıl Yıldız'): 'RED'}
         self.assertEqual(set(expected), set(IDDAA_OFFICIAL_NAMES))
         accepted = 0
@@ -212,4 +241,4 @@ class AllLabelsSideTests(TestCase):
                 pair = ctx(wrong, foil)
                 self.assertFalse(matching(dict(d=START, hn=label, an=clubs[foil]), pair), (label, wrong))
                 self.assertFalse(matching(dict(d=START, hn=clubs[foil], an=label), ctx(foil, wrong)), (label, wrong))
-        self.assertEqual(accepted, 2 * (6 * 31 + 2 * 19))
+        self.assertEqual(accepted, 2 * (12 * 31 + 2 * 19))

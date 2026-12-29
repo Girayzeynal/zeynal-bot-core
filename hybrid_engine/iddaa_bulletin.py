@@ -299,7 +299,7 @@ def raw_market_text(rows, *, mapped_ids=()):
     return out
 
 
-# Explicit İddaa bulletin labels observed on 23 Dec 2026 (fixture diagnostics and the
+# Explicit İddaa bulletin labels observed on 23 and 29 Dec 2026 (fixture diagnostics and the
 # /eslesme coverage report) whose official EuroLeague catalog name differs. Each maps to an official catalog *name*, which must still
 # resolve at run time to exactly one current club on the correct side of the
 # fixture (verified catalog only). No prefix/suffix stripping, no fuzzy matching,
@@ -311,6 +311,14 @@ IDDAA_OFFICIAL_NAMES = {
     ('EUROCUP', 'Hapoel Jerusalem'): 'Hapoel Midtown Jerusalem',
     ('EUROCUP', 'Olimp Ljubljana'): 'Cedevita Olimpija Ljubljana',
     ('EUROCUP', 'Reyer Venezia'): 'Umana Reyer Venice',
+    # Observed 29 Dec 2026 (/eslesme EUROCUP; iddaa.com program page). 'BC Roma Spqr' is not added:
+    # its official club has not been confirmed from the official fixture.
+    ('EUROCUP', 'Aquila Basket Trento'): 'Dolomiti Energia Trento',
+    ('EUROCUP', 'Derthona Basket'): 'Baglietto Derthona Tortona',
+    ('EUROCUP', 'Balkan Bot'): 'Balkan Botevgrad',
+    ('EUROCUP', 'San Pablo Burgos'): 'Recoletas Salud San Pablo Burgos',
+    ('EUROCUP', 'KK Bosna Royal Sarajevo'): 'BOSNA BH Telecom Sarajevo',
+    ('EUROCUP', 'Neptunas K'): 'Neptunas Klaipeda',
     ('EUROLEAGUE', 'BC Dubai'): 'Dubai Basketball',
     ('EUROLEAGUE', 'Kızıl Yıldız'): 'Crvena Zvezda Meridianbet Belgrade',
 }
