@@ -192,7 +192,7 @@ class BuildAndRenderTests(TestCase):
         b, nb = self.forecasts(3, digest='b' * 64)
         text = ev.render_metrics(ev.build_metrics(dict(forecasts=a + b), {**na, **nb}), A)
         for label in ('BETİMSEL METRİKLER (PR-6b) · DESCRIPTIVE · NOT_CALIBRATED', 'kalibrasyon kanıtı değildir',
-                      'P10/P90 ve fark yüzdelikleri: VERİ YOK', 'ÇALIŞAN SÜRÜM VER', 'Brier', 'log-loss',
+                      'P10/P90 ve fark yüzdelikleri: eski sürüm kayıtlarında saklanmıyor (türetilmez)', 'ÇALIŞAN SÜRÜM VER', 'Brier', 'log-loss',
                       'Toplam P05–P95 kapsaması: 12/12', 'Wilson95', 'Pinball', 'Güvenilirlik', 'Cox',
                       'EV hesaplanmadı (n=12 pozitif=', 'BERABERLİK hesaplanmadı (n=12 pozitif=0 negatif=12)', 'Ufuk', 'uzatma hiçbir sınıflandırmaya ve hataya girmez'):
             self.assertIn(label, text)

@@ -149,10 +149,12 @@ def count_lines(report):
 
 
 # Shown instead of "aralık verisi yok" when the PR-6b block is part of the same reply
-# (approved wording, 28.12.2026). The pinned metric code reads a top-level ``intervals``
-# field that live seals never write; PR-6b measures coverage from total_quantiles.
-LIVE_INTERVAL_NOTE = ('canlı tahmin kayıtlarında üst düzey `intervals` alanı yazılmamaktadır. '
-                      'Toplam skor aralık kapsaması, canlı kayıtların `prediction.simulation.total_quantiles` '
+# (approved wording 28.12.2026; made version-specific 30.12.2026, Faz 4 step 4). The pinned metric code
+# reads a top-level ``intervals`` field. Seals of the single coupled simulation (from 954b2082) write it
+# and the pinned code then shows coverage itself, so this note appears only for a version whose settled
+# records lack the field; PR-6b measures those from total_quantiles.
+LIVE_INTERVAL_NOTE = ('bu sürümün kayıtlarında üst düzey `intervals` alanı yok. '
+                      'Toplam skor aralık kapsaması, `prediction.simulation.total_quantiles` '
                       'alanından hesaplanır (PR-6b bölümü).')
 
 
