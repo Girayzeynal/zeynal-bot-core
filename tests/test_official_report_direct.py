@@ -114,3 +114,74 @@ class IdentityHeaderTests(TestCase):
         self.assertTrue(seen['headers']['User-Agent'].startswith('ZeynalBot/'))
         self.assertNotIn('Mozilla', seen['headers']['User-Agent'])                    # no browser imitation
         self.assertFalse(seen['allow_redirects'])
+
+
+class RedirectAndPageTests(TestCase):
+    """Resmî rapor yönlendirme ve teşhis (30.12.2026): a moved season page leads to the NBA's own page."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup); self.root = Path(tmp.name)
+        self.fake = f.FixtureSources(); self.context = context_for(f.snapshot()); self.calls = []
+
+    def run_review(self, index_status, page_body):
+        def getter(url, *, deadline):
+            self.calls.append(url)
+            if url == season_index('2026/2027'):
+                return dict(status='SOURCE_HTTP_ERROR', http_status=index_status, retry_after=300,
+                            location='https://official.nba.com/somewhere-else/')
+            if url == NBA_COM_INJURY_URL:
+                return dict(receipt(url), body=page_body,
+                            body_sha256=__import__('hashlib').sha256(page_body).hexdigest())
+            if url == URL:
+                return receipt(url)
+            if url in SLOTS:
+                return dict(status='SOURCE_HTTP_ERROR', http_status=404, retry_after=300)
+            return self.fake(url, deadline=deadline)
+        return CurrentRosterReview(self.root / str(len(self.calls)), getter=getter, extractor=extract,
+                                   clock=lambda: self.fake.now).review(self.context)
+
+    def test_a_moved_season_page_uses_the_nba_page_and_its_embedded_link(self):
+        page = ('{"props":{"report":"' + URL.replace('/', '\\/') + '"}}').encode()     # link only in page data
+        for status in (301, 302, 307, 308):
+            with self.subTest(status=status):
+                r = self.run_review(status, page)
+                self.assertEqual(r['official_discovery_mode'], 'NBA_COM_OFFICIAL_INDEX_FALLBACK')
+                self.assertTrue(r['latest_report_verified'])                          # the page lists it
+                self.assertEqual(r['index_failure'], dict(stage='INDEX_FETCH', http_status=status,
+                                                          fallback='NBA_COM_OFFICIAL_INDEX'))
+                self.assertEqual(r['official_report']['source_url'], URL)
+                self.assertEqual(r['official_fixture_rows'], 1)
+                self.assertNotIn('official_pdf_clock_verified', r)                    # gate closed
+
+    def test_an_empty_page_tries_the_direct_file_name_without_a_latest_claim(self):
+        r = self.run_review(301, b'<html>no links</html>')
+        self.assertEqual(r['official_discovery_mode'], 'DIRECT_OFFICIAL_CDN_SLOT')
+        self.assertFalse(r['latest_report_verified'])
+        self.assertIn('NBA_COM_INDEX_NO_FRESH_FIXTURE_DATE_PDF', r['warnings'])
+        self.assertIn('NBA_COM_INDEX_EMPTY_DIRECT_SLOT_NOT_ASSERTED_LATEST', r['warnings'])
+        self.assertEqual(r['official_fixture_rows'], 1)
+
+    def test_other_index_codes_still_fail_without_fallback(self):
+        for status in (401, 404, 429, 500):
+            with self.subTest(status=status):
+                self.calls = []
+                r = self.run_review(status, b'')
+                self.assertNotIn('official_discovery_mode', r)
+                self.assertNotIn(NBA_COM_INJURY_URL, self.calls)
+
+    def test_redirect_target_and_connection_error_type_are_recorded(self):
+        class Moved:
+            status_code = 301
+            headers = {'Location': 'https://official.nba.com/new-place/?x=1'}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        import requests
+        with patch('requests.get', lambda url, **k: Moved()):
+            moved = cr.native_get(SLOTS[0], deadline=10 ** 9)
+        self.assertEqual((moved['http_status'], moved['location']), (301, 'https://official.nba.com/new-place/?x=1'))
+
+        def boom(url, **k):
+            raise requests.ConnectTimeout('slow')
+        with patch('requests.get', boom):
+            failed = cr.native_get(SLOTS[0], deadline=10 ** 9)
+        self.assertEqual((failed['status'], failed['error']), ('SOURCE_UNAVAILABLE', 'ConnectTimeout'))
