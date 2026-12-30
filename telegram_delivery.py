@@ -176,7 +176,13 @@ async def reply_analysis(update,context,report,service):
         chat_id = getattr(chat, 'id', None)
         if chat_id is not None:
             cache = context.application.bot_data.setdefault('premium_reports', {})
-            report = present(report, cache, chat_id, timeline_info)
+            # Kadro uyarısı: participation of warned players in the model's own games (ESPN box scores),
+            # a display annotation only; never part of the seal, never a model input.
+            participation = None
+            if isinstance(report.get('snapshot'), dict):
+                from hybrid_engine.roster_participation import collect_async
+                participation = await collect_async(report['snapshot'], getattr(service, 'fetch', None))
+            report = present(report, cache, chat_id, timeline_info, roster_participation=participation)
     parts=list(report.get('html_parts') or [report['html']])
     if not report.get('presentation_version'):
         try:

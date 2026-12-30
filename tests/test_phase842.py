@@ -277,7 +277,7 @@ class ArchiveSealTransferTests(IsolatedAsyncioTestCase):
                 message=SimpleNamespace(text="/analyze NBA",reply_text=AsyncMock(return_value=SimpleNamespace(date=datetime.fromtimestamp(now,timezone.utc),message_id=4))))
             context=SimpleNamespace(application=SimpleNamespace(bot_data={"production_premium_ui_enabled":True}))
             service=SimpleNamespace(ledger=ledger);report=dict(status="ANALYSIS_OK",snapshot=saved,new_record=True,html="analysis")
-            with patch("hybrid_engine.universal_premium_ui.present",side_effect=lambda r,c,ch,info:(self.assertIn(pin,info) or r)) as present:
+            with patch("hybrid_engine.universal_premium_ui.present",side_effect=lambda r,c,ch,info,**kw:(self.assertIn(pin,info) or r)) as present:
                 await reply_analysis(update,context,report,service)
             self.assertIn(pin,present.call_args.args[3]);self.assertIn(tsi(now),present.call_args.args[3])
             self.assertIn("Arşiv commit makbuzu: DOĞRULANDI",present.call_args.args[3])

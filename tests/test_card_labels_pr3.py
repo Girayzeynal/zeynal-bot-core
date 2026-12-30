@@ -60,44 +60,45 @@ class NumberRegressionTests(TestCase):
         for key in ("market", "period", "ranges"):
             self.assertEqual(sections[key], GOLDEN["plain"][key], key)
 
-    def test_with_roster_signals_only_the_warning_counts_are_added(self):
+    def test_with_roster_signals_only_the_warning_lines_are_added(self):
+        """Kadro uyarısı (30.12.2026): card 1, card 5 and the market section gain the warning lines; without
+        them every number is exactly main's."""
         cards, sections = self.numbers(snapshot(pre_signals=PRE_SIGNALS))
         gold = GOLDEN["signals"]
         self.assert_card2_values_kept(cards[1], gold["cards"][1])
-        for index in (2, 3, 4):
+        for index in (2, 3):
             self.assertEqual(cards[index], gold["cards"][index], f"card {index + 1}")
-        # Card 1 and the market section gain one warning line with "1 OUT · 1 DOUBTFUL"; without that
-        # line their numbers are exactly main's.
-        texts, sections_text = render(snapshot(pre_signals=PRE_SIGNALS))
-        for text, old in ((texts[0], gold["cards"][0]), (sections_text["market"], gold["market"])):
-            warning = [l for l in text.splitlines() if "KADRO UYARISI" in l]
-            self.assertEqual(len(warning), 1)
-            self.assertEqual(NUM.findall(warning[0]), ["1", "1"])
-            rest = "\n".join(l for l in text.splitlines() if "KADRO UYARISI" not in l)
+        snap = snapshot(pre_signals=PRE_SIGNALS)
+        added = set(re.sub(r"<[^>]+>", "", l) for l in ui._roster_warning_lines(ui._roster_warning(snap)))
+        texts, sections_text = render(snap)
+        for text, old in ((texts[0], gold["cards"][0]), (texts[4], gold["cards"][4]), (sections_text["market"], gold["market"])):
+            rest = "\n".join(l for l in text.splitlines() if re.sub(r"<[^>]+>", "", l) not in added)
             self.assertEqual(NUM.findall(rest), old)
         for key in ("period", "ranges"):
             self.assertEqual(sections[key], gold[key], key)
 
 
 class RosterWarningTests(TestCase):
-    def test_absences_suppress_every_position_and_name_counts_and_the_single_source(self):
+    def test_uncertain_and_unidentified_players_suppress_every_position(self):
         cards, sections = render(snapshot(pre_signals=PRE_SIGNALS))
-        self.assertIn("<b>KADRO UYARISI:</b> 1 OUT · 1 DOUBTFUL · kaynak: ESPN (tek kaynak) — model bu eksikleri yansıtmaz",
-                      cards[0])
+        self.assertIn("<b>KADRO UYARISI:</b> QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY: 2 · katılımı belirlenemeyen: 1", cards[0])
+        self.assertIn("Kadro: katılım doğrulanamadı · INJURY_DATA_UNVERIFIED · geri dönüşler kontrol edilmez", cards[4])
+        self.assertNotIn("yön gösterildi", cards[4])
+        self.assertIn("Kadro: katılım doğrulanamadı · INJURY_DATA_UNVERIFIED (ESPN tek kaynak) · geri dönüşler"
+                      " kontrol edilmez", sections["market"])
+        self.assertIn("oyuncu etkisi hesaplanmadı; skor, toplam, handikap ve simülasyon değişmedi (model_input=False)",
+                      sections["market"])
         for text in (cards[0], cards[3], sections["market"]):
             self.assertEqual(positions(text), [])
             self.assertIn(ui.DIRECTION_SUPPRESSED, text)
         self.assertIn("Piyasa toplam farkı: -6.60 sayı", cards[0])          # the difference itself stays
         self.assertIn("Piyasa handikapına göre: -12.92 sayı", cards[0])
 
-    def test_doubtful_only_and_questionable_only(self):
-        doubtful = [dict(PRE_SIGNALS[1])]
-        cards, _ = render(snapshot(pre_signals=doubtful))
-        self.assertIn("0 OUT · 1 DOUBTFUL", cards[0])
-        self.assertEqual(positions(cards[0]), [])
-        cards, _ = render(snapshot(pre_signals=[dict(PRE_SIGNALS[2])]))      # QUESTIONABLE only
-        self.assertNotIn("KADRO UYARISI", cards[0])
-        self.assertIn(ui.DIRECTION_BELOW, cards[0])
+    def test_doubtful_only_and_questionable_only_both_block(self):
+        for signal in (PRE_SIGNALS[1], PRE_SIGNALS[2]):                    # DOUBTFUL, QUESTIONABLE (option a)
+            cards, _ = render(snapshot(pre_signals=[dict(signal)]))
+            self.assertIn("QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY: 1", cards[0])
+            self.assertEqual(positions(cards[0]), [])
 
     def test_without_signals_positions_are_neutral_and_no_betting_vocabulary_remains(self):
         cards, sections = render(snapshot())
@@ -110,23 +111,22 @@ class RosterWarningTests(TestCase):
         self.assertIn("<b>1/5 · 🏀 ANA MAÇ ÖZETİ</b>", cards[0])
 
     def test_single_source_signal_is_never_called_verified_and_two_sources_drop_the_single_source_note(self):
-        cards, _ = render(snapshot(pre_signals=PRE_SIGNALS))
-        line = next(l for l in cards[0].splitlines() if "KADRO UYARISI" in l)
-        for word in ("doğrulanmış", "teyitli", "resmî", "DOĞRULANDI"):
-            self.assertNotIn(word, line)
+        _, sections = render(snapshot(pre_signals=PRE_SIGNALS))
+        line = next(l for l in sections["market"].splitlines() if l.startswith("Kadro: "))
+        self.assertIn("INJURY_DATA_UNVERIFIED (ESPN tek kaynak)", line)
+        self.assertNotIn("resmî kanıt", line)
         both = [dict(PRE_SIGNALS[0], sources=["ESPN", "NBA_OFFICIAL_PDF"])]
-        cards, _ = render(snapshot(pre_signals=both))
-        line = next(l for l in cards[0].splitlines() if "KADRO UYARISI" in l)
-        self.assertIn("kaynak: ESPN, NBA_OFFICIAL_PDF", line)
-        self.assertNotIn("(tek kaynak)", line)
-        self.assertIn("model bu eksikleri yansıtmaz", line)
+        _, sections = render(snapshot(pre_signals=both))
+        line = next(l for l in sections["market"].splitlines() if l.startswith("Kadro: "))
+        self.assertIn("INJURY_DATA_UNVERIFIED (ESPN, NBA_OFFICIAL_PDF)", line)
+        self.assertNotIn("tek kaynak", line)
 
     def test_records_repeating_a_signal_or_without_a_name_are_not_double_counted(self):
         records = [{"player_name": "Player One", "status": "OUT", "source": "ESPN"}, {"status": "OUT"}]
         cards, _ = render(snapshot(pre_signals=PRE_SIGNALS, records=records))
-        self.assertIn("1 OUT · 1 DOUBTFUL", cards[0])
+        self.assertIn("QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY: 2 · katılımı belirlenemeyen: 1", cards[0])
         cards, _ = render(snapshot(records=[{"player_name": "Solo", "status": "OUT", "source": "ESPN"}]))
-        self.assertIn("1 OUT · 0 DOUBTFUL · kaynak: ESPN (tek kaynak)", cards[0])
+        self.assertIn("katılımı belirlenemeyen: 1", cards[0])
 
     def test_archived_replay_follows_the_same_rule(self):
         report = {"status": "ABSTAIN", "archived_snapshot": True, "snapshot": snapshot(pre_signals=PRE_SIGNALS),
