@@ -425,6 +425,8 @@ def install(app):
     app.add_handler(analysis_timing_handler())
     from hybrid_engine.faz4_reader import command_handler as faz4_handler
     app.add_handler(faz4_handler())
+    from hybrid_engine.official_report_probe import command_handler as official_report_probe_handler
+    app.add_handler(official_report_probe_handler())
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("result", result_command))

@@ -67,6 +67,9 @@ class FixtureSources:
             tid=url.split('/teams/')[1].split('/')[0]
             body=json.dumps(dict(team=dict(id=tid, displayName='Test Home' if tid=='1' else 'Test Away'),
                 season=dict(year=2027), athletes=[dict(id='22' if tid=='2' else '11', displayName='Test Player')])).encode()
+        elif url.startswith('https://ak-static.cms.nba.com/referee/injury/'):
+            # Direct official CDN slots (Resmî rapor 403): a file that was not published is a 404.
+            return dict(status='SOURCE_HTTP_ERROR', http_status=404, retry_after=300)
         else: raise AssertionError('Unexpected fixture source '+url)
         return dict(url=url, body=body, status='RECEIVED', started_at_utc=self.now-1, observed_at_utc=self.now,
                     body_sha256='0'*64 if self.bad_pin else hashlib.sha256(body).hexdigest())

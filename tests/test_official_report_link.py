@@ -135,6 +135,10 @@ class Explicit403FallbackTests(TestCase):
         self.fake=f.FixtureSources(); self.context=context_for(f.snapshot())
         import_link(URL,self.links,getter=lambda *a,**k:receipt(),extractor=extract,clock=lambda:NOW)
         self.index_failures=0; self.pdf_override=False
+        # These tests cover the explicit-link fallback, reached only when no direct official CDN slot file
+        # is found (the direct path has its own tests).
+        direct=patch('hybrid_engine.current_roster.direct_report_urls',return_value=[])
+        direct.start(); self.addCleanup(direct.stop)
 
     def getter(self,url,*,deadline):
         if url==season_index('2026/2027'):
