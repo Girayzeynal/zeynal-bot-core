@@ -1284,13 +1284,18 @@ def present(report, cache, chat_id, timeline_info=""):
             (second,) if type(second) is str and second and not archived_readonly else ())
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly)
         summary_parts=split_blocks(cards,limit=3200);summary="\n\n".join(cards)
+        from hybrid_engine.summary_card_app import card_view
+        card=card_view(snapshot,cards,timeline_info,archived_readonly)
     pages={key:split_blocks(value.splitlines(),limit=3200) for key,value in sections.items()}
     token=secrets.token_hex(6)
     entry={"summary":summary if not unavailable else summary_parts[0],"summary_pages":list(summary_parts),"sections":sections,
         "section_pages":pages,"chat_id":chat_id,"tipoff_utc":snapshot.get("fixture_start_utc"),
         "decision_card":False,"league":league,"archived_snapshot":archived_readonly}
+    if not unavailable:entry["card_view"]=card
     cache_report(cache,token,entry)
-    return dict(report,html_parts=summary_parts,html=summary_parts[0],reply_markup=keyboard(token),
+    from hybrid_engine.summary_card_app import with_button
+    markup=keyboard(token) if unavailable else with_button(keyboard(token),token,chat_id)
+    return dict(report,html_parts=summary_parts,html=summary_parts[0],reply_markup=markup,
         presentation_version="UNIVERSAL_V1_V3_PRODUCTION_UNAVAILABLE" if unavailable
             else "UNIVERSAL_V1_V3_PRODUCTION_V1")
 
@@ -1327,9 +1332,12 @@ def install(app):
             return
         await query.answer()
         try:
+            markup = keyboard(token, section=section, page=page, pages=count)
+            if entry.get("card_view"):
+                from hybrid_engine.summary_card_app import with_button
+                markup = with_button(markup, token, update.effective_chat.id)
             await query.edit_message_text(
-                body, parse_mode="HTML", disable_web_page_preview=True,
-                reply_markup=keyboard(token, section=section, page=page, pages=count))
+                body, parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup)
         except Exception as exc:
             if "Message is not modified" not in str(exc):
                 raise

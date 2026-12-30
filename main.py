@@ -250,6 +250,10 @@ async def start_health(app: Application):
 
     web_app.router.add_get("/health", health)
     web_app.router.add_get("/ready", ready)
+    # Özet kart (Mini App): the page holds no data; its data route needs Telegram's signed init data,
+    # the access list and the report's own private chat (hybrid_engine.summary_card_app).
+    from hybrid_engine.summary_card_app import register as register_summary_card
+    register_summary_card(web_app, app, TELEGRAM_BOT_TOKEN)
     # No runtime identity over HTTP: the Fly http_service is public and has no authentication.
     # The same view stays available as /test runtime, behind the Telegram access guard.
 
