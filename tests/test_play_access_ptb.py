@@ -48,6 +48,7 @@ PRODUCTION_COMMANDS = [  # production_parity.install, in registration order
     ("simulasyon_dogrula", "hybrid_engine.simulation_replay_command.telegram_command"),
     ("sure_olcumu", "hybrid_engine.analysis_timing_command.telegram_command"),
     ("kalibrasyon", "hybrid_engine.faz4_reader.telegram_command"),
+    ("resmi_rapor", "hybrid_engine.official_report_probe.telegram_command"),
     ("help", PP + ".help_command"),
     ("history", PP + ".history_command"),
     ("result", PP + ".result_command"),

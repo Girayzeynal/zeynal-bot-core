@@ -8,6 +8,7 @@ from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from core.team_identity import digest
 from hybrid_engine.current_roster import CurrentRosterReview,review_diagnostics
@@ -92,8 +93,18 @@ class DenverNativeRosterTests(TestCase):
                 return
             imported=import_link(url,links,getter=getter,clock=lambda:now)
             self.assertFalse(imported['latest_report_verified'])
-            review=CurrentRosterReview(Path(tmp)/'review',getter=getter,clock=lambda:now,
+            # Resmî rapor 403 (30.12.2026): with the real captured receipts the direct official CDN file
+            # name is found first and yields the same 7 official rows.
+            direct=CurrentRosterReview(Path(tmp)/'direct',getter=getter,clock=lambda:now,
                                        report_archive=links).review(c['context'])
+            self.assertEqual(direct['official_discovery_mode'],'DIRECT_OFFICIAL_CDN_SLOT')
+            self.assertEqual(direct['official_report']['source_url'],url)
+            self.assertEqual(direct['official_fixture_rows'],7)
+            self.assertFalse(direct['latest_report_verified'])
+            # Without a direct file the explicit-link fallback still binds the same report.
+            with patch('hybrid_engine.current_roster.direct_report_urls',return_value=[]):
+                review=CurrentRosterReview(Path(tmp)/'review',getter=getter,clock=lambda:now,
+                                           report_archive=links).review(c['context'])
             self.assertEqual(review['official_fixture_rows'],7)
             self.assertEqual(review['official_discovery_mode'],'EXPLICIT_OFFICIAL_CDN_LINK')
             self.assertFalse(review['latest_report_verified'])
