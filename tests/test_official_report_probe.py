@@ -42,6 +42,27 @@ class ProbeTests(TestCase):
         self.assertEqual(rows[2]['result'], '200 · 6 bayt')
         self.assertNotIn('doğrudan alınabiliyor', probe.render(rows, NOW))
 
+    def test_redirect_target_linked_pdf_and_error_type_are_shown(self):
+        from tests.test_official_report_link import URL
+        page = ('<a href="' + SLOTS[2] + '">a</a><a href="' + URL + '">b</a>').encode()
+        answers = {cr.season_index('2026/2027'): dict(http(301), location='https://official.nba.com/new/?q=1'),
+                   cr.NBA_COM_INJURY_URL: dict(status='RECEIVED', body=page),
+                   URL: dict(status='SOURCE_UNAVAILABLE', error='ReadTimeout')}
+        rows, calls = self.run_probe(answers)
+        results = {r['label']: r['result'] for r in rows}
+        self.assertEqual(results['Sezon sayfası (official.nba.com)'], '301 → official.nba.com/new/')
+        self.assertEqual(results['nba.com sayfasındaki resmî PDF linki'], '2')
+        self.assertEqual(results['En son linkli PDF 2026-11-16_10_45AM.pdf'], 'SOURCE_UNAVAILABLE · ReadTimeout')
+        self.assertIn('dosya sunucusuna bağlantı kurulamadı', probe.render(rows, NOW))
+
+    def test_a_linked_pdf_that_answers_ends_the_probe(self):
+        from tests.test_official_report_link import URL
+        answers = {cr.NBA_COM_INJURY_URL: dict(status='RECEIVED', body=('<a href="' + URL + '">b</a>').encode()),
+                   URL: dict(status='RECEIVED', body=b'%PDF-1.7')}
+        rows, calls = self.run_probe(answers)
+        self.assertFalse(any(url in SLOTS and url != URL for url in calls))
+        self.assertIn('doğrudan alınabiliyor', probe.render(rows, NOW))
+
     def test_season_string_turns_in_july(self):
         self.assertEqual(probe.current_season(NOW), '2026/2027')
         self.assertEqual(probe.current_season(1_783_000_000), '2026/2027')           # 2026-07 (after turn)

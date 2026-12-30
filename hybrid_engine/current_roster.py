@@ -46,6 +46,11 @@ NBA_COM_INJURY_URL = 'https://www.nba.com/players/injury-report'
 DIRECT_SLOT_MINUTES = 15
 DIRECT_SLOT_COUNT = 3
 CDN_REPORT_PREFIX = 'https://ak-static.cms.nba.com/referee/injury/Injury-Report_'
+# Season index answers that lead to the NBA's own injury-report page (decision 30.12.2026): access denied
+# (403) and moved (301/302/307/308; redirects are never followed). Any other code fails as before.
+INDEX_FALLBACK_STATUSES = (301, 302, 307, 308, 403)
+_CDN_TEXT_URL = re.compile(r'https:(?:\\?/){2}ak-static\.cms\.nba\.com(?:\\?/)referee(?:\\?/)injury(?:\\?/)'
+                           r'Injury-Report_20[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}(?:AM|PM)\.pdf')
 # Honest identification on every request (no browser imitation).
 REQUEST_HEADERS = {'User-Agent': 'ZeynalBot/1.0 (personal non-commercial basketball analysis)',
                    'Accept': 'application/pdf,application/json,text/html;q=0.8,*/*;q=0.5'}
@@ -189,15 +194,19 @@ def native_get(url, *, deadline):
                           stream=True, allow_redirects=False) as response:
             if response.status_code != 200:
                 retry = response.headers.get('Retry-After', '')
-                return dict(url=url, status='SOURCE_HTTP_ERROR', http_status=response.status_code,
-                            retry_after=min(3600, int(retry)) if retry.isascii() and retry.isdigit() else 300)
+                failure = dict(url=url, status='SOURCE_HTTP_ERROR', http_status=response.status_code,
+                               retry_after=min(3600, int(retry)) if retry.isascii() and retry.isdigit() else 300)
+                location = response.headers.get('Location')
+                if 300 <= response.status_code < 400 and isinstance(location, str):
+                    failure['location'] = location[:300]          # diagnosis only; never followed
+                return failure
             chunks = bytearray()
             for block in response.iter_content(65536):
                 chunks.extend(block)
                 if len(chunks) > MAX_BYTES or time.monotonic() > deadline:
                     raise ValueError('ROSTER_SOURCE_BUDGET')
-    except requests.RequestException:
-        return dict(url=url, status='SOURCE_UNAVAILABLE')
+    except requests.RequestException as exc:
+        return dict(url=url, status='SOURCE_UNAVAILABLE', error=type(exc).__name__)
     completed = int(time.time())
     body = bytes(chunks)
     return dict(url=url, status='RECEIVED', started_at_utc=began, observed_at_utc=completed,
@@ -214,13 +223,21 @@ class Links(HTMLParser):
                              value.startswith('https://ak-static.cms.nba.com/referee/injury/'))
 
 
+def report_links(body):
+    """Official CDN PDF links of an index page: <a href> links and, for pages that carry them in embedded
+    page data, the same strict file-name pattern in the text (escaped slashes undone)."""
+    text = body.decode('utf-8')
+    parser = Links(); parser.feed(text)
+    return set(parser.urls) | {m.replace('\\/', '/') for m in _CDN_TEXT_URL.findall(text)}
+
+
 def latest_report(body, now, season, fixture_start_utc=None):
     """Select the newest timestamped official PDF link for this fixture's ET date."""
-    parser = Links(); parser.feed(body.decode('utf-8'))
+    urls = report_links(body)
     candidates = []
     fixture_day = (datetime.fromtimestamp(fixture_start_utc, ZoneInfo('America/New_York')).date()
                    if type(fixture_start_utc) is int else None)
-    for url in set(parser.urls):
+    for url in urls:
         try:
             ref = official_nba_injury_report_reference(url, retrieved_at_utc=now, prediction_utc=now)
             report_day = datetime.fromtimestamp(ref['report_timestamp_utc'], ZoneInfo('America/New_York')).date()
@@ -602,8 +619,9 @@ class CurrentRosterReview:
                     # It links the timestamped official CDN PDFs directly. This is
                     # the same publisher/source identity, not a new injury provider.
                     original_index_failure=deepcopy(self.last_source_failure)
-                    if not original_index_failure or original_index_failure.get('http_status')!=403:
+                    if not original_index_failure or original_index_failure.get('http_status') not in INDEX_FALLBACK_STATUSES:
                         raise
+                    index_status=original_index_failure['http_status']
                     direct=None;nba_com_failed=False
                     try:
                         index = self._get(NBA_COM_INJURY_URL, deadline)
@@ -618,7 +636,7 @@ class CurrentRosterReview:
                         from hybrid_engine.official_report_link import reference
                         ref=reference(direct,int(self.clock()))
                         base.update(official_discovery_mode='DIRECT_OFFICIAL_CDN_SLOT',latest_report_verified=False,
-                            index_failure=dict(stage='INDEX_FETCH',http_status=403,fallback='DIRECT_OFFICIAL_CDN_SLOT'))
+                            index_failure=dict(stage='INDEX_FETCH',http_status=index_status,fallback='DIRECT_OFFICIAL_CDN_SLOT'))
                         base['warnings'].append('INDEX_403_DIRECT_SLOT_NOT_ASSERTED_LATEST')
                     elif nba_com_failed:
                         if self.report_archive is None or not self.report_archive.is_dir():
@@ -646,10 +664,18 @@ class CurrentRosterReview:
                                           context['fixture_start_utc'])
                         base.update(official_discovery_mode='NBA_COM_OFFICIAL_INDEX_FALLBACK',
                             latest_report_verified=ref is not None,
-                            index_failure=dict(stage='INDEX_FETCH',http_status=403,
+                            index_failure=dict(stage='INDEX_FETCH',http_status=index_status,
                                 fallback='NBA_COM_OFFICIAL_INDEX'))
                         if ref is None:
                             base['warnings'].append('NBA_COM_INDEX_NO_FRESH_FIXTURE_DATE_PDF')
+                            # The page answered but listed no fresh fixture-day file: the direct
+                            # official file name is tried; never claimed as the latest report.
+                            slot=self._direct_report(deadline)
+                            if slot is not None:
+                                from hybrid_engine.official_report_link import reference
+                                ref=reference(slot,int(self.clock()))
+                                base.update(official_discovery_mode='DIRECT_OFFICIAL_CDN_SLOT',latest_report_verified=False)
+                                base['warnings'].append('NBA_COM_INDEX_EMPTY_DIRECT_SLOT_NOT_ASSERTED_LATEST')
                 else:
                     base['sources'].append({k: v for k, v in index.items() if k != 'body'})
                     stage='INDEX_DISCOVERY'

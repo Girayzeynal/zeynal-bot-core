@@ -27,9 +27,12 @@ def current_season(now_utc):
 
 def probe(now_utc, getter=None):
     from hybrid_engine import current_roster as cr
+    from hybrid_engine.nba_injury_source import official_nba_injury_report_reference
     getter = getter or cr.native_get
     deadline = time.monotonic() + 20
     rows = []
+
+    received = {}
 
     def one(label, url):
         try:
@@ -39,20 +42,49 @@ def probe(now_utc, getter=None):
             return False
         if r.get('status') == 'RECEIVED':
             body = r.get('body') or b''
+            received[url] = body
             pdf = body.startswith(b'%PDF-')
             rows.append(dict(label=label, result=f'200 · {len(body)} bayt' + (' · PDF' if pdf else '')))
             return pdf
         status = r.get('http_status')
-        rows.append(dict(label=label, result=str(status) if type(status) is int else str(r.get('status'))))
+        result = str(status) if type(status) is int else str(r.get('status'))
+        if r.get('location'):
+            result += ' → ' + _place(r['location'])
+        if r.get('error'):
+            result += ' · ' + str(r['error'])[:40]
+        rows.append(dict(label=label, result=result))
         return False
 
     one('Sezon sayfası (official.nba.com)', cr.season_index(current_season(now_utc)))
     one('nba.com sakatlık sayfası', cr.NBA_COM_INJURY_URL)
+    page = received.get(cr.NBA_COM_INJURY_URL)
+    if page is not None:
+        links = sorted(cr.report_links(page))
+        rows.append(dict(label='nba.com sayfasındaki resmî PDF linki', result=str(len(links))))
+        if links:
+            stamped = []
+            for url in links:
+                try:
+                    stamped.append((official_nba_injury_report_reference(
+                        url, retrieved_at_utc=now_utc, prediction_utc=now_utc)['report_timestamp_utc'], url))
+                except ValueError:
+                    continue
+            if stamped:
+                newest = max(stamped)[1]
+                if one('En son linkli PDF ' + newest.rsplit('Injury-Report_', 1)[1], newest):
+                    return rows
     for url in cr.direct_report_urls(now_utc):
         name = url.rsplit('Injury-Report_', 1)[1]
         if one('CDN PDF ' + name, url):
             break
     return rows
+
+
+def _place(location):
+    """Host and path of a redirect target, no query (diagnosis only)."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(location)
+    return ((parts.netloc or '') + (parts.path or ''))[:120] or 'VERİ YOK'
 
 
 def render(rows, now_utc):
@@ -61,11 +93,13 @@ def render(rows, now_utc):
     lines += [f"• {r['label']}: {r['result']}" for r in rows]
     if any(r['result'].endswith('PDF') for r in rows):
         lines.append('Sonuç: resmî PDF dosya sunucusundan doğrudan alınabiliyor.')
-    elif any(r['label'].startswith('CDN') and r['result'] == '403' for r in rows):
+    elif any(('PDF' in r['label']) and r['result'].startswith('403') for r in rows):
         lines.append('Sonuç: dosya sunucusu da 403 veriyor; erişim kontrolü aşılmaz, resmî rapor doğrulanmamış kalır.')
+    elif any(('PDF' in r['label']) and r['result'].startswith('SOURCE_UNAVAILABLE') for r in rows):
+        lines.append('Sonuç: dosya sunucusuna bağlantı kurulamadı (hata türü satırlarda); dosyanın olmaması değil, '
+                     'erişim ya da süre sorunu olabilir.')
     else:
-        lines.append('Sonuç: son 30 dakikanın yayın saatlerinde dosya bulunamadı ya da erişim yok; '
-                     'maç günü yayın saatlerinde tekrar deneyin.')
+        lines.append('Sonuç: son 30 dakikanın yayın saatlerinde dosya bulunamadı; maç günü yayın saatlerinde tekrar deneyin.')
     return '\n'.join(lines)
 
 
