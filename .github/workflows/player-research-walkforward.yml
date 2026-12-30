@@ -1,0 +1,101 @@
+name: Oyuncu modeli araştırması (NBA, varsayımlı walk-forward)
+
+# Manual only. Fetches public ESPN NBA scoreboards and one game summary per game into the runner's
+# temporary area, runs the player walk-forward (PLAYER_RESEARCH_AVAILABILITY_ASSUMED) against the
+# frozen live model and uploads only the report. No secrets, no Fly, no Telegram, no production
+# database or volume; the live model is not changed.
+on:
+  workflow_dispatch:
+    inputs:
+      first_date:
+        description: "First scoreboard date, YYYYMMDD (2026-27 regular season)"
+        required: true
+        default: "20261021"
+      last_date:
+        description: "Last scoreboard date, YYYYMMDD (inclusive)"
+        required: true
+      confirm_run:
+        description: "Type RUN to fetch the public ESPN scoreboards and game summaries"
+        required: true
+        default: "CHECK_ONLY"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeynal-player-research
+  cancel-in-progress: false
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      FIRST_DATE: ${{ inputs.first_date }}
+      LAST_DATE: ${{ inputs.last_date }}
+      CONFIRM_RUN: ${{ inputs.confirm_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate inputs before any request
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CONFIRM_RUN" = "RUN" || { echo 'confirm_run is not RUN; nothing fetched' >&2; exit 1; }
+          python3 scripts/faz3_dates.py "$FIRST_DATE" "$LAST_DATE" > /tmp/faz3-chunks.txt
+          echo "Planned scoreboard chunks: $(wc -l < /tmp/faz3-chunks.txt)"
+      - name: Install research dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-hybrid-research.txt
+      - name: Collect ESPN scoreboards into the runner temporary area
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/faz3-data"
+          while read -r chunk; do
+            args=()
+            for day in $chunk; do args+=(--nba-date "$day"); done
+            # Exit 1 = some dates failed validation (listed in the report); 2 = collection not confirmed.
+            set +e
+            python3 season_archive_collect.py --live --output-dir "$RUNNER_TEMP/faz3-data" "${args[@]}"
+            code=$?
+            set -e
+            if [ "$code" -ge 2 ]; then echo "Collection not confirmed (exit $code)" >&2; exit 1; fi
+          done < /tmp/faz3-chunks.txt
+      - name: Build the pinned manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_research_manifest.py "$RUNNER_TEMP/faz3-manifest.json" "$RUNNER_TEMP"/faz3-data/archive-collection-*.json
+      - name: Collect ESPN game summaries (player box lines only; raw documents are not kept)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/collect_player_boxes.py "$RUNNER_TEMP/faz3-manifest.json" "$RUNNER_TEMP/player-data" --live \
+            | tee "$RUNNER_TEMP/player-collect.json"
+      - name: Run the player walk-forward and write the report (published only after integrity checks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(ls "$RUNNER_TEMP"/player-data/player-boxes-*.json)
+          test "$(echo "$archive" | wc -l)" = "1" || { echo 'expected exactly one player archive' >&2; exit 1; }
+          python3 scripts/run_player_research.py "$RUNNER_TEMP/faz3-manifest.json" "$archive" "$RUNNER_TEMP/player-report"
+          cat "$RUNNER_TEMP/player-report/player-research-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          # Same Turkish summary in the job log: labels, counts and metrics only, never raw documents,
+          # team names or identifiers.
+          echo "----- PLAYER SUMMARY BEGIN -----"
+          cat "$RUNNER_TEMP/player-report/player-research-summary.md"
+          echo "----- PLAYER SUMMARY END -----"
+      - name: Upload the report only
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: player-research-report
+          path: ${{ runner.temp }}/player-report/
+          retention-days: 30
+      - name: Delete raw source data
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP/faz3-data" "$RUNNER_TEMP/faz3-manifest.json" "$RUNNER_TEMP/player-data"
