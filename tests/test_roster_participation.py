@@ -1,5 +1,6 @@
 """Kadro uyarısı (30.12.2026): participation in the model's own games decides only whether a direction shows."""
 import asyncio
+import re
 import time
 from copy import deepcopy
 from unittest import TestCase
@@ -163,19 +164,20 @@ class CardTests(TestCase):
         cards, sections = self.render(value, rp.collect(value, Fetch()))
         self.assertIn('<b>KADRO UYARISI:</b> son 10 maçta oynamamış OUT: 1', cards[0])
         self.assertIn('Kadro: katılım 10/10 maç okundu · INJURY_DATA_UNVERIFIED · geri dönüşler kontrol edilmez'
-                      ' · yön gösterildi (eksikler son 10 maçta oynamamış)', cards[4])
+                      ' · eksikler son 10 maçta oynamamış', cards[4])
         self.assertIn('Kadro: katılım 10/10 maç okundu · INJURY_DATA_UNVERIFIED (ESPN tek kaynak)', sections['market'])
-        self.assertNotIn(ui.DIRECTION_SUPPRESSED, cards[0])
-        self.assertIn(ui.DIRECTION_BELOW, cards[0])
+        for text in (cards[0], cards[3], sections['market']):
+            self.assertIn(ui.DIRECTION_BELOW, text)
+            self.assertNotIn(ui.ROSTER_RISK, text); self.assertNotIn(ui.ROSTER_UNKNOWN, text)
 
-    def test_a_new_absence_hides_every_position(self):
+    def test_a_new_absence_is_counted_next_to_every_position(self):
         value = snap(signal('111', 'OUT'), signal('112', 'OUT'))
         cards, sections = self.render(value, rp.collect(value, Fetch({'112': {4}})))
         self.assertIn('son 10 maçta oynayıp bu akşam OUT: 1 · son 10 maçta oynamamış OUT: 1', cards[0])
         for text in (cards[0], cards[3], sections['market']):
-            self.assertIn(ui.DIRECTION_SUPPRESSED, text)
+            self.assertIn(ui.DIRECTION_BELOW + ' · KADRO RİSKİ: 1 oyuncu modele yansımadı', text)   # not the absorbed one
         self.assertIn('Kadro: katılım 10/10 maç okundu · INJURY_DATA_UNVERIFIED · geri dönüşler kontrol edilmez', cards[4])
-        self.assertNotIn('yön gösterildi', cards[4])
+        self.assertNotIn('eksikler son 10 maçta oynamamış', cards[4])
 
     def test_probable_players_already_playing_add_no_warning(self):
         value = snap(signal('111', 'PROBABLE'))
@@ -192,18 +194,19 @@ class CardTests(TestCase):
         self.assertEqual((value, digest(value)), (before, sha))
         strip = lambda cards: [l for c in cards for l in c.splitlines() if not any(
             k in l for k in ('KADRO UYARISI', 'Kadro: katılım'))]
-        self.assertEqual(strip(plain), strip(annotated))
+        plain_lines = [re.sub(' · KADRO (RİSKİ|BİLİNMİYOR|KAYNAĞI YOK).*', '', l) for l in strip(plain)]
+        self.assertEqual(plain_lines, [re.sub(' · KADRO (RİSKİ|BİLİNMİYOR|KAYNAĞI YOK).*', '', l) for l in strip(annotated)])
         self.assertIn('model_input=False', annotated[4])
 
     def test_present_passes_the_annotation_through(self):
         value = snap(signal('111', 'OUT'))
         result = present({'status': 'ANALYSIS_OK', 'snapshot': value, 'html': 'x'}, {}, 7, TIMELINE,
                          roster_participation=dict(rp.collect(value, Fetch()), listing=self.READ))
-        self.assertIn('yön gösterildi (eksikler son 10 maçta oynamamış)', ''.join(result['html_parts']))
+        self.assertIn('eksikler son 10 maçta oynamamış', ''.join(result['html_parts']))
 
 
 class RosterListUnknownTests(TestCase):
-    """01.01.2027: an unread or empty roster list was treated as "nobody is out" and the direction was shown."""
+    """01.01.2027: an unread or empty list was treated as "nobody is out"; 02.01.2027: it stands next to the direction."""
     READ = CardTests.READ
 
     def cards(self, value, listing, **part):
@@ -211,13 +214,13 @@ class RosterListUnknownTests(TestCase):
         return (_five_card_blocks(value, TIMELINE, roster_participation=part),
                 _sections(value, TIMELINE, roster_participation=part))
 
-    def assert_hidden(self, cards, sections, phrase):
-        self.assertIn('KADRO UYARISI', cards[0]); self.assertIn(phrase, cards[0] + cards[4])
+    def assert_tagged(self, cards, sections, phrase, tag):
+        self.assertIn('KADRO UYARISI', cards[0]); self.assertIn(phrase, cards[0] + cards[4] + sections['market'])
         for text in (cards[0], cards[3], sections['market']):
-            self.assertIn(ui.DIRECTION_SUPPRESSED, text)
-            self.assertFalse(any(p in text for p in ui.DIRECTION_PHRASES))
+            self.assertIn(ui.DIRECTION_BELOW + ' · ' + tag, text)
+        self.assertIn(ui.MARGIN_LOWER + ' · ' + tag.split(':')[0], cards[0])
 
-    def test_an_empty_list_never_shows_a_direction_and_says_why(self):
+    def test_an_unknown_list_is_named_next_to_the_direction_with_the_reason(self):
         for listing, phrase in (
                 (dict(status='UNAVAILABLE', http_status=403, error=None), 'ESPN sakatlık listesi alınamadı · HTTP 403'),
                 (dict(status='UNAVAILABLE', http_status=None, error='ReadTimeout'), 'alınamadı · ReadTimeout'),
@@ -226,24 +229,29 @@ class RosterListUnknownTests(TestCase):
                 (None, 'ESPN sakatlık listesi bu oturumda okunmadı')):
             with self.subTest(phrase=phrase):
                 cards, sections = self.cards(snap(), listing)
-                self.assert_hidden(cards, sections, phrase)
+                self.assert_tagged(cards, sections, phrase, ui.ROSTER_UNKNOWN)
                 self.assertIn('ESPN kadro isteği (canlı tanı, mühürde değil): ', sections['roster'])
                 self.assertIn(phrase, sections['roster'])
 
-    def test_a_league_without_a_roster_source_hides_the_direction(self):
+    def test_a_league_without_a_roster_source_says_so(self):
         for league in ('EUROLEAGUE', 'EUROCUP'):
             cards, sections = self.cards(snapshot(league=league), None)
-            self.assert_hidden(cards, sections, 'bu lig için kadro/sakatlık kaynağı bağlı değil')
+            self.assert_tagged(cards, sections, 'bu lig için kadro/sakatlık kaynağı bağlı değil', ui.ROSTER_NO_SOURCE)
             self.assertNotIn('ESPN kadro isteği', sections['roster'])
 
-    def test_day_to_day_rows_the_seal_cannot_hold_block_an_otherwise_absorbed_list(self):
+    def test_day_to_day_rows_the_seal_cannot_hold_are_counted(self):
         value = snap(signal('111', 'OUT')); part = rp.collect(value, Fetch())
         cards, sections = self.cards(value, dict(self.READ, rows=3, not_sealed=2), **part)
-        self.assert_hidden(cards, sections, 'Day-To-Day/Suspended 2')
+        self.assert_tagged(cards, sections, "ESPN'de Day-To-Day/Suspended: 2", 'KADRO RİSKİ: 2 oyuncu modele yansımadı')
         cards, sections = self.cards(value, dict(self.READ, rejected=1), **part)
-        self.assert_hidden(cards, sections, 'okunamayan satır 1')
+        self.assert_tagged(cards, sections, 'okunamayan satır 1', ui.ROSTER_UNKNOWN)
         cards, _ = self.cards(value, self.READ, **part)
-        self.assertIn(ui.DIRECTION_BELOW, cards[0])
+        self.assertIn(ui.DIRECTION_BELOW, cards[0]); self.assertNotIn(ui.ROSTER_UNKNOWN, cards[0])
+
+    def test_day_to_day_rows_alone_are_a_risk_not_an_unknown_list(self):
+        cards, sections = self.cards(snap(), dict(self.READ, rows=3, not_sealed=3))
+        self.assert_tagged(cards, sections, "ESPN'de Day-To-Day/Suspended: 3", 'KADRO RİSKİ: 3 oyuncu modele yansımadı')
+        self.assertNotIn('bilinmiyor', cards[0])
 
     def test_a_known_list_with_only_available_players_shows_the_direction_without_a_warning(self):
         cards, _ = self.cards(snap(signal('111', 'AVAILABLE')), self.READ)
@@ -251,13 +259,13 @@ class RosterListUnknownTests(TestCase):
 
     def test_numbers_and_the_seal_do_not_change(self):
         value = snap(); sha = digest(value)
-        hidden, _ = self.cards(value, None)
+        tagged, _ = self.cards(value, None)
         from tests.card_fixture_pr3 import known_roster
         with known_roster():
             shown, _ = self.cards(value, None)
-        clean = lambda cards: [l.replace(ui.DIRECTION_SUPPRESSED, '*').replace(ui.DIRECTION_BELOW, '*').replace(ui.MARGIN_LOWER, '*')
+        clean = lambda cards: [l.replace(' · ' + ui.ROSTER_UNKNOWN, '')
                                for c in cards for l in c.splitlines() if not l.startswith(('<b>KADRO UYARISI', 'Kadro: '))]
-        self.assertEqual(clean(hidden), clean(shown)); self.assertEqual(digest(value), sha)
+        self.assertEqual(clean(tagged), clean(shown)); self.assertEqual(digest(value), sha)
 
     def test_the_reviewer_of_this_process_supplies_the_listing(self):
         from types import SimpleNamespace as NS

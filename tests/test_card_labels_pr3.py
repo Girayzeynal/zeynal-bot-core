@@ -66,39 +66,38 @@ class NumberRegressionTests(TestCase):
         cards, sections = self.numbers(snapshot(pre_signals=PRE_SIGNALS))
         gold = GOLDEN["signals"]
         self.assert_card2_values_kept(cards[1], gold["cards"][1])
-        for index in (2, 3):
-            self.assertEqual(cards[index], gold["cards"][index], f"card {index + 1}")
+        self.assertEqual(cards[2], gold["cards"][2])
         snap = snapshot(pre_signals=PRE_SIGNALS)
         added = set(re.sub(r"<[^>]+>", "", l) for l in ui._roster_warning_lines(ui._roster_warning(snap)))
         texts, sections_text = render(snap)
-        for text, old in ((texts[0], gold["cards"][0]), (texts[4], gold["cards"][4]), (sections_text["market"], gold["market"])):
+        for text, old in ((texts[0], gold["cards"][0]), (texts[3], gold["cards"][3]), (texts[4], gold["cards"][4]), (sections_text["market"], gold["market"])):
             rest = "\n".join(l for l in text.splitlines() if re.sub(r"<[^>]+>", "", l) not in added)
-            self.assertEqual(NUM.findall(rest), old)
+            # 02.01.2027: the player count next to the direction is the only other addition
+            self.assertEqual(NUM.findall(re.sub(r"KADRO RİSKİ: \d+ oyuncu", "", rest)), old)
         for key in ("period", "ranges"):
             self.assertEqual(sections[key], gold[key], key)
 
 
 class RosterWarningTests(TestCase):
-    def test_uncertain_and_unidentified_players_suppress_every_position(self):
+    def test_uncertain_and_unidentified_players_stand_next_to_every_position(self):
         cards, sections = render(snapshot(pre_signals=PRE_SIGNALS))
         self.assertIn("<b>KADRO UYARISI:</b> QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY: 2 · katılımı belirlenemeyen: 1", cards[0])
         self.assertIn("Kadro: katılım doğrulanamadı · INJURY_DATA_UNVERIFIED · geri dönüşler kontrol edilmez", cards[4])
-        self.assertNotIn("yön gösterildi", cards[4])
         self.assertIn("Kadro: katılım doğrulanamadı · INJURY_DATA_UNVERIFIED (ESPN tek kaynak) · geri dönüşler"
                       " kontrol edilmez", sections["market"])
         self.assertIn("oyuncu etkisi hesaplanmadı; skor, toplam, handikap ve simülasyon değişmedi (model_input=False)",
                       sections["market"])
         for text in (cards[0], cards[3], sections["market"]):
-            self.assertEqual(positions(text), [])
-            self.assertIn(ui.DIRECTION_SUPPRESSED, text)
-        self.assertIn("Piyasa toplam farkı: -6.60 sayı", cards[0])          # the difference itself stays
-        self.assertIn("Piyasa handikapına göre: -12.92 sayı", cards[0])
+            self.assertIn(ui.DIRECTION_BELOW + " · KADRO RİSKİ: 3 oyuncu modele yansımadı", text)
+            self.assertNotIn("YÖN GÖSTERİLMEZ", text)
+        self.assertIn("Piyasa toplam farkı: -6.60 sayı · " + ui.DIRECTION_BELOW, cards[0])
+        self.assertIn("Piyasa handikapına göre: -12.92 sayı · " + ui.MARGIN_LOWER + " · KADRO RİSKİ", cards[0])
 
-    def test_doubtful_only_and_questionable_only_both_block(self):
+    def test_doubtful_only_and_questionable_only_both_count_as_risk(self):
         for signal in (PRE_SIGNALS[1], PRE_SIGNALS[2]):                    # DOUBTFUL, QUESTIONABLE (option a)
             cards, _ = render(snapshot(pre_signals=[dict(signal)]))
             self.assertIn("QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY: 1", cards[0])
-            self.assertEqual(positions(cards[0]), [])
+            self.assertIn(ui.DIRECTION_BELOW + " · KADRO RİSKİ: 1 oyuncu modele yansımadı", cards[0])
 
     def test_without_signals_positions_are_neutral_and_no_betting_vocabulary_remains(self):
         with known_roster():
@@ -135,7 +134,7 @@ class RosterWarningTests(TestCase):
         cache = {}
         result = present(report, cache, 7, TIMELINE)
         self.assertIn("KADRO UYARISI", result["html"])
-        self.assertEqual(positions(result["html"]), [])
+        self.assertIn(ui.DIRECTION_BELOW + " · KADRO RİSKİ: 3 oyuncu modele yansımadı", result["html"])
         self.assertIn("YENİ TAHMİN ÜRETİLMEDİ · ARŞİV OKUMASI", result["html"])
 
 

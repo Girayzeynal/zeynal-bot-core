@@ -17,9 +17,13 @@ played" only when every window game was read and he is absent by ESPN athlete id
 without minutes. Players ESPN does not list are not checked (returns are stated as unchecked).
 
 Correction (01.01.2027): an empty roster list used to count as "nobody to warn about" although the source
-may not have been read at all. Now the direction is shown only when the list itself is known: the seal has
-roster rows and, in this process, ESPN's injury list for the game was read completely (``listing``). ESPN's
-Day-To-Day and Suspended rows have no value in the seal; their count from ``listing`` blocks the direction.
+may not have been read at all. The list is known only when the seal has roster rows and, in this process,
+ESPN's injury list for the game was read completely (``listing``). ESPN's Day-To-Day and Suspended rows
+have no value in the seal; their count comes from ``listing``.
+
+Decision 02.01.2027 (FAZ ONAY — Yön her zaman görünsün): the direction is always shown. Where the table
+above says "blocked" the player is counted in the KADRO RİSKİ label next to the direction; an unknown list
+gives KADRO BİLİNMİYOR and a league without a roster source KADRO KAYNAĞI YOK.
 """
 import asyncio
 import re
@@ -97,7 +101,7 @@ def listing_text(listing):
 
 
 def listing_gap(snapshot, listing):
-    """Why the roster list does not allow a direction, or None when the list is known and complete."""
+    """Why the roster list is not fully known, or None when it was read completely."""
     if snapshot.get('league') != 'NBA':
         return 'bu lig için kadro/sakatlık kaynağı bağlı değil'
     roster = snapshot.get('roster_evidence') if isinstance(snapshot.get('roster_evidence'), dict) else {}

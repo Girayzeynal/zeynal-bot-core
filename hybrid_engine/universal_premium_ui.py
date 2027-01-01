@@ -259,8 +259,11 @@ MARGIN_LOWER = "model ev marjı piyasanın ima ettiğinden düşük"
 MARGIN_EQUAL = "model ev marjı piyasanın ima ettiğiyle eşit"
 DIRECTION_PHRASES = (DIRECTION_ABOVE, DIRECTION_BELOW, DIRECTION_EQUAL, DIRECTION_ALL_ABOVE,
                      DIRECTION_ALL_BELOW, MARGIN_HIGHER, MARGIN_LOWER, MARGIN_EQUAL)
-# Shown instead of any position when roster absences exist that the model does not see.
-DIRECTION_SUPPRESSED = "KADRO BİLGİSİ MODEL DIŞI · YÖN GÖSTERİLMEZ"
+# Decision 02.01.2027: the position is always shown; what the model does not see about the roster stands
+# next to it. (Until then the position was hidden although the signed difference was on the same line.)
+ROSTER_UNKNOWN = "KADRO BİLİNMİYOR"
+ROSTER_NO_SOURCE = "KADRO KAYNAĞI YOK"
+ROSTER_RISK = "KADRO RİSKİ"
 CALIBRATION_STATUSES = ("NOT_CALIBRATED",)
 
 
@@ -273,25 +276,35 @@ def _margin_text(edge):
 
 
 def _roster_warning(snapshot, participation=None):
-    """Kadro uyarısı (decision 30.12.2026, corrected 01.01.2027): the warned players, their class and whether
-    the direction is shown; None when the roster list is known and nobody is warned. An empty or unread list
-    is a warning of its own (``gap``). Classes and rules: hybrid_engine.roster_participation. Only the
-    display of a direction depends on it; no score, total, handicap or simulation changes."""
+    """Kadro uyarısı (30.12.2026; 02.01.2027: the direction is always shown, with the roster state next to
+    it). None when the roster list is known and nobody is a new uncertainty. Classes and the state of the
+    list: hybrid_engine.roster_participation. Only the words next to a direction depend on it; no score,
+    total, handicap or simulation changes."""
     from hybrid_engine import roster_participation as rp
+    listing = (participation or {}).get("listing")
     rows = rp.entries(snapshot)
-    gap = rp.listing_gap(snapshot, (participation or {}).get("listing"))
+    gap = rp.listing_gap(snapshot, listing)
     classes = [rp.classify(row, participation) for row in rows]
     if gap is None and all(c == "PROBABLE_ACTIVE" for c in classes):
         return None                                   # playing as in the model's games: nothing to warn
     count = lambda name: sum(1 for c in classes if c == name)
+    not_sealed = (listing or {}).get("not_sealed") or 0 if gap else 0
+    risk = sum(1 for c in classes if c in rp.BLOCKING) + not_sealed
+    no_source = snapshot.get("league") != "NBA"
+    short = ROSTER_RISK if risk else (ROSTER_NO_SOURCE if no_source else ROSTER_UNKNOWN) if gap else None
     sources = sorted(set().union(set(), *(set(r["sources"]) for r in rows)))
     teams = ((participation or {}).get("teams") or {}) if (participation or {}).get("status") == "OK" else {}
     return dict(new=count("NEW_ABSENCE"), absorbed=count("ABSORBED_ABSENCE"), uncertain=count("UNCERTAIN_STATUS"),
-                returning=count("PROBABLE_RETURN"), unknown=count("UNKNOWN"),
-                blocks=gap is not None or any(c in rp.BLOCKING for c in classes), sources=sources, gap=gap,
-                listed_block=any(c in rp.BLOCKING for c in classes), players=len(rows), confirmed=bool(rows) and all(r["confirmed"] for r in rows),
+                returning=count("PROBABLE_RETURN"), unknown=count("UNKNOWN"), not_sealed=not_sealed,
+                risk=risk, short=short, tag=f"{ROSTER_RISK}: {risk} oyuncu modele yansımadı" if risk else short,
+                sources=sources, gap=gap, players=len(rows), confirmed=bool(rows) and all(r["confirmed"] for r in rows),
                 participation=(participation or {}).get("status") or "NOT_RUN",
                 read=sum(t["read"] for t in teams.values()), games=sum(t["games"] for t in teams.values()))
+
+
+def _with_roster(text, warning, key="tag"):
+    """A direction followed by the roster state it was produced under ("tag" in full, "short" on handicap)."""
+    return text + (" · " + warning[key] if warning and warning[key] else "")
 
 
 def _roster_warning_lines(warning, detail=True):
@@ -299,13 +312,13 @@ def _roster_warning_lines(warning, detail=True):
     the sources), the market section both with sources. Short so the five cards stay one message."""
     parts = [(warning["new"], "son 10 maçta oynayıp bu akşam OUT"), (warning["absorbed"], "son 10 maçta oynamamış OUT"),
              (warning["uncertain"], "QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY"),
-             (warning["returning"], "PROBABLE · son 10 maçta oynamamış"), (warning["unknown"], "katılımı belirlenemeyen")]
+             (warning["returning"], "PROBABLE · son 10 maçta oynamamış"), (warning["unknown"], "katılımı belirlenemeyen"),
+             (warning["not_sealed"], "ESPN'de Day-To-Day/Suspended")]
     gap = html.escape(warning["gap"]) if warning["gap"] else None
+    listed = " · ".join(f"{html.escape(label, quote=False)}: {n}" for n, label in parts if n)
+    first = "<b>KADRO UYARISI:</b> " + (listed or "kadro durumu bilinmiyor — " + gap)
     if not warning["players"]:
-        return ["<b>KADRO UYARISI:</b> kadro durumu bilinmiyor — " + gap, "Kadro: " + gap + " · eksik veri yönü açmaz"]
-    first = "<b>KADRO UYARISI:</b> " + " · ".join(f"{label}: {n}" for n, label in parts if n)
-    if gap and not any(n for n, _ in parts):
-        first += gap
+        return [first, "Kadro: " + gap + " · oyuncu etkisi modelde yok"]
     seen = {"OK": f"katılım {warning['read']}/{warning['games']} maç okundu",
             "NOT_APPLICABLE": "katılım gerekmedi"}.get(warning["participation"], "katılım doğrulanamadı")
     sources = html.escape(", ".join(warning["sources"]) or "VERİ YOK")
@@ -313,10 +326,10 @@ def _roster_warning_lines(warning, detail=True):
     if detail:
         status += f" ({sources}" + (" tek kaynak)" if len(warning["sources"]) == 1 and not warning["confirmed"] else ")")
     line = f"Kadro: {seen} · {status} · geri dönüşler kontrol edilmez"
-    if gap and (detail or not warning["listed_block"]):
-        line += " · " + gap                       # the short line names it only when it decides the block
-    if not warning["blocks"]:
-        line += " · yön gösterildi (eksikler son 10 maçta oynamamış)"
+    if gap and (detail or not warning["risk"]):
+        line += " · " + gap                       # the short line names it only when no player is counted
+    if not warning["short"]:
+        line += " · eksikler son 10 maçta oynamamış"
     return [first, line]
 
 
@@ -744,7 +757,7 @@ def _sections(snapshot, timeline_info, live_provider_lines=(), live_audit_lines=
     market_total = market_decision.get("market_total")
     market_spread = market_decision.get("market_spread")
     warning = _roster_warning(snapshot, roster_participation)
-    position = (lambda text: DIRECTION_SUPPRESSED) if warning and warning["blocks"] else (lambda text: text)
+    position = lambda text: _with_roster(text, warning)
     if market_quotes:
         market_lines = [
             "📈 <b>PİYASA</b>",
@@ -1055,8 +1068,9 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False,roster_part
         f"<b>Beklenen skor: {show(home)} – {show(away)}</b>",
         f"Toplam: {show(total)} · Ev marjı: {show(margin)}"]
     warning=_roster_warning(snapshot,roster_participation)
-    # With roster uncertainty the model does not see, a position relative to the market is not shown.
-    position=(lambda text: DIRECTION_SUPPRESSED) if warning and warning["blocks"] else (lambda text: text)
+    # Roster uncertainty the model does not see stands next to every position relative to the market.
+    position=lambda text: _with_roster(text,warning)
+    margin_position=lambda text: _with_roster(text,warning,"short")
     if warning:card1.extend(_roster_warning_lines(warning)[:1])
     espn_lines=_market_line_comparison(snapshot,total,margin) if numeric(total) and numeric(margin) else {}
     total_view=None if market_verified else _total_only_view(snapshot,total)
@@ -1080,9 +1094,9 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False,roster_part
     implied=decision.get("market_implied_home_margin")
     if market_verified and numeric(margin) and numeric(implied):
         edge=float(margin)-float(implied)
-        card1.append(f"Piyasa handikapına göre: {edge:+.2f} sayı · "+position(_margin_text(edge)))
+        card1.append(f"Piyasa handikapına göre: {edge:+.2f} sayı · "+margin_position(_margin_text(edge)))
     elif espn_lines:
-        card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Handikap farkı {espn_lines['margin_delta']:+.2f} · {position(espn_lines['handicap_direction'])}")
+        card1.append(f"TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Handikap farkı {espn_lines['margin_delta']:+.2f} · {margin_position(espn_lines['handicap_direction'])}")
     elif handicap_note:card1.append("Piyasa handikap tarafı: "+html.escape(handicap_note)+" · taraf türetilmedi.")
     else:card1.append("Piyasa handikap tarafı: VERİ YOK · taraf türetilmedi.")
     period_selection = _period_selection_text(profile)
@@ -1175,7 +1189,7 @@ def _five_card_blocks(snapshot,timeline_info,archived_readonly=False,roster_part
     if market_verified and numeric(margin) and numeric(market_spread):
         card4.append(f"Marj · Model {float(margin):+.2f} | ham ev handikap çizgisi {float(market_spread):+.2f}")
     elif espn_lines:
-        card4.append(f"Handikap · Model ev marjı {float(margin):+.2f} | ESPN ev handikapı {espn_lines['home_handicap_line']:+.2f} | piyasa ima ev marjı {espn_lines['market_implied_home_margin']:+.2f} | fark {espn_lines['margin_delta']:+.2f} · {position(espn_lines['handicap_direction'])}")
+        card4.append(f"Handikap · Model ev marjı {float(margin):+.2f} | ESPN ev handikapı {espn_lines['home_handicap_line']:+.2f} | piyasa ima ev marjı {espn_lines['market_implied_home_margin']:+.2f} | fark {espn_lines['margin_delta']:+.2f} · {margin_position(espn_lines['handicap_direction'])}")
         card4.append("TEK KAYNAK (ESPN) · KALİBRE DEĞİL")
     elif handicap_note:card4.append("Handikap karşılaştırması: "+html.escape(handicap_note)+"; taraf türetilmedi.")
     else:card4.append("Handikap karşılaştırması: VERİ YOK.")
@@ -1309,7 +1323,7 @@ def present(report, cache, chat_id, timeline_info="", roster_participation=None)
             roster_participation=roster_participation)
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly,
                                 roster_participation=roster_participation)
-        summary_parts=split_blocks(cards,limit=3200);summary="\n\n".join(cards)
+        summary_parts=split_blocks(cards,limit=3600);summary="\n\n".join(cards)
         from hybrid_engine.summary_card_app import card_view
         card=card_view(snapshot,cards,timeline_info,archived_readonly)
     pages={key:split_blocks(value.splitlines(),limit=3200) for key,value in sections.items()}
