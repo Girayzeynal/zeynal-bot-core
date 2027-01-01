@@ -68,7 +68,8 @@ def settle_europe(ledger, league, *, fetcher=fetch_document, progress=None):
             continue
         catalog = archive_catalog(receipt["document"], provider=PROVIDER, season_start_year=year,
                                   competition_code=competition, observed_at_utc=receipt["observed_at_utc"],
-                                  ingested_at_utc=receipt["ingested_at_utc"])
+                                  ingested_at_utc=receipt["ingested_at_utc"],
+                                  regular_season_filter=True)   # as /analyze: playoff rows are excluded, not fatal
         for g in catalog["payload"]["fixtures"]:
             if g["completed"] and g["start_ts_utc"] >= receipt["observed_at_utc"]:
                 raise ValueError("SETTLEMENT_FINAL_BEFORE_TIPOFF")

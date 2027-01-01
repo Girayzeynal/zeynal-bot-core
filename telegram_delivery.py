@@ -3,13 +3,17 @@ import asyncio
 from datetime import datetime,timezone
 import html
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
 from core.team_identity import digest
+from hybrid_engine.message_fit import split_html
 from projection_integrity import assert_projection
+
+LOG=logging.getLogger(__name__)
 
 
 def tsi(value):
@@ -138,6 +142,27 @@ def render_timeline(text,times):
     return value
 
 
+SEND_RETRY_LIMIT=3
+SEND_RETRY_MAX_SECONDS=60
+
+
+async def _send_part(send):
+    """Send one part; wait out Telegram flood control (429) instead of losing the reply.
+
+    RetryAfter means the message was refused, so a retry cannot duplicate it. Every other
+    failure (including a timeout, where the message may have arrived) is raised unchanged.
+    """
+    from telegram.error import RetryAfter
+    for attempt in range(SEND_RETRY_LIMIT+1):
+        try:return await send()
+        except RetryAfter as exc:
+            wait=exc.retry_after
+            wait=wait.total_seconds() if hasattr(wait,'total_seconds') else float(wait)
+            if attempt==SEND_RETRY_LIMIT or wait>SEND_RETRY_MAX_SECONDS:raise
+            LOG.warning('Telegram flood control: retrying part in %.0f s',wait)
+            await asyncio.sleep(wait+.5)
+
+
 async def reply_analysis(update,context,report,service):
     now=int(time.time())
     p=report.get('snapshot',{}).get('prediction',{})
@@ -182,7 +207,12 @@ async def reply_analysis(update,context,report,service):
             if isinstance(report.get('snapshot'), dict):
                 from hybrid_engine.roster_participation import collect_async
                 participation = await collect_async(report['snapshot'], getattr(service, 'fetch', None))
-            report = present(report, cache, chat_id, timeline_info, roster_participation=participation)
+            try:
+                report = present(report, cache, chat_id, timeline_info, roster_participation=participation)
+            except Exception as exc:
+                # A card that cannot be drawn must not hide a sealed forecast: the
+                # service's own text below carries the same record without buttons.
+                LOG.error('premium presentation failed (%s); plain report sent',type(exc).__name__)
     parts=list(report.get('html_parts') or [report['html']])
     if not report.get('presentation_version'):
         try:
@@ -191,7 +221,9 @@ async def reply_analysis(update,context,report,service):
             if str(exc)!='TIMELINE_MESSAGE_BUDGET':raise
             # Preserve the complete analysis and deliver its verified timeline as
             # a separate Telegram message rather than exceeding the 4096-unit cap.
-            parts.append(render_timeline('',times).lstrip('\\n'))
+            parts.append(render_timeline('',times).lstrip('\n'))
+    # An over-long part is divided, never dropped: the seal already exists at this point.
+    parts=[piece for part in parts for piece in split_html(part)]
     journal=context.application.bot_data.get('delivery_journal')
     key=digest(dict(update_id=update.update_id,chat=update.effective_chat.id,kind='ANALYZE')) if journal else None
     for i,text in enumerate(parts):
@@ -226,8 +258,8 @@ async def reply_analysis(update,context,report,service):
             part_index=i,part_count=len(parts),request_sha256=request_pin,message_sha256=digest(text),
             attempted_at_utc=int(time.time()),telegram_sent_at_utc=None)
         if journal:await asyncio.to_thread(journal.append,part_key+':attempt',dict(event,status='ATTEMPTED'))
-        try:sent=await update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True, 
-            reply_markup=report.get('reply_markup') if i==0 else None)
+        try:sent=await _send_part(lambda:update.message.reply_text(text,parse_mode='HTML',disable_web_page_preview=True,
+            reply_markup=report.get('reply_markup') if i==0 else None))
         except Exception as exc:
             if journal:await asyncio.to_thread(journal.append,part_key+':result',dict(event,status='NOT_CONFIRMED',error_type=type(exc).__name__))
             raise

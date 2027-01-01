@@ -94,7 +94,7 @@ async def watchdog_step(app, alerts, state, result_task=None):
     poll = app.bot_data.get("last_verified_result_poll") if isinstance(getattr(app, "bot_data", None), dict) else None
     if isinstance(poll, dict) and poll.get("status") == "FAILED" and poll.get("completed_at_utc") != state.get("poll_seen"):
         state["poll_seen"] = poll.get("completed_at_utc")
-        await alerts.alert("RESULT_POLL_FAILED", detail=str(poll.get("error_type") or "UNKNOWN")[:60])
+        await alerts.alert("RESULT_POLL_FAILED", detail=str(poll.get("error_type") or "UNKNOWN")[:160])
     if result_task is not None and result_task.done() and not result_task.cancelled() and not state.get("task_reported"):
         state["task_reported"] = True
         await alerts.alert("RESULT_POLL_TASK_ENDED")

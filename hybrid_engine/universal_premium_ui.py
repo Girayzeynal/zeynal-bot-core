@@ -14,6 +14,7 @@ from core.team_identity import digest
 from hybrid_engine.evidence_consensus import MAX_EVIDENCE_SOURCES
 from urllib.parse import urlsplit
 from hybrid_engine.elite_render import split_blocks
+from hybrid_engine.message_fit import fit_blocks, split_html
 from hybrid_engine.telegram_premium_ui import cache_report, keyboard, page_view
 
 
@@ -1289,7 +1290,7 @@ def present(report, cache, chat_id, timeline_info="", roster_participation=None)
         summary=("🏀 <b>ZEYNAL | "+html.escape(league)+" ANALİZ</b>\n"
             "<b>TAHMİN ÜRETİLMEDİ</b> · "+html.escape(str(report.get("html") or "VERİ YOK"))
             +"\nDetay düğmeleri yalnızca doğrulanmış kayıtlı veriyi gösterir.")
-        summary_parts=[summary];sections=_sections(snapshot,timeline_info,roster_participation=roster_participation)
+        summary_parts=split_html(summary,3200);sections=_sections(snapshot,timeline_info,roster_participation=roster_participation)
     else:
         live=report.get("live_provider_diagnostic")
         second=report.get("second_source_diagnostic")
@@ -1298,10 +1299,10 @@ def present(report, cache, chat_id, timeline_info="", roster_participation=None)
             roster_participation=roster_participation)
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly,
                                 roster_participation=roster_participation)
-        summary_parts=split_blocks(cards,limit=3200);summary="\n\n".join(cards)
+        summary_parts=split_blocks(fit_blocks(cards,3200),limit=3200);summary="\n\n".join(cards)
         from hybrid_engine.summary_card_app import card_view
         card=card_view(snapshot,cards,timeline_info,archived_readonly)
-    pages={key:split_blocks(value.splitlines(),limit=3200) for key,value in sections.items()}
+    pages={key:split_blocks(fit_blocks(value.splitlines(),3200),limit=3200) for key,value in sections.items()}
     token=secrets.token_hex(6)
     entry={"summary":summary if not unavailable else summary_parts[0],"summary_pages":list(summary_parts),"sections":sections,
         "section_pages":pages,"chat_id":chat_id,"tipoff_utc":snapshot.get("fixture_start_utc"),

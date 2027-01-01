@@ -292,7 +292,9 @@ class ProductionResultPathTests(TestCase):
             def originals():
                 with sqlite3.connect(ledger.path) as db:return db.execute('SELECT payload,sha256 FROM live_analysis_snapshots ORDER BY fixture_id').fetchall()
             before=originals()
-            with patch('time.time',return_value=NOW):
+            # The pinned Europe exclusions exist only in the production archive.
+            from hybrid_engine import report_exclusions as rx
+            with patch('time.time',return_value=NOW),patch.multiple(rx,_LISTS=(),EXPECTED_COUNTS={},EXPECTED_TOTAL=0):
                 r=collect(SimpleNamespace(ledger=ledger),fetcher=lambda p,u:receipt(dict(events=[nba()]),u))
             self.assertEqual(r['status'],'CHECKED');self.assertEqual(r['pending'],0);self.assertEqual(originals(),before)
             report=LedgerReports(ledger.path).read('NBA')
@@ -307,9 +309,26 @@ class ProductionResultPathTests(TestCase):
     def test_verified_service_uses_its_own_exact_ledger_not_replay_or_default_path(self):
         from hybrid_engine.production_results import collect
         ledger=object();fetch=Mock();service=SimpleNamespace(ledger=ledger,configuration_error=None)
-        with patch('hybrid_engine.production_results.settle',return_value=dict(status='SOURCE_INCOMPLETE')) as settle:
+        from hybrid_engine.runtime_reports import RuntimeLedgerReports
+        with patch('hybrid_engine.nba_ledger_settlement.settle',return_value=dict(status='SOURCE_INCOMPLETE')) as settle, \
+                patch('hybrid_engine.europe_settlement.settle_europe',return_value=dict(status='CHECKED')) as europe:
             r=collect(service,fetcher=fetch)
-        settle.assert_called_once_with(ledger,fetcher=fetch);self.assertEqual(r['status'],'SOURCE_INCOMPLETE')
+        settle.assert_called_once();counted,=settle.call_args.args
+        self.assertIs(counted._ledger,ledger)
+        # The operational reader: the research default refuses the production /data archive.
+        self.assertEqual(settle.call_args.kwargs,dict(reports=RuntimeLedgerReports,fetcher=fetch))
+        self.assertEqual([c.args for c in europe.call_args_list],[(ledger,'EUROLEAGUE'),(ledger,'EUROCUP')])
+        self.assertEqual(r['status'],'SOURCE_INCOMPLETE')
+
+    def test_one_failed_league_is_named_and_the_others_still_settle(self):
+        from hybrid_engine.production_results import collect
+        service=SimpleNamespace(ledger=object(),configuration_error=None)
+        with patch('hybrid_engine.nba_ledger_settlement.settle',side_effect=ValueError('SETTLEMENT_ALL_NATIVE_DATES_INVALID')), \
+                patch('hybrid_engine.europe_settlement.settle_europe',return_value=dict(status='CHECKED',settled=2,pending=1)), \
+                self.assertLogs('hybrid_engine.production_results','WARNING'):
+            r=collect(service,fetcher=Mock())
+        self.assertEqual((r['status'],r['error_type'],r['settled'],r['pending']),
+                         ('FAILED','NBA:SETTLEMENT_ALL_NATIVE_DATES_INVALID',4,2))
 
 
 class Issue90ForwardTests(TestCase):
