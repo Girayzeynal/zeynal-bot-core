@@ -1,0 +1,34 @@
+name: Fly makine dökümü (salt okunur)
+
+# Manual only. Lists the machines of the production app and their recent lifecycle events (why a machine
+# stopped or started). It changes nothing: no deploy, start, stop, update or destroy command.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeynal-fly-inventory
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Same pinned commit as the deploy workflow (FLY_API_TOKEN is in scope).
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
+      - name: List machines and recent events
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN"
+          flyctl machines list --app zeynal-bot-core --json > /tmp/zeynal-inventory.json
+          code=0
+          python3 scripts/fly_machine_inventory.py /tmp/zeynal-inventory.json | tee -a "$GITHUB_STEP_SUMMARY" || code=$?
+          rm -f /tmp/zeynal-inventory.json
+          test "$code" = 0 || test "$code" = 3

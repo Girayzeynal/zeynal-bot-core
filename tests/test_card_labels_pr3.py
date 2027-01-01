@@ -18,7 +18,7 @@ from unittest.mock import patch
 from hybrid_engine import universal_premium_ui as ui
 from hybrid_engine.telegram_premium_ui import page_view
 from hybrid_engine.universal_premium_ui import _five_card_blocks, _sections, present
-from tests.card_fixture_pr3 import PRE_SIGNALS, TIMELINE, quote, snapshot
+from tests.card_fixture_pr3 import PRE_SIGNALS, TIMELINE, known_roster, quote, snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 NUM = re.compile(r"[-+]?\d+(?:\.\d+)?")
@@ -101,7 +101,8 @@ class RosterWarningTests(TestCase):
             self.assertEqual(positions(cards[0]), [])
 
     def test_without_signals_positions_are_neutral_and_no_betting_vocabulary_remains(self):
-        cards, sections = render(snapshot())
+        with known_roster():
+            cards, sections = render(snapshot())
         self.assertIn("Piyasa toplam farkı: -6.60 sayı · " + ui.DIRECTION_BELOW, cards[0])
         self.assertIn("Piyasa handikapına göre: -12.92 sayı · " + ui.MARGIN_LOWER, cards[0])
         self.assertIn("Yön: " + ui.DIRECTION_BELOW, cards[3])

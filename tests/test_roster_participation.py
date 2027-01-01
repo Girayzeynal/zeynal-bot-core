@@ -152,7 +152,10 @@ class IdentityTests(TestCase):
 
 
 class CardTests(TestCase):
-    def render(self, value, part):
+    READ = dict(status='READ', rows=1, rejected=0, not_sealed=0)
+
+    def render(self, value, part, listing=READ):
+        part = dict(part or {}, listing=listing)
         return _five_card_blocks(value, TIMELINE, roster_participation=part), _sections(value, TIMELINE, roster_participation=part)
 
     def test_only_absorbed_absences_show_the_direction_with_the_note(self):
@@ -195,5 +198,95 @@ class CardTests(TestCase):
     def test_present_passes_the_annotation_through(self):
         value = snap(signal('111', 'OUT'))
         result = present({'status': 'ANALYSIS_OK', 'snapshot': value, 'html': 'x'}, {}, 7, TIMELINE,
-                         roster_participation=rp.collect(value, Fetch()))
+                         roster_participation=dict(rp.collect(value, Fetch()), listing=self.READ))
         self.assertIn('yön gösterildi (eksikler son 10 maçta oynamamış)', ''.join(result['html_parts']))
+
+
+class RosterListUnknownTests(TestCase):
+    """01.01.2027: an unread or empty roster list was treated as "nobody is out" and the direction was shown."""
+    READ = CardTests.READ
+
+    def cards(self, value, listing, **part):
+        part = dict(part or dict(status='NOT_APPLICABLE'), listing=listing)
+        return (_five_card_blocks(value, TIMELINE, roster_participation=part),
+                _sections(value, TIMELINE, roster_participation=part))
+
+    def assert_hidden(self, cards, sections, phrase):
+        self.assertIn('KADRO UYARISI', cards[0]); self.assertIn(phrase, cards[0] + cards[4])
+        for text in (cards[0], cards[3], sections['market']):
+            self.assertIn(ui.DIRECTION_SUPPRESSED, text)
+            self.assertFalse(any(p in text for p in ui.DIRECTION_PHRASES))
+
+    def test_an_empty_list_never_shows_a_direction_and_says_why(self):
+        for listing, phrase in (
+                (dict(status='UNAVAILABLE', http_status=403, error=None), 'ESPN sakatlık listesi alınamadı · HTTP 403'),
+                (dict(status='UNAVAILABLE', http_status=None, error='ReadTimeout'), 'alınamadı · ReadTimeout'),
+                (dict(status='INVALID'), 'ESPN yanıtı bu maça bağlanamadı'),
+                (dict(self.READ, rows=0), 'ESPN sakatlık listesi okundu · 0 kayıt'),
+                (None, 'ESPN sakatlık listesi bu oturumda okunmadı')):
+            with self.subTest(phrase=phrase):
+                cards, sections = self.cards(snap(), listing)
+                self.assert_hidden(cards, sections, phrase)
+                self.assertIn('ESPN kadro isteği (canlı tanı, mühürde değil): ', sections['roster'])
+                self.assertIn(phrase, sections['roster'])
+
+    def test_a_league_without_a_roster_source_hides_the_direction(self):
+        for league in ('EUROLEAGUE', 'EUROCUP'):
+            cards, sections = self.cards(snapshot(league=league), None)
+            self.assert_hidden(cards, sections, 'bu lig için kadro/sakatlık kaynağı bağlı değil')
+            self.assertNotIn('ESPN kadro isteği', sections['roster'])
+
+    def test_day_to_day_rows_the_seal_cannot_hold_block_an_otherwise_absorbed_list(self):
+        value = snap(signal('111', 'OUT')); part = rp.collect(value, Fetch())
+        cards, sections = self.cards(value, dict(self.READ, rows=3, not_sealed=2), **part)
+        self.assert_hidden(cards, sections, 'Day-To-Day/Suspended 2')
+        cards, sections = self.cards(value, dict(self.READ, rejected=1), **part)
+        self.assert_hidden(cards, sections, 'okunamayan satır 1')
+        cards, _ = self.cards(value, self.READ, **part)
+        self.assertIn(ui.DIRECTION_BELOW, cards[0])
+
+    def test_a_known_list_with_only_available_players_shows_the_direction_without_a_warning(self):
+        cards, _ = self.cards(snap(signal('111', 'AVAILABLE')), self.READ)
+        self.assertNotIn('KADRO UYARISI', cards[0]); self.assertIn(ui.DIRECTION_BELOW, cards[0])
+
+    def test_numbers_and_the_seal_do_not_change(self):
+        value = snap(); sha = digest(value)
+        hidden, _ = self.cards(value, None)
+        from tests.card_fixture_pr3 import known_roster
+        with known_roster():
+            shown, _ = self.cards(value, None)
+        clean = lambda cards: [l.replace(ui.DIRECTION_SUPPRESSED, '*').replace(ui.DIRECTION_BELOW, '*').replace(ui.MARGIN_LOWER, '*')
+                               for c in cards for l in c.splitlines() if not l.startswith(('<b>KADRO UYARISI', 'Kadro: '))]
+        self.assertEqual(clean(hidden), clean(shown)); self.assertEqual(digest(value), sha)
+
+    def test_the_reviewer_of_this_process_supplies_the_listing(self):
+        from types import SimpleNamespace as NS
+        value = dict(snap(), provider_fixture_ids=['401'])
+        service = NS(_nba_roster_reviewer=NS(espn_listing=lambda event: dict(status='READ', event=event)))
+        self.assertEqual(rp.read_listing(service, value), dict(status='READ', event='401'))
+        self.assertIsNone(rp.read_listing(NS(), value))
+        self.assertIsNone(rp.read_listing(NS(_nba_roster_reviewer=None), value))
+        self.assertIsNone(rp.read_listing(service, dict(value, league='EUROLEAGUE')))
+
+    def test_delivery_hands_the_espn_result_of_its_own_service_to_the_card(self):
+        import telegram_delivery as td
+        from types import SimpleNamespace as NS
+        value = dict(snap(signal('111', 'OUT')), provider_fixture_ids=['401'])
+        proof = dict(snapshot_sha256=digest(value), commit_receipt_verified=True, snapshot_integrity_verified=True,
+                     response_prepared_at_utc=1800000000, prediction_generated_at_utc=1800000000, first_archived_at_utc=1800000000)
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def present(report, cache, chat, info, roster_participation=None):
+            seen.append(roster_participation)
+            raise Stop
+        service = NS(fetch=Fetch(), _nba_roster_reviewer=NS(espn_listing=lambda event: dict(self.READ, event=event)))
+        update = NS(effective_chat=NS(id=7))
+        context = NS(application=NS(bot_data={}))
+        with patch.object(td, 'timeline', lambda *a: proof), patch('hybrid_engine.universal_premium_ui.present', present), \
+                patch.object(td, 'assert_projection', lambda p: None), self.assertRaises(Stop):
+            asyncio.run(td.reply_analysis(update, context, dict(status='ANALYSIS_OK', snapshot=value, html='x'), service))
+        self.assertEqual(seen[0]['listing'], dict(self.READ, event='401'))
+        self.assertEqual((seen[0]['status'], seen[0]['teams'][HOME]['read']), ('OK', 10))

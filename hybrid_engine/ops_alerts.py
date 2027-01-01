@@ -5,6 +5,7 @@ ZEYNAL_ALLOWED_CHAT_IDS. Group chats never receive alerts. Every alert is also w
 structured log line first, so a trace remains when Telegram itself is unreachable.
 """
 import asyncio
+from collections import deque
 from datetime import datetime
 import json
 import logging
@@ -24,9 +25,35 @@ MESSAGES = {
     "BOT_STARTED": "Zeynal başlatıldı · release {release}",
     "POLLING_STOPPED": "Zeynal uyarısı: Telegram dinleme döngüsü durdu (süreç ayakta). Komutlar yanıtlanmayabilir.",
     "POLLING_RECOVERED": "Zeynal: Telegram dinleme döngüsü yeniden çalışıyor.",
+    "POLLING_CONFLICT": ("Zeynal uyarısı: aynı Telegram botunu dinleyen ikinci bir kopya var ({detail} çakışma / 5 dk). "
+                         "Komutlara eski sürüm cevap verebilir; Fly'daki makineleri kontrol edin."),
     "RESULT_POLL_FAILED": "Zeynal uyarısı: doğrulanmış sonuç yoklaması başarısız ({detail}).",
     "RESULT_POLL_TASK_ENDED": "Zeynal uyarısı: doğrulanmış sonuç yoklama görevi beklenmedik biçimde sona erdi.",
 }
+
+
+# A second process on the same token makes Telegram end one of the two getUpdates calls with HTTP 409
+# (telegram.error.Conflict); the updater keeps "running", so polling_alive cannot see it. A single
+# conflict can happen while a release replaces the old one; CONFLICT_LIMIT within the window cannot.
+CONFLICT_WINDOW_SECONDS = 300
+CONFLICT_LIMIT = 3
+
+
+class PollingErrors:
+    """Updater error callback: class names only in the log (no URL, no token), conflicts counted."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock, self._conflicts = clock, deque(maxlen=100)
+
+    def __call__(self, error):
+        name = type(error).__name__
+        if name == "Conflict":
+            self._conflicts.append(self._clock())
+        logger.error(json.dumps(dict(event="polling_error", error_type=name), sort_keys=True))
+
+    def recent_conflicts(self):
+        since = self._clock() - CONFLICT_WINDOW_SECONDS
+        return sum(1 for at in self._conflicts if at >= since)
 
 
 def owner_chats(environ=None):
@@ -91,6 +118,10 @@ async def watchdog_step(app, alerts, state, result_task=None):
     elif not state.get("alive", True) and alive:
         await alerts.alert("POLLING_RECOVERED")
     state["alive"] = alive
+    errors = app.bot_data.get("polling_errors") if isinstance(getattr(app, "bot_data", None), dict) else None
+    conflicts = errors.recent_conflicts() if isinstance(errors, PollingErrors) else 0
+    if conflicts >= CONFLICT_LIMIT:
+        await alerts.alert("POLLING_CONFLICT", detail=conflicts)          # at most one message per hour
     poll = app.bot_data.get("last_verified_result_poll") if isinstance(getattr(app, "bot_data", None), dict) else None
     if isinstance(poll, dict) and poll.get("status") == "FAILED" and poll.get("completed_at_utc") != state.get("poll_seen"):
         state["poll_seen"] = poll.get("completed_at_utc")

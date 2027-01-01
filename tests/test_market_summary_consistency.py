@@ -5,6 +5,7 @@ Fixture mirrors the 23 Dec 2026 production record La Laguna Tenerife – Skyline
 """
 import unittest
 
+from tests.card_fixture_pr3 import known_roster
 from hybrid_engine.universal_premium_ui import _five_card_blocks, _sections
 from hybrid_engine.universal_premium_ui import DIRECTION_PHRASES, MARGIN_HIGHER, MARGIN_LOWER, MARGIN_EQUAL
 
@@ -58,6 +59,10 @@ def iddaa_snapshot(model_total=176.07, line=173.5, league="EUROCUP"):
 
 
 class TotalDirectionTests(unittest.TestCase):
+    def setUp(self):
+        known = known_roster()                   # subject here: the market text, with the roster list known
+        known.start(); self.addCleanup(known.stop)
+
     def test_total_direction_is_shown_from_the_recorded_verified_total(self):
         cards = _five_card_blocks(iddaa_snapshot(), TIMELINE)
         self.assertIn("Piyasa toplam farkı: +2.57 sayı · model toplamı çizginin üstünde · TEK KAYNAK (IDDAA) · KALİBRE DEĞİL",
@@ -457,6 +462,10 @@ class LegacyArchiveTests(unittest.TestCase):
 
 
 class PairedLegacyTests(unittest.TestCase):
+    def setUp(self):
+        known = known_roster()                   # subject here: the market text, with the roster list known
+        known.start(); self.addCleanup(known.stop)
+
     def test_paired_record_detail_adds_direction_only_when_quote_backed(self):
         snap = iddaa_snapshot()
         snap["prediction"]["multilayer"]["market_decision"].update(market_verified=True, market_total=173.5, market_spread=-8.5,

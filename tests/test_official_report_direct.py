@@ -115,6 +115,15 @@ class IdentityHeaderTests(TestCase):
         self.assertNotIn('Mozilla', seen['headers']['User-Agent'])                    # no browser imitation
         self.assertFalse(seen['allow_redirects'])
 
+    def test_espn_requests_keep_the_library_default(self):
+        """ESPN answers 403 to the bot's User-Agent (#293/#294); #334 sent it to ESPN's injury list again."""
+        espn = cr.PREFIX + 'summary?event=401910235'
+        self.assertTrue(cr.allowed_url(espn))
+        self.assertIsNone(cr.request_headers(espn))
+        self.assertIsNone(cr.request_headers('https://www.nba.com.example.org/x'))
+        for url in (SLOTS[0], cr.NBA_COM_INJURY_URL, cr.season_index('2026/2027')):
+            self.assertTrue(cr.request_headers(url)['User-Agent'].startswith('ZeynalBot/'), url)
+
 
 class RedirectAndPageTests(TestCase):
     """Resmî rapor yönlendirme ve teşhis (30.12.2026): a moved season page leads to the NBA's own page."""

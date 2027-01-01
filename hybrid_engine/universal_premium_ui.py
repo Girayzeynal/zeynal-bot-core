@@ -273,23 +273,23 @@ def _margin_text(edge):
 
 
 def _roster_warning(snapshot, participation=None):
-    """Kadro uyarısı (decision 30.12.2026): the warned players, their class and whether the direction is
-    shown; None when nobody is warned. Classes and rules: hybrid_engine.roster_participation. Only the
+    """Kadro uyarısı (decision 30.12.2026, corrected 01.01.2027): the warned players, their class and whether
+    the direction is shown; None when the roster list is known and nobody is warned. An empty or unread list
+    is a warning of its own (``gap``). Classes and rules: hybrid_engine.roster_participation. Only the
     display of a direction depends on it; no score, total, handicap or simulation changes."""
     from hybrid_engine import roster_participation as rp
     rows = rp.entries(snapshot)
-    if not rows:
-        return None
+    gap = rp.listing_gap(snapshot, (participation or {}).get("listing"))
     classes = [rp.classify(row, participation) for row in rows]
-    if all(c == "PROBABLE_ACTIVE" for c in classes):
+    if gap is None and all(c == "PROBABLE_ACTIVE" for c in classes):
         return None                                   # playing as in the model's games: nothing to warn
     count = lambda name: sum(1 for c in classes if c == name)
-    sources = sorted(set().union(*(set(r["sources"]) for r in rows)))
+    sources = sorted(set().union(set(), *(set(r["sources"]) for r in rows)))
     teams = ((participation or {}).get("teams") or {}) if (participation or {}).get("status") == "OK" else {}
     return dict(new=count("NEW_ABSENCE"), absorbed=count("ABSORBED_ABSENCE"), uncertain=count("UNCERTAIN_STATUS"),
                 returning=count("PROBABLE_RETURN"), unknown=count("UNKNOWN"),
-                blocks=any(c in rp.BLOCKING for c in classes), sources=sources,
-                confirmed=all(r["confirmed"] for r in rows),
+                blocks=gap is not None or any(c in rp.BLOCKING for c in classes), sources=sources, gap=gap,
+                listed_block=any(c in rp.BLOCKING for c in classes), players=len(rows), confirmed=bool(rows) and all(r["confirmed"] for r in rows),
                 participation=(participation or {}).get("status") or "NOT_RUN",
                 read=sum(t["read"] for t in teams.values()), games=sum(t["games"] for t in teams.values()))
 
@@ -300,7 +300,12 @@ def _roster_warning_lines(warning, detail=True):
     parts = [(warning["new"], "son 10 maçta oynayıp bu akşam OUT"), (warning["absorbed"], "son 10 maçta oynamamış OUT"),
              (warning["uncertain"], "QUESTIONABLE/DOUBTFUL/GTD/DAY-TO-DAY"),
              (warning["returning"], "PROBABLE · son 10 maçta oynamamış"), (warning["unknown"], "katılımı belirlenemeyen")]
+    gap = html.escape(warning["gap"]) if warning["gap"] else None
+    if not warning["players"]:
+        return ["<b>KADRO UYARISI:</b> kadro durumu bilinmiyor — " + gap, "Kadro: " + gap + " · eksik veri yönü açmaz"]
     first = "<b>KADRO UYARISI:</b> " + " · ".join(f"{label}: {n}" for n, label in parts if n)
+    if gap and not any(n for n, _ in parts):
+        first += gap
     seen = {"OK": f"katılım {warning['read']}/{warning['games']} maç okundu",
             "NOT_APPLICABLE": "katılım gerekmedi"}.get(warning["participation"], "katılım doğrulanamadı")
     sources = html.escape(", ".join(warning["sources"]) or "VERİ YOK")
@@ -308,6 +313,8 @@ def _roster_warning_lines(warning, detail=True):
     if detail:
         status += f" ({sources}" + (" tek kaynak)" if len(warning["sources"]) == 1 and not warning["confirmed"] else ")")
     line = f"Kadro: {seen} · {status} · geri dönüşler kontrol edilmez"
+    if gap and (detail or not warning["listed_block"]):
+        line += " · " + gap                       # the short line names it only when it decides the block
     if not warning["blocks"]:
         line += " · yön gösterildi (eksikler son 10 maçta oynamamış)"
     return [first, line]
@@ -956,8 +963,12 @@ def _sections(snapshot, timeline_info, live_provider_lines=(), live_audit_lines=
                + " | HTTP: " + html.escape(str(roster_diag.get("official_http_status") or "YOK"))
                + " | keşif: " + html.escape(str(roster_diag.get("official_discovery_mode") or "YOK"))
                + _player_gate_line(roster_diag))
+    # Result of ESPN's injury-list request in this process; live diagnosis, not part of the seal.
+    from hybrid_engine.roster_participation import listing_text
+    espn_line = ("\nESPN kadro isteği (canlı tanı, mühürde değil): "
+                 + html.escape(listing_text((roster_participation or {}).get("listing"))))
     roster += ("\n<b>KANIT KABUL/RET TANISI</b>" + roster_line
-               + (official_lines if str(snapshot.get("league") or "").upper() == "NBA" else "")
+               + (espn_line + official_lines if str(snapshot.get("league") or "").upper() == "NBA" else "")
                + "\nRotasyon: " + html.escape(str(rotation_diag.get("outcome", "NOT_RECORDED")))
                + f" | aday {rotation_diag.get('candidates_before', 0)} → {rotation_diag.get('candidates_after', 0)}"
                + " | neden " + html.escape(str(rotation_diag.get("error_code") or "YOK"))

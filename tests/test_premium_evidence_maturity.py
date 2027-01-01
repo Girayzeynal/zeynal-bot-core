@@ -379,7 +379,9 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
         blocked=_five_card_blocks(snapshot,"test")
         self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Toplam farkı +2.50 · KADRO BİLGİSİ MODEL DIŞI · YÖN GÖSTERİLMEZ",blocked[0])
         snapshot["roster_evidence"]["pre_signals"]=[]
-        cards=_five_card_blocks(snapshot,"test")
+        from tests.card_fixture_pr3 import known_roster
+        with known_roster():
+            cards=_five_card_blocks(snapshot,"test")
         self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL",cards[0])
         self.assertIn("model toplamı çizginin üstünde",cards[0])
         self.assertIn("model ev marjı piyasanın ima ettiğinden düşük",cards[0])

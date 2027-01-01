@@ -15,6 +15,11 @@ changes a score, a total, a handicap or a simulation, and nothing is written to 
 stay): the result is a presentation-time annotation. Missing data never unblocks: a player is "not
 played" only when every window game was read and he is absent by ESPN athlete id, or listed by exact name
 without minutes. Players ESPN does not list are not checked (returns are stated as unchecked).
+
+Correction (01.01.2027): an empty roster list used to count as "nobody to warn about" although the source
+may not have been read at all. Now the direction is shown only when the list itself is known: the seal has
+roster rows and, in this process, ESPN's injury list for the game was read completely (``listing``). ESPN's
+Day-To-Day and Suspended rows have no value in the seal; their count from ``listing`` blocks the direction.
 """
 import asyncio
 import re
@@ -59,6 +64,48 @@ def entries(snapshot):
                             sources=sorted({str(src).upper() for src in sources if src}),
                             confirmed=row.get('evidence_tier') == 'CONFIRMED_EVIDENCE'))
     return out
+
+
+def read_listing(service, snapshot):
+    """ESPN's injury-list result for this game from the roster reviewer of this process, or None."""
+    try:
+        reviewer = getattr(service, '_nba_roster_reviewer', None)
+        ids = snapshot.get('provider_fixture_ids')
+        if snapshot.get('league') != 'NBA' or reviewer is None or not isinstance(ids, list) or not ids:
+            return None
+        listing = reviewer.espn_listing(ids[0])
+    except (AttributeError, TypeError, KeyError):
+        return None
+    return listing if isinstance(listing, dict) else None
+
+
+def listing_text(listing):
+    """One phrase for the card: what came back from ESPN's injury list."""
+    if not listing:
+        return 'ESPN sakatlık listesi bu oturumda okunmadı'
+    if listing.get('status') == 'UNAVAILABLE':
+        code = listing.get('http_status')
+        return 'ESPN sakatlık listesi alınamadı · ' + (f'HTTP {code}' if type(code) is int else str(listing.get('error') or 'hata türü yok'))
+    if listing.get('status') != 'READ':
+        return 'ESPN yanıtı bu maça bağlanamadı'
+    text = f"ESPN sakatlık listesi okundu · {listing.get('rows', 0)} kayıt"
+    if listing.get('not_sealed'):
+        text += f" · Day-To-Day/Suspended {listing['not_sealed']}"
+    if listing.get('rejected'):
+        text += f" · okunamayan satır {listing['rejected']}"
+    return text
+
+
+def listing_gap(snapshot, listing):
+    """Why the roster list does not allow a direction, or None when the list is known and complete."""
+    if snapshot.get('league') != 'NBA':
+        return 'bu lig için kadro/sakatlık kaynağı bağlı değil'
+    roster = snapshot.get('roster_evidence') if isinstance(snapshot.get('roster_evidence'), dict) else {}
+    stored = any(isinstance(row, dict) for key in ('pre_signals', 'records')
+                 for row in (roster.get(key) if isinstance(roster.get(key), list) else []))
+    complete = bool(listing and listing.get('status') == 'READ' and not listing.get('rejected')
+                    and not listing.get('not_sealed'))
+    return None if stored and complete else listing_text(listing)
 
 
 def team_windows(snapshot):
