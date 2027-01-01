@@ -235,7 +235,11 @@ class WriterTests(TestCase):
                 patch('hybrid_engine.europe_result_writer.reconcile_validated',
                       side_effect=AssertionError('ESPN must not use the Europe writer')):
             self.assertEqual(self.reconcile(bundle, ledger), 0)
-        registered.assert_called_once_with(ledger, bundle, trusted_sha256=bundle['sha256'])
+        registered.assert_called_once()
+        scoped, passed = registered.call_args.args
+        self.assertIs(type(scoped), type(ledger))                  # same ledger, limited to the catalog's fixtures
+        self.assertEqual((scoped.path, passed, registered.call_args.kwargs),
+                         (ledger.path, bundle, dict(trusted_sha256=bundle['sha256'])))
 
     def test_writer_refuses_non_europe_provider(self):
         with patch('time.time', return_value=NOW):

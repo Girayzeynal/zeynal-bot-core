@@ -284,7 +284,7 @@ class RosterListUnknownTests(TestCase):
                      response_prepared_at_utc=1800000000, prediction_generated_at_utc=1800000000, first_archived_at_utc=1800000000)
         seen = []
 
-        class Stop(Exception):
+        class Stop(BaseException):                    # not Exception: delivery falls back to plain text on those
             pass
 
         def present(report, cache, chat, info, roster_participation=None):
