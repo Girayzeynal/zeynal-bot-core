@@ -15,12 +15,12 @@ def http(status):
 
 
 class ProbeTests(TestCase):
-    def run_probe(self, answers):
+    def run_probe(self, answers, late=None):
         calls = []
 
-        def getter(url, *, deadline):
-            calls.append(url)
-            return answers.get(url, http(404))
+        def getter(url, *, deadline, read_timeout=None):
+            calls.append(url if read_timeout is None else (url, read_timeout))
+            return (late or {}).get(url, answers.get(url, http(404))) if read_timeout else answers.get(url, http(404))
         return probe.probe(NOW, getter), calls
 
     def test_reports_each_surface_and_stops_at_the_first_pdf(self):
@@ -53,6 +53,22 @@ class ProbeTests(TestCase):
         self.assertEqual(results['Sezon sayfası (official.nba.com)'], '301 → official.nba.com/new/')
         self.assertEqual(results['nba.com sayfasındaki resmî PDF linki'], '2')
         self.assertEqual(results['En son linkli PDF 2026-11-16_10_45AM.pdf'], 'SOURCE_UNAVAILABLE · ReadTimeout')
+        # one file is asked again with the long wait; still nothing: the short limit is not the reason
+        self.assertEqual(calls[-1], (URL, probe.LONG_READ_SECONDS))
+        self.assertEqual(sum(isinstance(c, tuple) for c in calls), 1)
+        self.assertTrue(rows[-1]['label'].startswith('Uzun bekleme (25 sn) PDF '))
+        self.assertIn('25 saniyede de yanıt vermiyor', probe.render(rows, NOW))
+
+    def test_a_slow_file_that_answers_the_long_wait_is_reported_as_reachable(self):
+        slow = {SLOTS[0]: dict(status='SOURCE_UNAVAILABLE', error='ReadTimeout')}
+        rows, calls = self.run_probe(slow, late={SLOTS[0]: dict(status='RECEIVED', body=b'%PDF-1.7')})
+        self.assertEqual(calls[-1], (SLOTS[0], 25))
+        self.assertRegex(rows[-1]['result'], r'^[0-9.]+ sn · 200 · 8 bayt · PDF$')
+        self.assertIn('doğrudan alınabiliyor', probe.render(rows, NOW))
+
+    def test_no_long_wait_for_other_failures(self):
+        rows, calls = self.run_probe({SLOTS[0]: dict(status='SOURCE_UNAVAILABLE', error='ConnectTimeout')})
+        self.assertFalse(any(isinstance(c, tuple) for c in calls))
         self.assertIn('dosya sunucusuna bağlantı kurulamadı', probe.render(rows, NOW))
 
     def test_a_linked_pdf_that_answers_ends_the_probe(self):

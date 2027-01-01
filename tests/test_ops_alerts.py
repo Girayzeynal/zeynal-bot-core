@@ -190,12 +190,42 @@ class WatchdogTests(IsolatedAsyncioTestCase):
         self.assertTrue(task.cancelled())
 
 
+class SecondCopyTests(IsolatedAsyncioTestCase):
+    """31.12.2026: an old machine polled with the same token; the updater stayed "running" and nobody was told."""
+
+    def errors(self, clock):
+        return ops.PollingErrors(clock=clock)
+
+    async def test_repeated_conflicts_alert_once_per_hour(self):
+        Conflict = type("Conflict", (Exception,), {})
+        clock, bot = Clock(), Bot()
+        errors = self.errors(clock)
+        x, a, state = app(bot_data={"polling_errors": errors}), alerts(bot, clock=clock), {}
+        for _ in range(2):
+            errors(Conflict("x"))
+        await ops.watchdog_step(x, a, state)
+        self.assertEqual(bot.messages, [])                            # a release replacing the old one
+        errors(Conflict("x"))
+        await ops.watchdog_step(x, a, state); await ops.watchdog_step(x, a, state)
+        self.assertEqual(len(bot.messages), 1)
+        self.assertIn("ikinci bir kopya var (3 çakışma / 5 dk)", bot.messages[0][1])
+        clock.now += ops.CONFLICT_WINDOW_SECONDS + 1
+        self.assertEqual(errors.recent_conflicts(), 0)
+
+    async def test_other_errors_are_logged_by_class_only_and_never_counted(self):
+        errors = self.errors(Clock())
+        with self.assertLogs("zeynal-core.ops", "ERROR") as logs:
+            errors(ValueError("https://api.telegram.org/botSECRET/getUpdates"))
+        self.assertEqual(errors.recent_conflicts(), 0)
+        self.assertNotIn("SECRET", logs.records[0].getMessage())
+
+
 class WiringTests(TestCase):
     def test_production_entry_point_starts_and_cancels_the_watchdog(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         body = source[source.index("async def main_async"):source.index("def main():")]
         start = body.index("ops_task = await start_ops_alerts(app, verified_result_task)")
-        self.assertLess(body.index("await app.updater.start_polling()"), start)          # after polling starts
+        self.assertLess(body.index("await app.updater.start_polling(error_callback=app.bot_data[\"polling_errors\"])"), start)          # after polling starts
         self.assertLess(start, body.index("await scheduler_task"))
         self.assertIn("ops_task.cancel()", body[body.index("finally:"):])
 

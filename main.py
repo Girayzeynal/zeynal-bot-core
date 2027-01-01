@@ -360,7 +360,11 @@ async def main_async():
         started = True
         if app.updater is None:
             raise RuntimeError("Telegram polling updater unavailable")
-        await app.updater.start_polling()
+        # Polling errors are logged by class only; repeated conflicts (a second copy of the bot on the
+        # same token) reach the owner through the ops watchdog.
+        from hybrid_engine.ops_alerts import PollingErrors
+        app.bot_data["polling_errors"] = PollingErrors()
+        await app.updater.start_polling(error_callback=app.bot_data["polling_errors"])
         polling = True
         logger.info("Bot polling started")
         if os.getenv('ZEYNAL_VERIFIED_RESULT_POLL','0')=='1':

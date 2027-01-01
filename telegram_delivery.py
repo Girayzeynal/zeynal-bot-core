@@ -205,8 +205,9 @@ async def reply_analysis(update,context,report,service):
             # a display annotation only; never part of the seal, never a model input.
             participation = None
             if isinstance(report.get('snapshot'), dict):
-                from hybrid_engine.roster_participation import collect_async
+                from hybrid_engine.roster_participation import collect_async, read_listing
                 participation = await collect_async(report['snapshot'], getattr(service, 'fetch', None))
+                participation = dict(participation, listing=read_listing(service, report['snapshot']))
             try:
                 report = present(report, cache, chat_id, timeline_info, roster_participation=participation)
             except Exception as exc:

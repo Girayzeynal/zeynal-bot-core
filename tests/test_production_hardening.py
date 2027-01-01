@@ -97,7 +97,7 @@ class PresentationFitTests(TestCase):
                         roster_evidence=dict(pre_signals=signals))
         cache = {}
         report = present(dict(status='ANALYSIS_OK', snapshot=snapshot), cache, 5, 'Üretim: x')
-        self.assertTrue(all(units(part) <= 3200 for part in report['html_parts']))
+        self.assertTrue(all(units(part) <= 3600 for part in report['html_parts']))     # the five cards' own limit
         joined = '\n'.join(report['html_parts'])
         for signal in signals:
             self.assertIn(signal['player'], joined)

@@ -28,6 +28,12 @@ def quote(provider, market, line, prices, **extra):
     return {"payload": payload, "sha256": "0" * 64}
 
 
+def known_roster():
+    """For tests about market wording: the roster list counts as read and complete (no roster gap)."""
+    from unittest.mock import patch
+    return patch("hybrid_engine.roster_participation.listing_gap", lambda snapshot, listing: None)
+
+
 def snapshot(*, pre_signals=None, records=None, league="NBA", calibration_status="NOT_CALIBRATED", quotes=None):
     value = {
         "league": league, "fixture_id": "fixture-1", "fixture_start_utc": 1900000000,

@@ -8,6 +8,7 @@ MULTI_SOURCE_COVERAGE_NO_EXACT_LINE_CONSENSUS. The exact production lines are no
 import copy
 import unittest
 
+from tests.card_fixture_pr3 import known_roster
 from hybrid_engine.universal_premium_ui import _five_card_blocks, _sections
 from tests.test_market_summary_consistency import TIMELINE, iddaa_snapshot
 from hybrid_engine.universal_premium_ui import DIRECTION_PHRASES, MARGIN_HIGHER, MARGIN_LOWER, MARGIN_EQUAL
@@ -43,6 +44,10 @@ def disagreement_snapshot(model_total=221.15, espn_total=219.5, iddaa_total=218.
 
 
 class DisagreeingLinesTests(unittest.TestCase):
+    def setUp(self):
+        known = known_roster()                   # subject here: the market text, with the roster list known
+        known.start(); self.addCleanup(known.stop)
+
     def test_cards_show_each_provider_line_instead_of_no_data(self):
         cards = _five_card_blocks(disagreement_snapshot(), TIMELINE)
         self.assertIn("Piyasa toplamı (aynı barem teyidi yok): ESPN 219.50 · İddaa 218.50 · "

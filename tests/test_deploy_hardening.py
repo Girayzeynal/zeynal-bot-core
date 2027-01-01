@@ -102,3 +102,56 @@ class WorkflowTests(TestCase):
         self.assertIn("python3 scripts/check_volume_snapshots.py /tmp/zeynal-snapshots.json", snapshot)
         self.assertNotIn("snapshots create", self.text)
         self.assertNotIn("volumes destroy", self.text)
+
+
+class SecondMachineTests(TestCase):
+    """31.12.2026: a November machine of the same app woke up and answered Telegram; the deploy check only
+    asked whether the right machine was there, never whether another one was."""
+    MAIN = dict(id="830932f77d2598", state="started", region="ams", config=dict(
+        image="registry.fly.io/zeynal-bot-core:github-" + "a" * 40, env=dict(ZEYNAL_RELEASE_SHA="a" * 40, SECRETISH="do-not-print"),
+        guest=dict(memory_mb=256), mounts=[dict(volume="vol_4581deoz3xjnp594", path="/data")]),
+        events=[dict(type="exit", status="stopped", source="flyd", timestamp=1798675980000,
+                     request=dict(exit_event=dict(exit_code=137, oom_killed=True, requested_stop=False)))])
+    OLD = dict(id="2876926b073608", state="suspended", region="ams", config=dict(image="registry.fly.io/zeynal-bot-core:deployment-old"))
+
+    def precheck(self, machines):
+        import subprocess, sys, textwrap
+        body = step(WORKFLOW.read_text(), "Verify exact app, machine and volume before changing anything")
+        code = textwrap.dedent(body.split("<<'PY'\n", 1)[1].rsplit("          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "zeynal-machine.json").write_text(json.dumps(machines))
+            Path(tmp, "zeynal-volumes.json").write_text(json.dumps([dict(id="vol_4581deoz3xjnp594", attached_machine_id="830932f77d2598")]))
+            return subprocess.run([sys.executable, "-c", code.replace("/tmp/", tmp + "/")], capture_output=True, text=True)
+
+    def test_deploy_stops_while_another_machine_exists(self):
+        self.assertEqual(self.precheck([self.MAIN]).returncode, 0)
+        for state in ("started", "stopped", "suspended"):
+            result = self.precheck([self.MAIN, dict(self.OLD, state=state)])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unexpected extra machine(s) in this app: 2876926b073608", result.stderr)
+        self.assertEqual(self.precheck([self.MAIN, dict(self.OLD, state="destroyed")]).returncode, 0)
+
+    def inventory(self):
+        spec = importlib.util.spec_from_file_location("fly_machine_inventory", ROOT / "scripts/fly_machine_inventory.py")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        return module
+
+    def test_inventory_names_the_extra_machine_and_the_stop_reason_without_values(self):
+        text, code = self.inventory().summarize([self.MAIN, self.OLD])
+        self.assertEqual(code, 3)
+        self.assertIn("FAZLADAN makine 2876926b073608", text)
+        self.assertIn("çıkış kodu 137 · BELLEK YETMEDİ (OOM) · istenmeden durdu", text)
+        self.assertIn("31.12.2026", text)
+        self.assertNotIn("do-not-print", text); self.assertNotIn("SECRETISH", text)
+        self.assertEqual(self.inventory().summarize([self.MAIN])[1], 0)
+        self.assertEqual(self.inventory().summarize([self.OLD])[1], 3)
+        with self.assertRaises(ValueError):
+            self.inventory().summarize({})
+
+    def test_inventory_workflow_is_manual_and_changes_nothing(self):
+        text = (ROOT / ".github/workflows/fly-machine-inventory.yml").read_text()
+        self.assertIn("workflow_dispatch:", text)
+        for word in ("schedule:", "push:", "pull_request", "machine update", "machine destroy", "machine stop", "machine start",
+                     "fly deploy", "flyctl deploy", "secrets list", "upload-artifact"):
+            self.assertNotIn(word, text)
+        self.assertEqual(re.findall(r"flyctl [a-z]+ [a-z]+", text), ["flyctl machines list"])

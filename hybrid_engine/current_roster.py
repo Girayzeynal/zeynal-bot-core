@@ -51,7 +51,8 @@ CDN_REPORT_PREFIX = 'https://ak-static.cms.nba.com/referee/injury/Injury-Report_
 INDEX_FALLBACK_STATUSES = (301, 302, 307, 308, 403)
 _CDN_TEXT_URL = re.compile(r'https:(?:\\?/){2}ak-static\.cms\.nba\.com(?:\\?/)referee(?:\\?/)injury(?:\\?/)'
                            r'Injury-Report_20[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}(?:AM|PM)\.pdf')
-# Honest identification on every request (no browser imitation).
+# Honest identification (no browser imitation), for the NBA's own hosts only: ESPN answers HTTP 403 to this
+# User-Agent (#293 -> #294, 27.12.2026), so every ESPN request keeps the library default.
 REQUEST_HEADERS = {'User-Agent': 'ZeynalBot/1.0 (personal non-commercial basketball analysis)',
                    'Accept': 'application/pdf,application/json,text/html;q=0.8,*/*;q=0.5'}
 STATUS = {'Out': 'Oynamayacak', 'Questionable': 'Oynaması belirsiz', 'Doubtful': 'Oynaması zor',
@@ -180,7 +181,17 @@ def direct_report_urls(now_utc, *, count=DIRECT_SLOT_COUNT, minutes=DIRECT_SLOT_
     return urls
 
 
-def native_get(url, *, deadline):
+def request_headers(url):
+    """The bot's identification for nba.com hosts; None (library default) for every other source."""
+    from urllib.parse import urlsplit
+    host = urlsplit(url).hostname or ''
+    return dict(REQUEST_HEADERS) if host == 'nba.com' or host.endswith('.nba.com') else None
+
+
+READ_TIMEOUT_SECONDS = 4
+
+
+def native_get(url, *, deadline, read_timeout=READ_TIMEOUT_SECONDS):
     """Free fixed public origins; no keys, redirects, unbounded body or retries."""
     import requests
     if not allowed_url(url):
@@ -190,7 +201,7 @@ def native_get(url, *, deadline):
     if remaining <= 0:
         raise TimeoutError('ROSTER_REQUEST_BUDGET')
     try:
-        with requests.get(url, timeout=(min(2, remaining), min(4, remaining)), headers=REQUEST_HEADERS,
+        with requests.get(url, timeout=(min(2, remaining), min(read_timeout, remaining)), headers=request_headers(url),
                           stream=True, allow_redirects=False) as response:
             if response.status_code != 200:
                 retry = response.headers.get('Retry-After', '')
@@ -504,6 +515,11 @@ def gate_candidates(records):
                and r.get('player_id') and (str(r.get('team_id')), r.get('player_id')) in espn)
 
 
+# Statuses ESPN lists that the seal's roster evidence has no value for (verified_analysis keeps five). They
+# are counted for the display only; the seal and the model are unchanged.
+NOT_SEALED_STATUSES = ('Day-To-Day', 'Suspended')
+
+
 class CurrentRosterReview:
     def __init__(self, directory, *, getter=native_get, extractor=pdf_extract, clock=time.time, report_archive=None,
                  player_model_input_enabled=PLAYER_MODEL_INPUT_ENABLED):
@@ -517,6 +533,18 @@ class CurrentRosterReview:
         self.last_source_failure=None
         self.report_archive=None if report_archive is None else local_path(report_archive)
         self.failure_codes={}
+        # ESPN injury list per event id, this process only (display annotation, never part of the seal).
+        self.espn_listings={}
+
+    def _remember_listing(self, event_id, **listing):
+        self.espn_listings.pop(event_id, None)
+        while len(self.espn_listings) >= 32:
+            self.espn_listings.pop(next(iter(self.espn_listings)))
+        self.espn_listings[event_id] = dict(listing, observed_at_utc=int(self.clock()))
+
+    def espn_listing(self, event_id):
+        listing = self.espn_listings.get(event_id)
+        return deepcopy(listing) if listing else None
 
     def _get(self, url, deadline):
         self.last_source_failure=None
@@ -532,7 +560,8 @@ class CurrentRosterReview:
         if r.get('status') != 'RECEIVED':
             self.cooldowns[url] = now + min(3600, max(30, r.get('retry_after', 300)))
             status=r.get('http_status')
-            self.last_source_failure=dict(url=url,http_status=status if type(status) is int and 100<=status<=599 else None)
+            self.last_source_failure=dict(url=url,http_status=status if type(status) is int and 100<=status<=599 else None,
+                                          error=r['error'] if isinstance(r.get('error'), str) else None)
             self.failure_codes[url]=deepcopy(self.last_source_failure)
             raise ValueError('ROSTER_SOURCE_UNAVAILABLE')
         now = int(self.clock()); body = r['body']
@@ -592,6 +621,9 @@ class CurrentRosterReview:
             try:
                 r = self._get(PREFIX+'summary?event='+fid, deadline)
             except (ValueError,OSError) as exc:
+                failure=self.last_source_failure or {}
+                self._remember_listing(fid, status='UNAVAILABLE', http_status=failure.get('http_status'),
+                                       error=failure.get('error') or str(exc)[:60])
                 # Only transport/cooldown failure triggers the alternate source.
                 # A returned but mismatched fixture/team/clock is a hard conflict.
                 if isinstance(exc,ValueError) and str(exc) not in (
@@ -602,8 +634,11 @@ class CurrentRosterReview:
                 base['espn_summary_error']=official_error_code(exc)
                 base['warnings'].append('ESPN_SUMMARY_UNAVAILABLE_OFFICIAL_REPORT_FALLBACK')
             else:
+                self._remember_listing(fid, status='INVALID')        # replaced below once the fixture is bound
                 document = json.loads(r['body']); teams = bind_summary(document, context, int(self.clock()))
                 rows, rejected, cross_team_rejected = espn_rows_detailed(document, teams, int(self.clock()))
+                self._remember_listing(fid, status='READ', rows=len(rows), rejected=rejected,
+                                       not_sealed=sum(x['status'] in NOT_SEALED_STATUSES for x in rows))
                 base['records'] = rows; base['rejected_rows'] = rejected + cross_team_rejected
                 base['cross_team_rejected_count'] = cross_team_rejected
                 base['sources'].append({k: v for k, v in r.items() if k != 'body'})

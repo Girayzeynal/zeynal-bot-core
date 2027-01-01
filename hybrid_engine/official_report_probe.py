@@ -13,7 +13,9 @@ import time
 from datetime import datetime, timedelta, timezone
 
 COMMAND = 'resmi_rapor'
-TIMEOUT_SECONDS = 25
+TIMEOUT_SECONDS = 60
+# One file is asked once more with a long wait: a slow answer and no answer at all look the same after 4 s.
+LONG_READ_SECONDS = 25
 _RUNNING = threading.Lock()
 IST = timezone(timedelta(hours=3))
 
@@ -34,9 +36,11 @@ def probe(now_utc, getter=None):
 
     received = {}
 
-    def one(label, url):
+    timed_out = []
+
+    def one(label, url, **wait):
         try:
-            r = getter(url, deadline=deadline)
+            r = getter(url, **(wait or dict(deadline=deadline)))
         except (ValueError, OSError, TimeoutError) as exc:
             rows.append(dict(label=label, result=type(exc).__name__))
             return False
@@ -52,6 +56,8 @@ def probe(now_utc, getter=None):
             result += ' → ' + _place(r['location'])
         if r.get('error'):
             result += ' · ' + str(r['error'])[:40]
+            if r['error'] == 'ReadTimeout' and url not in timed_out:
+                timed_out.append(url)
         rows.append(dict(label=label, result=result))
         return False
 
@@ -76,7 +82,13 @@ def probe(now_utc, getter=None):
     for url in cr.direct_report_urls(now_utc):
         name = url.rsplit('Injury-Report_', 1)[1]
         if one('CDN PDF ' + name, url):
-            break
+            return rows
+    pdfs = [url for url in timed_out if url.startswith(cr.CDN_REPORT_PREFIX)]
+    if pdfs:
+        began = time.monotonic()
+        one(f"Uzun bekleme ({LONG_READ_SECONDS} sn) PDF " + pdfs[0].rsplit('Injury-Report_', 1)[1], pdfs[0],
+            deadline=time.monotonic() + LONG_READ_SECONDS + 5, read_timeout=LONG_READ_SECONDS)
+        rows[-1]['result'] = f"{time.monotonic() - began:.1f} sn · " + rows[-1]['result']
     return rows
 
 
@@ -95,6 +107,9 @@ def render(rows, now_utc):
         lines.append('Sonuç: resmî PDF dosya sunucusundan doğrudan alınabiliyor.')
     elif any(('PDF' in r['label']) and r['result'].startswith('403') for r in rows):
         lines.append('Sonuç: dosya sunucusu da 403 veriyor; erişim kontrolü aşılmaz, resmî rapor doğrulanmamış kalır.')
+    elif any(r['label'].startswith('Uzun bekleme') and 'ReadTimeout' in r['result'] for r in rows):
+        lines.append(f'Sonuç: dosya sunucusu bağlantıyı kabul ediyor ama {LONG_READ_SECONDS} saniyede de yanıt vermiyor; '
+                     'kısa süre sınırı neden değil. Resmî rapor bu makineden alınamıyor.')
     elif any(('PDF' in r['label']) and r['result'].startswith('SOURCE_UNAVAILABLE') for r in rows):
         lines.append('Sonuç: dosya sunucusuna bağlantı kurulamadı (hata türü satırlarda); dosyanın olmaması değil, '
                      'erişim ya da süre sorunu olabilir.')

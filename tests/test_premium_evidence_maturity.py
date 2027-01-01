@@ -375,11 +375,13 @@ class PremiumFourAtomicRegressionTests(unittest.TestCase):
     def test_single_source_espn_lines_render_explicit_non_calibrated_tendencies(self):
         from hybrid_engine.universal_premium_ui import _five_card_blocks
         snapshot=self._espn_snapshot()
-        # Kadro uyarısı (30.12.2026, option a): the fixture's QUESTIONABLE pre-signal blocks the direction.
+        # 02.01.2027: the fixture's QUESTIONABLE pre-signal is named next to the direction, which stays.
         blocked=_five_card_blocks(snapshot,"test")
-        self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Toplam farkı +2.50 · KADRO BİLGİSİ MODEL DIŞI · YÖN GÖSTERİLMEZ",blocked[0])
+        self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL | Toplam farkı +2.50 · model toplamı çizginin üstünde · KADRO RİSKİ: 1 oyuncu modele yansımadı",blocked[0])
         snapshot["roster_evidence"]["pre_signals"]=[]
-        cards=_five_card_blocks(snapshot,"test")
+        from tests.card_fixture_pr3 import known_roster
+        with known_roster():
+            cards=_five_card_blocks(snapshot,"test")
         self.assertIn("TEK KAYNAK (ESPN) · KALİBRE DEĞİL",cards[0])
         self.assertIn("model toplamı çizginin üstünde",cards[0])
         self.assertIn("model ev marjı piyasanın ima ettiğinden düşük",cards[0])

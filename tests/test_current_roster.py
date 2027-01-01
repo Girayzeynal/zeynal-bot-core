@@ -292,6 +292,28 @@ class RosterReviewTests(TestCase):
         self.service.cache.clear(); self.service.review(self.context)
         self.assertEqual(self.fake.calls.count(season_index('2026/2027')),1)
 
+    def test_the_espn_list_result_is_kept_for_the_display_and_never_in_the_review(self):
+        event='401000001'
+        self.assertIsNone(self.service.espn_listing(event))
+        r=self.service.review(self.context)
+        listing=self.service.espn_listing(event)
+        self.assertEqual((listing['status'],listing['rows'],listing['rejected'],listing['not_sealed']),('READ',1,0,0))
+        self.assertNotIn('espn_listing',r); self.assertNotIn('not_sealed',json.dumps(r))
+        next(g for g in self.fake.document['injuries'] if g['injuries'])['injuries'][0]['status']='Day-To-Day'
+        self.service.cache.clear(); self.service.sources.clear(); self.service.review(self.context)
+        self.assertEqual(self.service.espn_listing(event)['not_sealed'],1)
+        self.fake.document['header']['id']='bad'
+        self.service.cache.clear(); self.service.sources.clear(); self.service.review(self.context)
+        self.assertEqual(self.service.espn_listing(event)['status'],'INVALID')
+
+    def test_a_refused_espn_request_keeps_its_http_status(self):
+        def refused(url,deadline):
+            return dict(url=url,status='SOURCE_HTTP_ERROR',http_status=403,retry_after=300)
+        service=CurrentRosterReview(Path(self.tmp.name)/'refused',getter=refused,clock=lambda:self.fake.now)
+        service.review(self.context)
+        listing=service.espn_listing('401000001')
+        self.assertEqual((listing['status'],listing['http_status']),('UNAVAILABLE',403))
+
     def test_wrong_fixture_or_source_pin_fails_without_any_claimed_player_status(self):
         for failure in ('fixture','pin'):
             if failure=='fixture': self.fake.document['header']['id']='bad'
