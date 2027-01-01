@@ -87,7 +87,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_message:
         await update.effective_message.reply_text(
             "Zeynal Bot Core aktif. NBA fikstürü: /nba veya /nba YYYY-MM-DD\nAnaliz biçimi:\n"
-            "/analyze NBA YYYY-MM-DD Ev Sahibi vs Deplasman\n\n"
+            "/analyze NBA YYYY-MM-DD Ev Sahibi vs Deplasman\n"
+            "/analyze EUROLEAGUE YYYY-MM-DD Ev Sahibi vs Deplasman\n"
+            "/analyze EUROCUP YYYY-MM-DD Ev Sahibi vs Deplasman\n\n"
+            "Kayıtlı tahminler: /predictions NBA|EUROLEAGUE|EUROCUP\n"
+            "Gerçekleşen sonuçlar: /results all\n"
+            "Ölçülen isabet: /accuracy NBA|EUROLEAGUE|EUROCUP\n"
+            "Tüm komutlar: /help\n\n"
             "Yeterli doğrulanabilir takım verisi yoksa tahmin üretilmez."
         )
 
