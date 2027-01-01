@@ -55,7 +55,9 @@ def iddaa_quotes(record,ctx,target,now):
         out.append(wrap(target,'IDDAA','İddaa',kind,o['period'],0. if kind=='WINNER' else o['line'],o['prices'],stamp,now,digest(record),
                         declared_scope='INCLUDING_OVERTIME' if o['include_overtime'] else 'REGULATION_ONLY',
                         handicap_orientation_verified=kind!='HOME_HANDICAP',native_market_id=o['native_market_id'],publisher_price_time_verified=False))
-    return out
+    # A European full-game handicap counts only when the bulletin's own winner price proves whose line it is.
+    from hybrid_engine.handicap_orientation import verified_handicaps
+    return verified_handicaps(out)
 
 
 def odds_quotes(observation,target,now):
