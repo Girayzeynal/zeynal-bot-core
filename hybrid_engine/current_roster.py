@@ -54,6 +54,11 @@ _CDN_TEXT_URL = re.compile(r'https:(?:\\?/){2}ak-static\.cms\.nba\.com(?:\\?/)re
 # Honest identification on every request (no browser imitation).
 REQUEST_HEADERS = {'User-Agent': 'ZeynalBot/1.0 (personal non-commercial basketball analysis)',
                    'Accept': 'application/pdf,application/json,text/html;q=0.8,*/*;q=0.5'}
+# A dropped connection or timeout (no HTTP answer) is asked once more while this much budget remains;
+# an HTTP answer (403, 404, 429, ...) is never retried.
+TRANSPORT_RETRY_MIN_SECONDS = 3
+TRANSPORT_ERRORS = frozenset(('ConnectTimeout', 'ReadTimeout', 'Timeout', 'ConnectionError', 'SSLError',
+                              'ProxyError', 'ChunkedEncodingError', 'ContentDecodingError'))
 STATUS = {'Out': 'Oynamayacak', 'Questionable': 'Oynaması belirsiz', 'Doubtful': 'Oynaması zor',
           'Probable': 'Oynaması muhtemel', 'Available': 'Oynayabilir',
           'Day-To-Day': 'Gün gün izleniyor', 'Suspended': 'Cezalı'}
@@ -491,6 +496,15 @@ def official_error_code(exc):
     return 'OFFICIAL_SCHEMA_OR_EXTRACTION_ERROR'
 
 
+def no_records_status(review):
+    """Why no player row is shown: an unreachable ESPN page is not the same as an empty or refused list."""
+    if review.get('espn_summary_status')!='VERIFIED_EXACT_FIXTURE':
+        return 'NO_SOURCE_STATUS_RECORDS:ESPN_UNAVAILABLE'
+    if review.get('rejected_rows'):
+        return 'NO_SOURCE_STATUS_RECORDS:ROWS_REJECTED_'+str(review['rejected_rows'])
+    return 'NO_SOURCE_STATUS_RECORDS:ESPN_LIST_EMPTY'
+
+
 def gate_candidates(records):
     """Players OUT in both ESPN and the official report for the same team and player id.
 
@@ -529,10 +543,16 @@ class CurrentRosterReview:
             self.last_source_failure=self.failure_codes.get(url)
             raise ValueError('ROSTER_SOURCE_COOLDOWN')
         r = self.getter(url, deadline=deadline)
+        if (r.get('status') == 'SOURCE_UNAVAILABLE' and r.get('http_status') is None and
+                deadline-time.monotonic() >= TRANSPORT_RETRY_MIN_SECONDS):
+            r = self.getter(url, deadline=deadline)
         if r.get('status') != 'RECEIVED':
             self.cooldowns[url] = now + min(3600, max(30, r.get('retry_after', 300)))
             status=r.get('http_status')
             self.last_source_failure=dict(url=url,http_status=status if type(status) is int and 100<=status<=599 else None)
+            if self.last_source_failure['http_status'] is None:
+                error=r.get('error')
+                self.last_source_failure['transport_error']=error if error in TRANSPORT_ERRORS else 'OTHER'
             self.failure_codes[url]=deepcopy(self.last_source_failure)
             raise ValueError('ROSTER_SOURCE_UNAVAILABLE')
         now = int(self.clock()); body = r['body']
@@ -735,7 +755,7 @@ class CurrentRosterReview:
                                 base['warnings'].append('PLAYER_DIRECTORY_UNVERIFIED')
                         stage='FIXTURE_ROWS'
                         official, rejected = nba_rows(extraction, teams, directories, context, ref['report_timestamp_utc'])
-                        base['records'].extend(official); base['rejected_rows'] += rejected
+                        base['records'].extend(official); base['rejected_rows'] = base.get('rejected_rows', 0) + rejected
                         base.update(official_stage=stage,official_fixture_rows=len(official),
                             official_code='SOURCE_ROWS_MATCHED_NOT_MEDICALLY_VERIFIED' if official else 'NO_MATCHING_OFFICIAL_ROWS')
                     if title_verified and not self.player_model_input_enabled:
@@ -749,6 +769,9 @@ class CurrentRosterReview:
                 base.update(official_stage=stage,official_code=official_error_code(exc))
                 if stage in ('INDEX_FETCH','PDF_FETCH') and self.last_source_failure:
                     base['official_http_status']=self.last_source_failure['http_status']
+                    if base['official_http_status'] is None and base['official_code'] in (
+                            'ROSTER_SOURCE_UNAVAILABLE','ROSTER_SOURCE_COOLDOWN'):
+                        base['official_code']+=':'+self.last_source_failure.get('transport_error','OTHER')
                     if stage=='INDEX_FETCH' and self.last_source_failure['http_status'] in (401,403):
                         status=self.last_source_failure['http_status']
                         base['official_code']=(
@@ -778,7 +801,7 @@ class CurrentRosterReview:
             if now >= context['fixture_start_utc']:
                 base.update(status='TIPOFF_DURING_REVIEW', records=[])
             else:
-                base['status'] = 'CURRENT_SOURCE_OBSERVATIONS' if base['records'] else 'NO_SOURCE_STATUS_RECORDS'
+                base['status'] = 'CURRENT_SOURCE_OBSERVATIONS' if base['records'] else no_records_status(base)
                 if now >= base['valid_until_utc']:
                     base['status'] = 'SOURCE_OBSERVATIONS_STALE'
             base['source_available_after_original_forecast'] = (None if base['prediction_utc'] is None else
