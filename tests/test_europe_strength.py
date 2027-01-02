@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import re
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -165,6 +166,8 @@ class BlockTests(TestCase):
         self.assertEqual(value, before)
         self.assertRegex(text, r'Ev farkı · piyasa \+3,5 · güç [+−]\d+,\d · mühürlü model −1,0')
         self.assertIn('resmî tahmin değildir', text); self.assertIn('oynayan: deplasman', text)
+        home, away = re.search(r'kazanma: ev %(\d+) · deplasman %(\d+)', text).groups()
+        self.assertEqual(int(home) + int(away), 100); self.assertIn('eksi sayı deplasman önde', text)
         self.assertNotIn('165', text); self.assertNotIn('sonucu eksik', text)
         self.assertNotIn('piyasa +', es.block(snapshot(market_snapshot=[]), NOW, es.Store(Source(catalog(*season())))))
 

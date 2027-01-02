@@ -206,11 +206,13 @@ class Store:
 
 def render(forecast, sealed_margin, market_margin):
     margin, half = forecast['home'] - forecast['away'], 0.674490 * forecast['margin_sd']
+    home = round(100 * win_probability(margin, forecast['margin_sd']))
     market = f'piyasa {_num(market_margin, sign=True)} · ' if market_margin is not None else ''
     out = [TITLE + ' · resmî tahmin değildir, mühre girmez',
            f'Ev farkı · {market}güç {_num(margin, sign=True)} · mühürlü model {_num(sealed_margin, sign=True)}',
            f"Yarı ihtimalle {_num(margin - half, 0, sign=True)} ile {_num(margin + half, 0, sign=True)} arasında · "
-           f"ev kazanma %{100 * win_probability(margin, forecast['margin_sd']):.0f}",
+           f'kazanma: ev %{home} · deplasman %{100 - home}',
+           'Artı sayı ev sahibi önde, eksi sayı deplasman önde demektir.',
            'Mühürlü model ev avantajını hesaba katmaz. Geçmiş 712 maçta ortalama ev farkı hatası: mühürlü 10,1 · güç 9,4; piyasayla karşılaştırılmadı.',
            'Toplam sayı gösterilmez: orada daha iyi olduğu kanıtlanmadı.']
     notes = ['sakatlıklar ve ulusal lig maçları hesapta yok']
