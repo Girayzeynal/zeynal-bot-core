@@ -1,15 +1,16 @@
 """Kadro kaydı (shadow): who was listed out when an NBA game was forecast, an hour and half an hour before it.
 
-Approval: Aşama 1, kadro durumu (02.01.2027): the official NBA injury report and ESPN's list may be read in the
-background, for NBA games only. Part of the automatic notebook (hybrid_engine/auto_analysis.py) and kept in its
+Approval: Aşama 1, kadro durumu (02.01.2027), for NBA games only. The official report is switched off in the code
+(OFFICIAL_REPORT): the NBA's file server does not answer the bot's own name, and it is not asked under another
+one. ESPN's list is read. Part of the automatic notebook (hybrid_engine/auto_analysis.py) and kept in its
 file. Nothing here reaches the sealed forecast, the archive or a model input, and no message is sent.
 
-One row per game and stage. An hour before the start the official report named 90% of the absent players' value,
+One row per game and stage. An hour before the start the official report had named 90% of the absent players' value,
 half an hour before 97% (1,552 past games); a day before only 40%. Rules, fixed before the first row:
 
-* Official report: the PDF of the latest quarter hour, from the NBA's own file server, read once for all games.
-* A team's absent players are those the official report lists as Out; ESPN's Out and Suspended only when the
-  report was not read or the team had not sent its list yet. Both lists are kept.
+* Official report, when switched on: the PDF of the latest quarter hour, from the NBA's own file server, read once for all games.
+* A team's absent players are ESPN's Out and Suspended; those the official report lists as Out when it was
+  read, unless the team had not sent its list yet. Both lists are kept.
 * ``margin_shift`` is the sum of hybrid_engine/absence_effect.py over them: what they change in the home margin
   of the güç modeli. None when the box scores of a team's last ten games could not all be read.
 """
@@ -35,7 +36,8 @@ ATTEMPT_SECONDS = 110
 PDF_SECONDS = 15
 PDF_PAUSE_SECONDS = 1.2                            # the file server's robots.txt asks for one second
 MAX_BOXES = 900
-READ, MISSING = 'READ', 'NOT_READ'
+READ, MISSING, CLOSED = 'READ', 'NOT_READ', 'CLOSED'
+OFFICIAL_REPORT = False                            # ana proje, karar 1 (02.01.2027); see the docstring
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS auto_rosters(
   game_id TEXT NOT NULL REFERENCES auto_forecasts(game_id), stage TEXT NOT NULL, start_utc INTEGER NOT NULL,
@@ -95,6 +97,8 @@ class RosterWatch:
 
     def official(self):
         """dict(code, at, extraction) of the newest quarter-hour report; one download per report."""
+        if not OFFICIAL_REPORT:
+            return dict(url=None, code=CLOSED, at=None, extraction=None)
         now = int(self.clock())
         from hybrid_engine.nba_injury_source import official_nba_injury_report_reference
         from hybrid_engine.official_report_link import assert_report_title
@@ -146,7 +150,7 @@ class RosterWatch:
     # -- one game
 
     def observe(self, game, stage, games):
-        """Read both sources and keep the row. True when the official report was among them."""
+        """Read both sources and keep the row. True when nothing is left to try again for."""
         espn_code, listed = self.espn(game)
         report = self.official()
         # Box scores first: they also give the ids of the names in the official report.
@@ -181,7 +185,7 @@ class RosterWatch:
             self.notebook.keep_roster(dict(game_id=game['id'], stage=stage, start_utc=game['start'], observed_utc=observed,
                                            official_code=official_code, official_report_utc=report['at'], espn_code=espn_code,
                                            players=json.dumps(list(players.values()), ensure_ascii=False, separators=(',', ':')), margin_shift=shift))
-        return official_code == READ
+        return official_code == READ if OFFICIAL_REPORT else shift is not None
 
     def names(self, team, listed):
         found = {cr.player_key(r['player_name']): r['player_id'] for r in listed if r['team_id'] == team}

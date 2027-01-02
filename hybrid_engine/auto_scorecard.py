@@ -8,7 +8,7 @@ Two questions, both fixed before the first automatic forecast:
 The lines include overtime, the models do not: the average overtime points are added to both model totals
 before the side is taken. Rows of another model version are only counted.
 
-NBA also shows the roster record of hybrid_engine/roster_watch.py: on how many games the official injury report
+NBA also shows the roster record of hybrid_engine/roster_watch.py: on how many games the list of absent players
 was read an hour and half an hour before the start, and whether the güç modeli misses by less with it.
 """
 from datetime import date, datetime, timedelta
@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from hybrid_engine import europe_strength as es, market_scorecard as ms
 from hybrid_engine.auto_analysis import league_of
+from hybrid_engine.roster_watch import OFFICIAL_REPORT
 from hybrid_engine.strength_rating import OVERTIME_POINTS
 from hybrid_engine.strength_scorecard import answer
 
@@ -84,10 +85,11 @@ def roster_lines(rows, rosters, now, error=None):
     started = [r for r in rows if first <= r['start_utc'] <= now]
     days = sorted({r['day'] for r in started})[-7:]
     recent = [r for r in started if r['day'] in days]
-    lines = ['', 'KADRO KAYDI · resmî NBA raporu, okunamazsa ESPN']
+    lines = ['', 'KADRO KAYDI · ' + ('resmî NBA raporu, okunamazsa ESPN' if OFFICIAL_REPORT else 'ESPN listesi')]
     for stage, name in (('60', '60 dakika kala'), ('30', '30 dakika kala')):
         have = [kept[(r['game_id'], stage)] for r in recent if (r['game_id'], stage) in kept]
-        lines.append(f"• {name}: son {len(days)} maç gününde {len(have)}/{len(recent)} maç · resmî rapor okunan {sum(h['official_code'] == 'READ' for h in have)}")
+        lines.append(f"• {name}: son {len(days)} maç gününde {len(have)}/{len(recent)} maç · etkisi hesaplanan {sum(h['margin_shift'] is not None for h in have)}"
+                     + (f" · resmî rapor okunan {sum(h['official_code'] == 'READ' for h in have)}" if OFFICIAL_REPORT else ''))
         both = [(r, kept[(r['game_id'], stage)]['margin_shift']) for r in started if (r['game_id'], stage) in kept and r['actual'] is not None
                 and not r['overtime'] and r['rating']['margin'] is not None and kept[(r['game_id'], stage)]['margin_shift'] is not None]
         if both:
@@ -99,7 +101,7 @@ def roster_lines(rows, rosters, now, error=None):
             total = sum(map(sum, change.values()))
             lines.append(f"  Güç ev farkı hatası, {len(both)} maç: {ms._num(plain / len(both), 2)} → eksiklerle {ms._num((plain + total) / len(both), 2)}; fark "
                          + _with_interval(change, 'eksiklerle daha uzak', 'eksiklerle daha yakın'))
-    failed = sorted({r['official_code'] for r in rosters[-20:]} - {'READ'})
+    failed = sorted({r['official_code' if OFFICIAL_REPORT else 'espn_code'] for r in rosters[-20:]} - {'READ', 'CLOSED'})
     if failed or error:
         lines.append('• Son kayıtlarda okunamama nedeni: ' + ', '.join([*failed, *([error] if error else [])]))
     return lines
