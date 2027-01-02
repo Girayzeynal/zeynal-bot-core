@@ -1,13 +1,14 @@
 # EuroLeague ve EuroCup güç modeli ölçümü (02.01.2027)
 
-Soru: NBA'deki güç modeli Avrupa'da da şimdiki hesaptan iyi mi? Bu belge yalnızca ölçümdür; bot **değişmedi**.
+Soru: NBA'deki güç modeli Avrupa'da da şimdiki hesaptan iyi mi?
+Mühürlü model, MODEL_DIGEST, kalibrasyon planı ve arşiv **değişmedi**.
 
 ## Yöntem
 
 - Veri: resmî EuroLeague adresi, 2015/16 – 02.01.2027; EuroLeague 3.499, EuroCup 2.337 maç. Çeyrekler ve uzatmalar her maçta final skoruyla tutuyor.
 - Ayarlar her lig için ayrı, 2016/17–2023/24 ile bulundu. Sınav sezonları önceden sabitlendi: 2024/25, 2025/26, 2026/27.
 - Her tahmin yalnızca önceki günlerin maçlarını kullanır. Sınav, botun tahmin üretebildiği normal sezon maçlarıdır.
-- Aralıklar gün kümeli %95 bootstrap. Betik: `scripts/run_europe_strength_research.py`.
+- Aralıklar gün kümeli %95 bootstrap. Betik: `scripts/run_europe_strength_research.py`; botta çalışan kodun kendisini ölçer.
 
 ## Sonuç (normal süre hatası, eksi = güç modeli daha iyi)
 
@@ -25,9 +26,17 @@ Soru: NBA'deki güç modeli Avrupa'da da şimdiki hesaptan iyi mi? Bu belge yaln
 
 ## Karar
 
-- EuroLeague: güç modeli gölge olarak eklenmeye değer, yalnızca ev farkı için. Toplamda kazanç kanıtlanmadı.
-- EuroCup: eklenmemeli. Ev farkındaki kazanç kanıtlanmadı, toplam kötüye gidiyor.
+- EuroLeague: güç modeli gölge olarak eklendi (`hybrid_engine/europe_strength.py`), yalnızca ev farkı için. Toplamda kazanç kanıtlanmadı.
+- EuroCup: eklenmedi. Ev farkındaki kazanç kanıtlanmadı, toplam kötüye gidiyor.
 - Resmî modele ev avantajı eklemek MODEL_DIGEST'i değiştirir ve kalibrasyon planını geçersiz kılar; ayrı karar gerektirir.
+
+## Botta çalışması
+
+- `/analyze EUROLEAGUE …` cevabının sonunda ayrı bir bölüm. EuroCup'ta bölüm çıkmaz.
+- Resmî sezon listesi tek ücretsiz istekle, yalnızca analiz istendiğinde okunur; 10 dakika bellekte kalır. Diske bir şey yazılmaz.
+- Kaynak cevap vermezse bölüm bunu yazar, tahmin aynen gönderilir. Cevap en çok yaklaşık 15 saniye gecikebilir.
+- `ZEYNAL_STRENGTH_SHADOW=0` NBA bölümüyle birlikte bunu da kapatır.
+- `/guc_karnesi` şimdilik yalnızca NBA'dir; EuroLeague tahminleri sonuçlardan sonradan da yeniden hesaplanabilir.
 
 ## Sınırlar
 
