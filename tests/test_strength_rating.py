@@ -217,7 +217,7 @@ class BlockTests(TestCase):
         text = sr.block(self.store, dict(snapshot(), market_snapshot=[]), NOW)
         self.assertNotIn('piyasa', text)
         self.assertIn('henüz okunmadı', sr.block(sr.Store(), snapshot(), NOW))
-        self.assertIsNone(sr.block(self.store, dict(snapshot(), league='EUROLEAGUE'), NOW))
+        self.assertIsNone(sr.block(self.store, dict(snapshot(), league='EUROCUP'), NOW))
         self.assertIsNone(sr.block(None, snapshot(), NOW))
 
     def test_the_block_follows_the_five_cards_and_never_an_archived_one(self):
