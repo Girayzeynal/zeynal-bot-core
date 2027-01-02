@@ -364,6 +364,7 @@ async def main_async():
     verified_result_task = None
     ops_task = None
     strength_task = None
+    auto_task = None
     try:
         runner = await start_health(app)
         await app.initialize()
@@ -387,6 +388,11 @@ async def main_async():
         if os.getenv('ZEYNAL_STRENGTH_SHADOW','1')!='0':
             from hybrid_engine.strength_rating import run as strength_refresh
             strength_task=asyncio.create_task(strength_refresh(app),name='strength-refresh')
+            # Otomatik analiz defteri (shadow): public ESPN pages only, its own small file, never the archive.
+            # ZEYNAL_AUTO_ANALYSIS=0 turns it off.
+            if os.getenv('ZEYNAL_AUTO_ANALYSIS','1')!='0':
+                from hybrid_engine.auto_analysis import run as auto_analysis
+                auto_task=asyncio.create_task(auto_analysis(app),name='auto-analysis')
         # Faz 2.1: startup notice and polling watchdog for the owner's private chat only.
         # Alerts never raise into the bot; a failure here must not stop polling.
         try:
@@ -397,6 +403,9 @@ async def main_async():
         scheduler_task = asyncio.create_task(scheduler_loop(), name="scheduler-loop")
         await scheduler_task
     finally:
+        if auto_task is not None:
+            auto_task.cancel()
+            await asyncio.gather(auto_task, return_exceptions=True)
         if strength_task is not None:
             strength_task.cancel()
             await asyncio.gather(strength_task, return_exceptions=True)

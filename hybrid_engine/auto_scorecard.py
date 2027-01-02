@@ -1,0 +1,122 @@
+"""/otomatik_karne: tonight's automatic forecasts, then model, güç modeli, first line and last line (read-only).
+
+Two questions, both fixed before the first automatic forecast:
+* Error: whose number was closer to the result on the same games? Games decided in regulation only.
+* Line movement (closing line value in points): at forecast time the model stands on one side of the line.
+  Did the line then move to that side (plus) or away from it (minus)? The market closes sharper than it
+  opens, so a model that knows something sees plus well before its wins and losses say anything.
+The lines include overtime, the models do not: the average overtime points are added to both model totals
+before the side is taken. Rows of another model version are only counted.
+"""
+from datetime import date, datetime, timedelta
+import threading
+import time
+from zoneinfo import ZoneInfo
+
+from hybrid_engine import market_scorecard as ms
+from hybrid_engine.strength_rating import OVERTIME_POINTS
+from hybrid_engine.strength_scorecard import answer
+
+COMMAND = 'otomatik_karne'
+IST = ZoneInfo('Europe/Istanbul')
+SOURCES = (('model', 'resmî model hesabı'), ('rating', 'güç modeli'))
+_RUNNING = threading.Lock()
+
+
+def joined(rows, games, digest):
+    """Notebook rows with total and margin of every number; ``actual`` None until a final is known."""
+    scores, out = {g['id']: g['score'] for g in games}, []
+    pair = lambda home, away: dict(total=None, margin=None) if home is None else dict(total=home + away, margin=home - away)
+    for r in rows:
+        if r['model_digest'] != digest:
+            continue
+        score = scores.get(r['game_id'])
+        out.append(dict(r, model=pair(r['model_home'], r['model_away']), rating=pair(r['rating_home'], r['rating_away']),
+                        first=dict(total=r['line_total'], margin=r['line_margin']),
+                        last=dict(total=r['closing_total'], margin=r['closing_margin']),
+                        actual=pair(*score) if score else None, overtime=bool(score) and score[0] == score[1]))
+    return out
+
+
+def movement(rows, source, market):
+    """(gains by day, moved towards, moved away) over games with both lines and a model side."""
+    days, towards, away = {}, 0, 0
+    for r in rows:
+        number, first, last = r[source][market], r['first'][market], r['last'][market]
+        if None in (number, first, last):
+            continue
+        side = number + (OVERTIME_POINTS if market == 'total' else 0) - first
+        if side == 0:
+            continue
+        gain = (last - first) * (1 if side > 0 else -1)
+        towards, away = towards + (gain > 0), away + (gain < 0)
+        days.setdefault(r['day'], []).append(gain)
+    return days, towards, away
+
+
+def _with_interval(days, plus, minus):
+    mean, low, high = ms.day_interval(days)
+    if low is None or sum(map(len, days.values())) < ms.MIN_VERDICT_N:
+        return f'{ms._num(mean, 2, sign=True)} (hüküm yok: en az {ms.MIN_VERDICT_N} maç ve {ms.MIN_DAYS} gün gerekir)'
+    word = plus if low > 0 else minus if high < 0 else 'ayırt edilemiyor'
+    return f'{ms._num(mean, 2, sign=True)} [{ms._num(low, 2, sign=True)} ile {ms._num(high, 2, sign=True)}] → {word}'
+
+
+def _upcoming(r):
+    def numbers(pair):
+        margin, total = (('?' if v is None else ms._num(v, sign=sign)) for v, sign in ((pair['margin'], True), (pair['total'], False)))
+        return f'{margin} / {total}'
+    return (f"{datetime.fromtimestamp(r['start_utc'], IST):%d.%m %H:%M} {r['home_name']}–{r['away_name']}: çizgi {numbers(r['first'])}"
+            f" · resmî {numbers(r['model'])} · güç {numbers(r['rating'])}")
+
+
+def render(rows, other, now, last=None):
+    done = [r for r in rows if r['actual'] is not None]
+    coming = [r for r in rows if r['start_utc'] > now]
+    started = [r for r in rows if r['start_utc'] <= now]
+    lines = ['OTOMATİK KARNE · NBA · yalnızca okuma',
+             f"Kaydedilen maç: {len(rows)} · biten: {len(done)} · son çizgisi yakalanan: "
+             f"{sum(r['closing_utc'] is not None for r in started)}/{len(started)}"]
+    if other:
+        lines.append(f'Başka model sürümüne ait, hesaba katılmayan: {other} maç')
+    if last and last['at']:
+        lines.append(f"Son çalışma: {datetime.fromtimestamp(last['at'], IST):%d.%m.%Y %H:%M} TSİ"
+                     + (f" · HATA: {last['error']}" if last['error'] else ' · sorunsuz'))
+    lines += ['', 'SIRADAKİ MAÇLAR · ev farkı / toplam', *(map(_upcoming, coming) if coming else ['• Henüz kayıt yok; maçlar başlamadan en çok 10 saat önce kaydedilir.'])]
+    for market, name in ms.MARKETS:
+        lines += ['', name]
+        ready = [r for r in done if not r['overtime'] and None not in (r['rating'][market], r['first'][market], r['last'][market])]
+        if ready:
+            error = lambda source: ms._num(sum(abs(r[source][market] - r['actual'][market]) for r in ready) / len(ready), 2)
+            lines.append(f"• Ortalama hata, {len(ready)} maç: resmî {error('model')} · güç {error('rating')} · ilk çizgi {error('first')} · son çizgi {error('last')}")
+        else:
+            lines.append('• Ortalama hata: bütün sayıları tam, biten maç henüz yok.')
+        for source, label in SOURCES:
+            days, towards, away = movement(started, source, market)
+            if days:
+                lines.append(f"• Çizgi hareketi, {label} ({sum(map(len, days.values()))} maç): modele doğru {towards}, tersine {away}; ortalama "
+                             + _with_interval(days, 'çizgi modele doğru kayıyor', 'çizgi modelden uzaklaşıyor'))
+    return '\n'.join(lines + ['', 'Çizgi hareketi artıysa model piyasadan önce bir şey görmüş demektir. Normal sürede biten maçlar sayılır; '
+                              'sakatlıklar hesapta yok. Resmî tahmin değildir. NOT_CALIBRATED.'])
+
+
+def build(worker, store, now):
+    from verified_analysis import MODEL_DIGEST
+    stored = worker.notebook.rows()
+    past = [r['day'] for r in stored if r['start_utc'] <= now]
+    if past and store.missing_days(date.fromisoformat(max(past)) + timedelta(days=1)):
+        return 'OTOMATİK KARNE: son maç sonuçları henüz okunmadı; birkaç dakika sonra yeniden deneyin.'
+    rows = joined(stored, store.schedule(), MODEL_DIGEST)
+    return render(rows, len(stored) - len(rows), now, worker.last)
+
+
+async def telegram_command(update, context):
+    def prepare(bot_data):
+        worker, store = bot_data.get('auto_analysis'), bot_data.get('strength_store')
+        return None if worker is None or store is None else lambda: build(worker, store, int(time.time()))
+    await answer(update, context, COMMAND, 'OTOMATİK KARNE', _RUNNING, prepare)
+
+
+def command_handler():
+    from telegram.ext import CommandHandler
+    return CommandHandler(COMMAND, telegram_command)

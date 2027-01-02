@@ -120,12 +120,8 @@ def estimate(row, source, market):
     return (row['model'][market] + row['line'][market]) / 2 if source == 'blend' else row[source][market]
 
 
-def difference_interval(rows, market, source='model'):
-    """(mean, low, high) of |source error| - |line error|, resampling whole days; None under MIN_DAYS."""
-    days = {}
-    for r in rows:
-        actual = r['actual'][market]
-        days.setdefault(r['day'], []).append(abs(estimate(r, source, market) - actual) - abs(r['line'][market] - actual))
+def day_interval(days):
+    """(mean, low, high) of values grouped by day, resampling whole days; no interval under MIN_DAYS."""
     values = [v for group in days.values() for v in group]
     mean = sum(values) / len(values)
     if len(days) < MIN_DAYS:
@@ -137,6 +133,15 @@ def difference_interval(rows, market, source='model'):
         draws.append(sum(s for s, _ in picked) / sum(n for _, n in picked))
     draws.sort()
     return mean, draws[int(.025 * BOOTSTRAP_DRAWS)], draws[int(.975 * BOOTSTRAP_DRAWS) - 1]
+
+
+def difference_interval(rows, market, source='model'):
+    """day_interval of |source error| - |line error|."""
+    days = {}
+    for r in rows:
+        actual = r['actual'][market]
+        days.setdefault(r['day'], []).append(abs(estimate(r, source, market) - actual) - abs(r['line'][market] - actual))
+    return day_interval(days)
 
 
 def cell(rows, market):
