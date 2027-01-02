@@ -6,7 +6,6 @@ Resmî tahmin, mühür, arşiv, kalibrasyon planı ve MODEL_DIGEST değişmedi. 
 |---|---|---|---|
 | Otomatik analiz | var | eklendi | eklendi |
 | Son çizgi | ESPN | İddaa bülteni | İddaa bülteni |
-| İddaa fiyat karşılaştırması | var | var (aynı kod) | var (aynı kod) |
 | Güç modeli, `/analyze` içinde | var | var (ev farkı) | yok: ölçümü geçemedi |
 | Güç modeli, karnelerde sınama | var | eklendi | eklendi |
 | Sakatlık etkisi | var | yok: doğrulanmış kaynak yok | yok: doğrulanmış kaynak yok |
@@ -24,6 +23,11 @@ Resmî tahmin, mühür, arşiv, kalibrasyon planı ve MODEL_DIGEST değişmedi. 
 
 - `/otomatik_karne`: üç lig alt alta.
 - `/guc_karnesi EUROLEAGUE`, `/guc_karnesi EUROCUP`. Yalnız `/guc_karnesi` NBA'dir.
+
+## Sonraki iş
+
+- Otomatik defter sakatlık düzeltmeli ev farkını kaydetmiyor (yalnızca resmî hesap ve düz güç modeli). Bu sürümde eklenmedi.
+- İddaa fiyat karşılaştırması bu sürümde değildir; ayrı taslak olarak #346'dadır.
 
 ## Sınırlar
 
