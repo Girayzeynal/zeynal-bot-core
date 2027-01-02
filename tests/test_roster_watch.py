@@ -54,6 +54,10 @@ class RosterTests(TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        for module in (rw, ac):                        # the reading itself stays tested; the switch is off in the code
+            on = patch.object(module, 'OFFICIAL_REPORT', True)
+            on.start()
+            self.addCleanup(on.stop)
         self.notebook = aa.Notebook(Path(tmp.name) / aa.FILE_NAME)
         self.notebook.prepare()
         self.notebook.add(dict(game_id='99', day='2027-01-03', start_utc=START, created_utc=START - 9000, home=HOME, away=AWAY, home_name='GS',
@@ -134,6 +138,20 @@ class RosterTests(TestCase):
         r, = self.notebook.rosters()
         self.assertEqual((r['espn_code'], r['margin_shift'], r['players']), ('SOURCE_HTTP_ERROR', None, '[]'))
 
+    def test_switched_off_only_espn_is_read_and_once(self):
+        self.injuries, self.rows = [(HOME, '91', 'Star Team9', 'Out')], [line(AWAY, 'Team18,Star', 'Out')]
+        with patch.object(rw, 'OFFICIAL_REPORT', False), patch.object(ac, 'OFFICIAL_REPORT', False):
+            w = self.watch()
+            w.read(GAMES[-1], '60', GAMES)
+            self.assertEqual((self.gets, w.done), ([], {('99', '60')}))
+            row, = self.notebook.rosters()
+            self.assertEqual((row['official_code'], row['espn_code']), ('CLOSED', 'READ'))
+            self.assertAlmostEqual(row['margin_shift'], self.value(30, 28))
+            text = '\n'.join(ac.roster_lines(ac.joined(self.notebook.rows(), [dict(id='99', score=(110, 100))], MODEL_DIGEST), [row], START + 1))
+        self.assertIn('ESPN listesi', text)
+        self.assertNotIn('esmî', text)
+        self.assertNotIn('okunamama', text)
+
     def test_stages_follow_the_clock(self):
         w = self.watch()
         for left, stages in ((3700, []), (3590, ['60']), (2000, []), (1790, ['30']), (600, [])):
@@ -175,7 +193,7 @@ class RosterTests(TestCase):
         self.watch().read(GAMES[-1], '60', GAMES)
         rows = ac.joined(self.notebook.rows(), [dict(id='99', score=(100, 100 + 2))], MODEL_DIGEST)
         text = '\n'.join(ac.roster_lines(rows, self.notebook.rosters(), START + 9999))
-        self.assertIn('60 dakika kala: son 1 maç gününde 1/1 maç · resmî rapor okunan 1', text)
+        self.assertIn('60 dakika kala: son 1 maç gününde 1/1 maç · etkisi hesaplanan 1 · resmî rapor okunan 1', text)
         self.assertIn('30 dakika kala: son 1 maç gününde 0/1 maç', text)
         plain, shift = 6.0, self.value(30, 28)
         self.assertIn(f'Güç ev farkı hatası, 1 maç: 6,00 → eksiklerle {plain + shift:.2f}'.replace('.', ','), text)
@@ -216,6 +234,7 @@ class SourceTests(TestCase):
 
     def test_the_model_gate_stays_closed_and_nothing_sealed_knows_the_record(self):
         self.assertIs(cr.PLAYER_MODEL_INPUT_ENABLED, False)
+        self.assertEqual((rw.OFFICIAL_REPORT, ac.OFFICIAL_REPORT), (False, False))
         for name in ('verified_analysis.py', 'live_analysis_ledger.py', 'hybrid_engine/period_decision_layer.py'):
             self.assertNotIn('roster_watch', (ROOT / name).read_text())
         tree = ast.parse((ROOT / 'hybrid_engine/roster_watch.py').read_text())

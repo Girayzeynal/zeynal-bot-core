@@ -111,12 +111,9 @@ class IdentityHeaderTests(TestCase):
         with patch('requests.get', get):
             result = cr.native_get(SLOTS[0], deadline=10 ** 9)
         self.assertEqual(result['http_status'], 404)
-        self.assertIsNone(seen['headers'])                                            # the library's own name
-        self.assertFalse(seen['allow_redirects'])
-        with patch('requests.get', get):
-            cr.native_get(cr.NBA_COM_INJURY_URL, deadline=10 ** 9)
         self.assertTrue(seen['headers']['User-Agent'].startswith('ZeynalBot/'))
         self.assertNotIn('Mozilla', seen['headers']['User-Agent'])                    # no browser imitation
+        self.assertFalse(seen['allow_redirects'])
 
     def test_espn_requests_keep_the_library_default(self):
         """ESPN answers 403 to the bot's User-Agent (#293/#294); #334 sent it to ESPN's injury list again."""
@@ -124,10 +121,8 @@ class IdentityHeaderTests(TestCase):
         self.assertTrue(cr.allowed_url(espn))
         self.assertIsNone(cr.request_headers(espn))
         self.assertIsNone(cr.request_headers('https://www.nba.com.example.org/x'))
-        for url in (cr.NBA_COM_INJURY_URL, cr.season_index('2026/2027')):
+        for url in (SLOTS[0], cr.NBA_COM_INJURY_URL, cr.season_index('2026/2027')):
             self.assertTrue(cr.request_headers(url)['User-Agent'].startswith('ZeynalBot/'), url)
-        # The PDF host never answers a User-Agent with the word "bot" (measured 02.01.2027).
-        self.assertIsNone(cr.request_headers(cr.CDN_REPORT_PREFIX + '2027-01-01_06_30PM.pdf'))
 
 
 class RedirectAndPageTests(TestCase):

@@ -51,10 +51,9 @@ CDN_REPORT_PREFIX = 'https://ak-static.cms.nba.com/referee/injury/Injury-Report_
 INDEX_FALLBACK_STATUSES = (301, 302, 307, 308, 403)
 _CDN_TEXT_URL = re.compile(r'https:(?:\\?/){2}ak-static\.cms\.nba\.com(?:\\?/)referee(?:\\?/)injury(?:\\?/)'
                            r'Injury-Report_20[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}(?:AM|PM)\.pdf')
-# Honest identification (no browser imitation), for the NBA's own pages only: ESPN answers HTTP 403 to this
-# User-Agent (#293 -> #294, 27.12.2026), so every ESPN request keeps the library default. So does the PDF host
-# ak-static.cms.nba.com (02.01.2027): it never answers a User-Agent with the word "bot", while the library's
-# own name gets the file at once. Its robots.txt leaves /referee/injury/ open to every agent (Crawl-Delay: 1).
+# Honest identification (no browser imitation), for the NBA's own hosts only: ESPN answers HTTP 403 to this
+# User-Agent (#293 -> #294, 27.12.2026), so every ESPN request keeps the library default. The PDF host
+# ak-static.cms.nba.com never answers this name; it is not asked under another one (02.01.2027).
 REQUEST_HEADERS = {'User-Agent': 'ZeynalBot/1.0 (personal non-commercial basketball analysis)',
                    'Accept': 'application/pdf,application/json,text/html;q=0.8,*/*;q=0.5'}
 STATUS = {'Out': 'Oynamayacak', 'Questionable': 'Oynaması belirsiz', 'Doubtful': 'Oynaması zor',
@@ -184,10 +183,10 @@ def direct_report_urls(now_utc, *, count=DIRECT_SLOT_COUNT, minutes=DIRECT_SLOT_
 
 
 def request_headers(url):
-    """The bot's identification for nba.com pages; None (library default) for the PDF host and every other source."""
+    """The bot's identification for nba.com hosts; None (library default) for every other source."""
     from urllib.parse import urlsplit
     host = urlsplit(url).hostname or ''
-    return dict(REQUEST_HEADERS) if host != 'ak-static.cms.nba.com' and (host == 'nba.com' or host.endswith('.nba.com')) else None
+    return dict(REQUEST_HEADERS) if host == 'nba.com' or host.endswith('.nba.com') else None
 
 
 READ_TIMEOUT_SECONDS = 4
