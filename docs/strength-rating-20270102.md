@@ -35,7 +35,7 @@ Mühürlü model, MODEL_DIGEST, kalibrasyon planı ve arşiv **değişmedi**. G�
 | Uzatmanın toplam çizgisine etkisi | Güç modelinin toplamına 1,27 sayı eklenerek gösterilir |
 | Piyasaya bağlama | Ev farkında esas sayı piyasanınki olarak gösterilir |
 | Sakatlık etkisi | Yok. Kimin oynadığı maçtan sonra bilinerek yapılan üst sınır denemesinde ev farkı hatası yaklaşık 0,2 düştü; piyasanın yine gerisindeydi |
-| EuroLeague / EuroCup | Ölçülmedi, güç modeli yok |
+| EuroLeague / EuroCup | Ayrı ölçüldü: `docs/europe-strength-20270102.md` |
 
 ## Sınırlar
 
