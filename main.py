@@ -220,7 +220,8 @@ async def _analyze(update, context, track):
         # Güç modeli (shadow): reads a copy of the snapshot; it can neither change nor stop the forecast.
         try:
             from hybrid_engine.strength_rating import block as strength_block
-            strength_text = await asyncio.to_thread(strength_block, strength_store, copy.deepcopy(report["snapshot"]))
+            strength_text = await asyncio.to_thread(strength_block, strength_store, copy.deepcopy(report["snapshot"]),
+                                                    fetch=getattr(release_service, "fetch", None))
         except Exception as exc:
             logger.warning("Strength block unavailable: %s", type(exc).__name__)
             strength_text = None
