@@ -387,6 +387,7 @@ async def help_command(update, context):
         "/results all — üç lig doğrulanmış sonuç raporu\n"
         "/accuracy all|NBA|EUROLEAGUE|EUROCUP — performans raporu\n"
         "/piyasa_karnesi [NBA|EUROLEAGUE|EUROCUP] — tahminler mi piyasa çizgisi mi sonuca daha yakın (salt okunur; yalnızca yetkili kullanıcı)\n"
+        "/guc_karnesi — güç modeli, mühürlü model ve piyasa aynı NBA maçlarında (salt okunur; yalnızca yetkili kullanıcı)\n"
         "/compare NBA [maç_kimliği] — kayıtlı model karşılaştırması\n"
         "/models LİG MAÇ_KİMLİĞİ — kayıtlı model ayrıntısı\n"
         "/sources — resmî kulüp kaynak dizini\n"
@@ -430,6 +431,8 @@ def install(app):
     app.add_handler(official_report_probe_handler())
     from hybrid_engine.market_scorecard import command_handler as market_scorecard_handler
     app.add_handler(market_scorecard_handler())
+    from hybrid_engine.strength_scorecard import command_handler as strength_scorecard_handler
+    app.add_handler(strength_scorecard_handler())
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("result", result_command))

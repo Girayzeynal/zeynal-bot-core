@@ -212,6 +212,18 @@ async def _analyze(update, context, track):
             second_line = None
         if second_line:
             report["second_source_diagnostic"] = second_line
+    strength_store = context.application.bot_data.get("strength_store")
+    if (strength_store is not None and report.get("status") == "ANALYSIS_OK"
+            and isinstance(report.get("snapshot"), dict)):
+        # Güç modeli (shadow): reads a copy of the snapshot; it can neither change nor stop the forecast.
+        try:
+            from hybrid_engine.strength_rating import block as strength_block
+            strength_text = await asyncio.to_thread(strength_block, strength_store, copy.deepcopy(report["snapshot"]))
+        except Exception as exc:
+            logger.warning("Strength block unavailable: %s", type(exc).__name__)
+            strength_text = None
+        if strength_text:
+            report["strength_block"] = strength_text
     if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
         report["html"] = html.escape(render_service_preflight(report, date_str))
     detail=render_failure(failures[-1]) if failures else None
@@ -351,6 +363,7 @@ async def main_async():
     scheduler_task = None
     verified_result_task = None
     ops_task = None
+    strength_task = None
     try:
         runner = await start_health(app)
         await app.initialize()
@@ -370,6 +383,10 @@ async def main_async():
         if os.getenv('ZEYNAL_VERIFIED_RESULT_POLL','0')=='1':
             from hybrid_engine.production_results import run as verified_result_poll
             verified_result_task=asyncio.create_task(verified_result_poll(app),name='verified-result-poll')
+        # Güç modeli (shadow): public ESPN scoreboards only, kept in memory. ZEYNAL_STRENGTH_SHADOW=0 turns it off.
+        if os.getenv('ZEYNAL_STRENGTH_SHADOW','1')!='0':
+            from hybrid_engine.strength_rating import run as strength_refresh
+            strength_task=asyncio.create_task(strength_refresh(app),name='strength-refresh')
         # Faz 2.1: startup notice and polling watchdog for the owner's private chat only.
         # Alerts never raise into the bot; a failure here must not stop polling.
         try:
@@ -380,6 +397,9 @@ async def main_async():
         scheduler_task = asyncio.create_task(scheduler_loop(), name="scheduler-loop")
         await scheduler_task
     finally:
+        if strength_task is not None:
+            strength_task.cancel()
+            await asyncio.gather(strength_task, return_exceptions=True)
         if ops_task is not None:
             ops_task.cancel()
             await asyncio.gather(ops_task, return_exceptions=True)
