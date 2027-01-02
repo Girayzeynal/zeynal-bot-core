@@ -8,7 +8,10 @@ Approval: FAZ ONAY — Özet kart (Mini App), 30.12.2026. Design: the owner's ca
 * Layout (02.01.2027, the owner's request "daha gelişmiş"): five tabs; the match, the roster warning and
   two charts first, every technical line of the text cards one tap away. Nothing was dropped.
 * Honest by construction. Numbers come from the recorded prediction fields only; the güç modeli (shadow)
-  is always named as such and comes from the block under the text cards. Every market and
+  is always named as such and comes from the block under the text cards. The market table (``_compared``)
+  reads the quotes stored in the record: the match row by the cards' rule, the half and the quarters from
+  lines of that very period; a handicap counts only when its side is documented or proven from the
+  bulletin's own prices (hybrid_engine/handicap_orientation.py). No line is halved or estimated. Every market and
   roster statement is the exact line of the text cards (the same rules, the same labels: LEAN — PLAY
   DEĞİL, NOT_CALIBRATED, CLV_NOT_VERIFIED, taraf türetilmedi ...); nothing is re-derived here.
 * Access. The page itself holds no data. Its data request must carry Telegram's signed init data,
@@ -27,6 +30,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from urllib.parse import parse_qsl
 
 ENABLED = True                      # kill switch (one line; the deploy carries no environment changes)
@@ -35,6 +39,7 @@ DATA_PATH = '/kart/veri'
 INIT_DATA_HEADER = 'X-Telegram-Init-Data'
 INIT_DATA_MAX_AGE = 3600            # seconds; the page asks for its data right after it opens
 TOKEN = re.compile(r'[0-9a-f]{12}')
+EVEN = 0.02                         # a favourite needs more than a 52% share of the two prices
 IST = timezone(timedelta(hours=3))
 _TAG = re.compile(r'<[^>]+>')
 STATUSES = ('OUT', 'DOUBTFUL', 'GTD', 'DAY-TO-DAY', 'QUESTIONABLE', 'PROBABLE')
@@ -86,6 +91,52 @@ def _market_lines(snapshot, total, margin):
     return dict(total=only['line'] if only else None, margin=None)
 
 
+def _period_quotes(snapshot, period, market):
+    out = []
+    for quote in snapshot.get('market_snapshot') or []:
+        payload = quote.get('payload') if isinstance(quote, dict) else None
+        if isinstance(payload, dict) and payload.get('period') == period and payload.get('market') == market:
+            out.append(payload)
+    return out
+
+
+def _period_market(snapshot, period):
+    """(total, home margin, favourite) of the stored lines of one half or quarter; None where nothing is proven."""
+    from hybrid_engine.handicap_orientation import _home_probability, offer_side
+    totals = [_number(p.get('line')) for p in _period_quotes(snapshot, period, 'TOTAL')]
+    totals = [t for t in totals if t is not None]
+    offers = [p for p in _period_quotes(snapshot, period, 'HOME_HANDICAP') if _number(p.get('line')) is not None]
+    winners = [p for p in _period_quotes(snapshot, period, 'WINNER') if _home_probability(p.get('prices') or {}) is not None]
+    known = [p for p in offers if p.get('handicap_orientation_verified') is True]
+    margin = -median(float(p['line']) for p in known) if known else None
+    unproven = bool(offers) and not known
+    if unproven and len(winners) == 1 and len({(p.get('source_provider'), p.get('source_evidence_sha256')) for p in winners + offers}) == 1:
+        priced = [p for p in offers if _home_probability(p.get('prices') or {}) is not None]
+        if priced and {offer_side(p['line'], p['prices'], winners[0]['prices']) for p in priced} - {None} == {'HOME'}:
+            main = min(priced, key=lambda p: (abs(_home_probability(p['prices']) - .5), abs(p['line'])))
+            margin, unproven = -float(main['line']), False
+    favourite = None
+    if len(winners) == 1:
+        home = _home_probability(winners[0]['prices'])
+        favourite = 'even' if abs(home - .5) < EVEN else 'home' if home > .5 else 'away'
+    return median(totals) if totals else None, margin, favourite, unproven
+
+
+def _compared(snapshot, score, quarters, line):
+    """Model next to market for the match, the first half and each quarter."""
+    def row(name, home, away, total, margin, favourite=None, unproven=False):
+        known = home is not None and away is not None
+        return dict(name=name, model_total=home + away if known else None, model_margin=home - away if known else None,
+                    total=total, margin=margin, favourite=favourite, unproven=unproven)
+    home, away = ([_number(v) for v in side] for side in quarters)
+    full = len(home) == len(away) == 4 and None not in home + away
+    rows = [row('Maç', score['home'], score['away'], line['total'], line['margin'],
+                unproven=line['margin'] is None and bool(_period_quotes(snapshot, 'FULL', 'HOME_HANDICAP')))]
+    rows.append(row('İlk yarı', *((sum(home[:2]), sum(away[:2])) if full else (None, None)), *_period_market(snapshot, '1H')))
+    return rows + [row(f'{i + 1}. periyot', home[i] if full else None, away[i] if full else None, *_period_market(snapshot, f'{i + 1}Q'))
+                   for i in range(4)]
+
+
 def _players(snapshot):
     """Every stored roster signal once: name, team, recorded status and sources."""
     from hybrid_engine import universal_premium_ui as ui
@@ -129,6 +180,7 @@ def card_view(snapshot, cards, timeline_info='', archived_readonly=False, streng
     score = dict(home=_number(prediction.get('home')), away=_number(prediction.get('away')),
                  total=_number(prediction.get('total')), margin=_number(prediction.get('margin')))
     values = strength_values or {}
+    line = _market_lines(snapshot, score['total'], score['margin'])
     cut = card5.index('İLK TAHMİN — ARŞİV MÜHRÜ') if 'İLK TAHMİN — ARŞİV MÜHRÜ' in card5 else len(card5)
     return dict(
         league=str(snapshot.get('league') or 'UNKNOWN'),
@@ -138,7 +190,7 @@ def card_view(snapshot, cards, timeline_info='', archived_readonly=False, streng
         timeline=str(timeline_info or ''),
         decision=str(decision), archived=bool(archived_readonly),
         start=start if type(start) is int else None,
-        score=score, line=_market_lines(snapshot, score['total'], score['margin']),
+        score=score, line=line, compared=_compared(snapshot, score, (qh, qa), line),
         strength=dict(margin=_number(values.get('margin')), absence=_number(values.get('absence')),
                       lines=[l.strip() for l in html.unescape(_TAG.sub('', strength)).split('\n') if l.strip()]) if strength else None,
         players=_players(snapshot), roster_ignored=any(l.startswith('Skor etkisi: 0.0') for l in card5),
@@ -290,7 +342,7 @@ th:first-child,td:first-child{text-align:left}tr.sum td{font-weight:700}td:last-
 .list li:first-child{border-top:0}.note{color:var(--muted);font-size:12.5px;margin:12px 0 0}.gold{color:var(--gold);font-weight:700}
 details{margin-top:12px;border-top:1px solid var(--line)}summary{min-height:44px;display:flex;align-items:center;justify-content:space-between;color:var(--muted);
 font-size:13.5px;font-weight:600;cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}summary::after{content:"+";font-size:20px;font-weight:400}
-main .fold{padding-top:2px;padding-bottom:2px}.fold details{margin:0;border:0}details[open] summary::after{content:"−"}
+.calm{border-color:var(--line);color:var(--text)}.cmp td,.cmp th{padding-left:6px}.cmp td:first-child,.cmp th:first-child{padding-left:0;white-space:nowrap}.cmp td:nth-child(4){color:var(--muted)}.dim td{color:var(--muted);font-weight:400}.tag.side{margin:0;color:var(--text);padding:2px 8px;font-weight:700}main .fold{padding-top:2px;padding-bottom:2px}.fold details{margin:0;border:0}details[open] summary::after{content:"−"}
 .seal{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);word-break:break-all}
 .msg{padding:28px 14px;text-align:center;color:var(--muted)}[hidden]{display:none!important}
 </style></head>
@@ -354,7 +406,7 @@ function summaryTab(v,open){
   const c=el('section','card fold');c.append(more('Sohbetteki özet satırları',list(v.summary)));out.push(c);
   return out}
 
-function periodTab(v){
+function periodTab(v,open){
   const q=v.periods,c=card('Periyot periyot'),t=el('table'),sum=(...i)=>['home','away'].map(s=>i.every(k=>ok(q[k][s]))?i.reduce((a,k)=>a+q[k][s],0):null);
   const cells=(name,h,a,cls,tag)=>{const r=el('tr',cls),f=el('td','',name);if(tag)f.append(tag);
     return add(r,f,el('td','',num(h)),el('td','',num(a)),el('td','',ok(h)&&ok(a)?signed(h-a):NONE))};
@@ -363,6 +415,7 @@ function periodTab(v){
   t.append(cells('İlk yarı',...sum(0,1),'sum'),cells('İkinci yarı',...sum(2,3),'sum'));c.append(t);
   const g=el('table');g.append(add(el('tr'),el('th'),el('th','','Sinyal/gürültü'),el('th','','Fark varyansı')));
   q.forEach((p,i)=>g.append(add(el('tr'),el('td','',(i+1)+'. periyot'),el('td','',num(p.sg,3)),el('td','',num(p.var,1)))));
+  const k=el('button','link calm','Piyasayla karşılaştır');k.type='button';k.onclick=()=>open(2);c.append(k);
   c.append(more('Periyot güveni',g,el('p','note','Sinyal/gürültü yüksekse periyot daha net, varyans yüksekse daha risklidir. Risk tanısıdır, olasılık değildir.')));
   const r=card('Dinlenme');r.append(add(el('div','grid g2'),...[v.home,v.away].map((n,i)=>tile(n,v.rest[i]==null?NONE:v.rest[i]+' gün'))));
   const out=[c,r],s=card('Maç nasıl geçer?','Simülasyonların maç senaryolarına dağılımı.');
@@ -374,10 +427,26 @@ function periodTab(v){
   s.append(more('Model uyarıları',list(v.labels)));out.push(s);return out}
 
 function marketTab(v){
-  const c=card('Resmî tahmin ve piyasa','Karşılaştırma içindir; oynama önerisi değildir.'),g=el('div','grid g2'),L=v.line,S=v.score;
-  [['Toplam sayı',S.total,L.total,num],['Ev farkı',S.margin,L.margin,signed]].forEach(([n,a,b,f])=>
-    g.append(tile(n+' · tahmin',f(a)),tile(n+' · piyasa',f(b),ok(a)&&ok(b)?'tahminin farkı '+signed(a-b):null)));
-  c.append(g,more('Piyasa satırlarının tamamı',list(v.market)));v.market.filter(l=>l.startsWith('LEAN')).forEach(l=>c.append(el('p','note',l)));const out=[c];
+  const R=v.compared,out=[],any=k=>R.some(r=>ok(r[k]));
+  const table=(mine,theirs,f,side)=>{const t=el('table','cmp');t.append(add(el('tr'),...['','Model','Piyasa','Fark','Taraf'].map(h=>el('th','',h))));
+    R.forEach(r=>{const a=r[mine],b=r[theirs],both=ok(a)&&ok(b),d=both?Number((a-b).toFixed(1)):0;
+      t.append(add(el('tr',both?'':'dim'),el('td','',r.name),el('td','',f(a)),el('td','',ok(b)?f(b):'—'),el('td','',both?signed(a-b):'—'),
+        add(el('td'),both?el('span','tag side',d===0?'Eşit':d>0?side[0]:side[1]):el('span','','—'))))});return t};
+  const o=card('Toplam sayı: alt mı, üst mü?','Üst: model piyasanın bareminden fazla sayı bekliyor. Alt: daha az bekliyor.');
+  o.append(table('model_total','total',num,['▲ ÜST','▼ ALT']));out.push(o);
+  const h=card('Handikap: ev mi, deplasman mı?','Artı sayı ev sahibi önde demektir. Piyasada +4,5, ev sahibinin −4,5 handikabıdır.');
+  h.append(table('model_margin','margin',signed,['EV','DEP']));
+  h.append(el('p','note','EV: model, ev sahibini piyasadan daha güçlü görüyor. DEP: deplasmanı daha güçlü görüyor.'));
+  const lead=m=>!ok(m)||Number(m.toFixed(1))===0?'başa baş':m>0?v.home:v.away;
+  R.filter(r=>r.favourite&&!ok(r.margin)).forEach(r=>h.append(el('p','note',r.name+' kim önde bitirir? Piyasa: '
+    +({home:v.home,away:v.away,even:'başa baş'})[r.favourite]+' · Model: '+lead(r.model_margin))));
+  const open=R.filter(r=>r.unproven).map(r=>r.name);if(open.length)h.append(el('p','note',open.join(', ')+': handikabın hangi takıma ait olduğu kanıtlanamadı, taraf yazılmadı.'));
+  out.push(h);
+  const c=card('Bilmen gerekenler');const notes=['Piyasa sayıları tahmin anındaki baremlerdir. “—” o bölüm için barem gelmediğini gösterir; tahmini sayı yazılmaz.'];
+  if(ok(v.line.total)||ok(v.line.margin))notes.push('Model yalnızca normal süreyi hesaplar; piyasanın maç baremi uzatmayı da kapsayabilir.');
+  if((any('total')||any('margin'))&&v.summary.some(l=>l.startsWith('KADRO')))notes.push('⚠️ Kadro uyarısı var: resmî tahmin eksikleri görmediği için taraf yanıltıcı olabilir.');
+  notes.push('Taraf yalnızca modelin piyasanın hangi yanında durduğunu söyler; oynama önerisi değildir.');
+  c.append(list(notes),more('Piyasa satırlarının tamamı',list(v.market)));v.market.filter(l=>l.startsWith('LEAN')).forEach(l=>c.append(el('p','note',l)));out.push(c);
   if(v.strength){const s=card('Güç modeli (gölge)','Deneme modelidir; resmî tahmine girmez.');s.append(list(v.strength.lines.length>1?v.strength.lines.slice(1):v.strength.lines));out.push(s)}
   return out}
 
