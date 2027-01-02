@@ -1,7 +1,7 @@
-"""/guc_karnesi: güç modeli, mühürlü model ve piyasa çizgisi aynı bitmiş NBA maçlarında (read-only).
+"""/guc_karnesi [NBA|EUROLEAGUE|EUROCUP]: güç modeli, mühürlü model ve piyasa çizgisi aynı bitmiş maçlarda (read-only).
 
-For each settled NBA game of the production archive: the earliest sealed forecast, the line sealed with it
-and the strength rating of the same game, recomputed from results of earlier New York days only. The rating
+For each settled game of one league in the production archive: the earliest sealed forecast, the line sealed
+with it and the strength rating of the same game, recomputed from results of earlier days only. The rating
 was declared on 02.01.2027, so games from DECLARED_DAY on are also shown alone: nobody had seen them when
 it was built. Games decided in regulation only, like /piyasa_karnesi. Nothing is written or predicted.
 """
@@ -65,12 +65,13 @@ def section(title, rows):
     return lines
 
 
-def render(rows, without):
+def render(rows, without, league='NBA'):
     ahead = [r for r in rows if r['day'] >= DECLARED_DAY]
-    return '\n'.join(['GÜÇ KARNESİ · NBA · yalnızca okuma', 'Eksi fark güç modeli lehine. Normal sürede biten maçlar.', '',
+    return '\n'.join([f'GÜÇ KARNESİ · {league} · yalnızca okuma', 'Eksi fark güç modeli lehine. Normal sürede biten maçlar.', '',
                       *section('Kurulduktan sonraki maçlar (asıl sınav)', ahead), '',
                       *section('Arşivdeki bütün maçlar', rows), '',
                       *([f'Güç tahmini olmayan maç: {without}'] if without else []),
+                      *(['EuroCup güç modeli geçmiş ölçümü geçemedi; /analyze cevabında gösterilmez, burada yalnızca sınanır.'] if league == 'EUROCUP' else []),
                       'Güç modeli sakatlıkları bilmez ve resmî tahmin değildir. NOT_CALIBRATED.'])
 
 
@@ -80,6 +81,16 @@ def build(path, store):
     if days and store.missing_days(date.fromisoformat(max(days)) + timedelta(days=1)):
         return 'GÜÇ KARNESİ: son maç sonuçları henüz okunmadı; birkaç dakika sonra yeniden deneyin.'
     return render(*joined(report, notes, store.forecasts()))
+
+
+def build_europe(path, league, store=None):
+    from hybrid_engine.europe_strength import shared_store
+    report, notes = ms.ScorecardReader(path).read(league)
+    try:
+        forecasts = (store or shared_store(league)).forecasts()
+    except ValueError:
+        return f'GÜÇ KARNESİ · {league}: maç sonuçları okunamadı; birkaç dakika sonra yeniden deneyin.'
+    return render(*joined(report, notes, forecasts), league)
 
 
 async def answer(update, context, command, title, running, prepare):
@@ -120,9 +131,19 @@ async def answer(update, context, command, title, running, prepare):
 
 
 async def telegram_command(update, context):
+    league = ms.LEAGUES[0]
+    args = [a.upper() for a in (getattr(context, 'args', None) or [])]
+    if args:
+        if len(args) > 1 or args[0] not in ms.LEAGUES:
+            await update.effective_message.reply_text(f'Kullanım: /{COMMAND} [{"|".join(ms.LEAGUES)}]')
+            return
+        league = args[0]
+
     def prepare(bot_data):
         path, store = getattr(bot_data.get('accuracy_reports'), 'path', None), bot_data.get('strength_store')
-        return None if path is None or store is None else lambda: build(path, store)
+        if path is None or (league == 'NBA' and store is None):
+            return None
+        return (lambda: build(path, store)) if league == 'NBA' else (lambda: build_europe(path, league))
     await answer(update, context, COMMAND, 'GÜÇ KARNESİ', _RUNNING, prepare)
 
 

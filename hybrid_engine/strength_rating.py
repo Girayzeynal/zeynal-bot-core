@@ -11,14 +11,16 @@ for a game uses only games of earlier New York days. The parameters were fitted 
 and then left alone; 2025/26 and 2026/27 were used only to measure (docs/strength-rating-20270102.md).
 
 Nothing here feeds the sealed forecast, the ledger, the simulation, MODEL_DIGEST or the calibration plan,
-and nothing is written to disk. Injuries are not in these numbers. There is no Europe version: it has not
-been measured there.
+and nothing is written to disk. Injuries are not in these numbers; hybrid_engine/absence_effect.py adds its own
+line. EuroLeague has its own parameters and block in hybrid_engine/europe_strength.py; EuroCup was measured and
+did not pass.
 
 Data: hybrid_engine/strength_seed.json holds the end-of-2025/26 state and the 2026/27 results up to its
 last day; later days come from the ESPN scoreboard, one request per day, kept in this process.
 """
 import asyncio
 from datetime import date, datetime, timedelta
+import html
 import json
 import logging
 import math
@@ -279,7 +281,25 @@ def _num(value, digits=1, sign=False):
     return ('0' + text[2:] if float(text) == 0 and text[0] in '+-' else text).replace('.', ',').replace('-', '−')
 
 
-def render(forecast, sealed, line):
+def _absence_lines(margin, absence, names):
+    """The home margin with the OUT players taken out, and whose absence moves it."""
+    if absence['status'] != 'OK':
+        return ['Eksik oyuncuların etkisi hesaplanamadı: maç istatistikleri okunamadı.']
+    moving, lines = [p for p in absence['players'] if abs(p[2]) >= 0.05], [
+        f"🏥 Eksiklerle ev farkı · güç {_num(margin, sign=True)} → <b>{_num(margin + absence['margin'], sign=True)}</b>"]
+    for side in ('home', 'away'):
+        rows = [f'{html.escape(name)} {_num(points, sign=True)}' for name, at, points in moving if at == side]
+        if rows:
+            lines.append(f"{html.escape(names[side])} eksikleri (kendi takımına etkisi): {', '.join(rows[:4])}"
+                         + (f' ve {len(rows) - 4} oyuncu daha' if len(rows) > 4 else ''))
+    if absence['out'] - absence['unknown'] > len(moving):
+        lines.append(f"Etkisi sıfıra yakın ya da son 10 maçta oynamamış OUT: {absence['out'] - absence['unknown'] - len(moving)}")
+    if absence['unknown']:
+        lines.append(f"Kimliği eşleşmediği için hesaba katılmayan OUT: {absence['unknown']}")
+    return lines + ['Toplam değişmedi: orada kazanç kanıtlanmadı. Oynaması şüpheli ve geri dönen oyuncular hesapta yok.']
+
+
+def render(forecast, sealed, line, absence=None, names=None):
     """The block under the cards. ``line``: the seal's own median market total and implied home margin."""
     margin, total = forecast['home'] - forecast['away'], forecast['home'] + forecast['away']
     half = 0.674490 * forecast['total_sd']
@@ -294,7 +314,9 @@ def render(forecast, sealed, line):
         out.append(f"Toplam · piyasa {_num(market_total)} · güç {_num(total + OVERTIME_POINTS)} (uzatma payı dahil) · mühürlü model {_num(sealed['total'])}")
     if market_margin is not None:
         out.append('Ev farkında esas alınacak sayı piyasanınki: 1.545 maçta iki modelden de isabetliydi, modellerin ayrıştığı yön kazandırmadı.')
-    notes = ['sakatlıklar hesapta yok']
+    if absence:
+        out += _absence_lines(margin, absence, names)
+    notes = ['sakatlıklar yalnızca 🏥 satırında' if absence and absence['status'] == 'OK' else 'sakatlıklar hesapta yok']
     if any(forecast['back_to_back']):
         notes.append('üst üste maç: ' + ' ve '.join(n for n, t in zip(('ev sahibi', 'deplasman'), forecast['back_to_back']) if t))
     if not forecast['schedule_known']:
@@ -304,8 +326,11 @@ def render(forecast, sealed, line):
     return '\n'.join(out + ['Not: ' + ' · '.join(notes) + '.'])
 
 
-def block(store, snapshot, now=None):
-    """Text for one NBA snapshot, or None. Reads the snapshot; never changes it."""
+def block(store, snapshot, now=None, fetch=None):
+    """Text for one NBA or EuroLeague snapshot, or None. Reads the snapshot; never changes it."""
+    if store is not None and snapshot.get('league') == 'EUROLEAGUE':
+        from hybrid_engine.europe_strength import block as europe_block
+        return europe_block(snapshot, now)
     if store is None or snapshot.get('league') != 'NBA':
         return None
     from hybrid_engine.period_decision_layer import market_consensus
@@ -315,7 +340,14 @@ def block(store, snapshot, now=None):
         lines = market_consensus(snapshot.get('market_snapshot') or ())
         prediction = snapshot['prediction']
         sealed = dict(total=prediction['home'] + prediction['away'], margin=prediction['home'] - prediction['away'])
-        return render(forecast, sealed, dict(total=lines.get('market_total'), margin=lines.get('market_implied_home_margin')))
+        try:
+            from hybrid_engine.absence_effect import effect
+            absence = effect(snapshot, fetch)
+        except Exception as exc:                          # the rating itself never depends on the roster
+            LOG.warning('absence effect failed: %s', type(exc).__name__)
+            absence = dict(status='UNAVAILABLE')
+        names = {side: str(snapshot[side].get('official_name') or side) for side in ('home', 'away')}
+        return render(forecast, sealed, dict(total=lines.get('market_total'), margin=lines.get('market_implied_home_margin')), absence, names)
     except ValueError as exc:
         reason = {'STRENGTH_RESULTS_NOT_LOADED': 'son maç sonuçları henüz okunmadı, birkaç dakika sonra yeniden deneyin'}.get(str(exc))
         return '⚖️ <b>GÜÇ MODELİ (GÖLGE)</b>: hesaplanmadı · ' + (reason or (str(exc) if str(exc).startswith('STRENGTH_') else 'ValueError'))
