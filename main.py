@@ -18,6 +18,7 @@ from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
 from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure, diagnostic_label
+from hybrid_engine.auto_analysis import user_analysis
 from hybrid_engine.error_reporting import ErrorThrottle, record_outcome, report_delivery_failure, seal_result
 
 
@@ -106,7 +107,8 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track = {}
     started = time.monotonic()
     try:
-        await _analyze(update, context, track)
+        with user_analysis():            # the automatic notebook sends no request meanwhile
+            await _analyze(update, context, track)
     finally:
         try:
             from hybrid_engine.runtime_counters import install as runtime_counters
@@ -364,6 +366,7 @@ async def main_async():
     verified_result_task = None
     ops_task = None
     strength_task = None
+    auto_task = None
     try:
         runner = await start_health(app)
         await app.initialize()
@@ -387,6 +390,11 @@ async def main_async():
         if os.getenv('ZEYNAL_STRENGTH_SHADOW','1')!='0':
             from hybrid_engine.strength_rating import run as strength_refresh
             strength_task=asyncio.create_task(strength_refresh(app),name='strength-refresh')
+            # Otomatik analiz defteri (shadow): public ESPN pages only, its own small file, never the archive.
+            # ZEYNAL_AUTO_ANALYSIS=0 turns it off.
+            if os.getenv('ZEYNAL_AUTO_ANALYSIS','1')!='0':
+                from hybrid_engine.auto_analysis import run as auto_analysis
+                auto_task=asyncio.create_task(auto_analysis(app),name='auto-analysis')
         # Faz 2.1: startup notice and polling watchdog for the owner's private chat only.
         # Alerts never raise into the bot; a failure here must not stop polling.
         try:
@@ -397,6 +405,9 @@ async def main_async():
         scheduler_task = asyncio.create_task(scheduler_loop(), name="scheduler-loop")
         await scheduler_task
     finally:
+        if auto_task is not None:
+            auto_task.cancel()
+            await asyncio.gather(auto_task, return_exceptions=True)
         if strength_task is not None:
             strength_task.cancel()
             await asyncio.gather(strength_task, return_exceptions=True)

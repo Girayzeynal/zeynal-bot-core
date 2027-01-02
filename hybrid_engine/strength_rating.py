@@ -240,6 +240,11 @@ class Store:
             known.update((g['id'], g) for g in self.days[day])
         return list(known.values())
 
+    def schedule(self):
+        """games(), safe to call while another thread refreshes."""
+        with self._lock:
+            return self.games()
+
     def forecasts(self):
         with self._lock:
             if self._cache is None:

@@ -82,41 +82,48 @@ def build(path, store):
     return render(*joined(report, notes, store.forecasts()))
 
 
-async def telegram_command(update, context):
+async def answer(update, context, command, title, running, prepare):
+    """Owner-only, one run at a time, bounded. ``prepare(bot_data)`` returns the blocking report or None."""
     from hybrid_engine.manual_result_settlement import USERS_ENV, authorised_user_ids
     from hybrid_engine.predictions_command import split_plain
     message = update.effective_message
     allowed = authorised_user_ids()
     if not allowed:
-        await message.reply_text(f'/{COMMAND} kapalı: yetkili kullanıcı yapılandırılmadı ({USERS_ENV}).')
+        await message.reply_text(f'/{command} kapalı: yetkili kullanıcı yapılandırılmadı ({USERS_ENV}).')
         return
     if getattr(getattr(update, 'effective_user', None), 'id', None) not in allowed:
-        await message.reply_text(f'/{COMMAND} için yetkiniz yok.')
+        await message.reply_text(f'/{command} için yetkiniz yok.')
         return
-    bot_data = context.application.bot_data
-    path, store = getattr(bot_data.get('accuracy_reports'), 'path', None), bot_data.get('strength_store')
-    if path is None or store is None:
-        await message.reply_text(f'/{COMMAND}: arşiv veya güç modeli hazır değil; birkaç dakika sonra yeniden deneyin.')
+    report = prepare(context.application.bot_data)
+    if report is None:
+        await message.reply_text(f'/{command}: arşiv veya güç modeli hazır değil; birkaç dakika sonra yeniden deneyin.')
         return
-    if not _RUNNING.acquire(blocking=False):
-        await message.reply_text(f'/{COMMAND} zaten çalışıyor; ikinci çalıştırma başlatılmadı.')
+    if not running.acquire(blocking=False):
+        await message.reply_text(f'/{command} zaten çalışıyor; ikinci çalıştırma başlatılmadı.')
         return
 
     def run():
         try:
-            return build(path, store)
+            return report()
         except REPORT_ERRORS as exc:
-            LOG.warning('strength_scorecard_failed code=%s', failure(exc))
-            return f'GÜÇ KARNESİ: okunamadı ({failure(exc)}). Hiçbir şey yazılmadı.'
+            LOG.warning('%s_failed code=%s', command, failure(exc))
+            return f'{title}: okunamadı ({failure(exc)}). Hiçbir şey yazılmadı.'
         finally:
-            _RUNNING.release()
+            running.release()
     future = asyncio.get_running_loop().run_in_executor(None, run)
     try:
         text = await asyncio.wait_for(asyncio.shield(future), timeout=TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
-        text = f'/{COMMAND} {TIMEOUT_SECONDS} saniyede bitmedi: REPORT_TIMEOUT. Hiçbir şey yazılmadı.'
+        text = f'/{command} {TIMEOUT_SECONDS} saniyede bitmedi: REPORT_TIMEOUT. Hiçbir şey yazılmadı.'
     for part in split_plain(text):
         await message.reply_text(part, disable_web_page_preview=True)
+
+
+async def telegram_command(update, context):
+    def prepare(bot_data):
+        path, store = getattr(bot_data.get('accuracy_reports'), 'path', None), bot_data.get('strength_store')
+        return None if path is None or store is None else lambda: build(path, store)
+    await answer(update, context, COMMAND, 'GÜÇ KARNESİ', _RUNNING, prepare)
 
 
 def command_handler():
