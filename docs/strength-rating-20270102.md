@@ -34,8 +34,8 @@ Mühürlü model, MODEL_DIGEST, kalibrasyon planı ve arşiv **değişmedi**. G�
 | Ortalama belirsizliğinin banda katılması | Güç modelinde var; toplam bandı %50/%90 için %49,2/%89,1 tuttu |
 | Uzatmanın toplam çizgisine etkisi | Güç modelinin toplamına 1,27 sayı eklenerek gösterilir |
 | Piyasaya bağlama | Ev farkında esas sayı piyasanınki olarak gösterilir |
-| Sakatlık etkisi | Yok. Kimin oynadığı maçtan sonra bilinerek yapılan üst sınır denemesinde ev farkı hatası yaklaşık 0,2 düştü; piyasanın yine gerisindeydi |
-| EuroLeague / EuroCup | Ölçülmedi, güç modeli yok |
+| Sakatlık etkisi | Ayrı satır olarak eklendi: `docs/absence-effect-20270102.md` |
+| EuroLeague / EuroCup | Ayrı ölçüldü: `docs/europe-strength-20270102.md` |
 
 ## Sınırlar
 

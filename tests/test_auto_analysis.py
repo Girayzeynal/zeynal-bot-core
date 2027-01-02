@@ -214,7 +214,8 @@ class SameModelTests(IsolatedAsyncioTestCase):
                     patch.dict('os.environ', PREDICTION_LEDGER_DB=str(Path(tmp) / 'ledger.sqlite')):
                 with self.assertRaises(asyncio.CancelledError):
                     await aa.run(app, fetcher=object())
-            self.assertEqual(len(steps), 3)
+            self.assertEqual(len(steps), 9)                  # three rounds of NBA, EuroLeague and EuroCup
+            self.assertEqual(set(app.bot_data['auto_europe']), {'EUROLEAGUE', 'EUROCUP'})
             self.assertEqual([p.name for p in Path(tmp).iterdir()], [aa.FILE_NAME])
 
 
@@ -285,6 +286,6 @@ class ContractTests(TestCase):
         source = (ROOT / 'hybrid_engine/auto_analysis.py').read_text()
         imported = {n.module for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ImportFrom)}
         self.assertEqual(imported, {'contextlib', 'pathlib', 'hybrid_engine.observed_markets', 'hybrid_engine.strength_rating',
-                                    'verified_analysis', 'verified_history', 'season_archive_collect'})
+                                    'verified_analysis', 'verified_history', 'season_archive_collect', 'hybrid_engine.europe_auto', 'hybrid_engine.roster_watch'})
         for word in ('send_message', 'reply_text', 'live_analysis', 'DELETE', 'DROP'):
             self.assertNotIn(word, source)
