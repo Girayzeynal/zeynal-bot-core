@@ -31,7 +31,8 @@ Art arda 7 maç gününde NBA maçlarının en az %90'ında 60 ve 30 dakika kay�
 
 ## Sınırlar
 
-- **Karar gerekir:** sunucu "bot" adlı istekleri bilerek eliyor olabilir. Kütüphane adıyla gitmek birleştirmeden önce bot sahibinin onayına bağlıdır.
+- **Karar (02.01.2027):** sunucu "bot" adlı istekleri bilerek eliyor olabilir. Yine de kütüphanenin kendi adıyla gidilir: istek otomatik olduğunu
+  gizlemez, `robots.txt` bu klasörü açık bırakır, her rapor bir kez istenir. Sunucu bu adı da reddederse başka ad denenmez; kayıt ESPN ile sürer.
 - Canlı makinede boş bellek 90 MB'ın altındaysa rapor okunmaz; kayıt `PDF_MEMORY_LOW` nedeniyle ESPN ile sürer.
 - Denemeler geliştirme ortamından yapıldı. Canlı makineden erişim ilk dağıtımda `/resmi_rapor` ile görülecek.
 - NBA'nin kullanım koşulları kumarla bağlantılı kullanımı dışlıyor; bu kaydın buna uyup uymadığı netleşmedi.
