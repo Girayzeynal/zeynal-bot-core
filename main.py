@@ -18,6 +18,7 @@ from verified_analysis import production_service
 from ledger_reports import accuracy_command, compare_command, production_reports
 from telegram_delivery import reply_analysis
 from analysis_failure_diagnostics import begin_analysis_diagnostics, finish_analysis_diagnostics, wrap_transport, render_failure, diagnostic_label
+from hybrid_engine.auto_analysis import user_analysis
 from hybrid_engine.error_reporting import ErrorThrottle, record_outcome, report_delivery_failure, seal_result
 
 
@@ -106,7 +107,8 @@ async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track = {}
     started = time.monotonic()
     try:
-        await _analyze(update, context, track)
+        with user_analysis():            # the automatic notebook sends no request meanwhile
+            await _analyze(update, context, track)
     finally:
         try:
             from hybrid_engine.runtime_counters import install as runtime_counters

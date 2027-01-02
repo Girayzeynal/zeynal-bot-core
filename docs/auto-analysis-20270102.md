@@ -21,6 +21,9 @@ Sonuç: yalnızca anahtarsız ESPN sayfaları okunur (ücretli istek: 0) ve kay�
   Çizgi yoksa son bir saate kadar beklenir; son 10 dakikada yeni tahmin yazılmaz.
 * Son 15 dakikada iki dakikada bir aynı şirketin çizgisi okunur; planlanan başlangıçtan önceki sonuncusu kalır.
   Dosya, başlangıçtan sonraki bir saati kabul etmez (CHECK).
+* ESPN hatası: her hatadan sonra tahminler 10 dakika, hata veren maç 30 dakika bekler. ESPN reddederse (403/429)
+  son çizgi dahil bütün otomatik istekler 30 dakika, `Retry-After` daha uzunsa o kadar durur.
+* Siz `/analyze` çalıştırırken otomatik kısım yeni istek göndermez (istek başına en çok 60 saniye bekler).
 * Hata bir sonraki denemeye kalır, botun geri kalanına ulaşmaz. `ZEYNAL_AUTO_ANALYSIS=0` kapatır.
 
 ## `/otomatik_karne`
@@ -29,6 +32,13 @@ Sıradaki maçlar; aynı maçlarda ortalama hata (resmî hesap, güç modeli, il
 çizgi tahminden sonra modelin tarafına mı kaydı. Kurallar ilk kayıttan önce sabitlendi: her maç sayılır, normal
 sürede biten maçlarda hata, gün bazlı %95 aralık, en az 30 maç ve 10 gün. Toplamda modellere ortalama uzatma payı
 (1,27 sayı) eklenerek taraf belirlenir.
+
+## Ölçümler (gerçek ESPN, 02.01.2027, bot sunucusundan değil geliştirme ortamından)
+
+* Utah–Boston: 110,85 – 121,35, canlı botun mühürlediği tahminle aynı. Son çizgi kaydı başlangıçtan 18 saniye önce
+  224,5 / −8,5 yazdı; başlangıçtan sonra değişmedi.
+* Yoğun gece denemesi: 200 saniyede 319 istek, ret yok. Üretimde aynı sayı saatlere yayılır.
+* Bir maçın geçmişini okuma (`/analyze`ın en uzun adımı): tek başına 7,3–7,4 sn; otomatik kısım çalışırken 6,8–7,2 sn.
 
 ## Sınırlar
 

@@ -70,7 +70,7 @@ class Base(TestCase):
         def score(fetch, game, now):
             self.scored.append(game['id'])
             return 115.0, 100.0
-        return aa.AutoAnalysis(self.store, notebook, self.source, clock=lambda: self.now, pause=lambda s: None, **{'score': score, **kw})
+        return aa.AutoAnalysis(self.store, notebook, self.source, clock=lambda: self.now, **dict(dict(score=score, pause=lambda s: None), **kw))
 
 
 class NotebookTests(Base):
@@ -124,7 +124,7 @@ class NotebookTests(Base):
         with self.assertLogs(aa.LOG, 'WARNING'):
             w.step()
         self.assertEqual(w.last['error'], 'SOURCE_RATE_LIMITED')
-        self.now += 60; w.step()
+        self.now += aa.RETRY_SECONDS - 1; w.step()
         self.assertEqual(len(self.urls), 1)
         self.status, self.store = None, Store(START, START)
         tried = []
@@ -142,6 +142,24 @@ class NotebookTests(Base):
         self.now += aa.RETRY_SECONDS // 3
         w.step()
         self.assertEqual(tried, [GAME, '401991'])
+
+    def test_closing_lines_stop_on_a_refusal_but_not_on_a_broken_connection(self):
+        w = self.worker(); w.step()
+        for self.status, requests in (('SOURCE_NETWORK_ERROR', 3), ('SOURCE_RATE_LIMITED', 1)):
+            self.urls.clear()
+            for self.now in (START - 800, START - 740, START - 680):
+                with self.assertLogs(aa.LOG, 'WARNING') if not w.refused_until else self.subTest():
+                    w.step()
+            self.assertEqual(len(self.urls), requests)
+
+    def test_a_running_analyze_goes_first_but_not_for_ever(self):
+        waits, running = [], [True, True, False]
+        w = self.worker(pause=waits.append, busy=lambda: running.pop(0) if running else False)
+        w.step()
+        self.assertEqual(waits[:3], [aa.REQUEST_PAUSE_SECONDS, 1, 1]); self.assertEqual(len(w.notebook.rows()), 1)
+        waits.clear()
+        self.worker(pause=waits.append, busy=lambda: True).fetch('ESPN', 'u')
+        self.assertEqual(sum(waits), aa.YIELD_SECONDS + aa.REQUEST_PAUSE_SECONDS)
 
     def test_the_file_itself_refuses_numbers_from_after_the_start(self):
         w = self.worker(); w.step()
@@ -233,7 +251,7 @@ class ScorecardTests(TestCase):
         self.assertIn('Ortalama hata, 1 maç', text)
         self.assertIn('UTA–BOS: çizgi ? / ? · resmî +15,0 / 215,0 · güç ? / ?', text)
         empty = self.report([], {})
-        self.assertIn('Henüz kayıt yok', empty); self.assertIn('0/0', empty)
+        self.assertIn('tek başına kâr kanıtı değildir', empty); self.assertIn('Henüz kayıt yok', empty); self.assertIn('0/0', empty)
 
     def test_command(self):
         def run(**data):
@@ -246,6 +264,20 @@ class ScorecardTests(TestCase):
         self.assertIn('hazır değil', run(strength_store=Store()))
         self.assertIn('OTOMATİK KARNE · NBA', run(auto_analysis=worker, strength_store=Store()))
         self.assertIn('henüz okunmadı', run(auto_analysis=worker, strength_store=Store(missing=['d'])))
+
+
+class AnalyzeFlagTests(IsolatedAsyncioTestCase):
+    async def test_the_flag_is_up_only_while_analyze_runs(self):
+        from tests.test_second_source_shadow import load_main
+        main, seen = load_main(), []
+        worker = aa.AutoAnalysis(None, SimpleNamespace(rows=lambda: []), None)
+
+        async def analyze(update, context, track):
+            seen.append(worker._busy())
+            raise RuntimeError('boom')
+        with patch.object(main, '_analyze', analyze), self.assertRaises(RuntimeError):
+            await main.analyze_command(None, SimpleNamespace(application=SimpleNamespace(bot_data={})))
+        self.assertEqual((seen, worker._busy()), ([True], False))
 
 
 class ContractTests(TestCase):

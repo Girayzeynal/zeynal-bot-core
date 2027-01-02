@@ -96,7 +96,7 @@ def render(rows, other, now, last=None):
             if days:
                 lines.append(f"• Çizgi hareketi, {label} ({sum(map(len, days.values()))} maç): modele doğru {towards}, tersine {away}; ortalama "
                              + _with_interval(days, 'çizgi modele doğru kayıyor', 'çizgi modelden uzaklaşıyor'))
-    return '\n'.join(lines + ['', 'Çizgi hareketi artıysa model piyasadan önce bir şey görmüş demektir. Normal sürede biten maçlar sayılır; '
+    return '\n'.join(lines + ['', 'Çizgi hareketi artıysa model piyasadan önce bir şey görmüş olabilir; çizgi hareketi tek başına kâr kanıtı değildir. Normal sürede biten maçlar sayılır; '
                               'sakatlıklar hesapta yok. Resmî tahmin değildir. NOT_CALIBRATED.'])
 
 

@@ -14,7 +14,7 @@ same bookmaker, looked up again every two minutes in the last CLOSE_SECONDS. Res
 come from the güç modeli's scoreboards.
 """
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 import logging
 import os
 from pathlib import Path
@@ -36,6 +36,8 @@ NEXT_GAME_SECONDS = 90
 IDLE_SECONDS = 600
 RETRY_SECONDS = 1800
 REQUEST_PAUSE_SECONDS = 0.3
+YIELD_SECONDS = 60                                 # longest wait, per request, for a running /analyze
+REFUSALS = ('SOURCE_RATE_LIMITED', 'SOURCE_ACCESS_DENIED')
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS auto_forecasts(
   game_id TEXT PRIMARY KEY, day TEXT NOT NULL, start_utc INTEGER NOT NULL, created_utc INTEGER NOT NULL,
@@ -48,6 +50,18 @@ CREATE TABLE IF NOT EXISTS auto_closing(
   observed_utc INTEGER NOT NULL, book TEXT NOT NULL, line_total REAL, line_margin REAL,
   CHECK(observed_utc < start_utc));
 '''
+
+
+_USER_ANALYSES = [0]                               # /analyze requests being answered; changed on the event loop only
+
+
+@contextmanager
+def user_analysis():
+    _USER_ANALYSES[0] += 1
+    try:
+        yield
+    finally:
+        _USER_ANALYSES[0] -= 1
 
 
 def archive_path():
@@ -126,16 +140,26 @@ def official_score(fetcher, game, now):
 
 
 class AutoAnalysis:
-    def __init__(self, store, notebook, fetcher, *, clock=time.time, pause=time.sleep, score=official_score):
+    def __init__(self, store, notebook, fetcher, *, clock=time.time, pause=time.sleep, score=official_score,
+                 busy=lambda: _USER_ANALYSES[0] > 0):
         self.store, self.notebook, self.clock, self.score = store, notebook, clock, score
-        self._fetcher, self._pause = fetcher, pause
+        self._fetcher, self._pause, self._busy = fetcher, pause, busy
+        self.refused_until = 0
         self.next_forecast, self.retry, self.closed_at = 0, {}, {}
         self.saved = {r['game_id']: r['book'] for r in notebook.rows()}
         self.last = dict(at=None, error=None)
 
     def fetch(self, provider, url):
+        """One request at a time, after any /analyze the user is waiting for. A refusal stops every request."""
         self._pause(REQUEST_PAUSE_SECONDS)
-        return self._fetcher(provider, url)
+        for _ in range(YIELD_SECONDS):
+            if not self._busy():
+                break
+            self._pause(1)
+        receipt = self._fetcher(provider, url)
+        if receipt.get('status') in REFUSALS:
+            self.refused_until = int(self.clock()) + max(RETRY_SECONDS, receipt.get('retry_after_seconds') or 0)
+        return receipt
 
     def _scoreboard(self, day, now):
         receipt = self.fetch('ESPN', SCOREBOARD.format(day.strftime('%Y%m%d')))
@@ -146,6 +170,8 @@ class AutoAnalysis:
     def tick(self):
         """Closing lines that are due, then at most one new forecast."""
         now = int(self.clock())
+        if now < self.refused_until:
+            return None
         games = [g for g in self.store.schedule() if g['score'] is None and now < g['start'] <= now + LEAD_SECONDS]
         ending = [g for g in games if g['id'] in self.saved and g['start'] - now <= CLOSE_SECONDS
                   and now - self.closed_at.get(g['id'], 0) >= CLOSE_EVERY_SECONDS]
@@ -205,7 +231,8 @@ class AutoAnalysis:
             code = str(exc) if isinstance(exc, ValueError) and str(exc).isascii() and str(exc).isupper() and len(str(exc)) < 80 else type(exc).__name__
             LOG.warning('auto analysis failed: %s', code)
             self.last = dict(at=int(self.clock()), error=code)
-            # A source that refuses is left alone for a while, except for closing lines that cannot wait.
+            # Ten minutes without forecasts after any failure; closing lines, one page each, are still tried
+            # unless the source itself refused (``refused_until``: half an hour or longer, no request at all).
             self.next_forecast = max(self.next_forecast, int(self.clock()) + RETRY_SECONDS // 3)
 
 
