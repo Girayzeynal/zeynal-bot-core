@@ -126,6 +126,38 @@ class ViewTests(TestCase):
         self.assertFalse(any('Snapshot SHA-256' in l for l in view['roster']))
         self.assertRegex(view['seal'], r'^[0-9a-f]{64}$')
 
+    def test_the_compared_market_numbers_are_the_ones_the_cards_state(self):
+        cards, view = self.view(snapshot())
+        said = '\n'.join(plain(cards[3]))
+        self.assertIn(f"Piyasa {view['line']['total']:.2f}", said)
+        self.assertEqual(view['line']['margin'], 11.5)                               # the cards: raw home line -11.50
+        none = snapshot(quotes=[])
+        self.assertEqual(self.view(none)[1]['line'], dict(total=None, margin=None))  # no quotes, no number
+
+    def test_every_roster_signal_is_listed_once_and_the_absent_first(self):
+        rows = list(reversed(PRE_SIGNALS)) + [PRE_SIGNALS[0], 'broken', dict(player='No Status')]
+        _, view = self.view(snapshot(pre_signals=rows, records=[dict(player_name='Player One', status='Out', source='NBA')]))
+        self.assertEqual([(p['name'], p['team'], p['status']) for p in view['players']],
+                         [('Player One', 'CLE', 'OUT'), ('Player Two', 'WAS', 'DOUBTFUL'), ('Player Three', 'WAS', 'QUESTIONABLE')])
+        self.assertTrue(view['roster_ignored'])
+        self.assertEqual(self.view(snapshot())[1]['players'], [])
+
+    def test_the_shadow_model_is_shown_only_with_its_block(self):
+        report, cache = dict(status='ANALYSIS_OK', snapshot=snapshot(), html='x', strength_values=dict(margin=8.8, absence=-1.7)), {}
+        present(report, cache, 7)
+        present(dict(report, strength_block='⚖️ <b>GÜÇ MODELİ (GÖLGE)</b> · resmî tahmin değildir\nEv &amp; fark +8,8'), cache, 7)
+        without, shown = [e['card_view'] for e in cache.values()]
+        self.assertIsNone(without['strength'])
+        self.assertEqual(shown['strength'], dict(margin=8.8, absence=-1.7, lines=['⚖️ GÜÇ MODELİ (GÖLGE) · resmî tahmin değildir', 'Ev & fark +8,8']))
+        self.assertEqual(shown['score'], without['score'])                           # the official numbers do not move
+        archived, cache = dict(report, status='ABSTAIN', archived_snapshot=True, strength_block='x'), {}
+        present(archived, cache, 7)
+        self.assertIsNone(next(iter(cache.values()))['card_view']['strength'])
+
+    def test_every_field_of_the_view_is_used_by_the_page(self):
+        for key in self.view(snapshot())[1]:
+            self.assertRegex(sc.PAGE, rf'\bv\.{key}\b', key)
+
     def test_present_caches_the_view_with_the_report_and_writes_nothing_else(self):
         cache = {}
         result = present({'status': 'ANALYSIS_OK', 'snapshot': snapshot(), 'html': 'x'}, cache, 7, TIMELINE)

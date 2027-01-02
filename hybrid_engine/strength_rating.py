@@ -326,11 +326,13 @@ def render(forecast, sealed, line, absence=None, names=None):
     return '\n'.join(out + ['Not: ' + ' · '.join(notes) + '.'])
 
 
-def block(store, snapshot, now=None, fetch=None):
-    """Text for one NBA or EuroLeague snapshot, or None. Reads the snapshot; never changes it."""
+def block(store, snapshot, now=None, fetch=None, values=None):
+    """Text for one NBA or EuroLeague snapshot, or None. Reads the snapshot; never changes it.
+
+    ``values``, when given, receives the home margin (and its change by the absent players) the text states."""
     if store is not None and snapshot.get('league') == 'EUROLEAGUE':
         from hybrid_engine.europe_strength import block as europe_block
-        return europe_block(snapshot, now)
+        return europe_block(snapshot, now, values=values)
     if store is None or snapshot.get('league') != 'NBA':
         return None
     from hybrid_engine.period_decision_layer import market_consensus
@@ -347,6 +349,8 @@ def block(store, snapshot, now=None, fetch=None):
             LOG.warning('absence effect failed: %s', type(exc).__name__)
             absence = dict(status='UNAVAILABLE')
         names = {side: str(snapshot[side].get('official_name') or side) for side in ('home', 'away')}
+        if values is not None:
+            values.update(margin=forecast['home'] - forecast['away'], absence=absence.get('margin') if absence and absence['status'] == 'OK' else None)
         return render(forecast, sealed, dict(total=lines.get('market_total'), margin=lines.get('market_implied_home_margin')), absence, names)
     except ValueError as exc:
         reason = {'STRENGTH_RESULTS_NOT_LOADED': 'son maç sonuçları henüz okunmadı, birkaç dakika sonra yeniden deneyin'}.get(str(exc))

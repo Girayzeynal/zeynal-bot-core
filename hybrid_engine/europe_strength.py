@@ -261,7 +261,7 @@ def shared_store(league='EUROLEAGUE'):
         return _STORES[league]
 
 
-def block(snapshot, now=None, store=None):
+def block(snapshot, now=None, store=None, values=None):
     """Text for one EuroLeague snapshot, or None. Reads the snapshot; never changes it."""
     if snapshot.get('league') != 'EUROLEAGUE':
         return None
@@ -271,6 +271,8 @@ def block(snapshot, now=None, store=None):
             str(snapshot['provider_fixture_ids'][0]), snapshot['fixture_start_utc'],
             str(snapshot['home']['provider_id']), str(snapshot['away']['provider_id']), now)
         market = market_consensus(snapshot.get('market_snapshot') or ()).get('market_implied_home_margin')
+        if values is not None:
+            values.update(margin=forecast['home'] - forecast['away'], absence=None)
         return render(forecast, snapshot['prediction']['home'] - snapshot['prediction']['away'], market)
     except ValueError as exc:
         reason = {'STRENGTH_RESULTS_NOT_LOADED': 'resmî sonuçlar okunamadı, birkaç dakika sonra yeniden deneyin'}.get(str(exc))

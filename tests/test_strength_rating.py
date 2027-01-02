@@ -210,6 +210,9 @@ class BlockTests(TestCase):
         self.assertIn('resmî tahmin değildir', text)
         self.assertRegex(text, r'Ev farkı · piyasa \+6,5 · güç [+−]\d+,\d · mühürlü model −3,0')
         self.assertRegex(text, r'Toplam · piyasa 213,5 · güç \d{3},\d \(uzatma payı dahil\) · mühürlü model 219,0')
+        values = {}
+        self.assertEqual(sr.block(self.store, value, NOW, values=values), text)
+        self.assertIn(f"güç {sr._num(values['margin'], sign=True)} ·", text)
         self.assertIn('üst üste maç: ev sahibi', text)
         self.assertIn('sakatlıklar hesapta yok', text)
 
@@ -251,6 +254,12 @@ class AnalyzeTests(IsolatedAsyncioTestCase):
         with patch.object(sr, 'block', return_value='GÜÇ'):
             shown = await self.deliver(object(), result)
         self.assertEqual(shown, dict(plain, strength_block='GÜÇ'))
+        def told(*args, values, **kwargs):
+            values.update(margin=1.5, absence=None)
+            return 'GÜÇ'
+        with patch.object(sr, 'block', told):
+            shown = await self.deliver(object(), result)
+        self.assertEqual(shown, dict(plain, strength_block='GÜÇ', strength_values=dict(margin=1.5, absence=None)))
         with patch.object(sr, 'block', side_effect=RuntimeError('boom')):
             self.assertEqual(await self.deliver(object(), result), plain)
         refused = await self.deliver(object(), dict(status='ABSTAIN', html='Analiz kaydedilmedi.'))
