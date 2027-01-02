@@ -1324,8 +1324,8 @@ def present(report, cache, chat_id, timeline_info="", roster_participation=None)
             roster_participation=roster_participation)
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly,
                                 roster_participation=roster_participation)
-        strength=report.get("strength_block")
-        blocks=cards+([strength] if type(strength) is str and strength and not archived_readonly else [])
+        extra=[report.get(k) for k in ("strength_block","price_block")]      # shadow texts, never part of the seal
+        blocks=cards+([t for t in extra if type(t) is str and t] if not archived_readonly else [])
         summary_parts=split_blocks(fit_blocks(blocks,3600),limit=3600);summary="\n\n".join(blocks)
         from hybrid_engine.summary_card_app import card_view
         card=card_view(snapshot,cards,timeline_info,archived_readonly)
