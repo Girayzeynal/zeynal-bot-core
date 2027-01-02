@@ -11,8 +11,9 @@ for a game uses only games of earlier New York days. The parameters were fitted 
 and then left alone; 2025/26 and 2026/27 were used only to measure (docs/strength-rating-20270102.md).
 
 Nothing here feeds the sealed forecast, the ledger, the simulation, MODEL_DIGEST or the calibration plan,
-and nothing is written to disk. Injuries are not in these numbers; hybrid_engine/absence_effect.py adds its own line. There is no Europe version: it has not
-been measured there.
+and nothing is written to disk. Injuries are not in these numbers; hybrid_engine/absence_effect.py adds its own
+line. EuroLeague has its own parameters and block in hybrid_engine/europe_strength.py; EuroCup was measured and
+did not pass.
 
 Data: hybrid_engine/strength_seed.json holds the end-of-2025/26 state and the 2026/27 results up to its
 last day; later days come from the ESPN scoreboard, one request per day, kept in this process.
@@ -326,7 +327,10 @@ def render(forecast, sealed, line, absence=None, names=None):
 
 
 def block(store, snapshot, now=None, fetch=None):
-    """Text for one NBA snapshot, or None. Reads the snapshot; never changes it."""
+    """Text for one NBA or EuroLeague snapshot, or None. Reads the snapshot; never changes it."""
+    if store is not None and snapshot.get('league') == 'EUROLEAGUE':
+        from hybrid_engine.europe_strength import block as europe_block
+        return europe_block(snapshot, now)
     if store is None or snapshot.get('league') != 'NBA':
         return None
     from hybrid_engine.period_decision_layer import market_consensus
