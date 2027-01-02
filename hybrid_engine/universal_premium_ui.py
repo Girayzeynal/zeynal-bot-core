@@ -1325,12 +1325,17 @@ def present(report, cache, chat_id, timeline_info="", roster_participation=None)
         cards=_five_card_blocks(snapshot,timeline_info,archived_readonly=archived_readonly,
                                 roster_participation=roster_participation)
         strength=report.get("strength_block")
-        blocks=cards+([strength] if type(strength) is str and strength and not archived_readonly else [])
+        shadow=[strength] if type(strength) is str and strength and not archived_readonly else []
+        state=report.get("current_state") if not archived_readonly else None
+        now_block=[]
+        if state:
+            from hybrid_engine.current_state import text as current_text
+            now_block=[current_text(snapshot,state)]
+        blocks=now_block+cards+shadow
         summary_parts=split_blocks(fit_blocks(blocks,3600),limit=3600);summary="\n\n".join(blocks)
         from hybrid_engine.summary_card_app import card_view
-        shadow=blocks[len(cards):]
         card=card_view(snapshot,cards,timeline_info,archived_readonly,strength=shadow[0] if shadow else None,
-                       strength_values=report.get("strength_values") if shadow else None)
+                       strength_values=report.get("strength_values") if shadow else None,current=state)
     pages={key:split_blocks(fit_blocks(value.splitlines(),3200),limit=3200) for key,value in sections.items()}
     token=secrets.token_hex(6)
     entry={"summary":summary if not unavailable else summary_parts[0],"summary_pages":list(summary_parts),"sections":sections,

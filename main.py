@@ -214,6 +214,17 @@ async def _analyze(update, context, track):
             second_line = None
         if second_line:
             report["second_source_diagnostic"] = second_line
+    if (report.get("status") == "ANALYSIS_OK" and report.get("new_record") is False
+            and isinstance(report.get("snapshot"), dict)):
+        # A forecast sealed earlier: market and roster are read again and shown beside it. The seal never changes.
+        try:
+            from hybrid_engine.current_state import collect as current_state
+            state = await asyncio.to_thread(current_state, copy.deepcopy(report["snapshot"]), release_service)
+        except Exception as exc:
+            logger.warning("Current state unavailable: %s", type(exc).__name__)
+            state = None
+        if state:
+            report["current_state"] = state
     strength_store = context.application.bot_data.get("strength_store")
     if (strength_store is not None and report.get("status") == "ANALYSIS_OK"
             and isinstance(report.get("snapshot"), dict)):
@@ -221,7 +232,7 @@ async def _analyze(update, context, track):
         try:
             from hybrid_engine.strength_rating import block as strength_block
             strength_values = {}
-            strength_text = await asyncio.to_thread(strength_block, strength_store, copy.deepcopy(report["snapshot"]),
+            strength_text = await asyncio.to_thread(strength_block, strength_store, copy.deepcopy((report.get("current_state") or report)["snapshot"]),
                                                     fetch=getattr(release_service, "fetch", None), values=strength_values)
         except Exception as exc:
             logger.warning("Strength block unavailable: %s", type(exc).__name__)

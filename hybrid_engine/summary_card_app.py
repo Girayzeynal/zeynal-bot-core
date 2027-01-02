@@ -157,8 +157,10 @@ def _players(snapshot):
     return sorted(out, key=lambda r: STATUSES.index(r['status']))
 
 
-def card_view(snapshot, cards, timeline_info='', archived_readonly=False, strength=None, strength_values=None):
-    """Everything the page shows. Numbers from the recorded prediction; statements from the text cards."""
+def card_view(snapshot, cards, timeline_info='', archived_readonly=False, strength=None, strength_values=None, current=None):
+    """Everything the page shows. Numbers from the recorded prediction; statements from the text cards.
+
+    ``current`` (hybrid_engine/current_state.py): the market and roster read now beside an earlier forecast."""
     prediction = snapshot.get('prediction') or {}
     layer = prediction.get('multilayer') or {}
     profile = layer.get('historical_profile') or {}
@@ -182,7 +184,14 @@ def card_view(snapshot, cards, timeline_info='', archived_readonly=False, streng
     score = dict(home=_number(prediction.get('home')), away=_number(prediction.get('away')),
                  total=_number(prediction.get('total')), margin=_number(prediction.get('margin')))
     values = strength_values or {}
-    line = _market_lines(snapshot, score['total'], score['margin'])
+    line, lines_of, roster_of, now = _market_lines(snapshot, score['total'], score['margin']), snapshot, snapshot, None
+    if current:
+        from hybrid_engine.current_state import line_of, moment
+        now = dict(at=moment(current['at']), sealed=moment(snapshot['prediction_generated_at_utc']), market=current['market'], roster=current['roster'], then=line)
+        if current['market']:
+            line, lines_of = line_of(current['snapshot']), current['snapshot']
+        if current['roster']:
+            roster_of = current['snapshot']
     cut = card5.index('İLK TAHMİN — ARŞİV MÜHRÜ') if 'İLK TAHMİN — ARŞİV MÜHRÜ' in card5 else len(card5)
     trial = values.get('candidate')
     return dict(
@@ -193,12 +202,12 @@ def card_view(snapshot, cards, timeline_info='', archived_readonly=False, streng
         timeline=str(timeline_info or ''),
         decision=str(decision), archived=bool(archived_readonly),
         start=start if type(start) is int else None,
-        score=score, line=line, compared=_compared(snapshot, score, (qh, qa), line),
+        score=score, line=line, compared=_compared(lines_of, score, (qh, qa), line), now=now,
         strength=dict(margin=_number(values.get('margin')), absence=_number(values.get('absence')),
                       lines=[l.strip() for l in html.unescape(_TAG.sub('', strength)).split('\n') if l.strip()]) if strength else None,
         candidate=dict({k: trial[k] for k in ('side', 'level', 'roster', 'market')}, sure=_number(100 * trial['sure']), low=_number(trial['low']),
                        high=_number(trial['high']), past=PAST[trial['level']]) if trial else None,
-        players=_players(snapshot), roster_ignored=any(l.startswith('Skor etkisi: 0.0') for l in card5),
+        players=_players(roster_of), roster_ignored=any(l.startswith('Skor etkisi: 0.0') for l in card5),
         periods=[dict(name=p, home=_number(qh[i]) if len(qh) > i else None, away=_number(qa[i]) if len(qa) > i else None,
                       sg=_number((rows.get(p) or {}).get('signal_to_noise')),
                       var=_number((rows.get(p) or {}).get('margin_variance'))) for i, p in enumerate(('1Q', '2Q', '3Q', '4Q'))],
@@ -415,6 +424,15 @@ function candidateCard(v){
 const STATUS={'OUT':['Oynamıyor','bad'],'DOUBTFUL':['Oynaması zor','maybe'],'QUESTIONABLE':['Şüpheli','maybe'],'GTD':['Maç saatinde belli olur','maybe'],
   'DAY-TO-DAY':['Günlük takipte','maybe'],'PROBABLE':['Oynaması bekleniyor','ok']};
 
+// An earlier forecast shown again: what was read now, and what the market said when it was sealed.
+function nowCard(v){
+  const n=v.now;if(!n)return null;const c=card('Güncel durum · '+n.at,'Skor tahmini '+n.sealed+' TSİ’de mühürlendi, değişmedi.'),g=el('div','grid g2');
+  const was=(x,f)=>'tahmin anında '+(ok(x)?f(x):'yoktu');
+  if(n.market){g.append(tile('Piyasa toplamı, şimdi',ok(v.line.total)?num(v.line.total):'yok',was(n.then.total,num)),
+    tile('Piyasa ev farkı, şimdi',ok(v.line.margin)?signed(v.line.margin):'yok',was(n.then.margin,signed)));c.append(g)}
+  else c.append(el('p','note','Piyasa şu anda okunamadı ya da henüz açılmadı.'));
+  c.append(el('p','note',n.roster?'Kadro listesi de şu anki listedir.':'Kadro listesi tahmin anına aittir.'));return c}
+
 function summaryTab(v,open){
   const out=[],p=v.players,gone=p.filter(x=>x.status==='OUT').length,unsure=p.filter(x=>x.status!=='OUT'&&x.status!=='PROBABLE').length;
   const alarm=v.summary.filter(l=>l.startsWith('KADRO'));
@@ -423,7 +441,7 @@ function summaryTab(v,open){
     c.append(el('b','','⚠️ '+(said||'Kadro uyarısı')));if(v.roster_ignored)c.append(el('p','','Resmî tahmin eksik oyuncuları hesaba katmaz.'));
     if(!said)alarm.forEach(l=>c.append(el('p','',l)));
     const b=el('button','link','Kadroyu gör');b.type='button';b.onclick=()=>open(3);c.append(b);out.push(c)}
-  const trial=candidateCard(v);if(trial)out.push(trial);
+  const fresh=nowCard(v);if(fresh)out.push(fresh);const trial=candidateCard(v);if(trial)out.push(trial);
   out.push(marginChart(v),totalChart(v));
   const c=el('section','card fold');c.append(more('Sohbetteki özet satırları',list(v.summary)));out.push(c);
   return out}
@@ -464,7 +482,7 @@ function marketTab(v){
     +({home:v.home,away:v.away,even:'başa baş'})[r.favourite]+' · Model: '+lead(r.model_margin))));
   const open=R.filter(r=>r.unproven).map(r=>r.name);if(open.length)h.append(el('p','note',open.join(', ')+': handikabın hangi takıma ait olduğu kanıtlanamadı, taraf yazılmadı.'));
   out.push(h);
-  const c=card('Bilmen gerekenler');const notes=['Piyasa sayıları tahmin anındaki baremlerdir. “—” o bölüm için barem gelmediğini gösterir; tahmini sayı yazılmaz.'];
+  const c=card('Bilmen gerekenler');const notes=[(v.now&&v.now.market?'Piyasa sayıları şu anki baremlerdir ('+v.now.at+'); skor tahmini daha önce mühürlendi.':'Piyasa sayıları tahmin anındaki baremlerdir.')+' “—” o bölüm için barem gelmediğini gösterir; tahmini sayı yazılmaz.'];
   if(ok(v.line.total)||ok(v.line.margin))notes.push('Model yalnızca normal süreyi hesaplar; piyasanın maç baremi uzatmayı da kapsayabilir.');
   if((any('total')||any('margin'))&&v.summary.some(l=>l.startsWith('KADRO')))notes.push('⚠️ Kadro uyarısı var: resmî tahmin eksikleri görmediği için taraf yanıltıcı olabilir.');
   notes.push('Taraf yalnızca modelin piyasanın hangi yanında durduğunu söyler; oynama önerisi değildir.');
