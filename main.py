@@ -226,6 +226,16 @@ async def _analyze(update, context, track):
             strength_text = None
         if strength_text:
             report["strength_block"] = strength_text
+    if report.get("status") == "ANALYSIS_OK" and isinstance(report.get("snapshot"), dict):
+        # İddaa price against the other bookmakers of the same seal: reads a copy, no request.
+        try:
+            from hybrid_engine.iddaa_price import block as price_block
+            price_text = price_block(copy.deepcopy(report["snapshot"]), int(time.time()))
+        except Exception as exc:
+            logger.warning("İddaa price block unavailable: %s", type(exc).__name__)
+            price_text = None
+        if price_text:
+            report["price_block"] = price_text
     if report.get("status") == "ABSTAIN" and isinstance(report.get("preflight"), dict):
         report["html"] = html.escape(render_service_preflight(report, date_str))
     detail=render_failure(failures[-1]) if failures else None
