@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       confirm_deploy:
-        description: "Type DEPLOY to update the existing machine (brief outage possible)"
+        description: "DEPLOY updates the existing machine (brief outage possible); CHECK_ONLY changes nothing"
         required: true
         default: "CHECK_ONLY"
+        # A list, not free text: phone keyboards appended a space to DEPLOY (runs 330, 336, 341).
+        type: choice
+        options:
+          - CHECK_ONLY
+          - DEPLOY
 
 permissions:
   contents: read
