@@ -33,6 +33,10 @@ Sıradaki maçlar; aynı maçlarda ortalama hata (resmî hesap, güç modeli, il
 sürede biten maçlarda hata, gün bazlı %95 aralık, en az 30 maç ve 10 gün. Toplamda modellere ortalama uzatma payı
 (1,27 sayı) eklenerek taraf belirlenir.
 
+## EuroLeague ve EuroCup
+
+Aynı defter, aynı kurallar; ayrıntı ve farklar `docs/europe-parity-20270102.md` içinde.
+
 ## Ölçümler (gerçek ESPN, 02.01.2027, bot sunucusundan değil geliştirme ortamından)
 
 * Utah–Boston: 110,85 – 121,35, canlı botun mühürlediği tahminle aynı. Son çizgi kaydı başlangıçtan 18 saniye önce

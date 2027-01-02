@@ -11,7 +11,8 @@ own beside the archive. Nothing here is sealed, sent or shown as the official fo
 One row per game, written once: official score function, güç modeli and the line of that moment, at most
 LEAD_SECONDS before tip-off. The closing line is the last one seen before the scheduled start, from the
 same bookmaker, looked up again every two minutes in the last CLOSE_SECONDS. Results are not stored: they
-come from the güç modeli's scoreboards.
+come from the güç modeli's scoreboards. EuroLeague and EuroCup rows (hybrid_engine/europe_auto.py) share
+the file; the game id tells the league.
 """
 import asyncio
 from contextlib import closing, contextmanager
@@ -68,6 +69,10 @@ def archive_path():
     return Path(os.getenv('PREDICTION_LEDGER_DB', '/data/prediction_ledger.sqlite')).with_name(FILE_NAME)
 
 
+def league_of(game_id):
+    return {'E': 'EUROLEAGUE', 'U': 'EUROCUP'}.get(game_id[:1], 'NBA')
+
+
 class Notebook:
     def __init__(self, path):
         self.path = Path(path)
@@ -88,11 +93,12 @@ class Notebook:
                               'ON CONFLICT(game_id) DO NOTHING', row).rowcount == 1
 
     def close(self, game_id, start, observed, line):
-        """Keep the latest line seen before the start."""
+        """Keep the latest line seen before the start, per market: an empty one never erases a number."""
         with closing(self._connect()) as db, db:
             db.execute('INSERT INTO auto_closing VALUES(?,?,?,?,?,?) ON CONFLICT(game_id) DO UPDATE SET '
-                       'start_utc=excluded.start_utc,observed_utc=excluded.observed_utc,line_total=excluded.line_total,'
-                       'line_margin=excluded.line_margin WHERE excluded.observed_utc>auto_closing.observed_utc',
+                       'start_utc=excluded.start_utc,observed_utc=excluded.observed_utc,'
+                       'line_total=COALESCE(excluded.line_total,auto_closing.line_total),'
+                       'line_margin=COALESCE(excluded.line_margin,auto_closing.line_margin) WHERE excluded.observed_utc>auto_closing.observed_utc',
                        (game_id, start, observed, line['book'], line['total'], line['margin']))
 
     def rows(self):
@@ -149,13 +155,16 @@ class AutoAnalysis:
         self.saved = {r['game_id']: r['book'] for r in notebook.rows()}
         self.last = dict(at=None, error=None)
 
-    def fetch(self, provider, url):
-        """One request at a time, after any /analyze the user is waiting for. A refusal stops every request."""
+    def _wait(self):
         self._pause(REQUEST_PAUSE_SECONDS)
         for _ in range(YIELD_SECONDS):
             if not self._busy():
                 break
             self._pause(1)
+
+    def fetch(self, provider, url):
+        """One request at a time, after any /analyze the user is waiting for. A refusal stops every request."""
+        self._wait()
         receipt = self._fetcher(provider, url)
         if receipt.get('status') in REFUSALS:
             self.refused_until = int(self.clock()) + max(RETRY_SECONDS, receipt.get('retry_after_seconds') or 0)
@@ -166,6 +175,13 @@ class AutoAnalysis:
         if receipt.get('status') != 'DOCUMENT_RECEIVED':
             raise ValueError(str(receipt.get('status') or 'SOURCE_RECEIPT_INVALID'))
         return receipt, scoreboard_lines(receipt, max(now, receipt['ingested_at_utc']))
+
+    def _boards(self, games, now):
+        """{day: (receipt, {game id: {book id: line}})} for the days of these games."""
+        return {day: self._scoreboard(day, now) for day in sorted({g['day'] for g in games})}
+
+    def _names(self, game, receipt):
+        return team_names(receipt['document'])[game['id']]
 
     def tick(self):
         """Closing lines that are due, then at most one new forecast."""
@@ -180,7 +196,7 @@ class AutoAnalysis:
             and self.retry.get(g['id'], 0) <= now]
         if not ending and not waiting:
             return None
-        boards = {day: self._scoreboard(day, now) for day in sorted({g['day'] for g in ending + waiting})}
+        boards = self._boards(ending + waiting, now)
         for game in ending:
             receipt, lines = boards[game['day']]
             books = lines.get(game['id'], {})
@@ -201,7 +217,7 @@ class AutoAnalysis:
                 continue
             self.next_forecast = now + NEXT_GAME_SECONDS
             try:
-                self._forecast(game, line or {}, rating or {}, team_names(receipt['document'])[game['id']])
+                self._forecast(game, line or {}, rating or {}, self._names(game, receipt))
             except Exception:
                 self.retry[game['id']] = now + RETRY_SECONDS      # the other games go first
                 raise
@@ -240,7 +256,7 @@ async def run(app, fetcher=None):
     """Start once the güç modeli has read the results; then one step a minute."""
     if fetcher is None:
         from season_archive_collect import fetch_document as fetcher
-    worker = None
+    worker, europe = None, {}
     while True:
         await asyncio.sleep(TICK_SECONDS)
         try:
@@ -249,8 +265,11 @@ async def run(app, fetcher=None):
                 notebook = Notebook(archive_path())
                 await asyncio.to_thread(notebook.prepare)
                 worker = app.bot_data['auto_analysis'] = await asyncio.to_thread(AutoAnalysis, store, notebook, fetcher)
-            if worker is not None:
-                await asyncio.to_thread(worker.step)
+                from hybrid_engine.europe_auto import workers
+                europe = app.bot_data['auto_europe'] = await asyncio.to_thread(workers, notebook, fetcher)
+            for each in (worker, *europe.values()):
+                if each is not None:
+                    await asyncio.to_thread(each.step)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

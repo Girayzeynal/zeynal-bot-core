@@ -7,8 +7,9 @@ than the sealed one, the total is not proven closer and therefore not shown. Eur
 
 The official season catalog is one free request; it is read when an EuroLeague analysis is asked for, at most
 once per FRESH_SECONDS, and kept in this process. Nothing here feeds the sealed forecast, the ledger, the
-simulation or MODEL_DIGEST, and nothing is written. hybrid_engine/europe_strength_seed.json holds the state
-after 2025/26.
+simulation or MODEL_DIGEST, and nothing is written. The seed files hold the state after 2025/26.
+
+The EuroCup rating exists for /otomatik_karne and /guc_karnesi only, where later games decide about it.
 """
 from datetime import date, datetime, timezone
 import json
@@ -21,11 +22,16 @@ import numpy as np
 
 from hybrid_engine.strength_rating import FINISHED_AFTER_SECONDS, _num, win_probability
 
-SEED_PATH = Path(__file__).with_name('europe_strength_seed.json')
 CATALOG = 'https://api-live.euroleague.net/v2/competitions/{0}/seasons/{0}{1}/games'
 # Fitted once on 2016/17-2023/24; "tired": a EuroLeague game within the two days before.
 PARAMETERS = dict(team_drift=0.01069, league_drift=0.027413, season_carry=0.678889, season_variance=4.106023,
                   noise_sd=9.293797, noise_correlation=0.279431, tired=-0.492199, home_drift=0.000591)
+EUROCUP_PARAMETERS = dict(team_drift=0.014071, league_drift=0.007092, season_carry=0.61949, season_variance=8.601821,
+                          noise_sd=9.361139, noise_correlation=0.315265, tired=-1.205872, home_drift=0.000188)
+# Overtime adds this many points to an average game's total (2016/17-2023/24), for totals lines that include it.
+LEAGUES = dict(
+    EUROLEAGUE=dict(code='E', parameters=PARAMETERS, overtime=1.23, seed=Path(__file__).with_name('europe_strength_seed.json')),
+    EUROCUP=dict(code='U', parameters=EUROCUP_PARAMETERS, overtime=1.13, seed=Path(__file__).with_name('eurocup_strength_seed.json')))
 START_LEAGUE, START_HOME = 77.0, 4.0
 SEASON_LEAGUE_VARIANCE, SEASON_HOME_VARIANCE = 6.0, 0.1
 TIRED_DAYS = 2
@@ -142,15 +148,18 @@ def parse_catalog(document, season, code='E'):
             score = tuple(map(sum, periods))
         start = int(start.timestamp())
         games.append(dict(id=row['identifier'], day=utc_day(start), start=start, home=home, away=away, score=score,
+                          names=dict(home=str(sides[0]['club'].get('name') or home), away=str(sides[1]['club'].get('name') or away)),
+                          short={k: str(s['club'].get('abbreviatedName') or s['club']['code'])[:40] for k, s in zip(('home', 'away'), sides)},
+                          regular=row['phaseType']['code'] == 'RS',
                           neutral=row['isNeutralVenue'] is True or row['phaseType']['code'] == 'FF'))
     if len({g['id'] for g in games}) != len(games):
         raise ValueError('STRENGTH_CATALOG_IDENTITY')
     return games
 
 
-def load_seed(path=SEED_PATH):
-    raw = json.loads(Path(path).read_text())
-    if raw['parameters'] != PARAMETERS:
+def load_seed(league='EUROLEAGUE'):
+    raw = json.loads(LEAGUES[league]['seed'].read_text())
+    if raw['parameters'] != LEAGUES[league]['parameters']:
         raise ValueError('STRENGTH_SEED_PARAMETERS_DIFFER')
     size = 2 * len(raw['clubs']) + 2
     cov = np.zeros((size, size))
@@ -160,11 +169,14 @@ def load_seed(path=SEED_PATH):
 
 
 class Store:
-    """Seed plus the official catalogs read in this process."""
+    """Seed plus the official catalogs of one league read in this process."""
 
-    def __init__(self, fetcher=None, seed_path=SEED_PATH):
-        self.state, self.fetcher = load_seed(seed_path), fetcher
+    def __init__(self, fetcher=None, league='EUROLEAGUE', fresh_seconds=FRESH_SECONDS, retry_seconds=0):
+        self.league, self.code, self.parameters = league, LEAGUES[league]['code'], LEAGUES[league]['parameters']
+        self.state, self.fetcher = load_seed(league), fetcher
+        self.fresh_seconds, self.retry_seconds = fresh_seconds, retry_seconds
         self.catalogs = {}                                   # season -> (read at, games)
+        self.failed = {}                                     # season -> time of the last failed request
         self._lock = threading.Lock()
 
     def games(self, season, now):
@@ -173,21 +185,34 @@ class Store:
         for year in range(self.state['season'] + 1, season + 1):
             read_at, games = self.catalogs.get(year, (None, None))
             over = games is not None and year < season and all(g['score'] is not None for g in games)
-            if not over and (read_at is None or not 0 <= now - read_at < FRESH_SECONDS):
+            stale = not over and (read_at is None or not 0 <= now - read_at < self.fresh_seconds)
+            if stale and now - self.failed.get(year, -math.inf) >= self.retry_seconds:
                 fetcher = self.fetcher
                 if fetcher is None:
                     from season_archive_collect import fetch_document as fetcher
-                receipt = fetcher('EUROLEAGUE_LIVE', CATALOG.format('E', year))
+                receipt = fetcher('EUROLEAGUE_LIVE', CATALOG.format(self.code, year))
+                self.failed[year] = now
                 if receipt.get('status') == 'DOCUMENT_RECEIVED':
                     try:
-                        games = parse_catalog(receipt['document'], year)
+                        games = parse_catalog(receipt['document'], year, self.code)
                     except (KeyError, TypeError, AttributeError) as exc:
                         raise ValueError('STRENGTH_CATALOG_INVALID') from exc
                     self.catalogs[year] = (now, games)
-                elif games is None:
-                    raise ValueError('STRENGTH_RESULTS_NOT_LOADED')
+                    del self.failed[year]
+            if games is None:
+                raise ValueError('STRENGTH_RESULTS_NOT_LOADED')
             rows += games
         return rows
+
+    def current(self, now=None):
+        """All games since the seed; none in the summer, when the next catalog is not complete."""
+        now = time.time() if now is None else now
+        day = utc_day(now)
+        with self._lock:
+            return self.games(season_of(day), now) if day.month not in (7, 8, 9) else []
+
+    def forecasts(self, now=None):
+        return replay(self.state, self.current(now), self.parameters)[0]
 
     def forecast(self, game_id, start, home, away, now=None):
         """One fixture's forecast, or a ValueError naming why there is none."""
@@ -200,7 +225,7 @@ class Store:
             raise ValueError('STRENGTH_FIXTURE_NOT_IN_CATALOG')
         if (row['home'], row['away'], row['start']) != (home, away, start):
             raise ValueError('STRENGTH_FIXTURE_CONFLICT')
-        found = replay(self.state, [g for g in games if g['day'] <= day])[0][game_id]
+        found = replay(self.state, [g for g in games if g['day'] <= day], self.parameters)[0][game_id]
         return dict(found, unfinished=sum(g['score'] is None and g['day'] < day and g['start'] < now - FINISHED_AFTER_SECONDS for g in games))
 
 
@@ -224,16 +249,16 @@ def render(forecast, sealed_margin, market_margin):
     return '\n'.join(out + ['Not: ' + ' · '.join(notes) + '.'])
 
 
-_STORE = None
+_STORES = {}
 _STORE_LOCK = threading.Lock()
 
 
-def shared_store():
-    global _STORE
+def shared_store(league='EUROLEAGUE'):
+    """The copy read for the user's own commands; the automatic notebook has another one."""
     with _STORE_LOCK:
-        if _STORE is None:
-            _STORE = Store()
-        return _STORE
+        if league not in _STORES:
+            _STORES[league] = Store(league=league)
+        return _STORES[league]
 
 
 def block(snapshot, now=None, store=None):

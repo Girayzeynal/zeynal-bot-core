@@ -1,4 +1,4 @@
-"""/otomatik_karne: tonight's automatic forecasts, then model, güç modeli, first line and last line (read-only).
+"""/otomatik_karne: the automatic forecasts of NBA, EuroLeague and EuroCup, then model, güç modeli, first line and last line (read-only).
 
 Two questions, both fixed before the first automatic forecast:
 * Error: whose number was closer to the result on the same games? Games decided in regulation only.
@@ -13,13 +13,15 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
-from hybrid_engine import market_scorecard as ms
+from hybrid_engine import europe_strength as es, market_scorecard as ms
+from hybrid_engine.auto_analysis import league_of
 from hybrid_engine.strength_rating import OVERTIME_POINTS
 from hybrid_engine.strength_scorecard import answer
 
 COMMAND = 'otomatik_karne'
 IST = ZoneInfo('Europe/Istanbul')
 SOURCES = (('model', 'resmî model hesabı'), ('rating', 'güç modeli'))
+OVERTIME = dict({league: v['overtime'] for league, v in es.LEAGUES.items()}, NBA=OVERTIME_POINTS)
 _RUNNING = threading.Lock()
 
 
@@ -38,14 +40,14 @@ def joined(rows, games, digest):
     return out
 
 
-def movement(rows, source, market):
+def movement(rows, source, market, overtime=OVERTIME_POINTS):
     """(gains by day, moved towards, moved away) over games with both lines and a model side."""
     days, towards, away = {}, 0, 0
     for r in rows:
         number, first, last = r[source][market], r['first'][market], r['last'][market]
         if None in (number, first, last):
             continue
-        side = number + (OVERTIME_POINTS if market == 'total' else 0) - first
+        side = number + (overtime if market == 'total' else 0) - first
         if side == 0:
             continue
         gain = (last - first) * (1 if side > 0 else -1)
@@ -70,11 +72,11 @@ def _upcoming(r):
             f" · resmî {numbers(r['model'])} · güç {numbers(r['rating'])}")
 
 
-def render(rows, other, now, last=None):
+def render(rows, other, now, last=None, league='NBA', line_error=None):
     done = [r for r in rows if r['actual'] is not None]
     coming = [r for r in rows if r['start_utc'] > now]
     started = [r for r in rows if r['start_utc'] <= now]
-    lines = ['OTOMATİK KARNE · NBA · yalnızca okuma',
+    lines = [f'OTOMATİK KARNE · {league} · yalnızca okuma',
              f"Kaydedilen maç: {len(rows)} · biten: {len(done)} · son çizgisi yakalanan: "
              f"{sum(r['closing_utc'] is not None for r in started)}/{len(started)}"]
     if other:
@@ -82,6 +84,10 @@ def render(rows, other, now, last=None):
     if last and last['at']:
         lines.append(f"Son çalışma: {datetime.fromtimestamp(last['at'], IST):%d.%m.%Y %H:%M} TSİ"
                      + (f" · HATA: {last['error']}" if last['error'] else ' · sorunsuz'))
+    if line_error:
+        lines.append(f'İddaa çizgisi son denemede okunamadı: {line_error}')
+    if league != 'NBA' and not rows:
+        return '\n'.join(lines + ['• Henüz kayıt yok; normal sezon maçları başlamadan en çok 10 saat önce kaydedilir.'])
     lines += ['', 'SIRADAKİ MAÇLAR · ev farkı / toplam', *(map(_upcoming, coming) if coming else ['• Henüz kayıt yok; maçlar başlamadan en çok 10 saat önce kaydedilir.'])]
     for market, name in ms.MARKETS:
         lines += ['', name]
@@ -92,17 +98,19 @@ def render(rows, other, now, last=None):
         else:
             lines.append('• Ortalama hata: bütün sayıları tam, biten maç henüz yok.')
         for source, label in SOURCES:
-            days, towards, away = movement(started, source, market)
+            days, towards, away = movement(started, source, market, OVERTIME[league])
             if days:
                 lines.append(f"• Çizgi hareketi, {label} ({sum(map(len, days.values()))} maç): modele doğru {towards}, tersine {away}; ortalama "
                              + _with_interval(days, 'çizgi modele doğru kayıyor', 'çizgi modelden uzaklaşıyor'))
-    return '\n'.join(lines + ['', 'Çizgi hareketi artıysa model piyasadan önce bir şey görmüş olabilir; çizgi hareketi tek başına kâr kanıtı değildir. Normal sürede biten maçlar sayılır; '
-                              'sakatlıklar hesapta yok. Resmî tahmin değildir. NOT_CALIBRATED.'])
+    if league != 'NBA':
+        lines += ['', 'Yukarıdaki açıklama burada da geçerlidir. Çizgi: yalnızca İddaa bülteni.' + (' EuroCup güç modeli geçmiş ölçümü geçemedi; burada yalnızca sınanıyor.' if league == 'EUROCUP' else '')]
+    return '\n'.join(lines + ([] if league != 'NBA' else ['', 'Çizgi hareketi artıysa model piyasadan önce bir şey görmüş olabilir; çizgi hareketi tek başına kâr kanıtı değildir. Normal sürede biten maçlar sayılır; '
+                              'sakatlıklar hesapta yok. Resmî tahmin değildir. NOT_CALIBRATED.']))
 
 
 def build(worker, store, now):
     from verified_analysis import MODEL_DIGEST
-    stored = worker.notebook.rows()
+    stored = [r for r in worker.notebook.rows() if league_of(r['game_id']) == 'NBA']
     past = [r['day'] for r in stored if r['start_utc'] <= now]
     if past and store.missing_days(date.fromisoformat(max(past)) + timedelta(days=1)):
         return 'OTOMATİK KARNE: son maç sonuçları henüz okunmadı; birkaç dakika sonra yeniden deneyin.'
@@ -110,10 +118,24 @@ def build(worker, store, now):
     return render(rows, len(stored) - len(rows), now, worker.last)
 
 
+def build_europe(worker, league, now, store=None):
+    from verified_analysis import MODEL_DIGEST
+    stored = [r for r in worker.notebook.rows() if league_of(r['game_id']) == league]
+    try:
+        games = (store or es.shared_store(league)).current(now) if any(r['start_utc'] <= now for r in stored) else []
+    except ValueError:
+        return f'OTOMATİK KARNE · {league}: son maç sonuçları okunamadı; birkaç dakika sonra yeniden deneyin.'
+    rows = joined(stored, games, MODEL_DIGEST)
+    return render(rows, len(stored) - len(rows), now, worker.last, league, worker.line_error)
+
+
 async def telegram_command(update, context):
     def prepare(bot_data):
         worker, store = bot_data.get('auto_analysis'), bot_data.get('strength_store')
-        return None if worker is None or store is None else lambda: build(worker, store, int(time.time()))
+        if worker is None or store is None:
+            return None
+        now, europe = int(time.time()), bot_data.get('auto_europe') or {}
+        return lambda: '\n\n'.join([build(worker, store, now), *(build_europe(w, league, now) for league, w in europe.items())])
     await answer(update, context, COMMAND, 'OTOMATİK KARNE', _RUNNING, prepare)
 
 

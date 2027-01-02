@@ -27,7 +27,7 @@ Mühürlü model, MODEL_DIGEST, kalibrasyon planı ve arşiv **değişmedi**.
 ## Karar
 
 - EuroLeague: güç modeli gölge olarak eklendi (`hybrid_engine/europe_strength.py`), yalnızca ev farkı için. Toplamda kazanç kanıtlanmadı.
-- EuroCup: eklenmedi. Ev farkındaki kazanç kanıtlanmadı, toplam kötüye gidiyor.
+- EuroCup: `/analyze` cevabına eklenmedi; yalnızca karnelerde sınanıyor (`docs/europe-parity-20270102.md`). Ev farkındaki kazanç kanıtlanmadı, toplam kötüye gidiyor.
 - Resmî modele ev avantajı eklemek MODEL_DIGEST'i değiştirir ve kalibrasyon planını geçersiz kılar; ayrı karar gerektirir.
 
 ## Botta çalışması
@@ -36,7 +36,7 @@ Mühürlü model, MODEL_DIGEST, kalibrasyon planı ve arşiv **değişmedi**.
 - Resmî sezon listesi tek ücretsiz istekle, yalnızca analiz istendiğinde okunur; 10 dakika bellekte kalır. Diske bir şey yazılmaz.
 - Kaynak cevap vermezse bölüm bunu yazar, tahmin aynen gönderilir. Cevap en çok yaklaşık 15 saniye gecikebilir.
 - `ZEYNAL_STRENGTH_SHADOW=0` NBA bölümüyle birlikte bunu da kapatır.
-- `/guc_karnesi` şimdilik yalnızca NBA'dir; EuroLeague tahminleri sonuçlardan sonradan da yeniden hesaplanabilir.
+- `/guc_karnesi EUROLEAGUE` ve `/guc_karnesi EUROCUP` arşivdeki maçlarda karşılaştırır.
 
 ## Sınırlar
 
