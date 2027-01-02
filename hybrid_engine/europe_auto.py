@@ -128,7 +128,7 @@ class EuropeAnalysis(AutoAnalysis):
         stamp, lines = now, {}
         if now >= self.lines_after:
             try:
-                self._wait()
+                self.wait()
                 soon = [g for g in self.store.schedule() if now < g['start'] <= now + LEAD_SECONDS and g['id'] in {x['id'] for x in games}]
                 stamp, lines = self.read_lines(self.bulletin, self.league, soon, self.fetch, self.clock)
                 self.line_error = None

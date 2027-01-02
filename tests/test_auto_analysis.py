@@ -286,6 +286,6 @@ class ContractTests(TestCase):
         source = (ROOT / 'hybrid_engine/auto_analysis.py').read_text()
         imported = {n.module for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ImportFrom)}
         self.assertEqual(imported, {'contextlib', 'pathlib', 'hybrid_engine.observed_markets', 'hybrid_engine.strength_rating',
-                                    'verified_analysis', 'verified_history', 'season_archive_collect', 'hybrid_engine.europe_auto'})
+                                    'verified_analysis', 'verified_history', 'season_archive_collect', 'hybrid_engine.europe_auto', 'hybrid_engine.roster_watch'})
         for word in ('send_message', 'reply_text', 'live_analysis', 'DELETE', 'DROP'):
             self.assertNotIn(word, source)

@@ -12,7 +12,7 @@ One row per game, written once: official score function, güç modeli and the li
 LEAD_SECONDS before tip-off. The closing line is the last one seen before the scheduled start, from the
 same bookmaker, looked up again every two minutes in the last CLOSE_SECONDS. Results are not stored: they
 come from the güç modeli's scoreboards. EuroLeague and EuroCup rows (hybrid_engine/europe_auto.py) share
-the file; the game id tells the league.
+the file; the game id tells the league. hybrid_engine/roster_watch.py adds who was listed out (NBA only).
 """
 import asyncio
 from contextlib import closing, contextmanager
@@ -84,7 +84,8 @@ class Notebook:
 
     def prepare(self):
         with closing(self._connect()) as db, db:
-            db.executescript(SCHEMA)
+            from hybrid_engine.roster_watch import SCHEMA as ROSTERS
+            db.executescript(SCHEMA + ROSTERS)
 
     def add(self, row):
         """Once per game; a second forecast of the same game is ignored."""
@@ -100,6 +101,20 @@ class Notebook:
                        'line_total=COALESCE(excluded.line_total,auto_closing.line_total),'
                        'line_margin=COALESCE(excluded.line_margin,auto_closing.line_margin) WHERE excluded.observed_utc>auto_closing.observed_utc',
                        (game_id, start, observed, line['book'], line['total'], line['margin']))
+
+    def keep_roster(self, row):
+        """One row per game and stage; a later attempt replaces it only with the official report it lacked."""
+        with closing(self._connect()) as db, db:
+            db.execute('INSERT INTO auto_rosters(game_id,stage,start_utc,observed_utc,official_code,official_report_utc,espn_code,players,margin_shift) '
+                       'VALUES(:game_id,:stage,:start_utc,:observed_utc,:official_code,:official_report_utc,:espn_code,:players,:margin_shift) '
+                       'ON CONFLICT(game_id,stage) DO UPDATE SET start_utc=excluded.start_utc,observed_utc=excluded.observed_utc,'
+                       'official_code=excluded.official_code,official_report_utc=excluded.official_report_utc,espn_code=excluded.espn_code,'
+                       "players=excluded.players,margin_shift=excluded.margin_shift WHERE auto_rosters.official_code!='READ' "
+                       "AND (excluded.official_code='READ' OR auto_rosters.margin_shift IS NULL)", row)
+
+    def rosters(self):
+        with closing(self._connect()) as db:
+            return [dict(r) for r in db.execute('SELECT * FROM auto_rosters ORDER BY start_utc,game_id,stage')]
 
     def rows(self):
         with closing(self._connect()) as db:
@@ -154,9 +169,10 @@ class AutoAnalysis:
         self.next_forecast, self.retry, self.closed_at = 0, {}, {}
         self.saved = {r['game_id']: r['book'] for r in notebook.rows()}
         self.last = dict(at=None, error=None)
+        self.roster = None                         # hybrid_engine.roster_watch.RosterWatch, NBA only
 
-    def _wait(self):
-        self._pause(REQUEST_PAUSE_SECONDS)
+    def wait(self, seconds=REQUEST_PAUSE_SECONDS):
+        self._pause(seconds)
         for _ in range(YIELD_SECONDS):
             if not self._busy():
                 break
@@ -164,10 +180,12 @@ class AutoAnalysis:
 
     def fetch(self, provider, url):
         """One request at a time, after any /analyze the user is waiting for. A refusal stops every request."""
-        self._wait()
+        self.wait()
         receipt = self._fetcher(provider, url)
         if receipt.get('status') in REFUSALS:
             self.refused_until = int(self.clock()) + max(RETRY_SECONDS, receipt.get('retry_after_seconds') or 0)
+        elif self.roster is not None and '/summary?event=' in url and receipt.get('status') == 'DOCUMENT_RECEIVED':
+            self.roster.remember(receipt['document'])
         return receipt
 
     def _scoreboard(self, day, now):
@@ -194,7 +212,8 @@ class AutoAnalysis:
         waiting = [] if now < self.next_forecast else [
             g for g in games if g['id'] not in self.saved and g['start'] - now > LATEST_SECONDS
             and self.retry.get(g['id'], 0) <= now]
-        if not ending and not waiting:
+        absent = self.roster.due(games, self.saved, now) if self.roster is not None else []
+        if not ending and not waiting and not absent:
             return None
         boards = self._boards(ending + waiting, now)
         for game in ending:
@@ -204,6 +223,8 @@ class AutoAnalysis:
             if line and receipt['observed_at_utc'] < game['start']:
                 self.notebook.close(game['id'], game['start'], receipt['observed_at_utc'], line)
             self.closed_at[game['id']] = now
+        for game, stage in absent:
+            self.roster.read(game, stage, self.store.schedule())
         self.next_forecast = now + IDLE_SECONDS if waiting else self.next_forecast
         for game in sorted(waiting, key=lambda g: (g['start'], g['id'])):
             receipt, lines = boards[game['day']]
@@ -218,6 +239,8 @@ class AutoAnalysis:
             self.next_forecast = now + NEXT_GAME_SECONDS
             try:
                 self._forecast(game, line or {}, rating or {}, self._names(game, receipt))
+                if self.roster is not None:
+                    self.roster.read(game, 'TAHMIN', self.store.schedule())
             except Exception:
                 self.retry[game['id']] = now + RETRY_SECONDS      # the other games go first
                 raise
@@ -265,6 +288,10 @@ async def run(app, fetcher=None):
                 notebook = Notebook(archive_path())
                 await asyncio.to_thread(notebook.prepare)
                 worker = app.bot_data['auto_analysis'] = await asyncio.to_thread(AutoAnalysis, store, notebook, fetcher)
+                # Kadro kaydı: the official injury report and ESPN's list. ZEYNAL_ROSTER_WATCH=0 turns it off.
+                if os.getenv('ZEYNAL_ROSTER_WATCH', '1') != '0':
+                    from hybrid_engine.roster_watch import RosterWatch
+                    worker.roster = await asyncio.to_thread(RosterWatch, notebook, worker.fetch, worker.wait)
                 from hybrid_engine.europe_auto import workers
                 europe = app.bot_data['auto_europe'] = await asyncio.to_thread(workers, notebook, fetcher)
             for each in (worker, *europe.values()):

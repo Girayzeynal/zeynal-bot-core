@@ -7,6 +7,9 @@ Two questions, both fixed before the first automatic forecast:
   opens, so a model that knows something sees plus well before its wins and losses say anything.
 The lines include overtime, the models do not: the average overtime points are added to both model totals
 before the side is taken. Rows of another model version are only counted.
+
+NBA also shows the roster record of hybrid_engine/roster_watch.py: on how many games the official injury report
+was read an hour and half an hour before the start, and whether the güç modeli misses by less with it.
 """
 from datetime import date, datetime, timedelta
 import threading
@@ -72,7 +75,37 @@ def _upcoming(r):
             f" · resmî {numbers(r['model'])} · güç {numbers(r['rating'])}")
 
 
-def render(rows, other, now, last=None, league='NBA', line_error=None):
+def roster_lines(rows, rosters, now, error=None):
+    """Coverage of the last seven game days with a record, and the margin error with and without the absent players."""
+    kept = {(r['game_id'], r['stage']): r for r in rosters}
+    if not kept:
+        return ['', 'KADRO KAYDI', '• Henüz kayıt yok.' + (f' Son hata: {error}' if error else '')]
+    first = min(r['start_utc'] for r in rosters)
+    started = [r for r in rows if first <= r['start_utc'] <= now]
+    days = sorted({r['day'] for r in started})[-7:]
+    recent = [r for r in started if r['day'] in days]
+    lines = ['', 'KADRO KAYDI · resmî NBA raporu, okunamazsa ESPN']
+    for stage, name in (('60', '60 dakika kala'), ('30', '30 dakika kala')):
+        have = [kept[(r['game_id'], stage)] for r in recent if (r['game_id'], stage) in kept]
+        lines.append(f"• {name}: son {len(days)} maç gününde {len(have)}/{len(recent)} maç · resmî rapor okunan {sum(h['official_code'] == 'READ' for h in have)}")
+        both = [(r, kept[(r['game_id'], stage)]['margin_shift']) for r in started if (r['game_id'], stage) in kept and r['actual'] is not None
+                and not r['overtime'] and r['rating']['margin'] is not None and kept[(r['game_id'], stage)]['margin_shift'] is not None]
+        if both:
+            change, plain = {}, 0.0
+            for r, shift in both:
+                miss = r['rating']['margin'] - r['actual']['margin']
+                plain += abs(miss)
+                change.setdefault(r['day'], []).append(abs(miss + shift) - abs(miss))
+            total = sum(map(sum, change.values()))
+            lines.append(f"  Güç ev farkı hatası, {len(both)} maç: {ms._num(plain / len(both), 2)} → eksiklerle {ms._num((plain + total) / len(both), 2)}; fark "
+                         + _with_interval(change, 'eksiklerle daha uzak', 'eksiklerle daha yakın'))
+    failed = sorted({r['official_code'] for r in rosters[-20:]} - {'READ'})
+    if failed or error:
+        lines.append('• Son kayıtlarda okunamama nedeni: ' + ', '.join([*failed, *([error] if error else [])]))
+    return lines
+
+
+def render(rows, other, now, last=None, league='NBA', line_error=None, roster=()):
     done = [r for r in rows if r['actual'] is not None]
     coming = [r for r in rows if r['start_utc'] > now]
     started = [r for r in rows if r['start_utc'] <= now]
@@ -102,10 +135,11 @@ def render(rows, other, now, last=None, league='NBA', line_error=None):
             if days:
                 lines.append(f"• Çizgi hareketi, {label} ({sum(map(len, days.values()))} maç): modele doğru {towards}, tersine {away}; ortalama "
                              + _with_interval(days, 'çizgi modele doğru kayıyor', 'çizgi modelden uzaklaşıyor'))
+    lines += roster
     if league != 'NBA':
         lines += ['', 'Yukarıdaki açıklama burada da geçerlidir. Çizgi: yalnızca İddaa bülteni.' + (' EuroCup güç modeli geçmiş ölçümü geçemedi; burada yalnızca sınanıyor.' if league == 'EUROCUP' else '')]
     return '\n'.join(lines + ([] if league != 'NBA' else ['', 'Çizgi hareketi artıysa model piyasadan önce bir şey görmüş olabilir; çizgi hareketi tek başına kâr kanıtı değildir. Normal sürede biten maçlar sayılır; '
-                              'sakatlıklar hesapta yok. Resmî tahmin değildir. NOT_CALIBRATED.']))
+                              'sakatlıklar yalnızca KADRO KAYDI satırlarında hesaba katılır. Resmî tahmin değildir. NOT_CALIBRATED.']))
 
 
 def build(worker, store, now):
@@ -115,7 +149,9 @@ def build(worker, store, now):
     if past and store.missing_days(date.fromisoformat(max(past)) + timedelta(days=1)):
         return 'OTOMATİK KARNE: son maç sonuçları henüz okunmadı; birkaç dakika sonra yeniden deneyin.'
     rows = joined(stored, store.schedule(), MODEL_DIGEST)
-    return render(rows, len(stored) - len(rows), now, worker.last)
+    watch = getattr(worker, 'roster', None)
+    roster = roster_lines(rows, worker.notebook.rosters(), now, watch.error) if watch is not None else []
+    return render(rows, len(stored) - len(rows), now, worker.last, roster=roster)
 
 
 def build_europe(worker, league, now, store=None):
