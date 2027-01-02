@@ -5,6 +5,7 @@
 - **Düzeltilen kusurlar:** skor iki satıra bölünüyordu, 4. periyot kutusu karttan taşıyordu, önemli bilgi kod satırlarının arasındaydı.
 - **Beş sekme:** Özet, Periyot, Piyasa, Kadro, Kayıt. Maç, skor ve kalan süre hep üstte.
 - **Özet:** kadro uyarısı; resmî tahmin, güç modeli (gölge), eksiklerle güç ve piyasanın ev farkı tek çizgide; toplam sayının simülasyon aralığı.
+- **Özet, yalnızca NBA:** aday modelin kazanan tahmini, yüzdesi ve güven etiketi (`docs/candidate-20270102.md`).
 - **Piyasa:** maç, ilk yarı ve dört periyot için model ile piyasa yan yana: toplamda ÜST/ALT, handikapta EV/DEP tarafı.
   İlk yarı ve periyot sayıları kayıttaki o bölümün kendi baremidir; maç bareminden bölünerek türetilmez, yoksa "—" yazılır.
   İddaa handikabının kime ait olduğu aynı bültenin "kim kazanır" oranıyla kanıtlanamazsa taraf yazılmaz.

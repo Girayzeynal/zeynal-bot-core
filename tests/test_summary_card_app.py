@@ -270,3 +270,17 @@ class HttpTests(TestCase):
         self.assertEqual((denied, ok), (403, 200))
         self.assertEqual(body, dict(league='NBA', home='Ev'))
         self.assertEqual(headers['Cache-Control'], 'no-store')
+
+
+class CandidateTests(TestCase):
+    def test_the_card_shows_the_candidate_only_when_there_is_one(self):
+        from hybrid_engine.candidate import view
+        s = snapshot()
+        cards = _five_card_blocks(s, TIMELINE)
+        self.assertIsNone(sc.card_view(s, cards)['candidate'])
+        shown = sc.card_view(s, cards, strength='x', strength_values=dict(margin=12.0, absence=None, candidate=view(12.0, None, 8)))['candidate']
+        self.assertEqual({k: shown[k] for k in ('side', 'level', 'roster', 'market', 'past')},
+                         dict(side='home', level='YÜKSEK', roster=False, market='same', past=(244, 85)))
+        self.assertAlmostEqual(shown['sure'], 81.4, 1)
+        for text in ('candidateCard(v)', 'resmî tahmin değildir', 'handikap ya da toplam için değildir'):
+            self.assertIn(text, sc.PAGE)

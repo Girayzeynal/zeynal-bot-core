@@ -33,6 +33,8 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 from urllib.parse import parse_qsl
 
+from hybrid_engine.candidate import PAST
+
 ENABLED = True                      # kill switch (one line; the deploy carries no environment changes)
 PAGE_PATH = '/kart'
 DATA_PATH = '/kart/veri'
@@ -182,6 +184,7 @@ def card_view(snapshot, cards, timeline_info='', archived_readonly=False, streng
     values = strength_values or {}
     line = _market_lines(snapshot, score['total'], score['margin'])
     cut = card5.index('İLK TAHMİN — ARŞİV MÜHRÜ') if 'İLK TAHMİN — ARŞİV MÜHRÜ' in card5 else len(card5)
+    trial = values.get('candidate')
     return dict(
         league=str(snapshot.get('league') or 'UNKNOWN'),
         home=str((snapshot.get('home') or {}).get('official_name') or 'Ev sahibi'),
@@ -193,6 +196,8 @@ def card_view(snapshot, cards, timeline_info='', archived_readonly=False, streng
         score=score, line=line, compared=_compared(snapshot, score, (qh, qa), line),
         strength=dict(margin=_number(values.get('margin')), absence=_number(values.get('absence')),
                       lines=[l.strip() for l in html.unescape(_TAG.sub('', strength)).split('\n') if l.strip()]) if strength else None,
+        candidate=dict({k: trial[k] for k in ('side', 'level', 'roster', 'market')}, sure=_number(100 * trial['sure']), low=_number(trial['low']),
+                       high=_number(trial['high']), past=PAST[trial['level']]) if trial else None,
         players=_players(snapshot), roster_ignored=any(l.startswith('Skor etkisi: 0.0') for l in card5),
         periods=[dict(name=p, home=_number(qh[i]) if len(qh) > i else None, away=_number(qa[i]) if len(qa) > i else None,
                       sg=_number((rows.get(p) or {}).get('signal_to_noise')),
@@ -342,6 +347,7 @@ th:first-child,td:first-child{text-align:left}tr.sum td{font-weight:700}td:last-
 .list li:first-child{border-top:0}.note{color:var(--muted);font-size:12.5px;margin:12px 0 0}.gold{color:var(--gold);font-weight:700}
 details{margin-top:12px;border-top:1px solid var(--line)}summary{min-height:44px;display:flex;align-items:center;justify-content:space-between;color:var(--muted);
 font-size:13.5px;font-weight:600;cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}summary::after{content:"+";font-size:20px;font-weight:400}
+.sure{display:flex;align-items:center;gap:12px;margin:6px 0 10px}.sure div{flex:1;min-width:0}.sure .right{flex:none;display:grid;justify-items:end;gap:2px}.sure div b{display:block;font-size:17px;overflow-wrap:anywhere}.sure small{color:var(--muted);font-size:12.5px}.sure .pts{font-size:30px;font-weight:800;font-variant-numeric:tabular-nums}.sure .tag{margin:0;font-size:12.5px;padding:3px 10px}
 .calm{border-color:var(--line);color:var(--text)}.cmp td,.cmp th{padding-left:6px}.cmp td:first-child,.cmp th:first-child{padding-left:0;white-space:nowrap}.cmp td:nth-child(4){color:var(--muted)}.dim td{color:var(--muted);font-weight:400}.tag.side{margin:0;color:var(--text);padding:2px 8px;font-weight:700}main .fold{padding-top:2px;padding-bottom:2px}.fold details{margin:0;border:0}details[open] summary::after{content:"−"}
 .seal{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);word-break:break-all}
 .msg{padding:28px 14px;text-align:center;color:var(--muted)}[hidden]{display:none!important}
@@ -391,6 +397,21 @@ function totalChart(v){
   c.append(b,el('p','note',(ok(v.simulations)?v.simulations.toLocaleString('tr-TR')+' simülasyon. ':'')+'Kalibre değildir: gerçek olasılık sayılmaz.'));
   return c}
 
+// The candidate (shadow): who wins, how sure, and how often this label was right in the past.
+function candidateCard(v){
+  const t=v.candidate;if(!t)return null;
+  const c=card('Kim kazanır, ne kadar güvenli?','Aday model (gölge): sınavda, resmî tahmin değildir.'),name=t.side==='home'?v.home:v.away;
+  c.append(add(el('div','sure'),add(el('div'),el('b','',name),el('small','','kazanma ihtimali')),
+    add(el('div','right'),el('span','pts','%'+num(t.sure,0)),el('span','tag '+({'YÜKSEK':'ok','ORTA':'maybe','DÜŞÜK':''})[t.level],t.level+' güven'))));
+  const s=['Geçmiş sınavda '+t.level+' güven verdiği '+t.past[0]+' maçın %'+t.past[1]+' kadarını bildi.',
+    'Fark yarı ihtimalle '+(t.side==='home'?signed(t.low,0)+' ile '+signed(t.high,0):signed(-t.high,0)+' ile '+signed(-t.low,0))+' arasında; artı sayı '+name+' önde demektir.'];
+  const lead=ok(v.score.margin)&&Number(v.score.margin.toFixed(1))!==0?(v.score.margin>0?'home':'away'):null;
+  if(lead&&lead!==t.side)s.push('⚠️ Resmî tahmin diğer takımı önde görüyor.');
+  if(t.market==='against')s.push('⚠️ Piyasa diğer takımı önde görüyor; güven bu yüzden DÜŞÜK.');
+  if(t.market==='none')s.push('Piyasa çizgisi yok; güven en çok ORTA yazılır.');
+  if(!t.roster)s.push('⚠️ Eksik oyuncu bilgisi yok; hesap tam kadro varsayar.');
+  c.append(list(s),el('p','note','Güven kazanan içindir; handikap ya da toplam için değildir.'));return c}
+
 const STATUS={'OUT':['Oynamıyor','bad'],'DOUBTFUL':['Oynaması zor','maybe'],'QUESTIONABLE':['Şüpheli','maybe'],'GTD':['Maç saatinde belli olur','maybe'],
   'DAY-TO-DAY':['Günlük takipte','maybe'],'PROBABLE':['Oynaması bekleniyor','ok']};
 
@@ -402,6 +423,7 @@ function summaryTab(v,open){
     c.append(el('b','','⚠️ '+(said||'Kadro uyarısı')));if(v.roster_ignored)c.append(el('p','','Resmî tahmin eksik oyuncuları hesaba katmaz.'));
     if(!said)alarm.forEach(l=>c.append(el('p','',l)));
     const b=el('button','link','Kadroyu gör');b.type='button';b.onclick=()=>open(3);c.append(b);out.push(c)}
+  const trial=candidateCard(v);if(trial)out.push(trial);
   out.push(marginChart(v),totalChart(v));
   const c=el('section','card fold');c.append(more('Sohbetteki özet satırları',list(v.summary)));out.push(c);
   return out}

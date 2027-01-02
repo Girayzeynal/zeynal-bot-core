@@ -9,14 +9,15 @@ The lines include overtime, the models do not: the average overtime points are a
 before the side is taken. Rows of another model version are only counted.
 
 NBA also shows the roster record of hybrid_engine/roster_watch.py: on how many games the list of absent players
-was read an hour and half an hour before the start, and whether the güç modeli misses by less with it.
+was read an hour and half an hour before the start, and whether the güç modeli misses by less with it. Below it
+stands the live exam of the candidate (hybrid_engine/candidate.py).
 """
 from datetime import date, datetime, timedelta
 import threading
 import time
 from zoneinfo import ZoneInfo
 
-from hybrid_engine import europe_strength as es, market_scorecard as ms
+from hybrid_engine import candidate, europe_strength as es, market_scorecard as ms
 from hybrid_engine.auto_analysis import league_of
 from hybrid_engine.roster_watch import OFFICIAL_REPORT
 from hybrid_engine.strength_rating import OVERTIME_POINTS
@@ -150,9 +151,13 @@ def build(worker, store, now):
     past = [r['day'] for r in stored if r['start_utc'] <= now]
     if past and store.missing_days(date.fromisoformat(max(past)) + timedelta(days=1)):
         return 'OTOMATİK KARNE: son maç sonuçları henüz okunmadı; birkaç dakika sonra yeniden deneyin.'
-    rows = joined(stored, store.schedule(), MODEL_DIGEST)
+    games = store.schedule()
+    rows = joined(stored, games, MODEL_DIGEST)
     watch = getattr(worker, 'roster', None)
-    roster = roster_lines(rows, worker.notebook.rosters(), now, watch.error) if watch is not None else []
+    roster = []
+    if watch is not None:
+        kept = worker.notebook.rosters()
+        roster = roster_lines(rows, kept, now, watch.error) + candidate.lines(rows, kept, {g['id']: g.get('final') for g in games})
     return render(rows, len(stored) - len(rows), now, worker.last, roster=roster)
 
 

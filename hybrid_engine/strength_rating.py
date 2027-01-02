@@ -170,7 +170,7 @@ def parse_scoreboard(document):
         start = datetime.fromisoformat(competition['date'].replace('Z', '+00:00'))
         if start.tzinfo is None:
             raise ValueError('STRENGTH_START_INVALID')
-        status, score = competition['status']['type'], None
+        status, score, final = competition['status']['type'], None, None
         if status['completed'] is True:
             score = []
             for side in ('home', 'away'):
@@ -178,11 +178,11 @@ def parse_scoreboard(document):
                 if len(periods) < 4 or sum(periods) != _points(sides[side]['score']):
                     raise ValueError('STRENGTH_PERIODS_INVALID')
                 score.append(sum(periods[:4]))
-            score = tuple(score)
+            score, final = tuple(score), tuple(_points(sides[side]['score']) for side in ('home', 'away'))
         elif status.get('state') == 'post':
             continue
         games.append(dict(id=str(event['id']), day=et_day(start.timestamp()), start=int(start.timestamp()), **ids,
-                          neutral=competition.get('neutralSite') is True, score=score))
+                          neutral=competition.get('neutralSite') is True, score=score, final=final))
     return games
 
 
@@ -299,7 +299,7 @@ def _absence_lines(margin, absence, names):
     return lines + ['Toplam değişmedi: orada kazanç kanıtlanmadı. Oynaması şüpheli ve geri dönen oyuncular hesapta yok.']
 
 
-def render(forecast, sealed, line, absence=None, names=None):
+def render(forecast, sealed, line, absence=None, names=None, candidate=None):
     """The block under the cards. ``line``: the seal's own median market total and implied home margin."""
     margin, total = forecast['home'] - forecast['away'], forecast['home'] + forecast['away']
     half = 0.674490 * forecast['total_sd']
@@ -316,6 +316,9 @@ def render(forecast, sealed, line, absence=None, names=None):
         out.append('Ev farkında esas alınacak sayı piyasanınki: 1.545 maçta iki modelden de isabetliydi, modellerin ayrıştığı yön kazandırmadı.')
     if absence:
         out += _absence_lines(margin, absence, names)
+    if candidate:
+        from hybrid_engine.candidate import line as candidate_line
+        out.append(html.escape(candidate_line(candidate, names)))
     notes = ['sakatlıklar yalnızca 🏥 satırında' if absence and absence['status'] == 'OK' else 'sakatlıklar hesapta yok']
     if any(forecast['back_to_back']):
         notes.append('üst üste maç: ' + ' ve '.join(n for n, t in zip(('ev sahibi', 'deplasman'), forecast['back_to_back']) if t))
@@ -329,7 +332,7 @@ def render(forecast, sealed, line, absence=None, names=None):
 def block(store, snapshot, now=None, fetch=None, values=None):
     """Text for one NBA or EuroLeague snapshot, or None. Reads the snapshot; never changes it.
 
-    ``values``, when given, receives the home margin (and its change by the absent players) the text states."""
+    ``values``, when given, receives the home margin, its change by the absent players and the NBA candidate."""
     if store is not None and snapshot.get('league') == 'EUROLEAGUE':
         from hybrid_engine.europe_strength import block as europe_block
         return europe_block(snapshot, now, values=values)
@@ -349,9 +352,12 @@ def block(store, snapshot, now=None, fetch=None, values=None):
             LOG.warning('absence effect failed: %s', type(exc).__name__)
             absence = dict(status='UNAVAILABLE')
         names = {side: str(snapshot[side].get('official_name') or side) for side in ('home', 'away')}
+        from hybrid_engine.candidate import view
+        margin, change = forecast['home'] - forecast['away'], absence.get('margin') if absence and absence['status'] == 'OK' else None
+        candidate = view(margin, change, lines.get('market_implied_home_margin'))
         if values is not None:
-            values.update(margin=forecast['home'] - forecast['away'], absence=absence.get('margin') if absence and absence['status'] == 'OK' else None)
-        return render(forecast, sealed, dict(total=lines.get('market_total'), margin=lines.get('market_implied_home_margin')), absence, names)
+            values.update(margin=margin, absence=change, candidate=candidate)
+        return render(forecast, sealed, dict(total=lines.get('market_total'), margin=lines.get('market_implied_home_margin')), absence, names, candidate)
     except ValueError as exc:
         reason = {'STRENGTH_RESULTS_NOT_LOADED': 'son maç sonuçları henüz okunmadı, birkaç dakika sonra yeniden deneyin'}.get(str(exc))
         return '⚖️ <b>GÜÇ MODELİ (GÖLGE)</b>: hesaplanmadı · ' + (reason or (str(exc) if str(exc).startswith('STRENGTH_') else 'ValueError'))

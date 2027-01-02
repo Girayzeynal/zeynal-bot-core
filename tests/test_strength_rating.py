@@ -109,6 +109,7 @@ class ScoreboardTests(TestCase):
                          [('1', date(2027, 1, 1), (110, 105)), ('5', date(2027, 1, 1), None)])
         overtime = event(1, at(2027, 1, 2), 8, 19, (110, 110), periods=[30, 25, 25, 20, 10])
         self.assertEqual(sr.parse_scoreboard(dict(events=[overtime]))[0]['score'], (100, 100))
+        self.assertEqual([r['final'] for r in rows] + [sr.parse_scoreboard(dict(events=[overtime]))[0]['final']], [(110, 105), None, (110, 110)])
 
     def test_contradictory_rows_are_refused(self):
         for bad in (event(1, at(2027, 1, 2), 8, 8), event(1, at(2027, 1, 2), 8, 99),
@@ -218,7 +219,8 @@ class BlockTests(TestCase):
 
     def test_without_lines_without_results_and_for_other_leagues(self):
         text = sr.block(self.store, dict(snapshot(), market_snapshot=[]), NOW)
-        self.assertNotIn('piyasa', text)
+        self.assertNotIn('piyasa', text.replace('piyasa çizgisi yok', ''))
+        self.assertIn('piyasa çizgisi yok', text)
         self.assertIn('henüz okunmadı', sr.block(sr.Store(), snapshot(), NOW))
         self.assertIsNone(sr.block(self.store, dict(snapshot(), league='EUROCUP'), NOW))
         self.assertIsNone(sr.block(None, snapshot(), NOW))
