@@ -23,6 +23,7 @@ Mühürlü model, MODEL_DIGEST, kalibrasyon planı ve arşiv **değişmedi**. G�
 - Yalnız 2026/27 (411 maç): yön aynı, ama aralıklar sıfırı içeriyor (ev farkı −0,21 [−0,58, +0,15]).
 - Güç − piyasa: +0,39 [+0,23, +0,55]; mühürlü − piyasa: +0,87 [+0,60, +1,14].
 - Piyasaya model eklemek geliştirme sezonlarında hiçbir şey katmadı (en iyi ağırlık mühürlü −0,02 ± 0,07; güç −0,02 ± 0,10).
+- Orta nokta (yarı model, yarı piyasa) piyasadan kötü: mühürlü +0,19 [+0,06, +0,33], güç +0,10 [+0,02, +0,18] (ayrı bir hesapla, aynı 1.545 maç).
 - Mühürlü model piyasadan 5+ sayı ayrıldığında doğru taraf 619 maçta %51,5: yazı turadan ayırt edilemiyor.
 
 ## Eksikler ve yapılanlar
