@@ -3,7 +3,7 @@
 Usage: python3 scripts/run_europe_strength_research.py DATA_DIR E|U [--fetch] [--fit | --write-seed]
 
 --fetch stores the official season catalogs 2015-2026 as DATA_DIR/E2025.json etc.; otherwise no network.
-The measured code is hybrid_engine/europe_strength.py, the module the bot runs; --write-seed (E) rewrites its seed.
+The measured code is hybrid_engine/europe_strength.py, the module the bot runs; --write-seed rewrites its seed.
 Parameters: seasons 2016/17-2023/24 only. Exam: 2024/25, 2025/26 and 2026/27, fixed before any exam number
 was seen. Like the bot, the live formula reads regular-season games only. Results: docs/europe-strength-20270102.md
 """
@@ -20,9 +20,7 @@ from hybrid_engine import europe_strength as es
 from verified_analysis import _rest_adjustment, project_scores
 
 TRAIN, EXAM = range(2016, 2024), (2024, 2025, 2026)
-PARAMETERS = dict(E=es.PARAMETERS, U=dict(
-    team_drift=0.014071, league_drift=0.007092, season_carry=0.61949, season_variance=8.601821,
-    noise_sd=9.361139, noise_correlation=0.315265, tired=-1.205872, home_drift=0.000188))
+PARAMETERS = dict(E=es.PARAMETERS, U=es.EUROCUP_PARAMETERS)
 TOTAL, MARGIN = np.array([1, 1]), np.array([1, -1])
 
 
@@ -70,14 +68,15 @@ def loss(games, parameters):
     return total
 
 
-def write_seed(games):
+def write_seed(games, code):
     """State after 2025/26, for the clubs of all seasons read."""
-    _, state = rate([g for g in games if g['year'] <= 2025], es.PARAMETERS)
-    seed = dict(source='official EuroLeague season catalogs 2015/16-2025/26', parameters=es.PARAMETERS, season=state['season'],
+    _, state = rate([g for g in games if g['year'] <= 2025], PARAMETERS[code])
+    path = next(v['seed'] for v in es.LEAGUES.values() if v['code'] == code)
+    seed = dict(source=f'official season catalogs {code}2015-{code}2025', parameters=PARAMETERS[code], season=state['season'],
                 day=state['day'].isoformat(), clubs=state['clubs'], mean=[round(v, 6) for v in state['mean'].tolist()],
                 covariance_upper=[round(v, 6) for v in state['covariance'][np.triu_indices(len(state['mean']))].tolist()])
-    es.SEED_PATH.write_text(json.dumps(seed, separators=(',', ':')) + '\n')
-    print('seed', len(state['clubs']), 'clubs through', state['day'], es.SEED_PATH.stat().st_size, 'bytes')
+    path.write_text(json.dumps(seed, separators=(',', ':')) + '\n')
+    print('seed', len(state['clubs']), 'clubs through', state['day'], path.stat().st_size, 'bytes')
 
 
 def fit(games):
@@ -136,7 +135,7 @@ def main(argv):
     parameters = fit(games) if '--fit' in argv else PARAMETERS[code]
     print(code, len(games), 'games; parameters', {k: round(v, 6) for k, v in parameters.items()})
     if '--write-seed' in argv:
-        return write_seed(games)
+        return write_seed(games, code)
     found, now = rate(games, parameters)[0], live(games)
     rating = {k: (v['home'], v['away'], v['margin_sd'], v['total_sd']) for k, v in found.items()}
     court = np.mean([np.dot(g['score'], MARGIN) - np.dot(now[g['id']], MARGIN) for g in games if g['id'] in now and g['year'] in TRAIN])
