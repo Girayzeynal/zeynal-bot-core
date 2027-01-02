@@ -6,7 +6,6 @@ Resmî tahmin, mühür, arşiv, kalibrasyon planı ve MODEL_DIGEST değişmedi. 
 |---|---|---|---|
 | Otomatik analiz | var | eklendi | eklendi |
 | Son çizgi | ESPN | İddaa bülteni | İddaa bülteni |
-| İddaa fiyat karşılaştırması | var | var (aynı kod) | var (aynı kod) |
 | Güç modeli, `/analyze` içinde | var | var (ev farkı) | yok: ölçümü geçemedi |
 | Güç modeli, karnelerde sınama | var | eklendi | eklendi |
 | Sakatlık etkisi | var | yok: doğrulanmış kaynak yok | yok: doğrulanmış kaynak yok |
@@ -30,3 +29,8 @@ Resmî tahmin, mühür, arşiv, kalibrasyon planı ve MODEL_DIGEST değişmedi. 
 - Bülten yaklaşık iki gün ilerisini gösterir. 02.01.2027'de Avrupa maçları henüz listede değildi; çizgi okuma, bültendeki
   gerçek maçların fiyat yapısı Avrupa maçına taşınarak denendi. İlk canlı kanıt 5–6 Ocak maçları olacak.
 - Son çizgi tek şirkettendir ve İddaa'nın payı yüksektir; çizginin kendisi ise orta noktadan okunur.
+
+## Sonraki iş (bu değişiklikte yok)
+
+Otomatik defter, sakatlık düzeltmeli ev farkını kaydetmiyor: 🏥 satırı yalnızca `/analyze` cevabında görünür. Kaydedilmeden
+bu düzeltmenin canlı maçlarda işe yarayıp yaramadığı ölçülemez. Ayrı onay gerektirir.
