@@ -16,6 +16,11 @@ on the same games, the model's or the line's? Rules, all fixed before the first 
   earliest archived one, over all versions: a record of what the bot said, not of one model.
 * Intervals: Wilson 95% for hits, a day-cluster bootstrap 95% for the error difference (games of one night
   are not independent). Under MIN_VERDICT_N games there is no verdict.
+* Blend (FAZ ONAY — Harman ölçümü ve Avrupa handikabı, 02.01.2027): the midpoint of model and line, weight
+  one half, fixed after the first scorecard but before any midpoint number, and without trying others. If
+  the midpoint misses by less than the line alone, the model carries something the line does not.
+* European İddaa handicaps, also in old seals, count when handicap_orientation proves the side from the
+  seal's own prices; the unused ones are counted, and NBA seals check that proof against known sides.
 
 Nothing is fitted, written, predicted or sent to a provider. Exclusions are the pinned reader's own.
 """
@@ -26,6 +31,7 @@ import random
 import threading
 from zoneinfo import ZoneInfo
 
+from hybrid_engine.handicap_orientation import side_agreement, verified_handicaps
 from hybrid_engine.live_evaluation import EvaluationReader, wilson
 from hybrid_engine.period_decision_layer import market_consensus
 from hybrid_engine.runtime_reports import REPORT_ERRORS, RuntimeLedgerReports, failure
@@ -51,12 +57,16 @@ class ScorecardReader(EvaluationReader):
     """The bounded /accuracy read with every inherited validation; notes only the sealed lines."""
 
     def _note(self, row, snapshot):
+        quotes, lines, agreement, offered = snapshot.get('market_snapshot') or (), {}, None, False
         try:
-            lines = market_consensus(snapshot.get('market_snapshot') or ())
-        except (AttributeError, TypeError, ValueError):
-            lines = {}
-        self._notes[(row[0], row[1], row[2])] = dict(total=lines.get('market_total'),
-                                                     margin=lines.get('market_implied_home_margin'))
+            lines, agreement = market_consensus(verified_handicaps(quotes)), side_agreement(quotes)
+            offered = any(q['payload'].get('period') == 'FULL' and q['payload'].get('market') == 'HOME_HANDICAP'
+                          for q in quotes if isinstance(q, dict) and isinstance(q.get('payload'), dict))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        margin = lines.get('market_implied_home_margin')
+        self._notes[(row[0], row[1], row[2])] = dict(total=lines.get('market_total'), margin=margin,
+                                                     side_unproven=offered and margin is None, side_agreement=agreement)
 
     def read(self, league):
         if not self._busy.acquire(blocking=False):
@@ -105,12 +115,17 @@ def hits(rows, market, result='actual'):
     return good, decided, equal
 
 
-def difference_interval(rows, market):
-    """(mean, low, high) of |model error| - |line error|, resampling whole days; None under MIN_DAYS."""
+def estimate(row, source, market):
+    """Model, line, or their midpoint."""
+    return (row['model'][market] + row['line'][market]) / 2 if source == 'blend' else row[source][market]
+
+
+def difference_interval(rows, market, source='model'):
+    """(mean, low, high) of |source error| - |line error|, resampling whole days; None under MIN_DAYS."""
     days = {}
     for r in rows:
         actual = r['actual'][market]
-        days.setdefault(r['day'], []).append(abs(r['model'][market] - actual) - abs(r['line'][market] - actual))
+        days.setdefault(r['day'], []).append(abs(estimate(r, source, market) - actual) - abs(r['line'][market] - actual))
     values = [v for group in days.values() for v in group]
     mean = sum(values) / len(values)
     if len(days) < MIN_DAYS:
@@ -130,12 +145,15 @@ def cell(rows, market):
     regular = [r for r in lined if not r['overtime']]
     extra = [r for r in lined if r['overtime']]
     out = dict(settled=len(rows), no_line=len(rows) - len(lined), n=len(regular), overtime=len(extra),
+               side_unproven=sum(bool(r['line'].get('side_unproven')) for r in rows) if market == 'margin' else 0,
+               side_checks=[r['line']['side_agreement'] for r in rows if market == 'margin' and r['line'].get('side_agreement') is not None],
                overtime_hits=hits(extra, market, 'final'))
     if not regular:
         return out
     good, decided, equal = hits(regular, market)
-    mae = lambda source: sum(abs(r[source][market] - r['actual'][market]) for r in regular) / len(regular)
+    mae = lambda source: sum(abs(estimate(r, source, market) - r['actual'][market]) for r in regular) / len(regular)
     mean, low, high = difference_interval(regular, market)
+    blend, blend_low, blend_high = difference_interval(regular, market, 'blend')
     buckets = []
     for start, stop, label in GAP_BUCKETS:
         inside = [r for r in regular if abs(r['model'][market] - r['line'][market]) >= start
@@ -143,6 +161,7 @@ def cell(rows, market):
         buckets.append((label, *hits(inside, market)[:2]))
     out.update(hits=good, decided=decided, equal=equal, wilson=wilson(good, decided), days=len({r['day'] for r in regular}),
                model_mae=mae('model'), line_mae=mae('line'), difference=mean, low=low, high=high, buckets=buckets,
+               blend_mae=mae('blend'), blend=blend, blend_low=blend_low, blend_high=blend_high,
                bias=sum(r['model'][market] - r['actual'][market] for r in regular) / len(regular))
     return out
 
@@ -167,6 +186,15 @@ def verdict(c):
     return side + ' ' + near
 
 
+def blend_verdict(c):
+    """Does the model add anything to the line? Only the midpoint's pre-declared interval decides."""
+    if c['n'] < MIN_VERDICT_N or c['blend_low'] is None:
+        return ''
+    return ('Orta nokta piyasadan iyi: modeli katmak piyasanın hatasını azaltıyor, yani model ek bilgi taşıyor.' if c['blend_high'] < 0 else
+            'Orta nokta piyasadan kötü: modeli yarı ağırlıkla katmak hatayı artırıyor.' if c['blend_low'] > 0 else
+            'Modelin piyasaya bilgi katıp katmadığı ayırt edilemiyor.')
+
+
 def _percent(good, n):
     return f'{good}/{n} (%{100 * good / n:.0f})' if n else '0/0'
 
@@ -176,8 +204,9 @@ def _num(value, digits=1, sign=False):
 
 
 def _market_lines(c, title):
+    unproven = f"; bunların {c['side_unproven']} tanesinde handikap vardı ama hangi takıma ait olduğu doğrulanmadığı için kullanılmadı" if c['side_unproven'] else ''
     if not c['n']:
-        return [f"{title}: normal sürede biten ve çizgisi kayıtlı maç yok (çizgisiz {c['no_line']}, uzatmalı {c['overtime']})."]
+        return [f"{title}: normal sürede biten ve çizgisi kayıtlı maç yok (çizgisiz {c['no_line']}{unproven}; uzatmalı {c['overtime']})."]
     low, high = c['wilson'] or (0, 1)
     interval = (f" [{_num(c['low'], sign=True)} ile {_num(c['high'], sign=True)}]" if c['low'] is not None else '')
     lines = [f"{title} · {c['n']} maç, {c['days']} gün",
@@ -185,13 +214,17 @@ def _market_lines(c, title):
              + (f" · eşit {c['equal']}" if c['equal'] else ''),
              f"• Ortalama hata: model {_num(c['model_mae'])} · piyasa {_num(c['line_mae'])} sayı",
              f"• Fark (model − piyasa; eksi olan model lehine): {_num(c['difference'], sign=True)}{interval}",
+             f"• Orta nokta (yarı model, yarı piyasa): hata {_num(c['blend_mae'])} · piyasadan farkı {_num(c['blend'], sign=True)}"
+             + (f" [{_num(c['blend_low'], sign=True)} ile {_num(c['blend_high'], sign=True)}]" if c['blend_low'] is not None else ''),
              f"• Modelin sapması: {_num(c['bias'], sign=True)} sayı (artı: fazla tahmin)",
              '• Model–çizgi farkına göre tutan: ' + ' · '.join(f'{label} {good}/{n}' for label, good, n in c['buckets'])]
     if c['overtime']:
         lines.append(f"• Uzatmaya giden {c['overtime']} maç (uzatma dahil sonuca göre): {_percent(*c['overtime_hits'][:2])}")
     if c['no_line']:
-        lines.append(f"• Çizgisi kayıtlı olmayan: {c['no_line']} maç")
-    return lines + ['→ ' + verdict(c)]
+        lines.append(f"• Çizgisi kayıtlı olmayan: {c['no_line']} maç{unproven}")
+    if c['side_checks']:
+        lines.append(f"• İddaa handikap yönteminin denetimi: tarafı bilinen {len(c['side_checks'])} maçın {sum(c['side_checks'])} tanesinde doğru tarafı buldu")
+    return lines + ['→ ' + ' '.join(filter(None, (verdict(c), blend_verdict(c))))]
 
 
 def render(league, report, rows, running_digest):

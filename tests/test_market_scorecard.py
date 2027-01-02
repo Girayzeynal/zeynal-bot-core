@@ -86,6 +86,39 @@ class MetricTests(TestCase):
         self.assertEqual(sorted((r['fixture_id'], r['archived']) for r in ms.first_per_game(rows)), [('g', 5), ('g1', 0)])
 
 
+class BlendTests(TestCase):
+    def test_the_midpoint_is_scored_on_the_same_games_with_weight_one_half(self):
+        # total: model 210, line 205, midpoint 207.5; results 212 and 200
+        c = ms.cell([row(0, actual=(112, 100)), row(1, actual=(100, 100))], 'total')
+        self.assertAlmostEqual(c['blend_mae'], (4.5 + 7.5) / 2)
+        self.assertAlmostEqual(c['blend'], c['blend_mae'] - c['line_mae'])
+        self.assertEqual((c['blend_low'], c['blend_high']), (None, None))
+        self.assertEqual(ms.blend_verdict(c), '')
+        self.assertAlmostEqual(ms.cell([row(model=(110, 100), line=(205, 5), actual=(108, 100))], 'margin')['blend_mae'], .5)
+
+    def test_two_opposite_errors_cancel_so_the_midpoint_can_beat_both(self):
+        rows = [row(i, model=(110, 100), line=(200, 5), actual=(105, 100)) for i in range(40)]        # 210 and 200, result 205
+        c = ms.cell(rows, 'total')
+        self.assertEqual((c['model_mae'], c['line_mae'], c['blend_mae']), (5, 5, 0))
+        self.assertLess(c['blend_high'], 0)
+        self.assertIn('Orta nokta piyasadan iyi', ms.blend_verdict(c))
+
+    def test_only_the_interval_and_the_minimums_decide(self):
+        says = lambda low, high, n=100: ms.blend_verdict(dict(n=n, blend_low=low, blend_high=high))
+        self.assertIn('ayırt edilemiyor', says(-.3, .2)); self.assertIn('ayırt edilemiyor', says(-.3, 0))
+        self.assertIn('piyasadan iyi', says(-.5, -.1)); self.assertIn('piyasadan kötü', says(.1, .5))
+        self.assertEqual(says(-.5, -.1, n=29), ''); self.assertEqual(says(None, None), '')
+
+    def test_the_card_shows_the_midpoint_and_the_handicap_side_counts(self):
+        rows = RenderTests().rows()
+        rows[0]['line'].update(total=None, margin=None, side_unproven=True)           # the handicap note is not repeated under TOPLAM
+        rows[1]['line'].update(side_agreement=True); rows[2]['line'].update(side_agreement=False)
+        text = ms.render('NBA', dict(pending=0), rows, 'a' * 64)
+        self.assertEqual(text.count('• Orta nokta (yarı model, yarı piyasa): hata '), 2)
+        self.assertEqual(text.count('bunların 1 tanesinde handikap vardı'), 1)
+        self.assertIn('tarafı bilinen 2 maçın 1 tanesinde doğru tarafı buldu', text)
+
+
 class VerdictTests(TestCase):
     def verdict(self, wilson, low, high, decided=100):
         return ms.verdict(dict(decided=decided, wilson=wilson, low=low, high=high))
@@ -117,9 +150,9 @@ class EndToEndTests(Base):
         report, notes = ms.ScorecardReader(self.path).read('NBA')
         rows = ms.rows_from(report, notes)
         r = next(r for r in rows if r['model_digest'] == 'c' * 64)
-        self.assertEqual(r['line'], dict(total=220.5, margin=3.5))
+        self.assertEqual(r['line'], dict(total=220.5, margin=3.5, side_unproven=False, side_agreement=None))
         self.assertEqual(r['model'], dict(total=228, margin=8))
-        self.assertTrue(all(x['line'] == dict(total=None, margin=None) for x in rows if x is not r))
+        self.assertTrue(all((x['line']['total'], x['line']['margin'], x['line']['side_unproven']) == (None, None, False) for x in rows if x is not r))
         text = ms.build(self.path, 'NBA')
         self.assertIn('PİYASA KARNESİ · NBA · yalnızca okuma', text)
         self.assertIn('CLV_NOT_VERIFIED', text); self.assertIn('NOT_CALIBRATED', text)
