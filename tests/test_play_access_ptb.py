@@ -50,6 +50,7 @@ PRODUCTION_COMMANDS = [  # production_parity.install, in registration order
     ("kalibrasyon", "hybrid_engine.faz4_reader.telegram_command"),
     ("resmi_rapor", "hybrid_engine.official_report_probe.telegram_command"),
     ("piyasa_karnesi", "hybrid_engine.market_scorecard.telegram_command"),
+    ("guc_karnesi", "hybrid_engine.strength_scorecard.telegram_command"),
     ("help", PP + ".help_command"),
     ("history", PP + ".history_command"),
     ("result", PP + ".result_command"),
