@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 from hybrid_engine import summary_card_app as sc
 from hybrid_engine.universal_premium_ui import _five_card_blocks, present
-from tests.card_fixture_pr3 import PRE_SIGNALS, TIMELINE, snapshot
+from tests.card_fixture_pr3 import PRE_SIGNALS, TIMELINE, quote, snapshot
 
 BOT = '123456:TEST-TOKEN'
 NOW = 1_800_000_000
@@ -126,6 +126,88 @@ class ViewTests(TestCase):
         self.assertFalse(any('Snapshot SHA-256' in l for l in view['roster']))
         self.assertRegex(view['seal'], r'^[0-9a-f]{64}$')
 
+    def test_the_compared_market_numbers_are_the_ones_the_cards_state(self):
+        cards, view = self.view(snapshot())
+        said = '\n'.join(plain(cards[3]))
+        self.assertIn(f"Piyasa {view['line']['total']:.2f}", said)
+        self.assertEqual(view['line']['margin'], 11.5)                               # the cards: raw home line -11.50
+        none = snapshot(quotes=[])
+        self.assertEqual(self.view(none)[1]['line'], dict(total=None, margin=None))  # no quotes, no number
+
+    HALF = [('TOTAL', 116.5, dict(over=1.63, under=1.64)), ('HOME_HANDICAP', -2.5, dict(home=1.67, away=1.59)),
+            ('WINNER', 0., dict(home=1.47, draw=12.85, away=2.02))]                  # Denver - New York, 02.01.2027
+
+    def compared(self, *offers, **changes):
+        """The card's market rows with the given first-half (or other) offers added to the usual quotes."""
+        value = snapshot()
+        for kind, line, prices in offers:
+            value['market_snapshot'].append(dict(payload=dict(dict(period='1H', market=kind, line=line, prices=prices, source_provider='IDDAA',
+                                                 handicap_orientation_verified=kind != 'HOME_HANDICAP', source_evidence_sha256='e'), **changes), sha256='0'))
+        return {r['name']: r for r in self.view(value)[1]['compared']}
+
+    def test_the_half_is_compared_with_its_own_lines(self):
+        rows = self.compared(*self.HALF)
+        half, q = rows['İlk yarı'], snapshot()['prediction']['quarters']
+        self.assertEqual((half['total'], half['margin'], half['favourite'], half['unproven']), (116.5, 2.5, 'home', False))
+        self.assertAlmostEqual(half['model_total'], sum(q['home'][:2]) + sum(q['away'][:2]))
+        self.assertAlmostEqual(half['model_margin'], sum(q['home'][:2]) - sum(q['away'][:2]))
+        self.assertEqual((rows['Maç']['total'], rows['Maç']['margin']), (228.5, 11.5))  # as the text cards say
+        for i in range(4):                                                            # no line of its own, no number
+            row = rows[f'{i + 1}. periyot']
+            self.assertEqual((row['total'], row['margin'], row['favourite']), (None, None, None))
+            self.assertAlmostEqual(row['model_margin'], q['home'][i] - q['away'][i])
+
+    def test_quarter_lines_are_used_when_the_bulletin_has_them(self):
+        rows = self.compared(('TOTAL', 57.5, {}), ('WINNER', 0., dict(home=1.75, draw=12.85, away=1.7)), period='1Q')
+        self.assertEqual((rows['1. periyot']['total'], rows['1. periyot']['margin'], rows['1. periyot']['favourite']), (57.5, None, 'even'))
+        self.assertIsNone(rows['İlk yarı']['total'])
+
+    def test_a_handicap_without_a_proven_side_gives_no_number(self):
+        total, handicap, winner = self.HALF
+        contradicting = ('HOME_HANDICAP', 2.5, handicap[2])                           # the favourite would get points
+        close = ('HOME_HANDICAP', -0.5, dict(home=1.5, away=2.0))                     # too near the winner price to prove
+        for offers in ((total, handicap), (total, contradicting, winner), (total, close, winner), (handicap, winner, winner)):
+            half = self.compared(*offers)['İlk yarı']
+            self.assertEqual((half['margin'], half['unproven']), (None, True), offers)
+
+    def test_the_match_row_follows_the_text_cards(self):
+        unverified = [quote('IDDAA', 'HOME_HANDICAP', -4.5, dict(home=1.65, away=1.61))]
+        unverified[0]['payload']['handicap_orientation_verified'] = False
+        value = snapshot(quotes=unverified)
+        value['prediction']['multilayer']['market_decision'] = {}
+        row = self.view(value)[1]['compared'][0]
+        self.assertEqual((row['name'], row['total'], row['margin'], row['unproven']), ('Maç', None, None, True))
+
+    def test_without_quarters_only_the_match_has_a_model_number(self):
+        value = snapshot()
+        value['prediction']['quarters'] = dict(home=[27.0], away=[28.0, 27.0])
+        rows = self.view(value)[1]['compared']
+        self.assertEqual([r['model_total'] is None for r in rows], [False] + [True] * 5)
+
+    def test_every_roster_signal_is_listed_once_and_the_absent_first(self):
+        rows = list(reversed(PRE_SIGNALS)) + [PRE_SIGNALS[0], 'broken', dict(player='No Status')]
+        _, view = self.view(snapshot(pre_signals=rows, records=[dict(player_name='Player One', status='Out', source='NBA')]))
+        self.assertEqual([(p['name'], p['team'], p['status']) for p in view['players']],
+                         [('Player One', 'CLE', 'OUT'), ('Player Two', 'WAS', 'DOUBTFUL'), ('Player Three', 'WAS', 'QUESTIONABLE')])
+        self.assertTrue(view['roster_ignored'])
+        self.assertEqual(self.view(snapshot())[1]['players'], [])
+
+    def test_the_shadow_model_is_shown_only_with_its_block(self):
+        report, cache = dict(status='ANALYSIS_OK', snapshot=snapshot(), html='x', strength_values=dict(margin=8.8, absence=-1.7)), {}
+        present(report, cache, 7)
+        present(dict(report, strength_block='⚖️ <b>GÜÇ MODELİ (GÖLGE)</b> · resmî tahmin değildir\nEv &amp; fark +8,8'), cache, 7)
+        without, shown = [e['card_view'] for e in cache.values()]
+        self.assertIsNone(without['strength'])
+        self.assertEqual(shown['strength'], dict(margin=8.8, absence=-1.7, lines=['⚖️ GÜÇ MODELİ (GÖLGE) · resmî tahmin değildir', 'Ev & fark +8,8']))
+        self.assertEqual(shown['score'], without['score'])                           # the official numbers do not move
+        archived, cache = dict(report, status='ABSTAIN', archived_snapshot=True, strength_block='x'), {}
+        present(archived, cache, 7)
+        self.assertIsNone(next(iter(cache.values()))['card_view']['strength'])
+
+    def test_every_field_of_the_view_is_used_by_the_page(self):
+        for key in self.view(snapshot())[1]:
+            self.assertRegex(sc.PAGE, rf'\bv\.{key}\b', key)
+
     def test_present_caches_the_view_with_the_report_and_writes_nothing_else(self):
         cache = {}
         result = present({'status': 'ANALYSIS_OK', 'snapshot': snapshot(), 'html': 'x'}, cache, 7, TIMELINE)
@@ -188,3 +270,17 @@ class HttpTests(TestCase):
         self.assertEqual((denied, ok), (403, 200))
         self.assertEqual(body, dict(league='NBA', home='Ev'))
         self.assertEqual(headers['Cache-Control'], 'no-store')
+
+
+class CandidateTests(TestCase):
+    def test_the_card_shows_the_candidate_only_when_there_is_one(self):
+        from hybrid_engine.candidate import view
+        s = snapshot()
+        cards = _five_card_blocks(s, TIMELINE)
+        self.assertIsNone(sc.card_view(s, cards)['candidate'])
+        shown = sc.card_view(s, cards, strength='x', strength_values=dict(margin=12.0, absence=None, candidate=view(12.0, None, 8)))['candidate']
+        self.assertEqual({k: shown[k] for k in ('side', 'level', 'roster', 'market', 'past')},
+                         dict(side='home', level='YÜKSEK', roster=False, market='same', past=(244, 85)))
+        self.assertAlmostEqual(shown['sure'], 81.4, 1)
+        for text in ('candidateCard(v)', 'resmî tahmin değildir', 'handikap ya da toplam için değildir'):
+            self.assertIn(text, sc.PAGE)

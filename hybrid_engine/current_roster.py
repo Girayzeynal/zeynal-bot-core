@@ -52,7 +52,8 @@ INDEX_FALLBACK_STATUSES = (301, 302, 307, 308, 403)
 _CDN_TEXT_URL = re.compile(r'https:(?:\\?/){2}ak-static\.cms\.nba\.com(?:\\?/)referee(?:\\?/)injury(?:\\?/)'
                            r'Injury-Report_20[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}(?:AM|PM)\.pdf')
 # Honest identification (no browser imitation), for the NBA's own hosts only: ESPN answers HTTP 403 to this
-# User-Agent (#293 -> #294, 27.12.2026), so every ESPN request keeps the library default.
+# User-Agent (#293 -> #294, 27.12.2026), so every ESPN request keeps the library default. The PDF host
+# ak-static.cms.nba.com never answers this name; it is not asked under another one (02.01.2027).
 REQUEST_HEADERS = {'User-Agent': 'ZeynalBot/1.0 (personal non-commercial basketball analysis)',
                    'Accept': 'application/pdf,application/json,text/html;q=0.8,*/*;q=0.5'}
 STATUS = {'Out': 'Oynamayacak', 'Questionable': 'Oynaması belirsiz', 'Doubtful': 'Oynaması zor',
@@ -381,7 +382,8 @@ def roster_ids(document, team, season):
 
 def nba_rows(extraction, teams, directories, context, report_at):
     start = datetime.fromtimestamp(context['fixture_start_utc'], ZoneInfo('America/New_York'))
-    matchup = teams['away']['abbreviation']+'@'+teams['home']['abbreviation']
+    # The report prints the NBA's own codes (GSW, NYK, UTA); ESPN's differ for several teams (GS, NY, UTAH).
+    matchup = '@'.join(_NBA_ABBREVIATIONS.get(team_key(teams[side]['name'])) or teams[side]['abbreviation'] for side in ('away', 'home'))
     result = []; rejected = 0
     for row in extraction.get('rows', []):
         if row.get('matchup') != matchup:
@@ -423,9 +425,24 @@ def nba_rows(extraction, teams, directories, context, report_at):
     return result, rejected
 
 
+PDF_MEMORY_MIB = 90                 # the reading process needs about 50 MiB (real reports of 01.01.2027)
+
+
+def available_memory_mib(path='/proc/meminfo'):
+    """Free memory of the machine, or None where it is not stated."""
+    try:
+        with open(path) as lines:
+            return next(int(line.split()[1]) // 1024 for line in lines if line.startswith('MemAvailable:'))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
 def pdf_extract(path, *, deadline):
     if importlib.util.find_spec('pdfplumber') is None:
         return dict(status='PDF_DEPENDENCY_MISSING', rows=[], extraction_verified=False)
+    free = available_memory_mib()
+    if free is not None and free < PDF_MEMORY_MIB:
+        return dict(status='PDF_MEMORY_LOW', rows=[], extraction_verified=False)
     remaining = min(6, deadline-time.monotonic())
     if remaining <= 0: raise TimeoutError('ROSTER_PDF_BUDGET')
     # The parser needs no credentials or network configuration. An explicit

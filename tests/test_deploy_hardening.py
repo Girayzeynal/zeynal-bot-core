@@ -155,3 +155,12 @@ class SecondMachineTests(TestCase):
                      "fly deploy", "flyctl deploy", "secrets list", "upload-artifact"):
             self.assertNotIn(word, text)
         self.assertEqual(re.findall(r"flyctl [a-z]+ [a-z]+", text), ["flyctl machines list"])
+
+
+class RegressionWorkflowTests(TestCase):
+    def test_no_job_of_a_pull_request_can_be_skipped(self):
+        """europe-source-audit stood as "skipped" on every PR; the site had answered 429 when it did run (removed 02.01.2027)."""
+        for name in ("python-tests.yml", "europe-multisource-test.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text()
+            self.assertIn("pull_request:", text)
+            self.assertNotRegex(text, r"(?m)^    if:", name)

@@ -109,6 +109,7 @@ class ScoreboardTests(TestCase):
                          [('1', date(2027, 1, 1), (110, 105)), ('5', date(2027, 1, 1), None)])
         overtime = event(1, at(2027, 1, 2), 8, 19, (110, 110), periods=[30, 25, 25, 20, 10])
         self.assertEqual(sr.parse_scoreboard(dict(events=[overtime]))[0]['score'], (100, 100))
+        self.assertEqual([r['final'] for r in rows] + [sr.parse_scoreboard(dict(events=[overtime]))[0]['final']], [(110, 105), None, (110, 110)])
 
     def test_contradictory_rows_are_refused(self):
         for bad in (event(1, at(2027, 1, 2), 8, 8), event(1, at(2027, 1, 2), 8, 99),
@@ -210,14 +211,18 @@ class BlockTests(TestCase):
         self.assertIn('resmî tahmin değildir', text)
         self.assertRegex(text, r'Ev farkı · piyasa \+6,5 · güç [+−]\d+,\d · mühürlü model −3,0')
         self.assertRegex(text, r'Toplam · piyasa 213,5 · güç \d{3},\d \(uzatma payı dahil\) · mühürlü model 219,0')
+        values = {}
+        self.assertEqual(sr.block(self.store, value, NOW, values=values), text)
+        self.assertIn(f"güç {sr._num(values['margin'], sign=True)} ·", text)
         self.assertIn('üst üste maç: ev sahibi', text)
         self.assertIn('sakatlıklar hesapta yok', text)
 
     def test_without_lines_without_results_and_for_other_leagues(self):
         text = sr.block(self.store, dict(snapshot(), market_snapshot=[]), NOW)
-        self.assertNotIn('piyasa', text)
+        self.assertNotIn('piyasa', text.replace('piyasa çizgisi yok', ''))
+        self.assertIn('piyasa çizgisi yok', text)
         self.assertIn('henüz okunmadı', sr.block(sr.Store(), snapshot(), NOW))
-        self.assertIsNone(sr.block(self.store, dict(snapshot(), league='EUROLEAGUE'), NOW))
+        self.assertIsNone(sr.block(self.store, dict(snapshot(), league='EUROCUP'), NOW))
         self.assertIsNone(sr.block(None, snapshot(), NOW))
 
     def test_the_block_follows_the_five_cards_and_never_an_archived_one(self):
@@ -251,6 +256,12 @@ class AnalyzeTests(IsolatedAsyncioTestCase):
         with patch.object(sr, 'block', return_value='GÜÇ'):
             shown = await self.deliver(object(), result)
         self.assertEqual(shown, dict(plain, strength_block='GÜÇ'))
+        def told(*args, values, **kwargs):
+            values.update(margin=1.5, absence=None)
+            return 'GÜÇ'
+        with patch.object(sr, 'block', told):
+            shown = await self.deliver(object(), result)
+        self.assertEqual(shown, dict(plain, strength_block='GÜÇ', strength_values=dict(margin=1.5, absence=None)))
         with patch.object(sr, 'block', side_effect=RuntimeError('boom')):
             self.assertEqual(await self.deliver(object(), result), plain)
         refused = await self.deliver(object(), dict(status='ABSTAIN', html='Analiz kaydedilmedi.'))
